@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, inject, onBeforeUnmount, ref, watch } from 'vue'
+import { useHostBack } from '@/hostEntry'
 
 import type { PluginApi } from '@/host'
 import {
@@ -34,6 +35,13 @@ const failedImages = ref(new Set<string>())
 const selected = ref<MarketItem | null>(null)
 const mode = ref<MarketImportMode>('new')
 const importing = ref(false)
+useHostBack(() => {
+  if (selected.value && !importing.value) {
+    selected.value = null
+    return true
+  }
+  return false
+})
 const importError = ref('')
 const importNotice = ref('')
 const importedIds = ref(new Set<string>())

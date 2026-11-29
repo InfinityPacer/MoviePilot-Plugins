@@ -293,9 +293,10 @@ async function save() {
       <div class="ap-header__actions">
         <v-btn
           icon="mdi-refresh"
+          title="刷新形象列表"
           aria-label="刷新形象列表"
           variant="text"
-          size="small"
+          size="40"
           :loading="loading"
           :disabled="busy"
           @click="refresh()"
@@ -303,17 +304,19 @@ async function save() {
         <v-btn
           v-if="show_switch"
           icon="mdi-cog-outline"
+          title="打开插件配置"
           aria-label="打开插件配置"
           variant="text"
-          size="small"
+          size="40"
           :disabled="busy"
           @click="emit('switch')"
         />
         <v-btn
           icon="mdi-close"
+          title="关闭详情页"
           aria-label="关闭详情页"
           variant="text"
-          size="small"
+          size="40"
           :disabled="busy"
           @click="emit('close')"
         />

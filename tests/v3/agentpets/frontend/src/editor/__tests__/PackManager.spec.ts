@@ -276,6 +276,35 @@ describe('Codex import input identity', () => {
   })
 })
 describe('pending material deletion', () => {
+  it.each(['declined', 'empty', 'truthy', 'cancelled'])('does not delete or retry a %s confirmation', async kind => {
+    const pack = { id: 'rem', name: 'Rem', builtin: false, source: 'upload', mode: 'stage', preview: '' }
+    const api = { get: vi.fn().mockResolvedValue({ success: true, data: [pack] }), post: vi.fn() }
+    const fallback = vi.spyOn(window, 'confirm')
+    const confirm =
+      kind === 'cancelled'
+        ? vi.fn().mockRejectedValue(Object.assign(new Error('cancelled'), { code: 'CANCELLED' }))
+        : vi.fn().mockResolvedValue(kind === 'declined' ? false : kind === 'empty' ? undefined : { success: true })
+    const view = mount(PackManager, {
+      props: { api, pluginId: 'Clone1' },
+      global: {
+        plugins: [createVuetify({ components, directives })],
+        provide: { 'moviepilot:confirm': confirm },
+      },
+    })
+    try {
+      await flushPromises()
+      await view.get('button[aria-label="删除 Rem"]').trigger('click')
+      await flushPromises()
+      expect(confirm).toHaveBeenCalledTimes(1)
+      expect(api.post).not.toHaveBeenCalled()
+      expect(fallback).not.toHaveBeenCalled()
+      expect(view.text()).not.toContain('删除未完成')
+    } finally {
+      view.unmount()
+      fallback.mockRestore()
+    }
+  })
+
   it('does not apply an old confirmation after switching away and back', async () => {
     let confirm!: (value: boolean) => void
     const pack = {

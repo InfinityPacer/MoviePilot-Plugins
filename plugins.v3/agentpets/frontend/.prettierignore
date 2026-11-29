@@ -1,2 +1,5 @@
 dist
 node_modules
+
+# Official generated SDK; preserve upstream bytes.
+src/sdk/moviepilot/v1

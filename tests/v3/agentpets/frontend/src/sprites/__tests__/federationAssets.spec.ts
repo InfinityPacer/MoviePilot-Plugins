@@ -1,7 +1,7 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
+import { createRequire } from 'node:module'
 import { Buffer } from 'node:buffer'
-import { contentIdentity } from '../../../../../../../plugins.v3/agentpets/frontend/contentAssets'
 import { frameUrl, POSES } from '@/stage/poses'
 import { builtinAsset, BUILTIN_PACKS } from '@/sprites/schema'
 import { join, resolve } from 'node:path'
@@ -9,6 +9,19 @@ import { Script } from 'node:vm'
 import ts from 'typescript'
 
 import { describe, expect, it } from 'vitest'
+
+// Exercise the real build helper without loading Vite/esbuild into jsdom.
+const buildRequire = createRequire(import.meta.url)
+const helperExports: Record<string, unknown> = {}
+const helperSource = ts.transpileModule(readFileSync(resolve('contentAssets.ts'), 'utf8'), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+}).outputText
+new Script('(function (exports, require) {' + helperSource + '\n})').runInThisContext()(helperExports, (id: string) =>
+  id === 'vite' ? { normalizePath: (path: string) => path.replaceAll('\\', '/') } : buildRequire(id),
+)
+const contentIdentity = helperExports.contentIdentity as (
+  files: ReadonlyArray<{ path: string; content: Uint8Array }>,
+) => string
 
 const MANIFEST = JSON.parse(readFileSync(resolve('dist/asset-manifest.json'), 'utf8')) as {
   build_id: string
