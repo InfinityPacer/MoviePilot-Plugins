@@ -411,3 +411,29 @@ body:has([data-agentpets-editor]) .agent-pet-ying:not(.agent-pet-ying--contained
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
+
+/* Page toolbar sizing must not change the configuration header. */
+.ap-page .ap-header {
+  flex-wrap: nowrap;
+}
+.ap-page .ap-header__actions {
+  flex-wrap: nowrap;
+  gap: 4px;
+}
+.ap-page .ap-header__actions > .v-btn {
+  flex: 0 0 40px;
+  width: 40px;
+  min-width: 40px;
+  height: 40px;
+}
+.ap-page .ap-header h1 {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+@media (max-width: 760px) {
+  .ap-page .ap-brand__avatar,
+  .ap-page .ap-eyebrow {
+    display: none !important;
+  }
+}

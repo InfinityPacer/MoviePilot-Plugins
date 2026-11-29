@@ -89,11 +89,11 @@ export default defineConfig(({ mode }) => {
         name: 'AgentPets',
         filename: 'remoteEntry.js',
         exposes: {
-          './AgentPet': './src/stage/AgentPet.vue',
-          './AgentPetSprite': './src/sprites/AgentPetSprite.vue',
-          './AgentPetCodex': './src/stage/AgentPetCodex.vue',
-          './Config': './src/components/Config.vue',
-          './Page': './src/components/Page.vue',
+          './AgentPet': './src/entries/AgentPet.vue',
+          './AgentPetSprite': './src/entries/AgentPetSprite.vue',
+          './AgentPetCodex': './src/entries/AgentPetCodex.vue',
+          './Config': './src/entries/Config.vue',
+          './Page': './src/entries/Page.vue',
         },
         shared: {
           vue: { requiredVersion: false, generate: false },
@@ -134,7 +134,8 @@ export default defineConfig(({ mode }) => {
       minify: 'esbuild',
       cssCodeSplit: true,
       outDir: 'dist',
-      emptyOutDir: true,
+      // Open pages may still reference the previous content-addressed resource graph.
+      emptyOutDir: false,
       rollupOptions: { input: 'src/main.ts' },
     },
     server: { fs: { allow: [REPOSITORY_ROOT] } },

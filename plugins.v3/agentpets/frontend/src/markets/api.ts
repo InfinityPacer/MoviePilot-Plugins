@@ -55,6 +55,8 @@ export function isRequestCancellation(reason: unknown): boolean {
     record(reason) &&
     (reason.__CANCEL__ === true ||
       reason.code === 'ERR_CANCELED' ||
+      reason.code === 'CANCELLED' ||
+      reason.code === 'HOST_DISPOSED' ||
       reason.name === 'AbortError' ||
       reason.name === 'CanceledError')
   )

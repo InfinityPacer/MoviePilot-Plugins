@@ -1,5 +1,9 @@
 <script setup lang="ts">
 import { computed, inject, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useHostBack } from '@/hostEntry'
+import { isRequestCancellation } from '@/markets/api'
+import { deliverFile } from '@/deliverFile'
+import { PLUGIN_HOST_SDK_KEY, type PluginHostSDK } from '@/sdk/moviepilot/v1'
 
 import { AGENT_HOST_KEY, type MoviePilotAgentHost, type PluginApi } from '@/host'
 import { PACK_UPDATED_EVENT } from '@/sprites/mappings'
@@ -55,7 +59,15 @@ const renameTarget = ref<PackSummary | null>(null)
 const renameName = ref('')
 const renameError = ref('')
 const renaming = ref(false)
+useHostBack(() => {
+  if (renameTarget.value && !renaming.value) {
+    renameTarget.value = null
+    return true
+  }
+  return false
+})
 const agent = inject<MoviePilotAgentHost | null>(AGENT_HOST_KEY, null)
+const hostSdk = inject<PluginHostSDK | null>(PLUGIN_HOST_SDK_KEY, null)
 const renameValid = computed(() => !!renameName.value.trim() && [...renameName.value.trim()].length <= 40)
 let alive = true
 let listVersion = 0
@@ -280,17 +292,17 @@ async function addPack() {
 async function removePack(pack: PackSummary) {
   if (!props.api?.post) return
   const { api, id, current } = captureScope()
-  const accepted = confirm
-    ? await confirm({
-        type: 'warn',
-        title: '删除素材包',
-        content: `删除「${pack.name}」后，选择它的用户会回到内置机器人。`,
-      })
-    : window.confirm(`删除素材包「${pack.name}」？`)
-  if (!accepted || !current()) return
-  deleting.value = pack.id
-  listError.value = ''
   try {
+    const accepted = confirm
+      ? await confirm({
+          type: 'warn',
+          title: '删除素材包',
+          content: `删除「${pack.name}」后，选择它的用户会回到内置机器人。`,
+        })
+      : window.confirm(`删除素材包「${pack.name}」？`)
+    if (accepted !== true || !current()) return
+    deleting.value = pack.id
+    listError.value = ''
     const response = await api!.post(`plugin/${id}/packs/delete`, { id: pack.id })
     if (!current()) return
     if (response?.success) {
@@ -298,8 +310,8 @@ async function removePack(pack: PackSummary) {
       emit('changed')
       await refresh()
     } else listError.value = response?.message || '删除失败'
-  } catch {
-    if (current()) listError.value = '删除未完成，请刷新核对后重试'
+  } catch (error) {
+    if (current() && !isRequestCancellation(error)) listError.value = '删除未完成，请刷新核对后重试'
   } finally {
     if (current()) deleting.value = ''
   }
@@ -313,16 +325,10 @@ async function exportPack(pack: PackSummary) {
   try {
     const blob = await exportPackArchive(api!, id, pack.id)
     if (!current()) return
-    const url = URL.createObjectURL(blob)
-    const anchor = document.createElement('a')
-    anchor.href = url
-    anchor.download = `${pack.id}.agentpets.zip`
-    document.body.appendChild(anchor)
-    anchor.click()
-    anchor.remove()
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+    await deliverFile(blob, `${pack.id}.agentpets.zip`, hostSdk, current)
   } catch (reason) {
-    if (current()) listError.value = `未生成完整素材包：${reason instanceof Error ? reason.message : '图片读取失败'}`
+    if (current() && !isRequestCancellation(reason))
+      listError.value = `素材包导出未完成：${reason instanceof Error ? reason.message : '图片读取失败'}`
   } finally {
     if (current()) exporting.value = ''
   }
