@@ -3,6 +3,8 @@
 from app.application.subscription.mutation import SubscriptionActor
 from app.sdk.logging import logger
 
+from ..shared.notification import NOTICE_BEST_VERSION
+
 
 class BestVersionConverter:
     """分集洗版升级为全集洗版。
@@ -114,6 +116,9 @@ class BestVersionConverter:
             user=subscribe.username,
             image=self._resolve_notification_image(subscribe, mediainfo),
             link="#/subscribe/tv?tab=mysub",
+            notice_type=NOTICE_BEST_VERSION,
+            subscribe=subscribe,
+            mediainfo=mediainfo,
         )
 
     def _notify_failure(self, subscribe, subscribe_desc: str, text: str, mediainfo=None):
@@ -127,6 +132,9 @@ class BestVersionConverter:
             follow_up="请检查订阅状态",
             diagnostic=True,
             image=self._resolve_notification_image(subscribe, mediainfo),
+            notice_type=NOTICE_BEST_VERSION,
+            subscribe=subscribe,
+            mediainfo=mediainfo,
         )
 
     def _resolve_notification_image(self, subscribe, mediainfo=None):

@@ -147,7 +147,10 @@ class TestVerifyAll:
         v._notify_mock.assert_called_once()
         assert v._notify_mock.call_args.args[0] == "测试剧 S1 检测到新增集数（12→15），已自动重建订阅"
         assert v._notify_mock.call_args.kwargs["image"] == "subscribe.jpg"
-        assert "action" not in v._notify_mock.call_args.kwargs
+        assert v._notify_mock.call_args.kwargs["action"] == "已自动重建订阅"
+        assert v._notify_mock.call_args.kwargs["episodes"] == "共 15 集"
+        assert v._notify_mock.call_args.kwargs["extra_fields"] == [("集数变化", "12 → 15", False)]
+        assert v._notify_mock.call_args.kwargs["links"] == [("TMDB:100", "https://www.themoviedb.org/tv/100")]
         assert "reason" not in v._notify_mock.call_args.kwargs
 
     def test_rebuild_failure_keeps_snapshot_for_retry(self):

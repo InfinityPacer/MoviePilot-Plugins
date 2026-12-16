@@ -75,6 +75,18 @@ from .shared.config import (
     PluginConfig,
 )
 from .shared.log import detail, truncate_log_value
+from .shared.notification import (
+    NOTICE_BEST_VERSION,
+    NOTICE_MAINTENANCE,
+    NOTICE_NO_DOWNLOAD,
+    build_media_links,
+    build_notification_content,
+    build_notification_meta,
+    build_notification_types,
+    build_subscribe_template_vars,
+    extract_platform_label,
+    format_episodes_label,
+)
 from .shared.subscribe import format_subscribe
 
 
@@ -102,7 +114,7 @@ class SubscribeAssistantEnhanced(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/InfinityPacer/MoviePilot-Plugins/main/icons/subscribeassistantenhanced.png"
     # 插件版本
-    plugin_version = "0.7.15"
+    plugin_version = "0.8.0"
     _site_cache_candidate_helper_warned = False
     # 插件作者
     plugin_author = "InfinityPacer"
@@ -667,7 +679,13 @@ class SubscribeAssistantEnhanced(_PluginBase):
         if result and result.changed:
             summary = result.message or result.reason
             logger.info(f"重置任务：数据清空前已恢复订阅状态；{summary}")
-            self._notify_subscribe("订阅助手数据重置前已恢复订阅状态", text=summary)
+            reset_kwargs = self._build_reset_notification_kwargs(summary)
+            self._notify_subscribe(
+                "订阅助手数据重置前已恢复订阅状态",
+                notice_type=NOTICE_MAINTENANCE,
+                template_vars={"operation": "reset_restore"},
+                **reset_kwargs,
+            )
         else:
             logger.info("重置任务：数据清空前未发现需要恢复的订阅状态")
         for key in [
@@ -717,11 +735,42 @@ class SubscribeAssistantEnhanced(_PluginBase):
         )
         self._notify_subscribe(
             "洗版下载事实回填完成",
-            action=(
-                f"扫描 {results['scanned']} 个订阅，成功回填 {results['updated']} 个，"
-                f"跳过 {results['skipped']} 个，累计补写 {results['filled_episodes']} 集"
-            ),
+            extra_fields=[
+                ("扫描", f"{results['scanned']} 个订阅", False),
+                ("成功回填", f"{results['updated']} 个", False),
+                ("跳过", f"{results['skipped']} 个", False),
+                ("累计补写", f"{results['filled_episodes']} 集", False),
+            ],
+            notice_type=NOTICE_MAINTENANCE,
+            template_vars={
+                "operation": "backfill",
+                "scanned": results["scanned"],
+                "updated": results["updated"],
+                "skipped": results["skipped"],
+                "filled_episodes": results["filled_episodes"],
+            },
         )
+
+    @staticmethod
+    def _build_reset_notification_kwargs(summary: Optional[str]) -> Dict[str, Any]:
+        """从重置前状态恢复摘要提取统计字段；无法提取计数时归入处理字段。"""
+        if not summary:
+            return {}
+        text = str(summary)
+        pending_match = re.search(r"已将\s*(\d+)\s*个待定订阅恢复为启用", text)
+        paused_match = re.search(r"已将\s*(\d+)\s*个自动暂停订阅恢复为启用", text)
+        if pending_match or paused_match:
+            pending_count = int(pending_match.group(1)) if pending_match else 0
+            paused_count = int(paused_match.group(1)) if paused_match else 0
+            return {
+                "text": text,
+                "action": "已恢复为启用",
+                "extra_fields": [
+                    ("待定恢复", f"{pending_count} 个", False),
+                    ("暂停恢复", f"{paused_count} 个", False),
+                ],
+            }
+        return {"action": text}
 
     def run_download_timeout_check(self):
         """下载任务检查：读取下载器状态，处理超时无进度、Tracker 删除关键字和手动删种。"""
@@ -836,15 +885,24 @@ class SubscribeAssistantEnhanced(_PluginBase):
                             f"{format_subscribe(subscribe)} 分集洗版超过时限"
                             f"（{self._config.best_version_episode_remaining_days}天），已标记洗版优先级为完成",
                             image=self._resolve_notification_image(subscribe, mediainfo),
+                            notice_type=NOTICE_BEST_VERSION,
+                            subscribe=subscribe,
+                            mediainfo=mediainfo,
+                            template_vars={"days": self._config.best_version_episode_remaining_days},
                         )
                         continue
                 if is_full_best_version_subscribe(subscribe) and self._best_version_overdue(subscribe):
                     logger.info(f"洗版巡检：{format_subscribe(subscribe)} {mode_label}超过洗版时限，标记洗版完成并停止洗版")
                     priority.mark_full_best_version_complete(subscribe)
+                    timeout_days = self._best_version_timeout_days(subscribe)
                     self._notify_subscribe(
                         f"{format_subscribe(subscribe)} {mode_label}超过时限"
-                        f"（{self._best_version_timeout_days(subscribe)}天），已标记洗版优先级为完成",
+                        f"（{timeout_days}天），已标记洗版优先级为完成",
                         image=self._resolve_notification_image(subscribe, mediainfo),
+                        notice_type=NOTICE_BEST_VERSION,
+                        subscribe=subscribe,
+                        mediainfo=mediainfo,
+                        template_vars={"days": timeout_days},
                     )
                     continue
             else:
@@ -1439,6 +1497,10 @@ class SubscribeAssistantEnhanced(_PluginBase):
         """不提供详情页：框架按 has_page=False 处理，运行概况由 summary API 提供。"""
         pass
 
+    def get_notification_types(self) -> List[Any]:
+        """声明订阅助手的全部通知类型及预览样本，不访问运行期状态或外部服务。"""
+        return build_notification_types()
+
     def _tmdb_episodes(self, tmdbid: int, season: int, episode_group: str = None):
         """查询 TMDB 季内集信息供完成证据流水线构建 SeasonScope；不可用时返回空列表。"""
         if not self._tmdb_chain or not tmdbid or season is None:
@@ -1748,15 +1810,20 @@ class SubscribeAssistantEnhanced(_PluginBase):
         title = f"{self._format_subscribe_desc(subscribe, mediainfo)} 近 {days} 天未有下载记录，已标记{action_name}"
         self._notify_subscribe(
             title,
-            score=mediainfo.vote_average,
+            score=mediainfo.vote_average if mediainfo else None,
             user=subscribe.username,
             reason=reason or "上映后超期且无下载",
             image=self._resolve_notification_image(subscribe, mediainfo),
             link="#/subscribe/tv?tab=mysub" if subscribe.type == "电视剧" else "#/subscribe/movie?tab=mysub",
+            notice_type=NOTICE_NO_DOWNLOAD,
+            subscribe=subscribe,
+            mediainfo=mediainfo,
+            template_vars={"action": action, "days": days},
         )
 
     def _send_subscribe_status_notification(self, subscribe, title_suffix: str,
-                                            mediainfo=None, detail: Optional[str] = None):
+                                            mediainfo=None, detail: Optional[str] = None,
+                                            notice_type: Optional[str] = None):
         """发送订阅状态变更通知，沿用状态类消息的标题和正文结构。"""
         mediainfo = mediainfo or self._recognize_mediainfo(subscribe)
         title = f"{self._format_subscribe_desc(subscribe, mediainfo)} {title_suffix}"
@@ -1768,70 +1835,113 @@ class SubscribeAssistantEnhanced(_PluginBase):
             reason=detail,
             image=self._resolve_notification_image(subscribe, mediainfo),
             link="#/subscribe/tv?tab=mysub" if media_type == "电视剧" else "#/subscribe/movie?tab=mysub",
+            notice_type=notice_type,
+            subscribe=subscribe,
+            mediainfo=mediainfo,
         )
 
     def _notify_subscribe(self, title, text=None, image=None, link=None,
                           score=None, user=None, reason=None, action=None,
-                          follow_up=None, next_step=None, diagnostic: bool = False):
-        """按通知开关发送订阅卡片，并统一正文字段顺序。
+                          follow_up=None, next_step=None, diagnostic: bool = False,
+                          *, notice_type: Optional[str] = None,
+                          subscribe=None, mediainfo=None, meta=None,
+                          media_type=None, season=None,
+                          episodes=None, platform=None, torrent=None,
+                          extra_fields=None, links=None,
+                          diagnostic_title: str = "诊断明细",
+                          template_vars: Optional[Dict[str, Any]] = None):
+        """按通知开关发送结构化订阅通知与插件模板上下文。
 
-        状态结果使用单行字段，诊断明细使用多行字段；没有值的字段不输出。
+        按类型、季号、集数、评分、平台、用户与整行说明组织字段，外部链接与页脚来源独立展示，
+        诊断明细放入折叠段落，并用 ``plain_text()`` 生成不支持富文本渠道与历史记录的回退正文。
         """
         if not self._config or not self._config.notify:
             return
         from app.schemas import NotificationType
         if link and link.startswith("#"):
             link = settings.MP_DOMAIN(link)
-        text = self._format_notification_text(
-            text=text,
-            score=score,
-            user=user,
-            reason=reason,
-            action=action,
-            follow_up=follow_up if follow_up is not None else next_step,
-            diagnostic=diagnostic,
+        effective_follow_up = follow_up if follow_up is not None else next_step
+
+        resolved_media_type = media_type
+        if resolved_media_type is None and mediainfo is not None:
+            resolved_media_type = getattr(mediainfo, "type", None)
+        if resolved_media_type is None and subscribe is not None:
+            resolved_media_type = getattr(subscribe, "type", None)
+
+        resolved_season = season
+        if resolved_season is None and subscribe is not None:
+            resolved_season = getattr(subscribe, "season", None)
+
+        resolved_episodes = (
+            episodes if episodes is not None
+            else format_episodes_label(subscribe=subscribe, mediainfo=mediainfo, media_type=resolved_media_type)
         )
-        message_options = {}
-        if not image:
-            text = self._append_notification_source(text)
-            message_options["disable_web_page_preview"] = True
-        self.post_message(
-            mtype=NotificationType.Subscribe,
+
+        resolved_score = score
+        if resolved_score is None and mediainfo is not None:
+            vote_average = getattr(mediainfo, "vote_average", None)
+            if vote_average:
+                resolved_score = vote_average
+
+        resolved_platform = (
+            platform if platform is not None else extract_platform_label(mediainfo)
+        )
+
+        resolved_user = user
+        if resolved_user is None and subscribe is not None:
+            resolved_user = getattr(subscribe, "username", None)
+
+        resolved_links = (
+            links if links is not None
+            else build_media_links(subscribe=subscribe, mediainfo=mediainfo, media_type=resolved_media_type)
+        )
+
+        rich_content = build_notification_content(
             title=title,
             text=text,
-            image=image or None,
-            link=link,
-            **message_options,
+            media_type=resolved_media_type,
+            season=resolved_season,
+            episodes=resolved_episodes,
+            score=resolved_score,
+            platform=resolved_platform,
+            user=resolved_user,
+            torrent=torrent,
+            reason=reason,
+            action=action,
+            follow_up=effective_follow_up,
+            extra_fields=extra_fields,
+            links=resolved_links,
+            diagnostic=diagnostic,
+            diagnostic_title=diagnostic_title,
+            plugin_source=self.plugin_name if not image else None,
         )
-
-    def _append_notification_source(self, text: Optional[str]) -> str:
-        """无图消息追加插件来源，便于在通知转发和多插件场景中识别发送方。"""
-        source = f"来源：{self.plugin_name}"
-        return f"{text}\n\n{source}" if text else source
-
-    @staticmethod
-    def _format_notification_text(text=None, score=None, user=None, reason=None,
-                                  action=None, follow_up=None, diagnostic: bool = False):
-        """按评分、用户、原因、处理、后续顺序生成通知正文。"""
-        fields = [
-            ("评分", score),
-            ("用户", user),
-            ("原因", reason),
-            ("处理", action),
-            ("后续", follow_up),
-        ]
-        parts = []
-        if text not in (None, ""):
-            parts.append(str(text))
-        parts.extend([
-            f"{label}：{str(value).replace(chr(10), '；')}"
-            for label, value in fields
-            if value not in (None, "")
-        ])
-        if not parts:
-            return text
-        separator = "\n" if diagnostic else "，"
-        return separator.join(parts)
+        plain_text = rich_content.plain_text() or None
+        post_kwargs: Dict[str, Any] = {
+            "mtype": NotificationType.Subscribe,
+            "title": title,
+            "text": plain_text,
+            "image": image or None,
+            "link": link,
+            "rich_content": rich_content,
+        }
+        if not image:
+            post_kwargs["disable_web_page_preview"] = True
+        if notice_type is not None:
+            post_kwargs["notice_type"] = notice_type
+            vars_payload = build_subscribe_template_vars(
+                subscribe=subscribe,
+                media_type=resolved_media_type,
+                season=resolved_season,
+                extra=template_vars,
+            )
+            if vars_payload:
+                post_kwargs["template_vars"] = vars_payload
+        if mediainfo is not None:
+            post_kwargs["mediainfo"] = mediainfo
+        resolved_meta = meta if meta is not None else build_notification_meta(subscribe)
+        if resolved_meta is not None:
+            post_kwargs["meta"] = resolved_meta
+        self.post_message(**post_kwargs)
 
     @staticmethod
     def _get_subscribe_image(subscribe):

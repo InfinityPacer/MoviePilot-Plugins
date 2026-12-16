@@ -7,6 +7,7 @@ from app.sdk.logging import logger
 
 from ..engine.types import PauseRecord
 from ..shared.log import detail as log_detail
+from ..shared.notification import NOTICE_PAUSE
 from ..shared.subscribe import format_subscribe
 from ..shared.update import update_subscribe
 
@@ -233,6 +234,7 @@ class PauseManager:
             subscribe,
             f"{reason}满足订阅暂停，已标记暂停",
             detail=record.detail,
+            notice_type=NOTICE_PAUSE,
         )
 
     def _notify_resume(self, subscribe, record: Optional[PauseRecord]):
@@ -250,6 +252,7 @@ class PauseManager:
             subscribe,
             f"{reason}不再满足订阅暂停，已标记订阅中",
             detail=detail,
+            notice_type=NOTICE_PAUSE,
         )
 
     def _is_guarded(self, subscribe, record: PauseRecord) -> bool:

@@ -9,6 +9,7 @@ from ..engine.proximity import assess_completion_proximity
 from ..engine.types import CompletionSignal, PendingTimeoutManagerProtocol
 from ..shared.config import PluginConfig
 from ..shared.log import detail
+from ..shared.notification import NOTICE_PENDING
 from ..shared.subscribe import subscribe_tmdb_id
 from ..shared.media import date_context, get_tv_season_air_date, get_tv_season_episode_count, parse_date
 from ..shared.subscribe import format_subscribe, resolve_subscribe_media_type
@@ -234,4 +235,4 @@ class PendingJudge:
         """发送待定状态通知。"""
         if not self._notify:
             return
-        self._notify(subscribe, title_suffix, detail=detail)
+        self._notify(subscribe, title_suffix, detail=detail, notice_type=NOTICE_PENDING)

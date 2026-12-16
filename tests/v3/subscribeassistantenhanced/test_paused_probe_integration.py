@@ -85,11 +85,24 @@ def probe_runtime(tmp_path, monkeypatch):
             session.commit()
         return repository.get(subscribe_id)
 
-    def mutate(subscribe_id, payload, _actor, *, existing, scene):
+    def mutate(subscribe_id, payload, _actor, *, existing=None, scene="update", rebase=None):
         """省略修改事件通知，仅保留搜索 owner 所需的真实写库与快照契约。"""
+        base = existing
+        if rebase is not None:
+            current = repository.get(subscribe_id)
+            if current is None:
+                return None
+            base = current
+            payload = rebase(current)
+            if not payload:
+                return None
+        elif base is None:
+            base = repository.get(subscribe_id)
+            if base is None:
+                return None
         snapshot = update(subscribe_id, payload)
         return SubscriptionMutation(
-            snapshot=snapshot, old=existing.to_dict(), new=snapshot.to_dict(),
+            snapshot=snapshot, old=base.to_dict(), new=snapshot.to_dict(),
         )
 
     @contextmanager

@@ -9,6 +9,7 @@ from app.sdk.utilities import StringUtils
 from app.schemas.types import MediaType
 
 from ..shared.log import detail
+from ..shared.notification import NOTICE_CLEANUP
 from ..shared.subscribe import (
     format_subscribe_desc,
     is_full_best_version_subscribe,
@@ -256,14 +257,19 @@ class SubscriptionCleanup:
             image = self._get_subscribe_image(subscribe) if self._get_subscribe_image else None
             self._notify(
                 f"{format_subscribe_desc(subscribe)} 洗版资源未覆盖目标范围，已跳过历史清理",
-                text=(
-                    f"目标集数：{target_desc}\n"
-                    f"资源集数：{actual_desc}\n"
-                    f"种子：{torrent_title}"
-                ),
+                torrent=torrent_title or None,
+                action="已跳过历史清理",
                 follow_up="请人工核对资源覆盖范围",
-                diagnostic=True,
+                extra_fields=[
+                    ("目标集数", target_desc, False),
+                    ("资源集数", actual_desc, False),
+                ],
                 image=image,
+                notice_type=NOTICE_CLEANUP,
+                subscribe=subscribe,
+                mediainfo=getattr(context, "media_info", None) if context else None,
+                meta=getattr(context, "meta_info", None) if context else None,
+                template_vars={"skipped": True},
             )
 
     def _wait_for_torrents_removed(self, subscribe, download_hashes: set[str]) -> bool:
@@ -367,6 +373,7 @@ class SubscriptionCleanup:
                 "subscribe_id": subscribe.id,
                 "subscribe_desc": format_subscribe_desc(subscribe),
                 "subscribe_image": subscribe_image,
+                "username": getattr(subscribe, "username", None),
                 "media_source": media_source,
                 "media_id": media_id,
                 "type": media_type.value if isinstance(media_type, MediaType) else str(media_type or ""),
@@ -421,11 +428,21 @@ class SubscriptionCleanup:
         )
 
         if self._notify:
+            cleanup_text = self._single_episode_cleanup_text(target_episodes, source_paths)
             self._notify(
                 f"{format_subscribe_desc(subscribe)} "
                 f"即将开始{mode_label}下载，已处理 {len(histories)} 条整理记录对应的源文件",
-                text=self._single_episode_cleanup_text(target_episodes, source_paths),
+                text=cleanup_text,
+                action=f"已处理 {len(histories)} 条整理记录",
+                extra_fields=[("清理范围", "源文件", True)],
+                diagnostic=bool(cleanup_text),
+                diagnostic_title="清理路径",
                 image=subscribe_image,
+                notice_type=NOTICE_CLEANUP,
+                subscribe=subscribe,
+                media_type=media_type,
+                season=season,
+                template_vars={"stage": "source", "history_count": len(histories)},
             )
 
     def handle_history_clear(self, event) -> bool:
@@ -442,7 +459,11 @@ class SubscriptionCleanup:
         if not clear_task:
             return False
         try:
-            if self.clear_transfer_dest_histories(clear_task):
+            if self.clear_transfer_dest_histories(
+                clear_task,
+                mediainfo=mediainfo,
+                meta=getattr(data, "meta", None),
+            ):
                 return True
         except Exception as err:
             logger.warning(
@@ -686,7 +707,7 @@ class SubscriptionCleanup:
             return True
         return time.time() - created_at > SUBSCRIPTION_CLEANUP_TTL_SECONDS
 
-    def clear_transfer_dest_histories(self, task) -> bool:
+    def clear_transfer_dest_histories(self, task, mediainfo=None, meta=None) -> bool:
         """删除清理快照中的媒体库目标文件；空快照也视为已处理。"""
         histories = (task or {}).get("histories") or []
         mode_label = (task or {}).get("mode_label") or "订阅"
@@ -726,11 +747,28 @@ class SubscriptionCleanup:
             f"{mode_label}媒体库文件清理完成，目标文件 {dest_file_total}/{len(histories)} 个"
         )
         if self._notify:
+            task_data = task or {}
+            cleanup_text = self._single_episode_cleanup_text(task_data.get("target_episodes"), dest_paths)
             self._notify(
-                f"{(task or {}).get('subscribe_desc', '订阅')} "
+                f"{task_data.get('subscribe_desc', '订阅')} "
                 f"即将开始{mode_label}整理，已处理 {len(histories)} 条整理记录对应的媒体库文件",
-                text=self._single_episode_cleanup_text((task or {}).get("target_episodes"), dest_paths),
-                image=(task or {}).get("subscribe_image"),
+                text=cleanup_text,
+                action=f"已处理 {len(histories)} 条整理记录",
+                extra_fields=[("清理范围", "媒体库目标文件", True)],
+                diagnostic=bool(cleanup_text),
+                diagnostic_title="清理路径",
+                user=task_data.get("username"),
+                image=task_data.get("subscribe_image"),
+                notice_type=NOTICE_CLEANUP,
+                mediainfo=mediainfo,
+                meta=meta,
+                media_type=task_data.get("type"),
+                season=task_data.get("season"),
+                template_vars={
+                    "subscribe_id": task_data.get("subscribe_id"),
+                    "stage": "dest",
+                    "history_count": len(histories),
+                },
             )
         return True
 
@@ -743,13 +781,13 @@ class SubscriptionCleanup:
 
     @classmethod
     def _single_episode_cleanup_text(cls, target_episodes, paths: list[str]) -> Optional[str]:
-        """单集清理通知附带具体路径；多集或无路径时保持摘要通知。"""
+        """单集清理通知附带具体路径列表（由折叠标题标明「清理路径」）；多集或无路径时省略。"""
         if len(cls._normalize_episode_numbers(target_episodes)) != 1:
             return None
         clean_paths = [path for path in paths if path]
         if not clean_paths:
             return None
-        return "清理路径：\n" + "\n".join(clean_paths)
+        return "\n".join(clean_paths)
 
     @classmethod
     def _history_identity(cls, history) -> str:

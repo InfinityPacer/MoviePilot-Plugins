@@ -94,7 +94,10 @@ class TestHistoryClear:
         assert notifies[0][0].endswith("即将开始洗版下载，已处理 1 条整理记录对应的源文件")
         assert notifies[0][1] is None
         assert "reason" not in notifies[0][2]
-        assert "action" not in notifies[0][2]
+        assert notifies[0][2]["action"] == "已处理 1 条整理记录"
+        assert notifies[0][2]["extra_fields"] == [("清理范围", "源文件", True)]
+        assert notifies[0][2]["diagnostic"] is False
+        assert notifies[0][2]["diagnostic_title"] == "清理路径"
         assert notifies[0][2]["image"] == "subscribe.jpg"
         assert task["subscribe_image"] == "subscribe.jpg"
 
@@ -426,15 +429,16 @@ class TestHistoryClear:
         assert events == []
         assert hist_deletes == []
         assert notify.call_args.args[0].endswith("洗版资源未覆盖目标范围，已跳过历史清理")
-        assert notify.call_args.kwargs["text"] == (
-            "目标集数：E01-E12\n"
-            "资源集数：E01-E02\n"
-            "种子：测试剧 S01E01-E02"
-        )
+        assert "text" not in notify.call_args.kwargs
+        assert notify.call_args.kwargs["extra_fields"] == [
+            ("目标集数", "E01-E12", False),
+            ("资源集数", "E01-E02", False),
+        ]
+        assert notify.call_args.kwargs["torrent"] == "测试剧 S01E01-E02"
         assert "reason" not in notify.call_args.kwargs
-        assert "action" not in notify.call_args.kwargs
+        assert notify.call_args.kwargs["action"] == "已跳过历史清理"
         assert notify.call_args.kwargs["follow_up"] == "请人工核对资源覆盖范围"
-        assert notify.call_args.kwargs["diagnostic"] is True
+        assert "diagnostic" not in notify.call_args.kwargs
         assert notify.call_args.kwargs["image"] == "subscribe.jpg"
 
     def test_movie_clear_type_skips_tv_subscription(self):
@@ -1161,9 +1165,12 @@ class TestHistoryClear:
         assert deletes == [{"path": "/dest/a.mkv"}]
         assert "task-1" not in store["subscription_cleanup_histories"]
         assert notifies[0][0] == "X 即将开始洗版整理，已处理 1 条整理记录对应的媒体库文件"
-        assert notifies[0][1] == "清理路径：\n/dest/a.mkv"
+        assert notifies[0][1] == "/dest/a.mkv"
         assert "reason" not in notifies[0][2]
-        assert "action" not in notifies[0][2]
+        assert notifies[0][2]["action"] == "已处理 1 条整理记录"
+        assert notifies[0][2]["extra_fields"] == [("清理范围", "媒体库目标文件", True)]
+        assert notifies[0][2]["diagnostic"] is True
+        assert notifies[0][2]["diagnostic_title"] == "清理路径"
         assert notifies[0][2]["image"] == "subscribe.jpg"
 
     def test_transfer_intercept_best_version_empty_target_consumes_whole_snapshot(self):

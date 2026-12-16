@@ -648,8 +648,9 @@ def test_recognition_guard_notification_payload_is_dispatched():
     guard = MagicMock()
     guard.filter.return_value = []
     guard.notification_payload.return_value = ("识别增强汇总", "拦截 1 条")
+    sub = _sub()
     subscribe_oper = MagicMock()
-    subscribe_oper.get.return_value = _sub()
+    subscribe_oper.get.return_value = sub
     notify_fn = MagicMock()
     data = SimpleNamespace(origin='Subscribe|{"id": 1}', contexts=[_ctx("A")],
                            updated=False, updated_contexts=None, source="")
@@ -657,7 +658,16 @@ def test_recognition_guard_notification_payload_is_dispatched():
 
     proxy.on_resource_selection(SimpleNamespace(event_data=data))
 
-    notify_fn.assert_called_once_with("识别增强汇总", text="拦截 1 条", diagnostic=True)
+    notify_fn.assert_called_once_with(
+        "识别增强汇总",
+        text=None,
+        image=None,
+        extra_fields=[("拦截", "1 条", False), ("软拦截", "0 条", False), ("观察", "0 条", False)],
+        diagnostic=False,
+        diagnostic_title="候选明细",
+        notice_type="recognition",
+        subscribe=sub,
+    )
 
 
 def test_recognition_notify_off_suppresses_notification_payload():

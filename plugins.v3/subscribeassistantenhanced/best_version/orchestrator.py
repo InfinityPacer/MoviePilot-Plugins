@@ -5,6 +5,7 @@ from app.application.subscription.write import add_subscribe as add_subscribe_co
 from app.sdk.logging import logger
 from app.schemas.types import MediaType
 
+from ..shared.notification import NOTICE_BEST_VERSION
 from ..shared.subscribe import (
     format_subscribe_desc,
     is_full_best_version_subscribe,
@@ -75,6 +76,9 @@ class BestVersionOrchestrator:
                     user=subscribe.username,
                     image=self._resolve_notification_image(subscribe, mediainfo),
                     link="#/subscribe/movie?tab=mysub",
+                    notice_type=NOTICE_BEST_VERSION,
+                    subscribe=subscribe,
+                    mediainfo=mediainfo,
                 )
             return None
         if self._best_version_type == "tv_episode" and not is_movie:
@@ -122,6 +126,10 @@ class BestVersionOrchestrator:
                     user=subscribe.username,
                     image=self._resolve_notification_image(subscribe, mediainfo),
                     link="#/subscribe/movie?tab=mysub" if is_movie else "#/subscribe/tv?tab=mysub",
+                    notice_type=NOTICE_BEST_VERSION,
+                    subscribe=subscribe,
+                    mediainfo=mediainfo,
+                    template_vars={"new_subscribe_id": sid},
                 )
         elif self._notify:
             logger.error(
@@ -135,6 +143,9 @@ class BestVersionOrchestrator:
                 follow_up="请检查订阅创建错误",
                 diagnostic=True,
                 image=self._resolve_notification_image(subscribe, mediainfo),
+                notice_type=NOTICE_BEST_VERSION,
+                subscribe=subscribe,
+                mediainfo=mediainfo,
             )
         return sid
 

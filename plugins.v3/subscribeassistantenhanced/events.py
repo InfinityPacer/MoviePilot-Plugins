@@ -15,6 +15,8 @@
 - TransferComplete → 清下载待定 + 移动模式清理 + 分集转全集补偿
 - PluginAction → toggle_subscribe_state
 """
+import re
+from collections import Counter
 from types import SimpleNamespace
 
 from app.sdk.logging import logger
@@ -23,6 +25,7 @@ from app.schemas.event import SubscribeEpisodesRefreshEventData
 from app.schemas.types import MediaType
 
 from .shared.log import detail
+from .shared.notification import NOTICE_PAUSE, NOTICE_RECOGNITION
 from .shared.subscribe import (
     format_subscribe,
     format_subscribe_label,
@@ -409,7 +412,21 @@ class EventProxy:
             payload = recognition_guard.notification_payload(subscribe) if notify_fn else None
             if payload:
                 title, text = payload
-                notify_fn(title, text=text, diagnostic=True)
+                extra_fields, detail_text = self._build_recognition_notification_parts(
+                    recognition_guard, text
+                )
+                notification_image_fn = self.get("notification_image_fn")
+                image = notification_image_fn(subscribe) if notification_image_fn else None
+                notify_fn(
+                    title,
+                    text=detail_text,
+                    image=image,
+                    extra_fields=extra_fields or None,
+                    diagnostic=bool(detail_text),
+                    diagnostic_title="候选明细",
+                    notice_type=NOTICE_RECOGNITION,
+                    subscribe=subscribe,
+                )
 
         if changed:
             detail(
@@ -419,6 +436,55 @@ class EventProxy:
             data.updated = True
             data.updated_contexts = kept
             data.source = "订阅助手（增强版）"
+
+    @staticmethod
+    def _build_recognition_notification_parts(recognition_guard, raw_text: str):
+        """将识别增强负载拆为成对统计短字段与可折叠候选明细，不改动 guard 原始 payload 契约。"""
+        lines = [line for line in str(raw_text or "").splitlines() if line.strip()]
+        block_count = None
+        soft_count = None
+        observe_count = None
+        detail_lines = list(lines)
+
+        if lines:
+            first_line = lines[0]
+            block_match = re.search(r"(?<!软)拦截\s*(\d+)\s*条", first_line)
+            soft_match = re.search(r"软拦截\s*(\d+)\s*条", first_line)
+            observe_match = re.search(r"观察\s*(\d+)\s*条", first_line)
+            if block_match or soft_match or observe_match:
+                block_count = int(block_match.group(1)) if block_match else 0
+                soft_count = int(soft_match.group(1)) if soft_match else 0
+                observe_count = int(observe_match.group(1)) if observe_match else 0
+                detail_lines = lines[1:]
+
+        if block_count is None:
+            last_batch = getattr(recognition_guard, "last_batch", None)
+            decisions = getattr(last_batch, "decisions", None)
+            if isinstance(decisions, (list, tuple)):
+                actions = [
+                    action for decision in decisions
+                    if isinstance((action := getattr(decision, "final_action", None)), str)
+                ]
+                if actions:
+                    counts = Counter(actions)
+                    block_count = counts.get("block", 0)
+                    soft_count = counts.get("soft_block", 0)
+                    observe_count = counts.get("observe", 0)
+
+        extra_fields = []
+        if block_count is not None:
+            extra_fields.extend([
+                ("拦截", f"{block_count} 条", False),
+                ("软拦截", f"{soft_count} 条", False),
+                ("观察", f"{observe_count} 条", False),
+            ])
+            guard_settings = getattr(recognition_guard, "settings", None)
+            notify_interval = getattr(guard_settings, "notify_interval", None)
+            if isinstance(notify_interval, int) and not isinstance(notify_interval, bool) and notify_interval > 0:
+                extra_fields.append(("限频", f"{notify_interval} 秒", False))
+
+        detail_text = "\n".join(detail_lines) if detail_lines else None
+        return extra_fields, detail_text
 
     def _filter_pending_serial(self, data, contexts):
         """洗版订阅有下载待定时，根据洗版模式过滤后续候选。
@@ -612,9 +678,15 @@ class EventProxy:
         lifecycle = self.get("lifecycle")
         result = lifecycle.handle_download_added_for_subscribe(subscribe) if lifecycle else None
         if result and result.changed:
-            self._notify_download_resume(subscribe, result.reason)
+            context = data.get("context")
+            self._notify_download_resume(
+                subscribe,
+                result.reason,
+                mediainfo=getattr(context, "media_info", None) if context else None,
+                meta=getattr(context, "meta_info", None) if context else None,
+            )
 
-    def _notify_download_resume(self, subscribe, reason: str):
+    def _notify_download_resume(self, subscribe, reason: str, mediainfo=None, meta=None):
         """发送下载命中恢复暂停订阅通知；实际推送仍由全局通知开关控制。"""
         notify_fn = self.get("notify_fn")
         if not notify_fn:
@@ -636,6 +708,11 @@ class EventProxy:
                 "48小时内不会因同一原因再次自动暂停"
             ),
             image=notification_image_fn(subscribe) if notification_image_fn else None,
+            notice_type=NOTICE_PAUSE,
+            subscribe=subscribe,
+            mediainfo=mediainfo,
+            meta=meta,
+            template_vars={"reason_code": reason},
         )
 
     @staticmethod
@@ -800,6 +877,5 @@ class EventProxy:
         """取 event_data 作 subscribe：dict 形态包成 SimpleNamespace 以统一属性访问。"""
         event_data = event.event_data
         if isinstance(event_data, dict):
-            from types import SimpleNamespace
             return SimpleNamespace(**event_data)
         return event_data
