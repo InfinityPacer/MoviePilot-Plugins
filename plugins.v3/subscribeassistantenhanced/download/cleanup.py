@@ -6,6 +6,7 @@ from app.schemas.types import MediaType
 
 from ..engine.types import PriorityManagerProtocol
 from ..shared.log import detail
+from ..shared.notification import NOTICE_DOWNLOAD
 from ..shared.subscribe import format_subscribe, load_chain_subscription, resolve_subscribe_media_type
 from ..shared.update import update_subscribe
 
@@ -101,19 +102,20 @@ class TorrentCleanup:
         if not self._notify:
             return
         torrent_task = self._read_torrent_task(torrent_hash) or {}
-        detail_parts = []
-        if torrent_task.get("title"):
-            detail_parts.append(f"标题：{torrent_task.get('title')}")
-        if torrent_task.get("description"):
-            detail_parts.append(f"内容：{torrent_task.get('description')}")
+        torrent_title, detail_text, use_diagnostic = self._format_torrent_notice_detail(torrent_task)
         action = f"已保留当前种子，{ignore_hours} 小时内不再自动删除"
         detail(f"种子删除处理：{format_subscribe(subscribe)} 原因={reason_detail}，处理={action}，后续=请手动判断")
         self._notify(
             f"{format_subscribe(subscribe)} {self._manual_review_title_reason(reason_detail)}，{action}",
-            "\n".join(detail_parts) if detail_parts else None,
+            detail_text,
             image=self._subscribe_image(subscribe),
+            torrent=torrent_title,
+            action=action,
             follow_up="请手动判断",
-            diagnostic=True,
+            diagnostic=use_diagnostic,
+            notice_type=NOTICE_DOWNLOAD,
+            subscribe=subscribe,
+            template_vars={"ignore_hours": ignore_hours, "reason_code": "timeout_manual_review"},
         )
 
     @staticmethod
@@ -190,12 +192,7 @@ class TorrentCleanup:
             "manual": "订阅种子手动删除",
             "download_timeout": "超时无进度",
         }.get(reason, reason)
-        detail_parts = []
-        if torrent_task:
-            if torrent_task.get("title"):
-                detail_parts.append(f"标题：{torrent_task.get('title')}")
-            if torrent_task.get("description"):
-                detail_parts.append(f"内容：{torrent_task.get('description')}")
+        torrent_title, detail_text, use_diagnostic = self._format_torrent_notice_detail(torrent_task)
         follow_up = None
         if search_delay_seconds is not None:
             follow_up = f"将在 {search_delay_seconds / 60:.2f} 分钟后触发搜索补全"
@@ -205,11 +202,30 @@ class TorrentCleanup:
         )
         self._notify(
             f"{format_subscribe(subscribe)} {reason_detail or reason_text}，已删除",
-            "\n".join(detail_parts) if detail_parts else None,
+            detail_text,
             image=self._subscribe_image(subscribe),
+            torrent=torrent_title,
+            action="已删除",
             follow_up=follow_up,
-            diagnostic=True,
+            diagnostic=use_diagnostic,
+            notice_type=NOTICE_DOWNLOAD,
+            subscribe=subscribe,
+            template_vars={"reason_code": reason},
         )
+
+    @staticmethod
+    def _format_torrent_notice_detail(torrent_task: Optional[dict]) -> tuple[Optional[str], Optional[str], bool]:
+        """提取种子标题与可选副标题；单行简短描述直接展示，多行或超长描述再折叠。"""
+        if not torrent_task:
+            return None, None, False
+        torrent_title = torrent_task.get("title") or None
+        raw_desc = torrent_task.get("description")
+        desc = str(raw_desc).strip() if raw_desc not in (None, "") else ""
+        if not desc:
+            return torrent_title, None, False
+        detail_text = f"内容：{desc}"
+        use_diagnostic = "\n" in desc or len(detail_text) > 120
+        return torrent_title, detail_text, use_diagnostic
 
     def _subscribe_image(self, subscribe):
         """读取订阅通知图片；未注入图片解析器时保持兼容。"""

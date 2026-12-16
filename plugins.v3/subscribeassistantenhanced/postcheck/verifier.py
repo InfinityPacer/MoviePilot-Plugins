@@ -1,11 +1,13 @@
 """完成后异步自验证：保存完成快照、检测增集并重建订阅。"""
 import time
+from types import SimpleNamespace
 from typing import Callable, Optional
 
 from app.sdk.logging import logger
 
 from ..engine.types import SeasonScope
 from ..shared.log import detail
+from ..shared.notification import NOTICE_POSTCHECK, build_media_links
 from ..shared.subscribe import (
     format_subscribe,
     format_subscribe_label,
@@ -179,9 +181,31 @@ class CompletionVerifier:
             season = config.get("season", season)
             season_text = f" S{season}" if season is not None else ""
             action_text = "已移除旧洗版订阅并重建订阅" if removed_full_best_version else "已自动重建订阅"
+            media_type = config.get("type") or "电视剧"
+            media_links = build_media_links(
+                subscribe=SimpleNamespace(
+                    media_source=media_source,
+                    media_id=media_id,
+                    type=media_type,
+                ),
+                media_type=media_type,
+            )
             self._notify(
                 f"{name}{season_text} 检测到新增集数（{old_total}→{current_total}），{action_text}",
+                action=action_text,
+                episodes=f"共 {current_total} 集" if current_total else None,
+                extra_fields=[("集数变化", f"{old_total} → {current_total}", False)],
+                links=media_links or None,
                 image=snap.get("subscribe_image"),
+                notice_type=NOTICE_POSTCHECK,
+                media_type=media_type,
+                season=season,
+                template_vars={
+                    "subscribe_name": str(name),
+                    "old_total": int(old_total),
+                    "current_total": int(current_total),
+                    "removed_full_best_version": bool(removed_full_best_version),
+                },
             )
         return True
 

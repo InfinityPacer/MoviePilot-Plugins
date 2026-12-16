@@ -91,13 +91,13 @@ def test_release_metadata_requires_supported_main_program_version():
 
 
 def test_v3_release_metadata_requires_resource_submit_main_program_version():
-    """V3 插件要求具备 ResourceSubmit 事件与资源身份 SDK 的主程序版本。"""
+    """V3 插件要求具备结构化通知与页脚能力的主程序版本。"""
     package = json.loads(Path("package.v3.json").read_text(encoding="utf-8"))
     specifier = SpecifierSet(package["SubscribeAssistantEnhanced"]["system_version"])
 
-    assert package["SubscribeAssistantEnhanced"]["system_version"] == ">=3.2.14"
-    assert Version("3.2.13") not in specifier
-    assert Version("3.2.14") in specifier
+    assert package["SubscribeAssistantEnhanced"]["system_version"] == ">=3.3.6"
+    assert Version("3.3.5") not in specifier
+    assert Version("3.3.6") in specifier
 
 
 def test_converter_is_wired():
@@ -628,6 +628,10 @@ def test_best_version_check_marks_overdue_subscription_complete():
     plugin._notify_subscribe.assert_called_once_with(
         "X S1 洗版超过时限（3天），已标记洗版优先级为完成",
         image="poster.jpg",
+        notice_type="best_version",
+        subscribe=sub,
+        mediainfo=mediainfo,
+        template_vars={"days": 3},
     )
 
 
@@ -2303,9 +2307,10 @@ def test_backfill_best_version_now_scans_existing_subscriptions_and_resets_flag(
     )
     plugin.post_message.assert_called_once()
     assert plugin.post_message.call_args.kwargs["title"] == "洗版下载事实回填完成"
-    assert "扫描 1 个订阅" in plugin.post_message.call_args.kwargs["text"]
-    assert "成功回填 1 个" in plugin.post_message.call_args.kwargs["text"]
-    assert "累计补写 3 集" in plugin.post_message.call_args.kwargs["text"]
+    assert "扫描：1 个订阅" in plugin.post_message.call_args.kwargs["text"]
+    assert "成功回填：1 个" in plugin.post_message.call_args.kwargs["text"]
+    assert "跳过：0 个" in plugin.post_message.call_args.kwargs["text"]
+    assert "累计补写：3 集" in plugin.post_message.call_args.kwargs["text"]
     assert plugin.post_message.call_args.kwargs["text"].endswith("来源：订阅助手（增强版）")
     assert plugin.post_message.call_args.kwargs["image"] is None
     assert plugin.post_message.call_args.kwargs["disable_web_page_preview"] is True
@@ -2313,8 +2318,8 @@ def test_backfill_best_version_now_scans_existing_subscriptions_and_resets_flag(
     assert plugin.update_config.call_args.args[0]["backfill_best_version_now"] is False
 
 
-def test_status_notification_uses_ordered_single_line_fields(monkeypatch):
-    """状态类订阅通知按评分、用户、原因顺序输出单行正文，并带订阅卡片图片。"""
+def test_status_notification_uses_ordered_single_line_fields():
+    """状态类订阅通知输出结构化字段和 plain_text 回退正文，并带订阅卡片图片。"""
     plugin = SubscribeAssistantEnhanced()
     plugin.init_plugin({"notify": True})
     plugin.post_message = MagicMock()
@@ -2328,7 +2333,12 @@ def test_status_notification_uses_ordered_single_line_fields(monkeypatch):
 
     kwargs = plugin.post_message.call_args.kwargs
     assert kwargs["title"] == "测试 (2026) S1 上映满足订阅暂停，已标记暂停"
-    assert kwargs["text"] == "评分：8.0，用户：tester，原因：暂未到订阅窗口"
+    assert "rich_content" in kwargs
+    assert kwargs["text"] == (
+        "类型：电视剧\n季号：S1\n集数：共 12 集\n评分：8.0\n用户：tester\n原因：暂未到订阅窗口\n\n"
+        "TMDB:100：https://www.themoviedb.org/tv/100"
+    )
+    assert kwargs["text"] == kwargs["rich_content"].plain_text()
     assert kwargs["image"] == "poster.jpg"
 
 
@@ -2386,12 +2396,19 @@ def test_no_download_notification_does_not_repeat_title_action():
 
     kwargs = plugin.post_message.call_args.kwargs
     assert kwargs["title"] == "测试 (2026) S1 近 30 天未有下载记录，已标记暂停"
-    assert kwargs["text"] == "评分：8.0，用户：tester，原因：开播日期：2026-01-01，无下载截止日：2026-01-31，已超过 10 天"
+    assert "rich_content" in kwargs
+    assert kwargs["text"] == (
+        "类型：电视剧\n季号：S1\n集数：共 12 集\n评分：8.0\n用户：tester\n"
+        "原因：开播日期：2026-01-01，无下载截止日：2026-01-31，已超过 10 天\n\n"
+        "TMDB:100：https://www.themoviedb.org/tv/100"
+    )
+    assert kwargs["text"] == kwargs["rich_content"].plain_text()
+    assert kwargs["notice_type"] == "no_download"
     assert "处理：" not in kwargs["text"]
 
 
 def test_diagnostic_notification_without_image_uses_text_source():
-    """无图诊断通知保持纯文本，并补充插件来源和关闭网页预览。"""
+    """无图诊断通知使用折叠诊断段落和 plain_text 回退，并补充插件来源和关闭网页预览。"""
     plugin = SubscribeAssistantEnhanced()
     plugin.init_plugin({"notify": True})
     plugin.post_message = MagicMock()
@@ -2404,11 +2421,15 @@ def test_diagnostic_notification_without_image_uses_text_source():
     )
 
     kwargs = plugin.post_message.call_args.kwargs
+    assert "rich_content" in kwargs
     assert kwargs["text"] == (
-        "低进度删除 3/3 次\n"
         "后续：请手动判断\n\n"
+        "诊断明细\n"
+        "低进度删除 3/3 次\n\n"
         "来源：订阅助手（增强版）"
     )
+    assert kwargs["text"] == kwargs["rich_content"].plain_text()
+    assert kwargs["rich_content"].blocks[0].collapsed is True
     assert kwargs["image"] is None
     assert kwargs["disable_web_page_preview"] is True
 
