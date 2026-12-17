@@ -46,7 +46,7 @@ def test_v3_metadata_and_empty_capabilities_are_explicit():
     package_v3 = json.loads((REPO_ROOT / "package.v3.json").read_text(encoding="utf-8"))
     package_v2 = json.loads((REPO_ROOT / "package.v2.json").read_text(encoding="utf-8"))
 
-    assert HitAndRun.plugin_version == "2.0.1"
+    assert HitAndRun.plugin_version == "2.0.2"
     assert package_v3["HitAndRun"]["version"] == HitAndRun.plugin_version
     assert package_v3["HitAndRun"]["system_version"] == ">=3.0.0"
     assert package_v2["HitAndRun"]["v3"] is False
@@ -134,3 +134,68 @@ def test_torrent_helper_keeps_cache_when_downloader_goes_offline():
 def test_torrent_helper_get_torrents_without_downloader_returns_none():
     """下载器缺失时 get_torrents 安静返回 None，不再抛 AttributeError。"""
     assert TorrentHelper(None).get_torrents() is None
+
+
+class _LegacyMediaInfo:
+    """模拟旧版本缓存反序列化后的 MediaInfo：缺少 keywords 字段，repr 会抛错。"""
+
+    def __init__(self, title: str):
+        self.title = title
+
+    def __repr__(self) -> str:
+        raise AttributeError("'MediaInfo' object has no attribute 'keywords'")
+
+
+def test_event_log_uses_safe_brief_for_legacy_media_info():
+    """旧缓存对象 repr 抛错时，事件日志摘要仍可正常生成且不泄露敏感字段。"""
+    context = SimpleNamespace(
+        media_info=_LegacyMediaInfo("逆天邪神"),
+        torrent_info=SimpleNamespace(
+            title="Against the Gods S01E68 2160p WEB-DL DDP2.0 H265-Pure@HDSWEB",
+            site_name="天空",
+            site_cookie="uid=1; passkey=secret-cookie",
+            enclosure="https://example.com/download?id=1&passkey=secret-passkey",
+        ),
+    )
+    event = SimpleNamespace(
+        event_type="DownloadAdded",
+        event_data={
+            "hash": "db503d7a543ebae25431cc872b30661c0398db48",
+            "downloader": "QB",
+            "context": context,
+        },
+    )
+
+    brief = HitAndRun._HitAndRun__format_event_brief(event)
+
+    assert brief == (
+        "hash=db503d7a543ebae25431cc872b30661c0398db48 | 站点=天空 | "
+        "种子=Against the Gods S01E68 2160p WEB-DL DDP2.0 H265-Pure@HDSWEB | 媒体=逆天邪神 | 下载器=QB"
+    )
+    assert "secret-cookie" not in brief
+    assert "secret-passkey" not in brief
+    assert HitAndRun._HitAndRun__validate_and_log_event(event, "下载任务") is True
+
+
+def test_event_log_brief_supports_brushflow_payload():
+    """刷流事件使用 data 字典携带种子信息，摘要同样不展开完整对象。"""
+    event = SimpleNamespace(
+        event_type="PluginTriggered",
+        event_data={
+            "event_name": "brushflow_download_added",
+            "hash": "abc123",
+            "downloader": "TR",
+            "data": {
+                "title": "示例种子",
+                "site_name": "示例站点",
+                "site_cookie": "secret-cookie",
+            },
+        },
+    )
+
+    assert HitAndRun._HitAndRun__validate_and_log_event(
+        event, "刷流下载任务", event_name="brushflow_download_added"
+    ) is True
+    assert HitAndRun._HitAndRun__format_event_brief(event) == (
+        "event_name=brushflow_download_added | hash=abc123 | 站点=示例站点 | 种子=示例种子 | 下载器=TR"
+    )

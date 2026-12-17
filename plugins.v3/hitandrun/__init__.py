@@ -38,7 +38,7 @@ class HitAndRun(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/InfinityPacer/MoviePilot-Plugins/main/icons/hitandrun.png"
     # 插件版本
-    plugin_version = "2.0.1"
+    plugin_version = "2.0.2"
     # 插件作者
     plugin_author = "InfinityPacer"
     # 作者主页
@@ -1397,6 +1397,41 @@ class HitAndRun(_PluginBase):
         self.__process_event(torrent_hash, torrent_data, TaskType.BRUSH)
 
     @staticmethod
+    def __format_event_brief(event) -> str:
+        """
+        提取事件摘要，避免直接展开完整上下文（旧缓存对象缺字段时 repr 会抛错），
+        同时也避免把站点 Cookie、带 passkey 的下载链接等敏感信息写入日志。
+        """
+        data = getattr(event, "event_data", None) or {}
+        context = data.get("context")
+        torrent_info = getattr(context, "torrent_info", None)
+        media_info = getattr(context, "media_info", None)
+        torrent_data = data.get("data")
+        if isinstance(torrent_data, dict):
+            torrent_title = torrent_data.get("title")
+            site_name = torrent_data.get("site_name")
+        else:
+            torrent_title = getattr(torrent_data, "title", None)
+            site_name = getattr(torrent_data, "site_name", None)
+        torrent_title = torrent_title or getattr(torrent_info, "title", None)
+        site_name = site_name or getattr(torrent_info, "site_name", None)
+        media_title = getattr(media_info, "title", None)
+        parts = []
+        if data.get("event_name"):
+            parts.append(f"event_name={data.get('event_name')}")
+        if data.get("hash"):
+            parts.append(f"hash={data.get('hash')}")
+        if site_name:
+            parts.append(f"站点={site_name}")
+        if torrent_title:
+            parts.append(f"种子={torrent_title}")
+        if media_title:
+            parts.append(f"媒体={media_title}")
+        if data.get("downloader"):
+            parts.append(f"下载器={data.get('downloader')}")
+        return " | ".join(parts) or "无摘要"
+
+    @staticmethod
     def __validate_and_log_event(event, event_type_desc: str, event_name: str = None):
         """
         验证事件是否有效并记录日志
@@ -1407,7 +1442,7 @@ class HitAndRun(_PluginBase):
         if event_name and event.event_data.get("event_name") != event_name:
             return False
 
-        logger.info(f"触发{event_type_desc}事件: {event.event_type} | {event.event_data}")
+        logger.info(f"触发{event_type_desc}事件: {event.event_type} | {HitAndRun.__format_event_brief(event)}")
         return True
 
     def __process_event(self, torrent_hash: str, torrent_data: Union[dict, TorrentInfo], task_type: TaskType):
