@@ -65,12 +65,13 @@
         "name": "Plex演职人员刮削",
         "description": "实现刮削演职人员中文名称及角色。",
         "labels": "Plex,刮削",
-        "version": "2.9",
+        "version": "2.9.1",
         "icon": "https://raw.githubusercontent.com/InfinityPacer/MoviePilot-Plugins/main/icons/plexpersonmeta.png",
         "author": "InfinityPacer",
         "level": 1,
         "system_version": ">=3.0.0",
         "history": {
+            "v2.9.1": "放宽 pypinyin 依赖版本约束，兼容 MoviePilot v3.3.6 起主程序内置的 pypinyin，修复升级后提示「插件依赖未就绪」的问题。",
             "v2.9": "配置页新增 Cirvel 推荐入口，方便了解更多 Plex 增强功能。",
             "v2.8": "修复插件没有详情页时点击卡片仍弹出空白详情窗口的问题，改为直接打开配置页。",
             "v2.7": "迁移至 MoviePilot V3 app.sdk 稳定接口，并修复媒体服务器实例异常路径。"
@@ -200,12 +201,13 @@
         "name": "Plex中文本地化",
         "description": "实现拼音排序、搜索及类型标签中文本地化功能。",
         "labels": "Plex",
-        "version": "3.0.2",
+        "version": "3.0.3",
         "icon": "https://raw.githubusercontent.com/InfinityPacer/MoviePilot-Plugins/main/icons/plexlocalization.png",
         "author": "InfinityPacer",
         "level": 1,
         "system_version": ">=3.0.0",
         "history": {
+            "v3.0.3": "放宽 pypinyin 依赖版本约束，兼容 MoviePilot v3.3.6 起主程序内置的 pypinyin，修复升级后提示「插件依赖未就绪」的问题。",
             "v3.0.2": "修复音乐整理入库时事件处理报错，音乐入库后同样会安排一次本地化。",
             "v3.0.1": "修复分页读取电影、剧集和合集时认证信息丢失，配置页新增 Cirvel 推荐入口，方便了解更多 Plex 增强功能。",
             "v3.0.0": "迁移至 MoviePilot V3 配置、事件、媒体服务与工具接口，保持 Plex 中文本地化流程。"
