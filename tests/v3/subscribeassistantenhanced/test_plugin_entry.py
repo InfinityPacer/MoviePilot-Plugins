@@ -255,6 +255,48 @@ class TestPluginEntry:
         service.instance.get_torrents.return_value = ([], True)
         assert plugin._downloader_torrent_present("qb", "hash") is None
 
+    def test_locate_other_downloader_torrent_covers_found_absent_and_unknown(self):
+        """跨下载器探测应跳过原下载器，区分命中、均不存在和查询失败。"""
+        plugin = SubscribeAssistantEnhanced()
+        assert plugin._locate_other_downloader_torrent("qb", "h1") == ("absent", None, None)
+
+        qb = SimpleNamespace(type="qbittorrent", instance=MagicMock())
+        tr = SimpleNamespace(type="transmission", instance=MagicMock())
+        plugin._downloader_helper = MagicMock()
+        plugin._downloader_helper.get_services.return_value = {}
+        assert plugin._locate_other_downloader_torrent("qb", "h1") == ("absent", None, None)
+
+        # 其他下载器命中已完成种子
+        plugin._downloader_helper.get_services.return_value = {"qb": qb, "tr": tr}
+        tr.instance.get_torrents.return_value = (
+            [SimpleNamespace(hashString="h1", percent_done=1.0, status="seeding", tracker_stats=[], labels=[])],
+            False,
+        )
+        status, matched_dl, info = plugin._locate_other_downloader_torrent("qb", "h1")
+        assert status == "found"
+        assert matched_dl == "tr"
+        assert info.hash == "h1"
+        assert info.completed is True
+        qb.instance.get_torrents.assert_not_called()
+
+        # 其他下载器均可达且无此种子
+        tr.instance.get_torrents.return_value = ([], False)
+        assert plugin._locate_other_downloader_torrent("qb", "h1") == ("absent", None, None)
+
+        # 其他下载器返回错误标志
+        tr.instance.get_torrents.return_value = ([], True)
+        assert plugin._locate_other_downloader_torrent("qb", "h1") == ("unknown", None, None)
+
+        # 其他下载器抛出异常或实例缺失
+        tr.instance.get_torrents.side_effect = RuntimeError("timeout")
+        assert plugin._locate_other_downloader_torrent("qb", "h1") == ("unknown", None, None)
+
+        plugin._downloader_helper.get_services.return_value = {
+            "qb": qb,
+            "tr": SimpleNamespace(type="transmission", instance=None),
+        }
+        assert plugin._locate_other_downloader_torrent("qb", "h1") == ("unknown", None, None)
+
     def test_fetch_downloader_torrent_maps_download_item(self):
         """下载器返回种子时应转换为统一 TorrentInfo，供超时巡检判断进度。"""
         plugin = SubscribeAssistantEnhanced()

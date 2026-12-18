@@ -42,7 +42,7 @@ ALL_NOTICE_TYPES = (
 )
 
 # 诊断明细上限，避免折叠块或单条消息超出渠道限制。
-MAX_DIAGNOSTIC_TEXT_LENGTH = 1500
+MAX_DIAGNOSTIC_TEXT_LENGTH = 3000
 _TRUNCATED_SUFFIX = "\n…（明细已截断）"
 
 # 宿主插件通知模板保留顶层变量名，不允许插件覆盖。

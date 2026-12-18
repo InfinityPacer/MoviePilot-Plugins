@@ -860,3 +860,93 @@ class TestManualDeleteListen:
             sub, "h1", reason="manual", downloader="qb", delete_from_downloader=False)
         cleanup.handle_torrent_deleted.assert_any_call(
             sub, "h2", reason="manual", downloader="qb", delete_from_downloader=False, search_enabled=False)
+
+    def test_transferred_completed_torrent_in_other_downloader_not_manual_delete(self):
+        """种子已转移到其他下载器且已完成时，只清理本地任务，不按手动删除处理。"""
+        read, update, store = _store_mgr({
+            "torrents": {"h1": {"hash": "h1", "subscribe_id": 6, "downloader": "qb", "episodes": [9, 10]}},
+            "subscribes": {"6": {"download_pending": {"h1": {"hash": "h1"}}}},
+        })
+        sub = SimpleNamespace(id=6, name="梦响年代", season=1)
+        oper = MagicMock()
+        oper.get.return_value = sub
+        cleanup = MagicMock()
+        mon = DownloadMonitor(
+            read, update, subscribe_oper=oper,
+            fetch_fn=lambda dl, h: None,
+            present_fn=lambda dl, h: False,
+            locate_other_fn=lambda dl, h: ("found", "tr", _info(hash=h, completed=True)),
+            manual_delete_enabled=True,
+            manual_miss_threshold=1,
+        )
+
+        mon.run_timeout_check(cleanup)
+
+        cleanup.handle_torrent_deleted.assert_not_called()
+        assert store["torrents"] == {}
+        assert "download_pending" not in store["subscribes"]["6"]
+
+    def test_transferred_active_torrent_in_other_downloader_updates_tracker_owner(self):
+        """种子已转移到其他下载器但仍在校验或下载中时，更新跟踪下载器且不触发手动删除。"""
+        read, update, store = _store_mgr({
+            "torrents": {"h1": {"hash": "h1", "subscribe_id": 6, "downloader": "qb", "episodes": [9]}},
+        })
+        cleanup = MagicMock()
+        mon = DownloadMonitor(
+            read, update,
+            fetch_fn=lambda dl, h: None,
+            present_fn=lambda dl, h: False,
+            locate_other_fn=lambda dl, h: ("found", "tr", _info(hash=h, completed=False)),
+            manual_delete_enabled=True,
+            manual_miss_threshold=1,
+        )
+
+        mon.run_timeout_check(cleanup)
+
+        cleanup.handle_torrent_deleted.assert_not_called()
+        assert store["torrents"]["h1"]["downloader"] == "tr"
+
+    def test_other_downloader_query_unknown_skips_manual_delete_miss_count(self):
+        """原下载器缺失但其他下载器查询异常时保守跳过，不累计缺失次数。"""
+        read, update, store = _store_mgr({
+            "torrents": {"h1": {"hash": "h1", "subscribe_id": 6, "downloader": "qb"}},
+        })
+        cleanup = MagicMock()
+        mon = DownloadMonitor(
+            read, update,
+            fetch_fn=lambda dl, h: None,
+            present_fn=lambda dl, h: False,
+            locate_other_fn=lambda dl, h: ("unknown", None, None),
+            manual_delete_enabled=True,
+            manual_miss_threshold=1,
+        )
+
+        mon.run_timeout_check(cleanup)
+
+        cleanup.handle_torrent_deleted.assert_not_called()
+        assert "h1" in store["torrents"]
+        assert "missing_counts" not in store["torrents"]
+
+    def test_absent_across_all_downloaders_still_triggers_manual_delete(self):
+        """原下载器与其他下载器均确认无此种子时，仍按用户手动删除处理。"""
+        read, update, _ = _store_mgr({
+            "torrents": {"h1": {"hash": "h1", "subscribe_id": 6, "downloader": "qb"}},
+        })
+        sub = SimpleNamespace(id=6)
+        oper = MagicMock()
+        oper.get.return_value = sub
+        cleanup = MagicMock()
+        mon = DownloadMonitor(
+            read, update, subscribe_oper=oper,
+            fetch_fn=lambda dl, h: None,
+            present_fn=lambda dl, h: False,
+            locate_other_fn=lambda dl, h: ("absent", None, None),
+            manual_delete_enabled=True,
+            manual_miss_threshold=1,
+        )
+
+        mon.run_timeout_check(cleanup)
+
+        cleanup.handle_torrent_deleted.assert_called_once_with(
+            sub, "h1", reason="manual", downloader="qb", delete_from_downloader=False
+        )

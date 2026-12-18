@@ -114,7 +114,7 @@ class SubscribeAssistantEnhanced(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/InfinityPacer/MoviePilot-Plugins/main/icons/subscribeassistantenhanced.png"
     # 插件版本
-    plugin_version = "0.8.0"
+    plugin_version = "0.8.1"
     _site_cache_candidate_helper_warned = False
     # 插件作者
     plugin_author = "InfinityPacer"
@@ -340,6 +340,7 @@ class SubscribeAssistantEnhanced(_PluginBase):
             state_coordinator=None,
             fetch_fn=self._fetch_downloader_torrent,
             present_fn=self._downloader_torrent_present,
+            locate_other_fn=self._locate_other_downloader_torrent,
             manual_delete_enabled=cfg.download_monitor_enabled and cfg.manual_delete_listen,
             pending_download_enabled=cfg.pending_download_enabled,
         )
@@ -1706,6 +1707,42 @@ class SubscribeAssistantEnhanced(_PluginBase):
         if error:
             return None
         return bool(torrents)
+
+    def _locate_other_downloader_torrent(self, exclude_downloader, torrent_hash):
+        """在除原下载器外的其他已配置下载器中复核种子，避免转移做种被误判为手动删除。
+
+        返回 ``(status, matched_downloader, torrent_info)``：
+        ``found`` 表示在其他下载器中命中，``absent`` 表示其他下载器均可达且无此种子，
+        ``unknown`` 表示存在下载器不可用或查询出错，本轮不计入缺失。
+        """
+        if not self._downloader_helper or not torrent_hash:
+            return "absent", None, None
+        services = self._downloader_helper.get_services()
+        if not services:
+            return "absent", None, None
+        query_failed = False
+        for name, service in services.items():
+            if name == exclude_downloader:
+                continue
+            if not service or not service.instance:
+                query_failed = True
+                continue
+            try:
+                torrents, error = service.instance.get_torrents(ids=torrent_hash)
+            except Exception as err:
+                logger.warning(f"下载监控：跨下载器探测 {name} 失败 hash={torrent_hash}，错误信息：{err}")
+                query_failed = True
+                continue
+            if error:
+                logger.warning(f"下载监控：跨下载器探测 {name} 返回错误 hash={torrent_hash}")
+                query_failed = True
+                continue
+            if torrents:
+                from .download.torrent import TorrentAdapter
+                return "found", name, TorrentAdapter.get_info(torrents[0], service.type)
+        if query_failed:
+            return "unknown", None, None
+        return "absent", None, None
 
     def _schedule_delayed_subscribe_search(self, subscribe, scene: str):
         """随机延迟执行单订阅搜索，并返回实际延迟秒数供调用方展示。"""

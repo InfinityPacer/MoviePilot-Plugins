@@ -16,7 +16,15 @@ _SECRET_RE = re.compile(
 _COOKIE_HEADER_RE = re.compile(
     r"(?i)\bcookie\s*(?::|=)\s*[^\r\n|]*[^\s\r\n|]|\bcookie\s+(?=[\w.-]+\s*=)[^\r\n|]*[^\s\r\n|]"
 )
-_LOCAL_PATH_RE = re.compile(r"(?:/[^\s|；;，,]+){2,}")
+# 仅匹配边界起始的绝对路径，避免误伤标题里「类型:剧情/爱情/历史」等斜杠分隔文本。
+_LOCAL_PATH_RE = re.compile(
+    r"(?<![^\s\"'(\[{=：:])"
+    r"(?:"
+    r"/[A-Za-z0-9._-]+(?:/[^\s|；;，,\"')\]}]+)+"
+    r"|(?:/[^\s|；;，,\"')\]}]+)+/[^\s|；;，,\"')\]}]+\.[A-Za-z0-9]{1,8}"
+    r"|(?:/[^\s|；;，,\"')\]}]+){3,}"
+    r")"
+)
 
 
 def candidate_fingerprint(torrent_info) -> str:
@@ -40,10 +48,36 @@ def redact_sensitive_text(value) -> str:
     return _LOCAL_PATH_RE.sub("[redacted-path]", text)
 
 
-def sanitize_candidate_summary(torrent_info, max_length: int = 220) -> str:
-    """候选审计摘要：只保留站点、短指纹和可展示文本，避免泄漏下载链接参数。"""
+def sanitize_candidate_summary(
+    torrent_info,
+    max_length: int = 260,
+    *,
+    include_description: bool = True,
+) -> str:
+    """候选审计摘要：优先保留站点、短指纹与完整脱敏标题，剩余空间再附副标题。"""
     site = getattr(torrent_info, "site_name", None) or getattr(torrent_info, "site", None) or "-"
-    title = truncate_log_value(redact_sensitive_text(getattr(torrent_info, "title", "") or ""), 120)
-    desc = truncate_log_value(redact_sensitive_text(getattr(torrent_info, "description", "") or ""), 80)
     fp = candidate_fingerprint(torrent_info)
-    return truncate_log_value(f"{site} #{fp} {title} {desc}", max_length)
+    prefix = f"{site} #{fp}"
+    title_raw = redact_sensitive_text(getattr(torrent_info, "title", "") or "").strip()
+    desc_raw = (
+        redact_sensitive_text(getattr(torrent_info, "description", "") or "").strip()
+        if include_description
+        else ""
+    )
+    if not title_raw and not desc_raw:
+        return truncate_log_value(prefix, max_length)
+
+    title_budget = max(0, max_length - len(prefix) - 1)
+    if title_raw and title_budget > 0:
+        title = truncate_log_value(title_raw, title_budget)
+        base = f"{prefix} {title}"
+    else:
+        base = prefix
+
+    if desc_raw:
+        desc_budget = max_length - len(base) - 1
+        if desc_budget >= 12:
+            desc = truncate_log_value(desc_raw, min(desc_budget, 120))
+            base = f"{base} {desc}"
+
+    return truncate_log_value(base, max_length)

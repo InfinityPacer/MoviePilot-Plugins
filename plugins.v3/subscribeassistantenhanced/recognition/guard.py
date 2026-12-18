@@ -45,6 +45,9 @@ _ALLOW = "allow"
 _POLICY_BLOCK = "policy_block"
 _TRUSTED_MATCH_SOURCES = {"tmdbid", "doubanid"}
 _FAIL_OPEN_COUNTERABLE_CODES = {"missing_year"}
+_NOTIFICATION_MAX_CANDIDATES = 10
+_NOTIFICATION_CANDIDATE_MAX_LENGTH = 260
+_NOTIFICATION_DETAIL_BUDGET = 2800
 
 
 class RecognitionGuard:
@@ -222,12 +225,50 @@ class RecognitionGuard:
         if notify_mode == "summary":
             self.last_notification = (title, "\n".join(lines))
             return self.last_notification
-        for decision in decisions[:10]:
-            candidate = getattr(decision, "candidate", None) or CandidateResource()
-            summary = sanitize_candidate_summary(self._torrent_like(candidate), max_length=120)
-            lines.append(f"- {decision.code}：{self._safe_reason(decision.reason)}；{summary}")
+        lines.extend(self._format_notification_detail_lines(decisions))
         self.last_notification = (title, "\n".join(lines))
         return self.last_notification
+
+    def _format_notification_detail_lines(self, decisions) -> list[str]:
+        """按整条候选和明细预算组织候选行，优先保留完整脱敏标题并按条截断。"""
+        total = len(decisions)
+        detail_lines: list[str] = []
+        used_chars = 0
+        for index, decision in enumerate(decisions[:_NOTIFICATION_MAX_CANDIDATES]):
+            remaining_after = total - index - 1
+            reserve = len(f"\n…另有 {remaining_after} 条候选未展示") if remaining_after > 0 else 0
+            candidate = getattr(decision, "candidate", None) or CandidateResource()
+            torrent_like = self._torrent_like(candidate)
+            prefix = f"- {decision.code}：{self._safe_reason(decision.reason)}；"
+            summary = sanitize_candidate_summary(
+                torrent_like,
+                max_length=_NOTIFICATION_CANDIDATE_MAX_LENGTH,
+            )
+            line = f"{prefix}{summary}"
+            sep = 1 if detail_lines else 0
+            if used_chars + sep + len(line) + reserve > _NOTIFICATION_DETAIL_BUDGET:
+                compact_summary = sanitize_candidate_summary(
+                    torrent_like,
+                    max_length=_NOTIFICATION_CANDIDATE_MAX_LENGTH,
+                    include_description=False,
+                )
+                line = f"{prefix}{compact_summary}"
+            if used_chars + sep + len(line) + reserve > _NOTIFICATION_DETAIL_BUDGET:
+                if not detail_lines:
+                    max_summary = max(16, _NOTIFICATION_DETAIL_BUDGET - reserve - len(prefix))
+                    fallback_summary = sanitize_candidate_summary(
+                        torrent_like,
+                        max_length=min(_NOTIFICATION_CANDIDATE_MAX_LENGTH, max_summary),
+                        include_description=False,
+                    )
+                    detail_lines.append(f"{prefix}{fallback_summary}")
+                break
+            detail_lines.append(line)
+            used_chars += sep + len(line)
+        omitted = total - len(detail_lines)
+        if omitted > 0:
+            detail_lines.append(f"…另有 {omitted} 条候选未展示")
+        return detail_lines
 
     def _decide_enabled(self, target: RecognitionTarget, candidate: CandidateResource,
                         secondary_failed: bool = False) -> Decision:
