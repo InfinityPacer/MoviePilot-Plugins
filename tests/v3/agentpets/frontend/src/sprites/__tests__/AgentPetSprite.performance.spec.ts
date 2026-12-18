@@ -99,7 +99,9 @@ it('keeps a confirmed image when a metadata response reports the same revision',
   api.get.mockResolvedValue({ success: true, data: { ...data, sheet_src: '' } })
   host.emit(PACK_UPDATED_EVENT, { key: 'mine' })
   await flushPromises()
-  expect(api.get).toHaveBeenLastCalledWith('plugin/AgentPets/pack?key=' + 'mine' + '&known_sheet=' + 'revision-1')
+  expect(api.get).toHaveBeenLastCalledWith(
+    'plugin/AgentPets/pack?key=' + 'mine' + '&known_sheet=' + 'revision-1&sheet_mode=url',
+  )
   expect(image).not.toHaveBeenCalled()
   expect(view.container.querySelector('[data-pack="mine"]')).not.toBeNull()
   expect(frame.style.backgroundImage).toBe(original)

@@ -88,8 +88,11 @@ describe('sprite loading boundaries', () => {
     try {
       await flushPromises()
       const image = requests[0]
-      if (failure === 'timeout') await vi.advanceTimersByTimeAsync(5000)
-      else {
+      if (failure === 'timeout') {
+        await vi.advanceTimersByTimeAsync(5000)
+        expect(view.emitted('load-state')).not.toContainEqual(['error'])
+        await vi.advanceTimersByTimeAsync(20000)
+      } else {
         image.naturalHeight = 0
         image.onload?.()
         await flushPromises()

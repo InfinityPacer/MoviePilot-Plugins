@@ -63,7 +63,7 @@ describe('editor-scoped pack images', () => {
     updated.data.pack.grid.cols = 2
     client.get.mockResolvedValueOnce(updated)
     const reloaded = await assets.load(client, 'Clone1', 'mine')
-    expect(client.get).toHaveBeenLastCalledWith('plugin/Clone1/pack?key=mine&known_sheet=r1')
+    expect(client.get).toHaveBeenLastCalledWith('plugin/Clone1/pack?key=mine&known_sheet=r1&sheet_mode=url')
     expect(reloaded.pack.name).toBe('Renamed')
     expect(reloaded.pack.grid.cols).toBe(2)
     expect(reloaded.dimensions).toEqual({ width: 192, height: 208 })
@@ -121,7 +121,7 @@ describe('editor-scoped pack images', () => {
     )
     for (const key of ['one', 'two', 'three', 'four', 'five']) await assets.load(client, 'Clone1', key)
     await assets.load(client, 'Clone1', 'one')
-    expect(client.get).toHaveBeenLastCalledWith('plugin/Clone1/pack?key=one')
+    expect(client.get).toHaveBeenLastCalledWith('plugin/Clone1/pack?key=one&sheet_mode=url')
     expect(loadImage).toHaveBeenCalledTimes(6)
   })
 
@@ -159,7 +159,7 @@ describe('editor-scoped pack images', () => {
     expect(loadImage).not.toHaveBeenCalled()
     await expect(assets.load(client, 'Clone1', 'mine')).rejects.toThrow('closed')
     await scope().load(client, 'Clone1', 'mine')
-    expect(client.get).toHaveBeenLastCalledWith('plugin/Clone1/pack?key=mine')
+    expect(client.get).toHaveBeenLastCalledWith('plugin/Clone1/pack?key=mine&sheet_mode=url')
     expect(loadImage).toHaveBeenCalledTimes(1)
   })
 
@@ -214,7 +214,7 @@ it('bounds retained image data even when fewer than five Pets are visited', asyn
   )
   for (const key of ['one', 'two', 'three', 'four']) await assets.load(client, 'Clone1', key)
   await assets.load(client, 'Clone1', 'one')
-  expect(client.get).toHaveBeenLastCalledWith('plugin/Clone1/pack?key=one')
+  expect(client.get).toHaveBeenLastCalledWith('plugin/Clone1/pack?key=one&sheet_mode=url')
   expect(loadImage).toHaveBeenCalledTimes(5)
 })
 
@@ -255,7 +255,7 @@ it('releases the shared budget only after closed-scope host promises settle', as
   const loaded = await next.load(client, 'Clone1', 'mine')
   expect(loaded.sheetSrc).toBe('data:image/png;base64,AAAA')
   expect(client.get).toHaveBeenCalledTimes(5)
-  expect(client.get).toHaveBeenLastCalledWith('plugin/Clone1/pack?key=mine')
+  expect(client.get).toHaveBeenLastCalledWith('plugin/Clone1/pack?key=mine&sheet_mode=url')
 })
 
 it('bounds pending host reads even when each reopened editor receives a new API object', async () => {

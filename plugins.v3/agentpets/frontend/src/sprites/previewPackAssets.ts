@@ -1,14 +1,9 @@
 import { inject, onBeforeUnmount, provide, type InjectionKey } from 'vue'
 
 import type { ApiResponse, PluginApi } from '@/host'
-import { loadImage } from '@/loading'
-import { validatePack, type SpritePack } from '@/sprites/schema'
-
-interface PackPayload {
-  pack: unknown
-  sheet_src?: string
-  sheet_revision?: string
-}
+import { PACK_LOAD_TIMEOUT_MS } from '@/loading'
+import { buildPackRequestPath, loadPackSheetImage, resolvePackResponse, type PackApiPayload } from '@/sprites/packSheet'
+import type { SpritePack } from '@/sprites/schema'
 
 interface ImageDimensions {
   width: number
@@ -102,33 +97,49 @@ export class PreviewPackAssets {
     this.images = []
   }
 
-  private async read(scope: ScopeKey, cached: CachedImage | undefined): Promise<PreviewPack> {
-    const known = cached?.revision ?? ''
-    const path =
-      'plugin/' +
-      scope.instanceId +
-      '/pack?key=' +
-      encodeURIComponent(scope.key) +
-      (known ? '&known_sheet=' + encodeURIComponent(known) : '')
-    // Each consumer applies its own timeout/abort; none can cancel a sibling's shared read.
+  private async fetchHostPack(scope: ScopeKey, path: string): Promise<ApiResponse<PackApiPayload> | null | undefined> {
     const releaseHostRead = reserveHostRead(scope.api, scope.instanceId)
     if (!releaseHostRead) throw new Error('preview reads busy')
-    let response: ApiResponse<PackPayload> | null | undefined
     try {
-      response = await scope.api.get<PackPayload>(path)
+      return await scope.api.get<PackApiPayload>(path)
     } finally {
       // Scope disposal and consumer timeout do not settle the exposed host promise.
       releaseHostRead()
     }
+  }
+
+  private async read(scope: ScopeKey, cached: CachedImage | undefined): Promise<PreviewPack> {
+    const known = cached?.revision ?? ''
+    const path = buildPackRequestPath(scope.instanceId, scope.key, { knownSheet: known, sheetMode: 'url' })
+    // Each consumer applies its own timeout/abort; none can cancel a sibling's shared read.
+    const response = await this.fetchHostPack(scope, path)
     if (this.disposed) throw new Error('preview closed')
-    const { pack } = validatePack(response?.data?.pack)
-    const revision = typeof response?.data?.sheet_revision === 'string' ? response.data.sheet_revision : ''
-    const returnedSource = typeof response?.data?.sheet_src === 'string' ? response.data.sheet_src : ''
-    if (!response?.success || !pack || (!returnedSource && (!known || revision !== known)))
-      throw new Error(response?.message || 'invalid pack')
-    const source = returnedSource || cached?.source || ''
-    const reuse = !!cached && !!revision && revision === cached.revision && source === cached.source
-    const dimensions = reuse ? cached.dimensions : await loadImage(source, this.controller.signal)
+    const resolved = resolvePackResponse(response, {
+      instanceId: scope.instanceId,
+      key: scope.key,
+      knownRevision: known,
+      cachedSource: cached?.source,
+    })
+    const reuse =
+      !!cached && !!resolved.revision && resolved.revision === cached.revision && resolved.source === cached.source
+    let source = resolved.source
+    let revision = resolved.revision
+    let dimensions: ImageDimensions
+    if (reuse) {
+      dimensions = cached.dimensions
+    } else {
+      const loaded = await loadPackSheetImage(resolved, {
+        instanceId: scope.instanceId,
+        key: scope.key,
+        signal: this.controller.signal,
+        timeout: PACK_LOAD_TIMEOUT_MS,
+        fetchInline: () =>
+          this.fetchHostPack(scope, buildPackRequestPath(scope.instanceId, scope.key, { sheetMode: 'inline' })),
+      })
+      source = loaded.source
+      revision = loaded.revision
+      dimensions = loaded.dimensions
+    }
     if (this.disposed) throw new Error('preview closed')
     this.images = this.images.filter(item => !sameKey(item, scope))
     // URL images have no revision and may change at the same URL, so they are never retained.
@@ -140,7 +151,7 @@ export class PreviewPackAssets {
       )
         this.images.shift()
     }
-    return { pack, sheetSrc: source, sheetRevision: revision, dimensions }
+    return { pack: resolved.pack, sheetSrc: source, sheetRevision: revision, dimensions }
   }
 }
 

@@ -286,15 +286,22 @@ class PackStore:
                 raise PackError("素材记录已移除，但图片清理失败，请查看插件日志") from exc
         return True
 
-    def sheet_src(self, record: dict[str, Any]) -> str:
-        """前端可直接使用的精灵图地址：URL 原样返回，上传图转成 data URL。"""
+    def sheet_bytes(self, record: dict[str, Any]) -> tuple[bytes, str]:
+        """读取已上传精灵图的原始字节与校验后的 MIME 类型。"""
         if record.get("source") == "url":
-            return record.get("sheet_url", "")
+            raise PackError("远程 URL 素材包没有本地精灵图文件")
         path = self.image_path(record)
         if not path or not path.is_file():
             raise PackError("素材包的精灵图文件已丢失，请删除后重新添加")
         content = path.read_bytes()
         mime, _ = sniff_image(content)
+        return content, mime
+
+    def sheet_src(self, record: dict[str, Any]) -> str:
+        """前端可直接使用的精灵图地址：URL 原样返回，上传图转成 data URL。"""
+        if record.get("source") == "url":
+            return record.get("sheet_url", "")
+        content, mime = self.sheet_bytes(record)
         return f"data:{mime};base64," + base64.b64encode(content).decode("ascii")
 
     def sheet_revision(self, record: dict[str, Any]) -> str:

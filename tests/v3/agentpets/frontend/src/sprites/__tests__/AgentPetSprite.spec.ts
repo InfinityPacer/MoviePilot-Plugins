@@ -46,7 +46,7 @@ describe('AgentPet (sprites)', () => {
     }
     const view = render(AgentPet, { props: { pet: createMockPet('renderer', 'mine'), api, pluginId: 'Clone1' } })
     await flush()
-    expect(api.get).toHaveBeenCalledWith('plugin/Clone1/pack?key=mine')
+    expect(api.get).toHaveBeenCalledWith('plugin/Clone1/pack?key=mine&sheet_mode=url')
     expect(view.container.querySelector('.agent-pet-sprites')).toHaveAttribute('data-pack', 'mine')
   })
 
@@ -71,18 +71,20 @@ describe('AgentPet (sprites)', () => {
     expect(root.querySelector('.agent-pet-sprites__frame')).not.toBeNull()
   })
 
-  it('falls back to the builtin pack when loading hangs for 5 seconds', async () => {
+  it('does not time out at 5 seconds and falls back to the builtin pack after 25 seconds', async () => {
     vi.useFakeTimers()
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
     const api = { get: vi.fn().mockReturnValue(new Promise(() => undefined)), post: vi.fn() }
     const view = render(AgentPet, { props: { pet: createMockPet('renderer', 'stuck'), api } })
     const root = view.container.querySelector('.agent-pet-sprites') as HTMLElement
-    await vi.advanceTimersByTimeAsync(4900)
+    await vi.advanceTimersByTimeAsync(5100)
+    expect(root.querySelector('.agent-pet-sprites__frame')).toBeNull()
+    await vi.advanceTimersByTimeAsync(19800)
     expect(root.querySelector('.agent-pet-sprites__frame')).toBeNull()
     await vi.advanceTimersByTimeAsync(200)
     expect(root.dataset.pack).toBe('projector-cat')
     expect(root.querySelector('.agent-pet-sprites__frame')).not.toBeNull()
-    expect(warn).toHaveBeenCalled()
+    expect(warn).toHaveBeenCalledWith('[AgentPets] pack stuck unavailable', expect.any(Error))
   })
 
   it('draws the builtin pack immediately', () => {

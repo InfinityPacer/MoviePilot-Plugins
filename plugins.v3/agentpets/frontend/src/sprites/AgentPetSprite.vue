@@ -14,7 +14,8 @@ import {
 import CalibrationMarkers from '@/editor/CalibrationMarkers.vue'
 import { loadBuiltinCalibration, YING_PACK } from './builtinCalibration'
 import { frameUrl } from '@/stage/poses'
-import { loadImage, withLoadTimeout } from '@/loading'
+import { loadImage, PACK_LOAD_TIMEOUT_MS, withLoadTimeout } from '@/loading'
+import { buildPackRequestPath, loadPackSheetImage, resolvePackResponse, type PackApiPayload } from '@/sprites/packSheet'
 import { usePreviewPackAssets } from '@/sprites/previewPackAssets'
 import { greetingPlayback, useStartupGreeting } from '@/stage/greeting'
 import { phaseFrame, travelFrame } from '@/stage/playback'
@@ -29,7 +30,6 @@ import {
   builtinAsset,
   framePosition,
   resolveAction,
-  validatePack,
   withCodexStageActions,
   type SpritePack,
 } from '@/sprites/schema'
@@ -260,7 +260,19 @@ async function loadPack(key: string) {
         : builtinAsset(nextPack.sheet || 'sheet.webp', undefined, builtin ? key : BUILTIN_PACK_ID)
     let nextRevision = ''
     let loadedDimensions: { width: number; height: number } | null = null
+    let builtinImagePromise: Promise<{ width: number; height: number }> | null = null
+    let reuseImage = false
     if (builtin) {
+      reuseImage =
+        ready.value &&
+        nextSheet === sheetSrc.value &&
+        nextPack.grid.cols === pack.value.grid.cols &&
+        nextPack.grid.rows === pack.value.grid.rows
+      if (!reuseImage) {
+        // 内置精灵图与校准请求并行发出，避免大图下载再叠一次网络往返延迟。
+        builtinImagePromise = loadImage(nextSheet, signal, PACK_LOAD_TIMEOUT_MS)
+        builtinImagePromise.catch(() => undefined)
+      }
       try {
         nextPack = { ...nextPack, calibration: await loadBuiltinCalibration(props.api, props.pluginId, key, signal) }
       } catch {
@@ -271,6 +283,7 @@ async function loadPack(key: string) {
       const loaded = await withLoadTimeout(
         previewPackAssets.load(props.api, props.pluginId || 'AgentPets', key),
         signal,
+        PACK_LOAD_TIMEOUT_MS,
       )
       nextPack = props.pet?.mode === 'stage' ? withCodexStageActions(loaded.pack) : loaded.pack
       nextSheet = loaded.sheetSrc
@@ -281,30 +294,47 @@ async function loadPack(key: string) {
       const instanceId = props.pluginId || 'AgentPets'
       const known = ready.value && pack.value.id === key ? sheetRevision : ''
       const response = await withLoadTimeout(
-        props.api.get<{ pack: unknown; sheet_src: string; sheet_revision?: string }>(
-          `plugin/${instanceId}/pack?key=${encodeURIComponent(key)}${known ? `&known_sheet=${encodeURIComponent(known)}` : ''}`,
-        ),
+        props.api.get<PackApiPayload>(buildPackRequestPath(instanceId, key, { knownSheet: known, sheetMode: 'url' })),
         signal,
+        PACK_LOAD_TIMEOUT_MS,
       )
-      const { pack: parsed } = validatePack(response?.data?.pack)
-      if (
-        !response?.success ||
-        !parsed ||
-        (!response.data?.sheet_src && (!known || response.data?.sheet_revision !== known))
-      )
-        throw new Error(response?.message || 'invalid pack')
-      nextPack = props.pet?.mode === 'stage' ? withCodexStageActions(parsed) : parsed
-      nextSheet = response.data.sheet_src || sheetSrc.value
-      nextRevision = response.data.sheet_revision || ''
+      const resolvedPack = resolvePackResponse(response, {
+        instanceId,
+        key,
+        knownRevision: known,
+        cachedSource: known ? sheetSrc.value : '',
+      })
+      nextPack = props.pet?.mode === 'stage' ? withCodexStageActions(resolvedPack.pack) : resolvedPack.pack
+      nextSheet = resolvedPack.source
+      nextRevision = resolvedPack.revision
+      reuseImage =
+        !!nextRevision &&
+        nextRevision === sheetRevision &&
+        ready.value &&
+        nextSheet === sheetSrc.value &&
+        nextPack.grid.cols === pack.value.grid.cols &&
+        nextPack.grid.rows === pack.value.grid.rows
+      if (!reuseImage) {
+        const loadedSheet = await loadPackSheetImage(resolvedPack, {
+          instanceId,
+          key,
+          signal,
+          timeout: PACK_LOAD_TIMEOUT_MS,
+          fetchInline: () =>
+            withLoadTimeout(
+              props.api!.get<PackApiPayload>(buildPackRequestPath(instanceId, key, { sheetMode: 'inline' })),
+              signal,
+              PACK_LOAD_TIMEOUT_MS,
+            ),
+        })
+        nextSheet = loadedSheet.source
+        nextRevision = loadedSheet.revision
+        loadedDimensions = loadedSheet.dimensions
+      }
     }
-    const reuseImage =
-      !!nextRevision &&
-      nextRevision === sheetRevision &&
-      ready.value &&
-      nextSheet === sheetSrc.value &&
-      nextPack.grid.cols === pack.value.grid.cols &&
-      nextPack.grid.rows === pack.value.grid.rows
-    const dimensions = loadedDimensions ?? (reuseImage ? null : await loadImage(nextSheet, signal))
+    const dimensions =
+      loadedDimensions ??
+      (reuseImage ? null : await (builtinImagePromise ?? loadImage(nextSheet, signal, PACK_LOAD_TIMEOUT_MS)))
     if (!current()) return
     pack.value = nextPack
     sheetSrc.value = nextSheet
@@ -314,17 +344,17 @@ async function loadPack(key: string) {
     rendererLoaded.value = true
     emit('pack-ready', nextPack)
     emit('load-state', 'ready')
-  } catch {
+  } catch (error) {
     if (!current()) return
     greeting.cancel()
-    console.warn(`[AgentPets] pack ${key} unavailable`)
+    console.warn(`[AgentPets] pack ${key} unavailable`, error)
     ready.value = false
     sheetRevision = ''
     emit('load-state', 'error')
     if (props.strictPreview || key === BUILTIN_PACK_ID) return
     try {
       const src = builtinAsset('sheet.webp')
-      const dimensions = await loadImage(src, signal)
+      const dimensions = await loadImage(src, signal, PACK_LOAD_TIMEOUT_MS)
       if (!current()) return
       pack.value = BUILTIN_PACK
       sheetSrc.value = src
