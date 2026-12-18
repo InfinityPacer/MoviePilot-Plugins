@@ -13,14 +13,23 @@ from app.plugins.agentpets.responses import SettingsData
 
 
 def test_all_json_routes_have_concrete_payload_models():
-    """Every route validates its business payload and preserves error envelopes."""
+    """Every JSON route validates its business payload and binary media routes declare explicit response class."""
+    from fastapi.responses import Response as FastAPIResponse
+
+    binary_paths = set()
     for route in AgentPets().get_api():
+        if route.get("response_class") is FastAPIResponse:
+            binary_paths.add(route["path"])
+            assert route["methods"] == ["GET"]
+            assert route.get("dependencies")
+            continue
         model = route["response_model"]
         payload = model.__pydantic_generic_metadata__["args"][0]
         assert payload not in (dict, list)
         assert not (get_args(payload) and get_args(payload)[0] is dict)
         response = model(success=False, message="test failure")
         assert response.model_dump() == {"success": False, "message": "test failure", "data": None}
+    assert binary_paths == {"/pack/sheet"}
 
 
 @pytest.mark.parametrize("change", [

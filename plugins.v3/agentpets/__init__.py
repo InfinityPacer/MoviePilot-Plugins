@@ -17,14 +17,15 @@ from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
 from threading import RLock
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
-from fastapi import Depends, HTTPException, Query
+from fastapi import Depends, HTTPException, Query, Request
+from fastapi.responses import Response as FastAPIResponse
 
 from app import schemas
 from app.plugins import _PluginBase
 from app.sdk.logging import logger
-from app.sdk.security import verify_token
+from app.sdk.security import verify_resource_token, verify_token
 
 from .frontend_assets import frontend_asset_directory
 from .markets.contracts import MarketError, MarketPack, MarketPage, MarketQuery
@@ -99,6 +100,21 @@ def _clamp(value: Any, bounds: tuple[float, float], default: float) -> float:
     return round(min(max(number, low), high), 2)
 
 
+def _etag_matches(header_value: str | None, etag: str) -> bool:
+    """判断请求头 If-None-Match 是否命中当前精灵图 ETag。"""
+    if not header_value:
+        return False
+    for raw_tag in header_value.split(","):
+        candidate = raw_tag.strip()
+        if candidate == "*":
+            return True
+        if candidate.startswith("W/"):
+            candidate = candidate[2:].strip()
+        if candidate == etag:
+            return True
+    return False
+
+
 def require_admin(payload=Depends(verify_token)):
     """添加和删除素材包会写插件数据目录，只允许管理员调用。"""
     if not payload.super_user:
@@ -112,7 +128,7 @@ class AgentPets(_PluginBase):
     plugin_name = "助手形象"
     plugin_desc = "为 Agent 助手换上小映或自定义精灵图形象。"
     plugin_icon = "https://raw.githubusercontent.com/InfinityPacer/MoviePilot-Plugins/main/icons/agentpets.png"
-    plugin_version = "0.1.12"
+    plugin_version = "0.1.13"
     plugin_author = "InfinityPacer,Kurisu"
     author_url = "https://github.com/z2561221"
     plugin_config_prefix = "agentpets_"
@@ -394,8 +410,13 @@ class AgentPets(_PluginBase):
         packs += [self._summary(record) for record in self._store().list()]
         return schemas.Response[list[PackSummaryData]](success=True, data=packs)
 
-    def api_pack(self, key: str = BUILTIN_PACK_ID, known_sheet: str | None = None) -> schemas.Response[PackPayload]:
-        """素材包组件读取的完整素材包；内置素材包的精灵图由前端从联邦产物加载。"""
+    def api_pack(
+        self,
+        key: str = BUILTIN_PACK_ID,
+        known_sheet: str | None = None,
+        sheet_mode: Literal["inline", "url"] = "inline",
+    ) -> schemas.Response[PackPayload]:
+        """素材包组件读取的完整素材包；内置精灵图走联邦产物，上传图支持内联或独立二进制端点。"""
         if key in BUILTIN_PACK_IDS:
             calibration = self.api_builtin_calibration(key)
             if not calibration.success:
@@ -406,9 +427,16 @@ class AgentPets(_PluginBase):
         record = store.get(key)
         if not record:
             return schemas.Response[PackPayload](success=False, message=f"素材包 {key} 不存在")
+        is_url_source = record.get("source") == "url"
+        sheet_transport: Literal["inline", "endpoint"] = "inline"
         try:
             sheet_revision = store.sheet_revision(record)
-            sheet_src = "" if known_sheet and known_sheet == sheet_revision else store.sheet_src(record)
+            if sheet_mode == "url" and not is_url_source:
+                # 仅返回修订号与端点标记，避免把数 MB Base64 塞进 JSON 穿过移动端原生桥接。
+                sheet_src = ""
+                sheet_transport = "endpoint"
+            else:
+                sheet_src = "" if known_sheet and known_sheet == sheet_revision else store.sheet_src(record)
         except PackError as exc:
             return schemas.Response[PackPayload](success=False, message=str(exc))
         pack = {name: record.get(name) for name in ("id", "name", "description", "grid", "frames", "actions", "random_actions")}
@@ -419,8 +447,45 @@ class AgentPets(_PluginBase):
         version = codex_pet_version(record)
         if version:
             pack["codex_version"] = version
-        return schemas.Response[PackPayload](success=True, data={"pack": pack, "builtin": False, "sheet_src": sheet_src,
-                                                   "sheet_revision": sheet_revision})
+        payload: PackPayload = {
+            "pack": pack,
+            "builtin": False,
+            "sheet_src": sheet_src,
+            "sheet_revision": sheet_revision,
+        }
+        if sheet_transport == "endpoint":
+            payload["sheet_transport"] = "endpoint"
+        return schemas.Response[PackPayload](success=True, data=payload)
+
+    def api_pack_sheet(
+        self,
+        request: Request,
+        key: str = Query(..., min_length=1),
+        v: str | None = None,
+    ) -> FastAPIResponse:
+        """按原始二进制字节输出已上传精灵图，配合 ETag 与版本化强缓存减少移动端解码与传输开销。"""
+        store = self._store()
+        record = store.get(key)
+        if not record or record.get("source") == "url":
+            raise HTTPException(status_code=404, detail=f"素材包 {key} 精灵图不存在")
+        try:
+            revision = store.sheet_revision(record)
+        except PackError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        etag = f'"{revision}"'
+        cache_control = "private, max-age=31536000, immutable" if v and v == revision else "private, no-cache"
+        headers = {
+            "ETag": etag,
+            "Cache-Control": cache_control,
+            "X-Content-Type-Options": "nosniff",
+        }
+        if _etag_matches(request.headers.get("if-none-match"), etag):
+            return FastAPIResponse(status_code=304, headers=headers)
+        try:
+            content, mime = store.sheet_bytes(record)
+        except PackError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return FastAPIResponse(content=content, media_type=mime, headers=headers)
 
     def api_add_pack(self, request: AddPackRequest) -> schemas.Response[PackSummaryData]:
         """校验并新增素材包，持久化失败返回失败且保全被引用图片"""
@@ -700,6 +765,15 @@ class AgentPets(_PluginBase):
                 "auth": "bear",
                 "summary": "读取素材包与精灵图",
                 "response_model": schemas.Response[PackPayload],
+            },
+            {
+                "path": "/pack/sheet",
+                "endpoint": self.api_pack_sheet,
+                "methods": ["GET"],
+                "allow_anonymous": True,
+                "dependencies": [Depends(verify_resource_token)],
+                "summary": "读取素材包精灵图二进制文件",
+                "response_class": FastAPIResponse,
             },
             {
                 "path": "/packs",

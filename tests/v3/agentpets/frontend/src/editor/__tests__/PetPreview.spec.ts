@@ -290,7 +290,7 @@ describe('contained live Pet preview', () => {
     const character = canvas.querySelector('.agent-pet-ying__character') as HTMLElement
     expect(character.style.height).toBe('120px')
     expect(canvas.querySelector('.agent-pet-ying--contained')).not.toBeNull()
-    expect(api.get.mock.calls).toEqual([['plugin/Clone1/pack?key=kurisu']])
+    expect(api.get.mock.calls).toEqual([['plugin/Clone1/pack?key=kurisu&sheet_mode=url']])
     await fireEvent.click(view.getByRole('button', { name: '运动测试' }))
     await view.rerender({ settings: { scale: 1.5, speed: 2, roam: 'free' } })
     await vi.advanceTimersByTimeAsync(32)

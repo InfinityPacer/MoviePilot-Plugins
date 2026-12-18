@@ -175,6 +175,72 @@ def test_pack_metadata_reuses_only_the_current_sheet(plugin: AgentPets, monkeypa
     assert len(calls) == 2
 
 
+def test_pack_api_url_mode_omits_base64_and_binary_sheet_endpoint_serves_cached_bytes(
+    plugin: AgentPets, monkeypatch
+) -> None:
+    """渲染侧传 sheet_mode=url 时跳过 Base64 编码，改由 /pack/sheet 输出原始字节、ETag 与 304。"""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from app.plugins.agentpets.packs.store import PackStore
+    from app.sdk.security import verify_resource_token
+
+    content = _png(64, 32)
+    plugin.api_add_pack(SimpleNamespace(pack=_pack(), image=_data_url(content)))
+
+    def fail_inline(_store, _record):
+        """url 模式下不得读取并编码 Base64 字符串。"""
+        raise AssertionError("sheet_mode=url 不应调用 sheet_src 编码 Base64")
+
+    monkeypatch.setattr(PackStore, "sheet_src", fail_inline)
+    meta_resp = plugin.api_pack("pixel-dog", sheet_mode="url")
+    assert meta_resp.success
+    assert meta_resp.data["sheet_src"] == ""
+    assert meta_resp.data["sheet_transport"] == "endpoint"
+    revision = meta_resp.data["sheet_revision"]
+    assert revision
+
+    # 远程 URL 素材包即使传 sheet_mode=url 也保持直接返回外部 URL
+    monkeypatch.undo()
+    plugin.api_add_pack(SimpleNamespace(pack=_pack(id="remote-dog", sheet="https://example.com/s.png"), image=None))
+    remote_resp = plugin.api_pack("remote-dog", sheet_mode="url")
+    assert remote_resp.success
+    assert remote_resp.data["sheet_src"] == "https://example.com/s.png"
+    assert "sheet_transport" not in remote_resp.data
+
+    route = next(item for item in plugin.get_api() if item["path"] == "/pack/sheet")
+    assert route["allow_anonymous"] is True
+    assert any(getattr(dep, "dependency", None) is verify_resource_token for dep in route["dependencies"])
+
+    app = FastAPI()
+    app.add_api_route(route["path"], route["endpoint"], methods=route["methods"], response_class=route["response_class"])
+    with TestClient(app) as client:
+        versioned = client.get(f"/pack/sheet?key=pixel-dog&v={revision}")
+        assert versioned.status_code == 200
+        assert versioned.content == content
+        assert versioned.headers["content-type"] == "image/png"
+        assert versioned.headers["etag"] == f'"{revision}"'
+        assert "immutable" in versioned.headers["cache-control"]
+        assert versioned.headers["x-content-type-options"] == "nosniff"
+
+        unversioned = client.get("/pack/sheet?key=pixel-dog")
+        assert unversioned.status_code == 200
+        assert unversioned.headers["cache-control"] == "private, no-cache"
+
+        not_modified = client.get(f"/pack/sheet?key=pixel-dog&v={revision}", headers={"If-None-Match": f'"{revision}"'})
+        assert not_modified.status_code == 304
+        assert not_modified.content == b""
+
+        weak_not_modified = client.get(
+            f"/pack/sheet?key=pixel-dog&v={revision}",
+            headers={"If-None-Match": f'W/"{revision}"'},
+        )
+        assert weak_not_modified.status_code == 304
+
+        assert client.get("/pack/sheet?key=remote-dog").status_code == 404
+        assert client.get("/pack/sheet?key=missing").status_code == 404
+
+
 def test_url_pack_requires_http_sheet(plugin: AgentPets) -> None:
     """不上传图片时 sheet 必须是 http(s) 地址，预览可省略。"""
     bad = plugin.api_add_pack(SimpleNamespace(pack=_pack(sheet="sheet.png"), image=None))
@@ -272,10 +338,17 @@ def test_image_validation_checks_type_size_and_grid(plugin: AgentPets) -> None:
 
 
 def test_write_endpoints_require_admin(plugin: AgentPets) -> None:
-    """读取接口只要求登录，添加和删除额外要求管理员。"""
+    """JSON 接口全部要求 Bearer 登录，二进制精灵图接口校验资源 Cookie，写接口额外要求管理员。"""
+    from app.sdk.security import verify_resource_token
+
     routes = {(route["path"], route["methods"][0]): route for route in plugin.get_api()}
 
-    assert all(route["auth"] == "bear" for route in routes.values())
+    for key, route in routes.items():
+        if key == ("/pack/sheet", "GET"):
+            assert route.get("allow_anonymous") is True
+            assert [dep.dependency for dep in route["dependencies"]] == [verify_resource_token]
+        else:
+            assert route["auth"] == "bear", key
     assert "dependencies" not in routes[("/packs", "GET")]
     assert "dependencies" not in routes[("/pack", "GET")]
     for key in (("/packs", "POST"), ("/packs/delete", "POST")):

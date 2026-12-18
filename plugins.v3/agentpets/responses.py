@@ -138,6 +138,7 @@ class PackPayload(Payload):
     builtin: bool
     sheet_src: str
     sheet_revision: NotRequired[str]
+    sheet_transport: NotRequired[Literal["inline", "endpoint"]]
 
 
 class MappingsData(Payload):

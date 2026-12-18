@@ -8,6 +8,11 @@
 
 ## 版本更新日志
 
+- v0.1.13 （移动端大精灵图加载优化）
+  - 修复 iOS App 上 Codex 类大精灵图形象因 5 秒超时失败并回退显示成放映猫的问题（#499）
+  - 新增二进制精灵图读取接口并启用版本化强缓存与 ETag 校验，渲染时不再把数 MB Base64 塞进 JSON 穿过原生桥接，端点不可用时自动回退内联读取
+  - 素材包与精灵图加载超时放宽至 25 秒，内置形象并行加载显示校准与精灵图，加载失败日志附带具体错误原因
+
 - v0.1.12 （宿主 SDK、手机导出与单行按钮）
   - 接入统一宿主 API、助手服务、提示和确认；保留旧宿主回退，切换实例时释放旧页面与舞台。
   - 已导入素材包可在 App 内通过系统面板保存或分享，取消不报成功；当前 iOS App 上限 15 MiB，超限请使用网页导出。此能力不改变 App 主界面的原生悬浮助手形象。
@@ -483,7 +488,8 @@ ZIP 使用 `agentpets.json`（格式 `agentpets`、版本 `1`）和 `sheet.img`�
 | API | `POST /api/v1/plugin/AgentPets/settings/pet` | 按 key 与 expected 旧值保存单只 Pet 的大小、速度、peek_angles 和可选 dialogue；角度或台词写入需对应旧值，仅管理员 |
 | API | `POST /api/v1/plugin/AgentPets/settings/shared` | 按 expected 旧值保存共享活动方式与范围，不改大小和速度，仅管理员 |
 | API | `GET /api/v1/plugin/AgentPets/packs` | 素材包列表，登录用户可用 |
-| API | `GET /api/v1/plugin/AgentPets/pack?key=<id>` | 读取一个素材包及精灵图，登录用户可用 |
+| API | `GET /api/v1/plugin/AgentPets/pack?key=<id>` | 读取一个素材包及精灵图（传 `sheet_mode=url` 时仅返回元数据与修订号，精灵图改走二进制接口），登录用户可用 |
+| API | `GET /api/v1/plugin/AgentPets/pack/sheet?key=<id>&v=<rev>` | 按原始二进制字节读取已上传精灵图并支持 ETag / 版本化缓存，校验资源令牌 |
 | API | `POST /api/v1/plugin/AgentPets/packs` | 添加素材包，仅管理员 |
 | API | `POST /api/v1/plugin/AgentPets/packs/import` | `pack`、`image`、`mode`（new/copy/replace），覆盖还须 `expected_revision`；仅管理员 |
 | API | `GET /api/v1/plugin/AgentPets/packs/calibration/suggest?key=<id>` | 读取已上传素材的校准建议，不保存 |

@@ -266,7 +266,7 @@ describe('Codex Pet stage', () => {
 
   it('loads the selected legacy pet and applies saved and live sizes through the stage', async () => {
     const { host, api, view, anchors } = await setup()
-    expect(api.get).toHaveBeenCalledWith('plugin/Clone1/pack?key=legacy-pet')
+    expect(api.get).toHaveBeenCalledWith('plugin/Clone1/pack?key=legacy-pet&sheet_mode=url')
     expect(api.get).toHaveBeenCalledWith('plugin/Clone1/settings?key=legacy-pet')
     expect(view.getByRole('button', { name: '打开助手（旧版素材包）' })).toBeInTheDocument()
     expect(anchors.at(-1)?.height).toBe(144)
