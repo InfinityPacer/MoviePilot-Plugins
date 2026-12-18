@@ -211,6 +211,120 @@ def test_candidate_summary_redacts_unicode_local_paths():
     assert "[redacted-path]" in summary
 
 
+def test_redact_sensitive_text_keeps_genre_slash_text_while_redacting_real_paths():
+    """标题中的类型斜杠文本不应被误脱敏，真实本地路径仍需脱敏。"""
+    sample = (
+        "Tantara S01 1080p NF WEB-DL DDP 5.1 Atmos H.264-CHDWEB"
+        "[韩剧：梦响年代 第一季 第9-15集 /慢慢地，强烈地/천천히 강렬하게 "
+        "| 类型:剧情/爱情/历史 | 内封网飞中字][12.25 GB]"
+    )
+    redacted = redact_sensitive_text(sample)
+    assert "类型:剧情/爱情/历史" in redacted
+    assert "[redacted-path]" not in redacted
+    assert "[12.25 GB]" in redacted
+
+    mixed = '动作/科幻/冒险 path="/media/private/movie.mkv" /影视库/测试剧.mkv /中文根目录/剧集/测试剧'
+    redacted_mixed = redact_sensitive_text(mixed)
+    assert "动作/科幻/冒险" in redacted_mixed
+    assert 'path="[redacted-path]"' in redacted_mixed
+    assert "/media/" not in redacted_mixed
+    assert "/影视库/" not in redacted_mixed
+    assert "/中文根目录/" not in redacted_mixed
+
+
+def test_sanitize_candidate_summary_preserves_full_long_title_and_handles_empty():
+    """候选摘要优先保留完整脱敏标题，空间不足时省略副标题，标题副标题均空时只保留前缀。"""
+    long_title = (
+        "Tantara S01 1080p NF WEB-DL DDP 5.1 Atmos H.264-CHDWEB"
+        "[韩剧：梦响年代 第一季 第9-15集 /慢慢地，强烈地/천천히 강렬하게 "
+        "| 类型:剧情/爱情/历史 | 内封网飞中字][12.25 GB]"
+    )
+    torrent = SimpleNamespace(
+        enclosure="",
+        page_url="",
+        site_name="彩虹岛",
+        title=long_title,
+        description="这是一段很长的副标题说明，用来验证空间紧张时优先保留完整标题并省略副标题",
+    )
+    full_summary = sanitize_candidate_summary(torrent, max_length=260)
+    assert long_title in full_summary
+    assert "[12.25 GB]" in full_summary
+
+    tight_summary = sanitize_candidate_summary(torrent, max_length=152)
+    assert "[12.25 GB]" in tight_summary
+    assert "这是一段很长的副标题说明" not in tight_summary
+
+    empty_summary = sanitize_candidate_summary(
+        SimpleNamespace(enclosure="", page_url="", site_name="彩虹岛", title="", description=""),
+        max_length=60,
+    )
+    assert empty_summary.startswith("彩虹岛 #")
+
+
+def test_recognition_notification_payload_keeps_full_title_and_truncates_by_entry():
+    """识别增强通知优先保留完整候选标题，超预算或超 10 条时按整条截断并提示未展示条数。"""
+    subscribe = _sub(id=1, name="梦响年代")
+    target = _target(name="梦响年代", target_episodes=list(range(9, 16)), range_confidence="high")
+    long_title = (
+        "Tantara S01 1080p NF WEB-DL DDP 5.1 Atmos H.264-CHDWEB"
+        "[韩剧：梦响年代 第一季 第9-15集 /慢慢地，强烈地/천천히 강렬하게 "
+        "| 类型:剧情/爱情/历史 | 内封网飞中字][12.25 GB]"
+    )
+    guard = RecognitionGuard(_settings(mode="balanced", notify_mode="all"))
+    guard.filter_candidate_dicts(
+        target,
+        [_candidate(title=long_title, year=None, description="", episodes=list(range(9, 16)))],
+        [object()],
+        selection_original_count=1,
+    )
+    payload = guard.notification_payload(subscribe)
+    assert payload is not None
+    assert "类型:剧情/爱情/历史" in payload[1]
+    assert "[12.25 GB]" in payload[1]
+    assert "未展示" not in payload[1]
+
+    # 12 条长候选：超过 10 条或预算时按整条截断并提示剩余条数
+    many_guard = RecognitionGuard(_settings(mode="balanced", notify_mode="all"))
+    many_candidates = [
+        _candidate(
+            title=f"Candidate-{idx:02d}-" + ("长标题片段" * 24) + f"-[{idx}GB]",
+            year=None,
+            description="副标题内容" * 30,
+            episodes=[9],
+        )
+        for idx in range(12)
+    ]
+    many_guard.filter_candidate_dicts(
+        target,
+        many_candidates,
+        [object() for _ in many_candidates],
+        selection_original_count=len(many_candidates),
+    )
+    many_payload = many_guard.notification_payload(subscribe)
+    assert many_payload is not None
+    detail_text = "\n".join(many_payload[1].splitlines()[1:])
+    assert len(detail_text) <= 2800
+    assert detail_text.splitlines()[-1].startswith("…另有 ")
+    assert detail_text.splitlines()[-1].endswith(" 条候选未展示")
+    # 每一条已展示候选都保留完整结尾标记，不被半行硬切
+    shown_lines = [line for line in detail_text.splitlines() if line.startswith("- ")]
+    assert len(shown_lines) >= 1
+    assert all("GB]" in line for line in shown_lines)
+
+    # 极端长原因导致首条超预算时，仍保底展示首条并控制在预算内
+    huge_guard = RecognitionGuard(_settings(mode="balanced", notify_mode="all"))
+    huge_guard.filter_candidate_dicts(
+        target,
+        [_candidate(title="长标题" * 40, year=None, description="副标题" * 40, episodes=[9])],
+        [object()],
+        selection_original_count=1,
+    )
+    huge_guard.last_batch.decisions[0].reason = "超长说明" * 700
+    huge_payload = huge_guard.notification_payload(subscribe)
+    assert huge_payload is not None
+    assert "- missing_year：" in huge_payload[1]
+
+
 def test_keyword_reason_is_sanitized_in_audit_and_notification():
     sensitive_rule = "token=RULE_TOKEN"
     guard = RecognitionGuard(_settings(

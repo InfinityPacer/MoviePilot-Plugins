@@ -203,7 +203,7 @@ def test_diagnostic_notification_uses_collapsed_block_and_truncates_long_text():
     plugin.init_plugin({"notify": True})
     plugin.post_message = MagicMock()
 
-    long_detail = "行内容-" * 600
+    long_detail = "行内容-" * 900
     plugin._notify_subscribe(
         "测试剧 S1 超时无进度，已删除",
         text=long_detail,
@@ -994,11 +994,15 @@ def test_package_v3_version_and_readme_minimum_system_version():
 
     assert entry["version"] == SubscribeAssistantEnhanced.plugin_version
     assert entry["system_version"] == ">=3.3.6"
+    for version_key in ("v0.8.0", "v0.8.1"):
+        log_text = entry["history"][version_key]
+        assert "；" not in log_text and ";" not in log_text
+        assert "：" not in log_text and ":" not in log_text
     v080_log = entry["history"]["v0.8.0"]
+    v081_log = entry["history"]["v0.8.1"]
     assert "v3.3.6" in v080_log
-    assert "；" not in v080_log and ";" not in v080_log
-    assert "：" not in v080_log and ":" not in v080_log
 
     readme = (repo_root / "plugins.v3" / "subscribeassistantenhanced" / "README.md").read_text(encoding="utf-8")
     assert "> 兼容 MoviePilot v3.3.6 及以上主程序版本" in readme
     assert f"- v0.8.0：{v080_log.replace('notice.type', '`notice.type`')}" in readme
+    assert f"- v0.8.1：{v081_log}" in readme

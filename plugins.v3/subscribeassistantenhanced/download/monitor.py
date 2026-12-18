@@ -27,6 +27,7 @@ class DownloadMonitor:
                  subscribe_oper=None,
                  fetch_fn: Optional[Callable] = None,
                  present_fn: Optional[Callable] = None,
+                 locate_other_fn: Optional[Callable] = None,
                  manual_delete_enabled: bool = True,
                  manual_miss_threshold: int = 2,
                  pending_download_enabled: bool = True,
@@ -46,6 +47,9 @@ class DownloadMonitor:
         self._fetch_fn = fetch_fn
         # present_fn(downloader, hash) -> Optional[bool]：True=存在，False=可达但不存在，None=不可判定。
         self._present_fn = present_fn
+        # locate_other_fn(exclude_downloader, hash) -> (status, downloader, TorrentInfo)：
+        # 原下载器缺失时复核其他已配置下载器，避免转移做种被误判为手动删除。
+        self._locate_other_fn = locate_other_fn
         # 关闭监听手动删除时，仍清理本地失效任务，但不触发删种善后。
         self._manual_delete_enabled = manual_delete_enabled
         # 连续 miss 达阈值才判手动删除，避免下载器瞬断触发误删善后。
@@ -316,6 +320,33 @@ class DownloadMonitor:
                     unknown_present_count += 1
                 skipped_count += 1
                 continue
+            if self._locate_other_fn:
+                other_status, other_downloader, other_info = self._locate_other_fn(downloader, torrent_hash)
+                if other_status == "found":
+                    self._reset_missing(torrent_hash)
+                    if other_info and other_info.completed:
+                        logger.info(
+                            f"下载监控：种子 {self._format_torrent_desc(torrent_hash, task)} "
+                            f"已转移至下载器 {other_downloader} 且已完成，"
+                            f"{self._format_task_subscribe_label(task)}，"
+                            f"关联集数={self._format_task_episodes(task)}，将从订阅下载任务中移除"
+                        )
+                        self._clean_local_torrent_task(task.get("subscribe_id"), torrent_hash)
+                        removed_count += 1
+                    else:
+                        logger.info(
+                            f"下载监控：种子 {self._format_torrent_desc(torrent_hash, task)} "
+                            f"已转移至下载器 {other_downloader}，"
+                            f"{self._format_task_subscribe_label(task)}，"
+                            f"关联集数={self._format_task_episodes(task)}，已更新跟踪下载器"
+                        )
+                        self._update_task_downloader(torrent_hash, other_downloader)
+                        visible_count += 1
+                    continue
+                if other_status == "unknown":
+                    unknown_present_count += 1
+                    skipped_count += 1
+                    continue
             if not self._manual_delete_enabled:
                 logger.info(
                     f"下载监控：种子 {self._format_torrent_desc(torrent_hash, task)} 不在下载器中，"
@@ -411,6 +442,20 @@ class DownloadMonitor:
             parts.append(f"连续缺失未达阈值 {pending_miss_count} 个")
         parts.append("建议检查下载器连接、下载器别名配置和本轮任务是否刚被客户端刷新")
         return "，".join(parts)
+
+    def _update_task_downloader(self, torrent_hash: str, downloader: Optional[str]):
+        """种子跨下载器转移后同步更新本地监控归属，避免后续轮询继续查询原下载器。"""
+        if not torrent_hash or not downloader:
+            return
+
+        def updater(data: dict) -> dict:
+            entry = data.get(torrent_hash)
+            if isinstance(entry, dict):
+                entry["downloader"] = downloader
+                data[torrent_hash] = entry
+            return data
+
+        self._update("torrents", updater)
 
     def _resolve_subscribe(self, subscribe_id):
         """按 subscribe_id 解析订阅对象，供删种善后与优先级回滚使用。"""
