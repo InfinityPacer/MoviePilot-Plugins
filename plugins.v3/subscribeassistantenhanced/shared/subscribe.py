@@ -79,11 +79,18 @@ def is_tv_episode_best_version_subscribe(subscribe) -> bool:
 
 def build_subscribe_meta(subscribe, failure_context: str):
     """按主程序订阅 MetaInfo 构造口径补齐缺集查询输入。"""
+    if subscribe is None:
+        logger.warning(f"{failure_context}：{format_subscribe_label(subscribe)}，订阅对象为空")
+        return None
     media_type = resolve_subscribe_media_type(subscribe)
     if media_type not in (MediaType.MOVIE, MediaType.TV):
         logger.warning(f"{failure_context}：{format_subscribe(subscribe)}，订阅媒体类型无效：{subscribe.type}")
         return None
-    meta = MetaInfo(subscribe.name)
+    name = subscribe.name
+    if not isinstance(name, str) or not name.strip():
+        logger.warning(f"{failure_context}：{format_subscribe_label(subscribe)}，订阅名称为空")
+        return None
+    meta = MetaInfo(name)
     meta.year = subscribe.year
     meta.begin_season = subscribe.season
     meta.type = media_type
@@ -93,8 +100,9 @@ def build_subscribe_meta(subscribe, failure_context: str):
 
 
 def format_subscribe(subscribe) -> str:
-    """格式化订阅为可读字符串。"""
-    name = subscribe.name
+    """格式化订阅为可读字符串；名称缺失或空白时回退兜底文本。"""
+    raw_name = subscribe.name
+    name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else "未命名订阅"
     season = subscribe.season
     return f"{name} S{season}" if season is not None else name
 
@@ -121,7 +129,7 @@ def format_subscribe_desc(subscribe) -> str:
     total = subscribe.total_episode
     lack = subscribe.lack_episode
     if total:
-        parts.append(f"({total - lack}/{total})")
+        parts.append(f"({total - (lack or 0)}/{total})")
     return " ".join(parts)
 
 

@@ -718,6 +718,22 @@ export const fields: FieldMeta[] = [
     "hint": "分集洗版订阅达到指定天数后自动终止，有下载则按最新时间计算，为0时不限"
   },
   {
+    "key": "best_version_movie_save_path",
+    "label": "电影洗版保存路径",
+    "group": "bestVersion",
+    "kind": "select",
+    "hint": "电影普通订阅完成后自动新增洗版订阅时使用的下载保存路径，留空沿用原订阅设置",
+    "options": []
+  },
+  {
+    "key": "best_version_tv_save_path",
+    "label": "全集洗版保存路径",
+    "group": "bestVersion",
+    "kind": "select",
+    "hint": "剧集转为全集洗版或普通剧集完成后自动新增全集洗版时使用的下载保存路径，留空沿用原订阅设置",
+    "options": []
+  },
+  {
     "key": "best_version_episode_to_full",
     "label": "分集转全集",
     "group": "bestVersion",

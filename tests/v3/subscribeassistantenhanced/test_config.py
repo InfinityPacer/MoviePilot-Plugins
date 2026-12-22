@@ -166,6 +166,14 @@ class PluginConfigDefaultsTest:
     def test_best_version_backfill_default_disabled(self):
         assert self.cfg.best_version_backfill_enabled is False
 
+    def test_best_version_save_path_defaults_empty(self):
+        """洗版下载保存路径默认空串，表示沿用原订阅保存路径。"""
+        assert self.cfg.best_version_movie_save_path == ""
+        assert self.cfg.best_version_tv_save_path == ""
+        defaults = PluginConfig.defaults()
+        assert defaults["best_version_movie_save_path"] == ""
+        assert defaults["best_version_tv_save_path"] == ""
+
     def test_subscription_cleanup_defaults(self):
         """订阅清理默认关闭，且默认不选任何触发场景。"""
         assert self.cfg.subscription_cleanup_history_type == "no"
@@ -278,3 +286,19 @@ class PluginConfigCoercionTest:
     def test_paused_probe_interval_has_24h_runtime_floor(self):
         """同一订阅主动补搜间隔最低 24 小时，避免配置误填造成高频搜索。"""
         assert PluginConfig({"paused_probe_interval_hours": 1}).paused_probe_interval_hours == 24
+
+    def test_best_version_save_paths_strip_whitespace(self):
+        """洗版下载保存路径解析应去除首尾空白并兼容空值。"""
+        cfg = PluginConfig({
+            "best_version_movie_save_path": "  /downloads/best_movie  ",
+            "best_version_tv_save_path": "  剧集洗版目录  ",
+        })
+        assert cfg.best_version_movie_save_path == "/downloads/best_movie"
+        assert cfg.best_version_tv_save_path == "剧集洗版目录"
+
+        blank_cfg = PluginConfig({
+            "best_version_movie_save_path": "   ",
+            "best_version_tv_save_path": None,
+        })
+        assert blank_cfg.best_version_movie_save_path == ""
+        assert blank_cfg.best_version_tv_save_path == ""

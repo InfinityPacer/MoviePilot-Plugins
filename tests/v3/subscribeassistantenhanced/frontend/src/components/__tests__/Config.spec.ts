@@ -1,4 +1,5 @@
 import Config from '@/components/Config.vue'
+import type { DownloadDirectoryItem } from '@/config/api'
 import { fields, groups } from '@/config/fields'
 import { localizeFields, localizeGroups, type SupportedLocale } from '@/config/i18n'
 import { fireEvent, screen, waitFor, within } from '@testing-library/vue'
@@ -6,10 +7,11 @@ import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 
 import { createConfig } from '@tests/support/factories/config'
-import { createHostApi, createSummary } from '@tests/support/host'
+import { createDownloadPaths, createHostApi, createSummary } from '@tests/support/host'
 import { renderWithHost } from '@tests/support/render'
 
 interface RenderConfigOptions {
+  downloadPaths?: DownloadDirectoryItem[]
   initialConfig?: ReturnType<typeof createConfig>
   locale?: SupportedLocale
   summary?: ReturnType<typeof createSummary>
@@ -21,7 +23,7 @@ async function renderConfig(options: RenderConfigOptions = {}) {
     layout: vi.fn(),
     save: vi.fn(),
   }
-  const { api, get } = createHostApi(options.summary)
+  const { api, get } = createHostApi(options.summary, options.downloadPaths)
   const result = renderWithHost(Config, {
     locale: options.locale,
     props: {
@@ -35,6 +37,7 @@ async function renderConfig(options: RenderConfigOptions = {}) {
 
   await waitFor(() => {
     expect(get).toHaveBeenCalledWith('plugin/SubscribeAssistantEnhanced/summary')
+    expect(get).toHaveBeenCalledWith('download/paths', { feedback: 'silent' })
   })
 
   return { ...result, events, get, user: userEvent.setup() }
@@ -44,6 +47,28 @@ function headerButton(className: string): HTMLButtonElement {
   const button = document.querySelector<HTMLButtonElement>(`.${className}`)
   expect(button).not.toBeNull()
   return button as HTMLButtonElement
+}
+
+function selectCombobox(label: string): HTMLElement {
+  const input = screen.getByLabelText(label)
+  const combobox = input.closest<HTMLElement>('[role="combobox"]')
+  expect(combobox).not.toBeNull()
+  return combobox as HTMLElement
+}
+
+async function openSelectMenu(user: ReturnType<typeof userEvent.setup>, label: string): Promise<HTMLElement> {
+  const combobox = selectCombobox(label)
+  await user.click(combobox)
+  const menuId = combobox.getAttribute('aria-owns')
+  expect(menuId).toBeTruthy()
+  let listbox: HTMLElement | null = null
+  await waitFor(() => {
+    const overlay = document.getElementById(menuId as string)
+    expect(overlay).toHaveClass('v-overlay--active')
+    listbox = overlay?.querySelector<HTMLElement>('[role="listbox"]') ?? null
+    expect(listbox).not.toBeNull()
+  })
+  return listbox as unknown as HTMLElement
 }
 
 describe('SubscribeAssistantEnhanced config', () => {
@@ -231,6 +256,93 @@ describe('SubscribeAssistantEnhanced config', () => {
     expect(await screen.findByText('运行概况暂不可用')).toBeInTheDocument()
     expect(warn).toHaveBeenCalledWith('[SubscribeAssistantEnhanced] summary unavailable')
     expect(document.body).not.toHaveTextContent('private request details')
+  })
+
+  it('filters best-version save paths by media type, saves, and resets back to inherit', async () => {
+    const downloadPaths = createDownloadPaths([
+      { name: '电影 4K', save_path: '/downloads/movies-4k', media_type: '电影' },
+      { name: '电影原盘', save_path: '/downloads/movies-4k', media_type: '电影' },
+      { name: '通用下载', save_path: '/downloads/shared', media_type: '全部' },
+      { name: '', download_path: '/downloads/tv-full', media_type: '电视剧' },
+      { name: '音乐目录', save_path: '/downloads/music', media_type: '音乐' },
+    ])
+    const { events, user } = await renderConfig({ downloadPaths })
+    const navigation = document.querySelector<HTMLElement>('.sae-group-nav__list') as HTMLElement
+
+    await user.click(within(navigation).getByText('订阅洗版'))
+
+    const movieSelect = selectCombobox('电影洗版保存路径')
+    const tvSelect = selectCombobox('全集洗版保存路径')
+
+    expect(movieSelect).toHaveTextContent('沿用原订阅设置')
+    expect(tvSelect).toHaveTextContent('沿用原订阅设置')
+
+    const movieMenu = await openSelectMenu(user, '电影洗版保存路径')
+    expect(within(movieMenu).getByText('通用下载 (/downloads/shared)')).toBeInTheDocument()
+    expect(within(movieMenu).queryByText('/downloads/tv-full')).not.toBeInTheDocument()
+    expect(within(movieMenu).queryByText('音乐目录 (/downloads/music)')).not.toBeInTheDocument()
+    await user.click(within(movieMenu).getByText('电影 4K / 电影原盘 (/downloads/movies-4k)'))
+
+    const tvMenu = await openSelectMenu(user, '全集洗版保存路径')
+    expect(within(tvMenu).getByText('通用下载 (/downloads/shared)')).toBeInTheDocument()
+    expect(within(tvMenu).queryByText('电影 4K / 电影原盘 (/downloads/movies-4k)')).not.toBeInTheDocument()
+    expect(within(tvMenu).queryByText('音乐目录 (/downloads/music)')).not.toBeInTheDocument()
+    await user.click(within(tvMenu).getByText('/downloads/tv-full'))
+
+    await user.click(headerButton('sae-config-header__save'))
+    expect(events.save).toHaveBeenCalledTimes(1)
+    expect(events.save).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        best_version_movie_save_path: '/downloads/movies-4k',
+        best_version_tv_save_path: '/downloads/tv-full',
+      }),
+    )
+
+    const movieResetMenu = await openSelectMenu(user, '电影洗版保存路径')
+    await user.click(within(movieResetMenu).getByText('沿用原订阅设置'))
+    const tvResetMenu = await openSelectMenu(user, '全集洗版保存路径')
+    await user.click(within(tvResetMenu).getByText('沿用原订阅设置'))
+
+    expect(headerButton('sae-config-header__save')).toBeDisabled()
+  })
+
+  it('preserves a saved best-version path as a fallback option when absent from filtered download/paths', async () => {
+    const { events, user } = await renderConfig({
+      downloadPaths: createDownloadPaths([
+        { name: '当前电影', save_path: '/downloads/current-movie', media_type: '电影' },
+        { name: '当前剧集', save_path: '/downloads/current-tv', media_type: '电视剧' },
+        { name: '音乐目录', save_path: '/downloads/music', media_type: '音乐' },
+      ]),
+      initialConfig: createConfig({
+        best_version_movie_save_path: '  /downloads/removed-movie-dir  ',
+        best_version_tv_save_path: '/downloads/current-tv',
+      }),
+    })
+    const navigation = document.querySelector<HTMLElement>('.sae-group-nav__list') as HTMLElement
+
+    await user.click(within(navigation).getByText('订阅洗版'))
+
+    const movieSelect = selectCombobox('电影洗版保存路径')
+    const tvSelect = selectCombobox('全集洗版保存路径')
+
+    expect(movieSelect).toHaveTextContent('/downloads/removed-movie-dir')
+    expect(tvSelect).toHaveTextContent('当前剧集 (/downloads/current-tv)')
+
+    const menu = await openSelectMenu(user, '电影洗版保存路径')
+    expect(within(menu).getByText('沿用原订阅设置')).toBeInTheDocument()
+    expect(within(menu).getByText('当前电影 (/downloads/current-movie)')).toBeInTheDocument()
+    expect(within(menu).getByText('/downloads/removed-movie-dir')).toBeInTheDocument()
+    expect(within(menu).queryByText('当前剧集 (/downloads/current-tv)')).not.toBeInTheDocument()
+    expect(within(menu).queryByText('音乐目录 (/downloads/music)')).not.toBeInTheDocument()
+    await user.click(within(menu).getByText('沿用原订阅设置'))
+
+    await user.click(headerButton('sae-config-header__save'))
+    expect(events.save).toHaveBeenCalledWith(
+      expect.objectContaining({
+        best_version_movie_save_path: '',
+        best_version_tv_save_path: '/downloads/current-tv',
+      }),
+    )
   })
 
   it('inherits Host scrollbars and disconnects the header observer when unmounted', async () => {

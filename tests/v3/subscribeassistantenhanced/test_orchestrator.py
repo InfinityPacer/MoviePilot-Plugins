@@ -318,3 +318,95 @@ class TestStartBestVersion:
         writer.add.assert_called_once()
         _args, kwargs = writer.add.call_args
         assert kwargs["payload"].to_payload()["best_version_full"] == 1
+
+
+class TestBestVersionSavePath:
+    """Issue #505 方案 A：洗版自动创建订阅时的下载保存路径覆盖与降级。"""
+
+    def test_movie_best_version_uses_configured_movie_save_path(self, monkeypatch):
+        """电影自动洗版配置了有效路径时覆盖 save_path 并在创建日志中记录。"""
+        import app.plugins.subscribeassistantenhanced.best_version.orchestrator as orch_mod
+
+        logs = []
+        monkeypatch.setattr(orch_mod.logger, "info", logs.append)
+        writer = _writer((11, ""))
+        resolver = MagicMock(return_value="/downloads/best_movie")
+        orch = BestVersionOrchestrator(
+            priority_manager=MagicMock(spec=PriorityManager),
+            subscribe_writer=writer,
+            best_version_type="all",
+            movie_save_path="电影洗版",
+            tv_save_path="/downloads/best_tv",
+            resolve_save_path_fn=resolver,
+        )
+        sub = _sub(best_version=0, type=MediaType.MOVIE, save_path="/downloads/origin")
+
+        sid = orch.start_best_version(sub, _mediainfo())
+
+        assert sid == 11
+        resolver.assert_called_once_with("电影洗版", "电影洗版")
+        payload = writer.add.call_args.kwargs["payload"].to_payload()
+        assert payload["save_path"] == "/downloads/best_movie"
+        assert any("保存路径=/downloads/best_movie" in msg for msg in logs)
+
+    def test_movie_best_version_keeps_origin_save_path_when_blank_or_invalid(self):
+        """电影洗版保存路径留空或校验降级时沿用原订阅 save_path。"""
+        sub = _sub(best_version=0, type=MediaType.MOVIE, save_path="/downloads/origin")
+
+        writer_blank = _writer((12, ""))
+        orch_blank = BestVersionOrchestrator(
+            priority_manager=MagicMock(spec=PriorityManager),
+            subscribe_writer=writer_blank,
+            best_version_type="movie",
+            movie_save_path="",
+        )
+        assert orch_blank.start_best_version(sub, _mediainfo()) == 12
+        assert writer_blank.add.call_args.kwargs["payload"].to_payload()["save_path"] == "/downloads/origin"
+
+        writer_invalid = _writer((13, ""))
+        resolver = MagicMock(return_value=None)
+        orch_invalid = BestVersionOrchestrator(
+            priority_manager=MagicMock(spec=PriorityManager),
+            subscribe_writer=writer_invalid,
+            best_version_type="movie",
+            movie_save_path="/invalid/path",
+            resolve_save_path_fn=resolver,
+        )
+        assert orch_invalid.start_best_version(sub, _mediainfo()) == 13
+        resolver.assert_called_once_with("/invalid/path", "电影洗版")
+        assert writer_invalid.add.call_args.kwargs["payload"].to_payload()["save_path"] == "/downloads/origin"
+
+    def test_tv_best_version_uses_configured_tv_save_path_and_downgrades_on_failure(self, monkeypatch):
+        """普通剧集自动新增全集洗版按剧集保存路径覆盖，留空或校验失败沿用原路径。"""
+        import app.plugins.subscribeassistantenhanced.best_version.orchestrator as orch_mod
+
+        logs = []
+        monkeypatch.setattr(orch_mod.logger, "info", logs.append)
+        sub = _sub(best_version=0, type=MediaType.TV, save_path="/downloads/origin_tv")
+
+        writer = _writer((21, ""))
+        resolver = MagicMock(return_value="u115:/best_tv")
+        orch = BestVersionOrchestrator(
+            priority_manager=MagicMock(spec=PriorityManager),
+            subscribe_writer=writer,
+            best_version_type="all",
+            movie_save_path="/downloads/best_movie",
+            tv_save_path="u115:/best_tv",
+            resolve_save_path_fn=resolver,
+        )
+        assert orch.start_best_version(sub, _mediainfo()) == 21
+        resolver.assert_called_once_with("u115:/best_tv", "剧集洗版")
+        assert writer.add.call_args.kwargs["payload"].to_payload()["save_path"] == "u115:/best_tv"
+        assert any("保存路径=u115:/best_tv" in msg for msg in logs)
+
+        # 校验降级沿用原路径
+        writer_downgrade = _writer((22, ""))
+        orch_downgrade = BestVersionOrchestrator(
+            priority_manager=MagicMock(spec=PriorityManager),
+            subscribe_writer=writer_downgrade,
+            best_version_type="tv",
+            tv_save_path="/removed/dir",
+            resolve_save_path_fn=MagicMock(return_value=None),
+        )
+        assert orch_downgrade.start_best_version(sub, _mediainfo()) == 22
+        assert writer_downgrade.add.call_args.kwargs["payload"].to_payload()["save_path"] == "/downloads/origin_tv"

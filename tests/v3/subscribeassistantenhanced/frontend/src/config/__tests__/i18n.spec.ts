@@ -28,6 +28,9 @@ describe('SAE i18n adapter', () => {
     expect(t('zh-CN', 'config.monitoredCount')).toBe('下载任务')
     expect(t('zh-TW', 'config.monitoredCount')).toBe('下載任務')
     expect(t('en-US', 'config.monitoredCount')).toBe('Downloads')
+    expect(t('zh-CN', 'config.inheritOriginalSavePath')).toBe('沿用原订阅设置')
+    expect(t('zh-TW', 'config.inheritOriginalSavePath')).toBe('沿用原訂閱設定')
+    expect(t('en-US', 'config.inheritOriginalSavePath')).toBe('Inherit original subscription')
     expect(() => t('en-US', 'config.missing')).toThrow(/Missing translation key/)
   })
 
@@ -93,5 +96,27 @@ describe('SAE i18n adapter', () => {
     expect(episodes?.label).toBe('分集洗版时限（天）')
     expect(episodes?.hint).toBe(fullSeason?.hint?.replace('全集', '分集'))
     expect(englishEpisodes?.hint).toBe('Stop episode upgrade subscriptions after this period; 0 means unlimited')
+  })
+
+  it('localizes best-version save path labels and hints across all locales', () => {
+    const simplified = localizeFields('zh-CN', fields)
+    const traditional = localizeFields('zh-TW', fields)
+    const english = localizeFields('en-US', fields)
+
+    const movieZh = simplified.find(field => field.key === 'best_version_movie_save_path')
+    const tvZh = simplified.find(field => field.key === 'best_version_tv_save_path')
+    const movieTw = traditional.find(field => field.key === 'best_version_movie_save_path')
+    const tvTw = traditional.find(field => field.key === 'best_version_tv_save_path')
+    const movieEn = english.find(field => field.key === 'best_version_movie_save_path')
+    const tvEn = english.find(field => field.key === 'best_version_tv_save_path')
+
+    expect(movieZh?.label).toBe('电影洗版保存路径')
+    expect(tvZh?.label).toBe('全集洗版保存路径')
+    expect(movieTw?.label).toBe('電影洗版儲存路徑')
+    expect(tvTw?.label).toBe('全集洗版儲存路徑')
+    expect(movieEn?.label).toBe('Movie best-version save path')
+    expect(tvEn?.label).toBe('Full-season best-version save path')
+    expect(movieEn?.hint).toContain('auto-created movie best-version subscriptions')
+    expect(tvEn?.hint).toContain('full-season best-version subscriptions')
   })
 })

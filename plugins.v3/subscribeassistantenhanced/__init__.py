@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Tuple, Optional
 from apscheduler.triggers.cron import CronTrigger
 from pydantic import BaseModel
 
+from app.application.directory import validate_download_save_path
 from app.plugins import _PluginBase
 from app import schemas
 from app.sdk.config import settings
@@ -114,7 +115,7 @@ class SubscribeAssistantEnhanced(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/InfinityPacer/MoviePilot-Plugins/main/icons/subscribeassistantenhanced.png"
     # 插件版本
-    plugin_version = "0.8.1"
+    plugin_version = "0.8.2"
     _site_cache_candidate_helper_warned = False
     # 插件作者
     plugin_author = "InfinityPacer"
@@ -284,6 +285,9 @@ class SubscribeAssistantEnhanced(_PluginBase):
             validate_rebuild_subscribe_fn=completion_rebuilder.validate,
             get_subscribe_image_fn=self._get_subscribe_image,
         )
+        migrated_completion_snapshots = verifier.migrate_snapshot_identities()
+        if migrated_completion_snapshots:
+            logger.info(f"完成后验证：已迁移 {migrated_completion_snapshots} 条 V2 完成快照的媒体身份")
         priority_manager = PriorityManager(
             tm.read,
             tm.update,
@@ -300,6 +304,8 @@ class SubscribeAssistantEnhanced(_PluginBase):
             notification_image_fn=self._resolve_notification_image,
             plugin_name=self.plugin_name,
             subscription_mutation_scope=self._subscribe_chain.sync_subscription_mutation_scope,
+            tv_save_path=cfg.best_version_tv_save_path,
+            resolve_save_path_fn=self._resolve_best_version_save_path,
         )
         pending_refresh = PendingRefresh()
         pending_state = PendingStateCoordinator(
@@ -468,6 +474,9 @@ class SubscribeAssistantEnhanced(_PluginBase):
             notification_image_fn=self._resolve_notification_image,
             plugin_name=self.plugin_name,
             subscribe_writer=self._subscribe_writer,
+            movie_save_path=cfg.best_version_movie_save_path,
+            tv_save_path=cfg.best_version_tv_save_path,
+            resolve_save_path_fn=self._resolve_best_version_save_path,
         )
         subscription_cleanup = SubscriptionCleanup(
             task_data_read=tm.read,
@@ -1540,14 +1549,28 @@ class SubscribeAssistantEnhanced(_PluginBase):
         from app.schemas.types import MediaType
         return mediainfo.type == MediaType.TV
 
+    def _resolve_best_version_save_path(self, raw_path: Optional[str], scene: str) -> Optional[str]:
+        """校验并规范化洗版下载保存路径；空白或校验失败时降级沿用原订阅保存路径。"""
+        value = str(raw_path or "").strip()
+        if not value:
+            return None
+        try:
+            return validate_download_save_path(value) or None
+        except Exception as err:
+            logger.warning(
+                f"{scene}：洗版下载保存路径校验失败（配置值={value}，原因={err}），"
+                "已降级沿用原订阅保存路径"
+            )
+            return None
+
     def _recognize_mediainfo(self, subscribe):
         """从订阅识别 MediaInfo，供定时巡检评估完结/释放；识别失败返回 None。"""
         if resolve_subscribe_media_type(subscribe) not in (MediaType.MOVIE, MediaType.TV):
             return None
-        meta = build_subscribe_meta(subscribe, failure_context="媒体识别失败")
-        if meta is None:
-            return None
         try:
+            meta = build_subscribe_meta(subscribe, failure_context="媒体识别失败")
+            if meta is None:
+                return None
             return self.chain.recognize_media(
                 meta=meta, mtype=meta.type,
                 media_source=subscribe.media_source,
@@ -1555,7 +1578,9 @@ class SubscribeAssistantEnhanced(_PluginBase):
                 episode_group=subscribe.episode_group,
                 cache=False)
         except Exception as err:
-            logger.warning(f"媒体识别失败：{format_subscribe(subscribe)}，错误：{redact_sensitive_text(err)}")
+            logger.warning(
+                f"媒体识别失败：{format_subscribe_label(subscribe)}，错误：{redact_sensitive_text(err)}"
+            )
             return None
 
     def _recognize_by_meta_for_recognition(self, meta_info):
@@ -1835,9 +1860,11 @@ class SubscribeAssistantEnhanced(_PluginBase):
 
     def _format_subscribe_desc(self, subscribe, mediainfo=None) -> str:
         """生成通知标题中的订阅描述，优先使用媒体标题和季号。"""
-        title = mediainfo.title_year if mediainfo else subscribe.name
-        season = f" S{subscribe.season}" if subscribe.season is not None else ""
-        return f"{title}{season}"
+        title = mediainfo.title_year if mediainfo else None
+        if isinstance(title, str) and title.strip():
+            season = f" S{subscribe.season}" if subscribe.season is not None else ""
+            return f"{title.strip()}{season}"
+        return format_subscribe(subscribe)
 
     def _send_no_download_notification(self, subscribe, mediainfo, action: str,
                                        reason: Optional[str] = None):

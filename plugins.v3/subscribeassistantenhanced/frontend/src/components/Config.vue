@@ -3,10 +3,18 @@ import { computed, getCurrentInstance, onBeforeUnmount, onMounted, ref } from 'v
 import { useTheme } from 'vuetify'
 
 import saeLogo from '../assets/sae-logo.png'
-import { loadSummary, type PluginApi, type SummaryPayload } from '../config/api'
+import {
+  buildDownloadDirectoryOptions,
+  loadDownloadDirectories,
+  loadSummary,
+  type DownloadDirectoryItem,
+  type DownloadMediaType,
+  type PluginApi,
+  type SummaryPayload,
+} from '../config/api'
 import type { ConfigKey, NumberConfigKey, SaeConfig } from '../config/defaults'
 import { useConfigDraft } from '../config/draft'
-import { fields, groups, type FieldMeta, type GroupKey } from '../config/fields'
+import { fields, groups, type FieldMeta, type FieldOption, type GroupKey } from '../config/fields'
 import { localizeFields, localizeGroups, normalizeLocale, t } from '../config/i18n'
 import { displayFieldLabel, numberFieldUnit } from '../config/presentation'
 import { normalizeFiniteNumber } from '../config/values'
@@ -56,6 +64,11 @@ const hiddenChangedCount = computed(() => Math.max(0, changedKeys.value.length -
 const activeGroup = ref<GroupKey>('global')
 const runtimeSummary = ref<SummaryPayload | null>(null)
 const summaryState = ref<'loading' | 'available' | 'unavailable'>('loading')
+const downloadDirectories = ref<DownloadDirectoryItem[]>([])
+const downloadPathMediaTypes: Partial<Record<ConfigKey, DownloadMediaType>> = {
+  best_version_movie_save_path: '电影',
+  best_version_tv_save_path: '电视剧',
+}
 // 对话框开关只控制当前界面，持久化的旧版触发字段始终保持 false。
 const trackerDialogOpen = ref(false)
 const yamlDialogOpen = ref(false)
@@ -153,6 +166,8 @@ const sectionDefinitions: Record<GroupKey, SectionDefinition[]> = {
         'best_version_movie_remaining_days',
         'best_version_tv_remaining_days',
         'best_version_episode_remaining_days',
+        'best_version_movie_save_path',
+        'best_version_tv_save_path',
       ],
     },
     {
@@ -256,6 +271,9 @@ onMounted(() => {
     runtimeSummary.value = payload
     summaryState.value = payload ? 'available' : 'unavailable'
   })
+  void loadDownloadDirectories(props.api).then(directories => {
+    downloadDirectories.value = directories
+  })
 
   const scrollRoot = configHeaderSentinel.value?.closest<HTMLElement>('.v-card-text') ?? null
   headerObserver = new IntersectionObserver(
@@ -289,6 +307,21 @@ function stepNumber(key: NumberConfigKey, direction: -1 | 1): void {
 /** 从字段名称提取紧凑单位，百分比字段补充业务单位。 */
 function fieldUnit(field: FieldMeta): string | undefined {
   return numberFieldUnit(field.key, locale.value)
+}
+
+/** 为下拉字段组装候选项；洗版保存路径按媒体类型过滤，首项沿用原订阅并保留不在目录列表中的已保存值。 */
+function selectOptions(field: FieldMeta): FieldOption[] {
+  const mediaType = downloadPathMediaTypes[field.key]
+  if (!mediaType) return field.options ?? []
+  const options: FieldOption[] = [
+    { title: t(locale.value, 'config.inheritOriginalSavePath'), value: '' },
+    ...buildDownloadDirectoryOptions(downloadDirectories.value, mediaType),
+  ]
+  const currentValue = String(draft[field.key] ?? '').trim()
+  if (currentValue && !options.some(option => option.value === currentValue)) {
+    options.push({ title: currentValue, value: currentValue })
+  }
+  return options
 }
 
 /** 多选摘要仅显示首项和剩余数量，避免可删除标签挤占控件宽度。 */
@@ -507,7 +540,7 @@ function runOnce(): void {
                       hide-details
                       item-title="title"
                       item-value="value"
-                      :items="field.options"
+                      :items="selectOptions(field)"
                       :multiple="field.kind === 'multi-select'"
                       variant="outlined"
                     >
@@ -1212,6 +1245,7 @@ function runOnce(): void {
 
 .sae-field-control :deep(.v-select__selection) {
   justify-content: flex-end;
+  min-inline-size: 0;
   margin-inline-start: auto;
   text-align: end;
 }

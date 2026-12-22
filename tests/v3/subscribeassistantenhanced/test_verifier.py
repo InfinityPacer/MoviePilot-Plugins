@@ -522,3 +522,210 @@ class TestVerifyAll:
         rebuild.assert_called_once()
         v._oper.delete.assert_called_once_with(50)
         assert store["snapshots"]["list"] == []
+
+
+class TestLegacySnapshotMigrationAndSafety:
+    """Issue #504：V2 旧格式完成快照迁移、键冲突防护与损坏快照隔离。"""
+
+    def test_migrate_snapshot_identities_converts_outer_and_nested_config_idempotently(self):
+        """V2 完成快照外层与嵌套 subscribe_config 的 tmdbid 应一次性迁移，重复执行不写盘。"""
+        now = time.time()
+        store = {"snapshots": {"list": [{
+            "tmdbid": 100,
+            "season": 1,
+            "episode_group_id": None,
+            "total_at_completion": 12,
+            "completed_at": now,
+            "subscribe_config": {"name": "旧版剧", "tmdbid": 100, "season": 1},
+        }]}}
+        update_calls = []
+
+        def tracked_update(key, updater):
+            update_calls.append(key)
+            store[key] = updater(store.get(key, {}))
+
+        v = CompletionVerifier(
+            task_data_read=lambda key: store.get(key, {}),
+            task_data_update=tracked_update,
+        )
+
+        assert v.migrate_snapshot_identities() == 1
+        assert len(update_calls) == 1
+        migrated = store["snapshots"]["list"][0]
+        assert migrated["media_source"] == "themoviedb"
+        assert migrated["media_id"] == "100"
+        assert "tmdbid" not in migrated
+        assert migrated["subscribe_config"]["media_source"] == "themoviedb"
+        assert migrated["subscribe_config"]["media_id"] == "100"
+        assert "tmdbid" not in migrated["subscribe_config"]
+
+        # 再次执行应为幂等空转，不再触发写盘
+        assert v.migrate_snapshot_identities() == 0
+        assert len(update_calls) == 1
+
+    def test_migrate_snapshot_identities_dedups_same_key_keeping_newer_completed_at(self):
+        """迁移后出现同键重复条目时，保留 completed_at 较新的一条。"""
+        store = {"snapshots": {"list": [
+            {
+                "tmdbid": 100,
+                "season": 1,
+                "episode_group_id": None,
+                "total_at_completion": 10,
+                "completed_at": 1000.0,
+                "subscribe_config": {"name": "旧快照", "tmdbid": 100},
+            },
+            {
+                "media_source": "themoviedb",
+                "media_id": "100",
+                "season": 1,
+                "episode_group_id": None,
+                "total_at_completion": 12,
+                "completed_at": 2000.0,
+                "subscribe_config": {"name": "新快照", "media_source": "themoviedb", "media_id": "100"},
+            },
+        ]}}
+        v = _verifier(store)
+
+        assert v.migrate_snapshot_identities() == 1
+        assert len(store["snapshots"]["list"]) == 1
+        assert store["snapshots"]["list"][0]["total_at_completion"] == 12
+        assert store["snapshots"]["list"][0]["subscribe_config"]["name"] == "新快照"
+
+    def test_cleanup_expired_does_not_delete_unexpired_legacy_snapshot_in_same_season(self):
+        """不同 tmdbid、同季同剧集组且仅一条过期时，cleanup_expired 不得误删未过期快照。"""
+        now = time.time()
+        store = {"snapshots": {"list": [
+            {
+                "tmdbid": 100,
+                "season": 1,
+                "episode_group_id": None,
+                "total_at_completion": 12,
+                "completed_at": now - 100 * 86400,
+                "subscribe_config": {"name": "已过期剧", "tmdbid": 100},
+            },
+            {
+                "tmdbid": 200,
+                "season": 1,
+                "episode_group_id": None,
+                "total_at_completion": 12,
+                "completed_at": now - 10 * 86400,
+                "subscribe_config": {"name": "未过期剧", "tmdbid": 200},
+            },
+        ]}}
+        v = _verifier(store, retention_days=90)
+
+        removed = v.cleanup_expired()
+
+        assert removed == 1
+        remaining = store["snapshots"]["list"]
+        assert len(remaining) == 1
+        assert remaining[0]["media_source"] == "themoviedb"
+        assert remaining[0]["media_id"] == "200"
+        assert "tmdbid" not in remaining[0]
+        assert "tmdbid" not in remaining[0]["subscribe_config"]
+
+    def test_verify_all_migrates_legacy_snapshot_and_rebuilds_without_tmdbid(self):
+        """verify_all 遇到未迁移 V2 快照应先迁移再检测增集并重建，且 subscribe_config 不再残留 tmdbid。"""
+        store = {"snapshots": {"list": [{
+            "tmdbid": 100,
+            "season": 1,
+            "episode_group_id": None,
+            "total_at_completion": 12,
+            "completed_at": time.time(),
+            "subscribe_config": {"name": "旧版增集剧", "tmdbid": 100, "season": 1},
+        }]}}
+        rebuild = MagicMock(return_value=True)
+        tmdb_fn = MagicMock(return_value=[object()] * 15)
+        v = _verifier(store, tmdb_fn=tmdb_fn, rebuild_fn=rebuild)
+
+        v.verify_all()
+
+        tmdb_fn.assert_called_once_with(100, 1)
+        rebuild.assert_called_once()
+        rebuilt_snap, rebuilt_config = rebuild.call_args.args
+        assert rebuilt_snap["media_source"] == "themoviedb"
+        assert rebuilt_snap["media_id"] == "100"
+        assert "tmdbid" not in rebuilt_snap
+        assert rebuilt_config["media_source"] == "themoviedb"
+        assert rebuilt_config["media_id"] == "100"
+        assert "tmdbid" not in rebuilt_config
+        assert store["snapshots"]["list"] == []
+
+    def test_corrupted_snapshots_do_not_block_valid_snapshot_or_collide_on_removal(self, monkeypatch):
+        """彻底损坏无 ID 快照不应互相误删，且 verify_all 记 detail 后继续处理同批正常快照。"""
+        import app.plugins.subscribeassistantenhanced.postcheck.verifier as verifier_mod
+
+        details = []
+        warnings = []
+        monkeypatch.setattr(verifier_mod, "detail", details.append)
+        monkeypatch.setattr(verifier_mod.logger, "warning", warnings.append)
+
+        now = time.time()
+        corrupted_expired = {
+            "season": 1,
+            "episode_group_id": None,
+            "total_at_completion": 12,
+            "completed_at": now - 100 * 86400,
+            "subscribe_config": {"name": "损坏已过期"},
+        }
+        corrupted_active = {
+            "season": 1,
+            "episode_group_id": None,
+            "total_at_completion": 12,
+            "completed_at": now - 5 * 86400,
+            "subscribe_config": {"name": "损坏未过期"},
+        }
+        valid_snap = {
+            "media_source": "themoviedb",
+            "media_id": "300",
+            "season": 1,
+            "episode_group_id": None,
+            "total_at_completion": 12,
+            "completed_at": now - 5 * 86400,
+            "subscribe_config": {"name": "正常剧", "season": 1},
+        }
+        store = {"snapshots": {"list": [corrupted_expired, corrupted_active, valid_snap]}}
+        rebuild = MagicMock(return_value=True)
+        v = _verifier(
+            store,
+            tmdb_fn=lambda *a, **kw: [object()] * 15,
+            retention_days=90,
+            rebuild_fn=rebuild,
+        )
+
+        v.verify_all()
+
+        # 过期的损坏快照被清理，未过期的损坏快照保留且未阻断正常快照重建，正常快照重建后被移除
+        rebuild.assert_called_once()
+        assert len(store["snapshots"]["list"]) == 1
+        assert store["snapshots"]["list"][0]["subscribe_config"]["name"] == "损坏未过期"
+        assert any("缺少有效 TMDB 媒体身份" in msg for msg in details)
+        assert not warnings
+
+    def test_rebuild_directly_handles_unmigrated_legacy_snapshot_and_empty_name(self):
+        """直接调用 _rebuild 处理未迁移 V2 快照或空名称配置时不抛 KeyError 且标题回退 TMDB ID。"""
+        legacy_snap = {
+            "tmdbid": 777,
+            "season": 2,
+            "episode_group_id": None,
+            "total_at_completion": 10,
+            "completed_at": time.time(),
+            "subscribe_config": {"name": None, "tmdbid": 777, "season": 2},
+        }
+        rebuild = MagicMock(return_value=True)
+        v = _verifier({}, rebuild_fn=rebuild)
+
+        assert v._rebuild(legacy_snap, current_total=12) is True
+
+        rebuild.assert_called_once()
+        v._notify_mock.assert_called_once()
+        assert v._notify_mock.call_args.args[0] == "TMDB 777 S2 检测到新增集数（10→12），已自动重建订阅"
+        assert v._notify_mock.call_args.kwargs["template_vars"]["subscribe_name"] == "TMDB 777"
+        assert v._notify_mock.call_args.kwargs["links"] == [("TMDB:777", "https://www.themoviedb.org/tv/777")]
+
+    def test_format_snapshot_label_falls_back_to_tmdb_id(self):
+        """缺少名称及 V3 身份时，format_snapshot_label 回退显示 TMDB {tmdbid} S{season}。"""
+        from app.plugins.subscribeassistantenhanced.postcheck.verifier import format_snapshot_label
+
+        assert format_snapshot_label({"tmdbid": 888, "season": 2, "subscribe_config": {}}) == "TMDB 888 S2"
+        assert format_snapshot_label({"season": 3, "subscribe_config": {}}) == "未知媒体 S3"

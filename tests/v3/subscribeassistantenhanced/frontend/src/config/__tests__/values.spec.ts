@@ -33,6 +33,27 @@ describe('normalizeSaeConfig', () => {
     expect(normalizeSaeConfig({ best_version_episode_remaining_days: '7' }).best_version_episode_remaining_days).toBe(7)
   })
 
+  it('保留洗版保存路径的空字符串默认值并裁剪首尾空白与纯空白', () => {
+    expect(configDefaults.best_version_movie_save_path).toBe('')
+    expect(configDefaults.best_version_tv_save_path).toBe('')
+
+    const normalized = normalizeSaeConfig({
+      best_version_movie_save_path: '  /downloads/movies-4k  ',
+      best_version_tv_save_path: '   ',
+    })
+
+    expect(normalized.best_version_movie_save_path).toBe('/downloads/movies-4k')
+    expect(normalized.best_version_tv_save_path).toBe('')
+
+    const fromNull = normalizeSaeConfig({
+      best_version_movie_save_path: null,
+      best_version_tv_save_path: '\t/downloads/tv-full\n',
+    })
+
+    expect(fromNull.best_version_movie_save_path).toBe('')
+    expect(fromNull.best_version_tv_save_path).toBe('/downloads/tv-full')
+  })
+
   it('将动态 Host 模型规范化为精确完整的 SaeConfig', () => {
     const input = {
       ...configDefaults,

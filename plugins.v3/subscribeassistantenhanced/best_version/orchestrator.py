@@ -24,8 +24,11 @@ class BestVersionOrchestrator:
                  best_version_type: str = "no",
                  notification_image_fn: Optional[Callable] = None,
                  plugin_name: str = "订阅助手（增强版）",
-                 subscribe_writer=None):
-        """注入洗版编排依赖与自动洗版范围。"""
+                 subscribe_writer=None,
+                 movie_save_path: str = "",
+                 tv_save_path: str = "",
+                 resolve_save_path_fn: Optional[Callable] = None):
+        """注入洗版编排依赖、自动洗版范围与洗版保存路径配置。"""
         self._priority = priority_manager
         self._subscribe_writer = subscribe_writer
         self._notify = notify_fn
@@ -33,6 +36,19 @@ class BestVersionOrchestrator:
         self._best_version_type = best_version_type
         self._notification_image = notification_image_fn
         self._plugin_name = plugin_name
+        self._movie_save_path = str(movie_save_path or "").strip()
+        self._tv_save_path = str(tv_save_path or "").strip()
+        self._resolve_save_path_fn = resolve_save_path_fn
+
+    def _resolve_save_path(self, is_movie: bool, scene: str) -> Optional[str]:
+        """按媒体类型解析洗版下载保存路径；留空或校验降级时返回 None。"""
+        raw_path = self._movie_save_path if is_movie else self._tv_save_path
+        if not raw_path:
+            return None
+        if self._resolve_save_path_fn:
+            resolved = self._resolve_save_path_fn(raw_path, scene)
+            return resolved if isinstance(resolved, str) and resolved.strip() else None
+        return raw_path
 
     def build_payload(self, subscribe) -> dict:
         """构建洗版订阅 payload，保留 episode_group。"""
@@ -90,11 +106,16 @@ class BestVersionOrchestrator:
                     f"不是多次分集下载完成，跳过自动创建洗版订阅"
                 )
                 return None
+        override_save_path = self._resolve_save_path(
+            is_movie,
+            scene="电影洗版" if is_movie else "剧集洗版",
+        )
+        save_path = override_save_path if override_save_path is not None else subscribe.save_path
         payload = {
             "best_version": 1,
             "season": subscribe.season,
             "episode_group": subscribe.episode_group,
-            "save_path": subscribe.save_path,
+            "save_path": save_path,
             "sites": subscribe.sites,
             "filter": subscribe.filter,
             "filter_groups": subscribe.filter_groups,
@@ -115,9 +136,10 @@ class BestVersionOrchestrator:
         )
         if sid:
             mode_label = "洗版"
+            save_path_suffix = f"，保存路径={override_save_path}" if override_save_path else ""
             logger.info(
                 f"洗版编排：{format_subscribe_desc(subscribe)} "
-                f"原因=订阅完成，处理=已创建{mode_label}订阅（id={sid}）"
+                f"原因=订阅完成，处理=已创建{mode_label}订阅（id={sid}{save_path_suffix}）"
             )
             if self._notify:
                 self._notify(

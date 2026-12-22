@@ -688,3 +688,196 @@ class TestSubscribeFromSource:
 
     def test_bad_json_returns_none(self):
         assert subscribe_from_source("Subscribe|not-json", self._Oper()) == (None, None)
+
+
+class TestIssue504And505EntryBehavior:
+    """Issue #504（空名称巡检隔离与 V2 完成快照启动迁移）与 Issue #505（洗版保存路径校验注入）。"""
+
+    def test_recognize_mediainfo_handles_empty_name_and_builder_exception(self, monkeypatch):
+        """空名称或构造 MetaInfo 异常时 _recognize_mediainfo 返回 None 且不抛异常。"""
+        plugin = SubscribeAssistantEnhanced()
+        plugin.chain = SimpleNamespace(recognize_media=MagicMock())
+        bad_sub = SimpleNamespace(
+            id=1, name=None, year=None, season=1, type="电视剧",
+            media_source=None, media_id=None, episode_group=None,
+        )
+
+        assert plugin._recognize_mediainfo(bad_sub) is None
+        plugin.chain.recognize_media.assert_not_called()
+
+        monkeypatch.setattr(
+            plugin_module,
+            "build_subscribe_meta",
+            MagicMock(side_effect=RuntimeError("meta broken")),
+        )
+        normal_sub = SimpleNamespace(
+            id=2, name="正常剧", year="2026", season=1, type="电视剧",
+            media_source="themoviedb", media_id="100", episode_group=None,
+        )
+        assert plugin._recognize_mediainfo(normal_sub) is None
+
+    def test_periodic_checks_skip_empty_name_subscription_and_continue(self):
+        """空名称/缺身份订阅排在正常订阅之前时，无下载、元数据、洗版三类巡检均继续处理后续正常订阅。"""
+        broken = SimpleNamespace(
+            id=1, name=None, year=None, season=1, type="电视剧", state="R",
+            media_source=None, media_id=None, episode_group=None,
+            best_version=1, best_version_full=1, total_episode=12, lack_episode=0,
+            username="tester", date="2025-01-01 00:00:00", last_update=None,
+            backdrop="", poster="",
+        )
+        normal = SimpleNamespace(
+            id=2, name="正常剧", year="2026", season=1, type="电视剧", state="R",
+            media_source="themoviedb", media_id="200", episode_group=None,
+            best_version=1, best_version_full=1, total_episode=12, lack_episode=0,
+            username="tester", date="2025-01-01 00:00:00", last_update=None,
+            backdrop="", poster="",
+            to_dict=lambda: {"id": 2, "name": "正常剧"},
+        )
+        fake_media = SimpleNamespace(
+            title_year="正常剧 (2026)",
+            vote_average=8.0,
+            type=SimpleNamespace(value="电视剧"),
+            get_message_image=lambda: None,
+        )
+
+        # 1) run_no_download_check
+        plugin = SubscribeAssistantEnhanced()
+        plugin._config = PluginConfig({"enabled": True, "notify": False})
+        plugin._subscribe_oper = MagicMock()
+        plugin._subscribe_oper.list.return_value = [broken, normal]
+        plugin._subscribe_history_oper = MagicMock()
+        plugin._task_manager = MagicMock()
+        plugin.chain = SimpleNamespace(recognize_media=MagicMock(return_value=fake_media))
+        policy = MagicMock()
+        policy.evaluate_detail.return_value = SimpleNamespace(action="delete", reason="超期无下载")
+        plugin._modules = {"no_download_policy": policy, "lifecycle": MagicMock()}
+
+        plugin.run_no_download_check()
+
+        policy.evaluate_detail.assert_called_once()
+        assert policy.evaluate_detail.call_args.args[0] is normal
+        plugin._subscribe_oper.delete.assert_called_once_with(2)
+
+        # 2) run_meta_check
+        plugin_meta = SubscribeAssistantEnhanced()
+        plugin_meta.init_plugin({"enabled": True, "notify": False})
+        plugin_meta._subscribe_oper = MagicMock()
+        plugin_meta._subscribe_oper.list.return_value = [broken, normal]
+        plugin_meta.chain = SimpleNamespace(recognize_media=MagicMock(return_value=fake_media))
+        recognized_ids = []
+        orig_recognize = plugin_meta._recognize_mediainfo
+
+        def spy_recognize(sub):
+            res = orig_recognize(sub)
+            if res is not None:
+                recognized_ids.append(sub.id)
+            return res
+
+        plugin_meta._recognize_mediainfo = spy_recognize
+        plugin_meta.run_meta_check()
+        assert recognized_ids == [2]
+
+        # 3) run_best_version_check
+        plugin_bv = SubscribeAssistantEnhanced()
+        plugin_bv._config = PluginConfig({
+            "enabled": True,
+            "notify": False,
+            "best_version_type": "all",
+            "best_version_tv_remaining_days": 7,
+        })
+        plugin_bv._subscribe_oper = MagicMock()
+        plugin_bv._subscribe_oper.list.return_value = [broken, normal]
+        plugin_bv._task_manager = MagicMock()
+        plugin_bv._task_manager.read.return_value = {}
+        plugin_bv._best_version_overdue = MagicMock(return_value=True)
+        plugin_bv.chain = SimpleNamespace(recognize_media=MagicMock(return_value=fake_media))
+        priority = MagicMock()
+        plugin_bv._modules = {"priority_manager": priority, "converter": MagicMock()}
+
+        plugin_bv.run_best_version_check()
+
+        priority.mark_full_best_version_complete.assert_called_once_with(normal)
+
+    def test_init_plugin_migrates_legacy_completion_snapshots_and_logs(self, monkeypatch):
+        """启动初始化时自动迁移 V2 完成快照并记录 info 日志。"""
+        info_logs = []
+        monkeypatch.setattr(plugin_module.logger, "info", info_logs.append)
+        plugin = SubscribeAssistantEnhanced()
+        plugin.save_data("snapshots", {"list": [{
+            "tmdbid": 555,
+            "season": 1,
+            "episode_group_id": None,
+            "total_at_completion": 10,
+            "completed_at": 1000.0,
+            "subscribe_config": {"name": "启动迁移剧", "tmdbid": 555},
+        }]})
+
+        plugin.init_plugin({})
+
+        snaps = plugin.get_data("snapshots")["list"]
+        assert snaps[0]["media_source"] == "themoviedb"
+        assert snaps[0]["media_id"] == "555"
+        assert "tmdbid" not in snaps[0]
+        assert snaps[0]["subscribe_config"]["media_id"] == "555"
+        assert "tmdbid" not in snaps[0]["subscribe_config"]
+        assert any("已迁移 1 条 V2 完成快照的媒体身份" in msg for msg in info_logs)
+
+    def test_resolve_best_version_save_path_validates_and_downgrades_on_error(self, monkeypatch):
+        """保存路径解析：空白返回 None，合法值走主程序校验规范化，失败或异常记告警并降级返回 None。"""
+        warnings = []
+        validator = MagicMock(
+            side_effect=[
+                "/downloads/norm",
+                ValueError("不在允许目录"),
+                RuntimeError("目录配置读取失败"),
+            ]
+        )
+        monkeypatch.setattr(plugin_module, "validate_download_save_path", validator)
+        monkeypatch.setattr(plugin_module.logger, "warning", warnings.append)
+
+        plugin = SubscribeAssistantEnhanced()
+
+        assert plugin._resolve_best_version_save_path("   ", "电影洗版") is None
+        validator.assert_not_called()
+
+        assert plugin._resolve_best_version_save_path("  电影洗版目录  ", "电影洗版") == "/downloads/norm"
+        validator.assert_called_once_with("电影洗版目录")
+
+        assert plugin._resolve_best_version_save_path("/bad/path", "剧集洗版") is None
+        assert plugin._resolve_best_version_save_path("/broken/storage", "分集转全集洗版") is None
+        assert len(warnings) == 2
+        assert "剧集洗版" in warnings[0]
+        assert "/bad/path" in warnings[0]
+        assert "不在允许目录" in warnings[0]
+        assert "分集转全集洗版" in warnings[1]
+        assert "/broken/storage" in warnings[1]
+        assert "目录配置读取失败" in warnings[1]
+
+    def test_format_subscribe_desc_falls_back_to_format_subscribe_on_empty_title(self):
+        """mediainfo 缺失或 title_year 为空时，_format_subscribe_desc 回退 format_subscribe 避免输出 None。"""
+        plugin = SubscribeAssistantEnhanced()
+        empty_sub = SimpleNamespace(name=None, season=1)
+        blank_sub = SimpleNamespace(name="   ", season=None)
+
+        assert plugin._format_subscribe_desc(empty_sub, mediainfo=None) == "未命名订阅 S1"
+        assert plugin._format_subscribe_desc(blank_sub, mediainfo=SimpleNamespace(title_year="  ")) == "未命名订阅"
+        assert plugin._format_subscribe_desc(
+            empty_sub,
+            mediainfo=SimpleNamespace(title_year="正常剧 (2026)"),
+        ) == "正常剧 (2026) S1"
+
+    def test_init_plugin_injects_best_version_save_paths_into_orchestrator_and_converter(self):
+        """init_plugin 应将电影/剧集洗版保存路径与校验函数注入 orchestrator 与 converter。"""
+        plugin = SubscribeAssistantEnhanced()
+        plugin.init_plugin({
+            "best_version_movie_save_path": "  /downloads/best_movie  ",
+            "best_version_tv_save_path": "  /downloads/best_tv  ",
+        })
+
+        orchestrator = plugin._modules["orchestrator"]
+        converter = plugin._modules["converter"]
+        assert orchestrator._movie_save_path == "/downloads/best_movie"
+        assert orchestrator._tv_save_path == "/downloads/best_tv"
+        assert orchestrator._resolve_save_path_fn == plugin._resolve_best_version_save_path
+        assert converter._tv_save_path == "/downloads/best_tv"
+        assert converter._resolve_save_path_fn == plugin._resolve_best_version_save_path

@@ -215,3 +215,16 @@ def test_default_tv_mode_treats_non_mapping_config_as_normal():
     rebuilder, _, _, _ = _rebuilder(default_config=[])
 
     assert rebuilder._get_default_tv_mode() == (False, False)
+
+
+def test_rebuild_normalizes_none_name_to_empty_string():
+    """完成快照配置显式包含 name=None 时，传入 SubscribeChain.add 的 title 应规范为空字符串。"""
+    rebuilder, chain, _, _ = _rebuilder()
+
+    result = rebuilder.rebuild(
+        {"media_source": "themoviedb", "media_id": "100", "season": 1},
+        {"name": None, "start_episode": 13, "total_episode": 15, "lack_episode": 3},
+    )
+
+    assert result is True
+    assert chain.add.call_args.kwargs["title"] == ""
