@@ -315,3 +315,59 @@ class TestConvertToFull:
         payload = mutation.update.call_args.args[1]
         assert payload["best_version_full"] == 1
         assert payload["username"] == "订阅助手（增强版）"
+
+    def test_tv_save_path_override_in_patch_while_snapshot_and_history_keep_origin(self):
+        """分集转全集配置剧集洗版路径时写入 patch，同时完成快照与历史保留原始 save_path。"""
+        oper = MagicMock()
+        history_oper = MagicMock(spec=SubscribeHistoryOper)
+        scope, mutation = _mutation_scope()
+        captured_snapshot_save_paths = []
+        snapshot = MagicMock(
+            side_effect=lambda **kw: captured_snapshot_save_paths.append(kw["subscribe"].save_path)
+        )
+        resolver = MagicMock(return_value="/downloads/best_tv")
+        conv = BestVersionConverter(
+            subscribe_oper=oper,
+            subscribe_history_oper=history_oper,
+            subscription_mutation_scope=scope,
+            snapshot_fn=snapshot,
+            tv_save_path="剧集洗版",
+            resolve_save_path_fn=resolver,
+        )
+        sub = _SubscribeSnapshot(
+            id=1,
+            name="测试剧",
+            season=1,
+            save_path="/downloads/origin_tv",
+        )
+
+        assert conv.convert_to_full(sub, _mediainfo(), current_priority=0) is True
+
+        resolver.assert_called_once_with("剧集洗版", "分集转全集洗版")
+        patch_payload = mutation.update.call_args.args[1]
+        SubscriptionPatch(patch_payload)
+        assert patch_payload["save_path"] == "/downloads/best_tv"
+        assert captured_snapshot_save_paths == ["/downloads/origin_tv"]
+        assert history_oper.add.call_args.args[0]["save_path"] == "/downloads/origin_tv"
+
+    def test_blank_or_invalid_tv_save_path_omits_save_path_from_patch(self):
+        """剧集洗版路径留空或校验失败降级时，patch 不包含 save_path 以保留原订阅路径。"""
+        for tv_save_path, resolver in (
+            ("", None),
+            ("/invalid/tv", MagicMock(return_value=None)),
+        ):
+            history_oper = MagicMock(spec=SubscribeHistoryOper)
+            scope, mutation = _mutation_scope()
+            conv = BestVersionConverter(
+                subscribe_oper=MagicMock(),
+                subscribe_history_oper=history_oper,
+                subscription_mutation_scope=scope,
+                tv_save_path=tv_save_path,
+                resolve_save_path_fn=resolver,
+            )
+            sub = _SubscribeSnapshot(id=1, name="测试剧", season=1, save_path="/downloads/origin_tv")
+
+            assert conv.convert_to_full(sub, _mediainfo()) is True
+
+            patch_payload = mutation.update.call_args.args[1]
+            assert "save_path" not in patch_payload

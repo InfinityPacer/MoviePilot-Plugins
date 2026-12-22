@@ -99,6 +99,31 @@ class TestBuildSubscribeMeta:
 
         assert build_subscribe_meta(subscribe, failure_context="测试") is None
 
+    def test_rejects_empty_or_non_string_name_with_warning_and_id(self, monkeypatch):
+        """空名称、纯空白或非字符串名称不应调用 MetaInfo，应记告警并带订阅 ID 返回 None。"""
+        import app.plugins.subscribeassistantenhanced.shared.subscribe as sub_mod
+
+        warnings = []
+        meta_ctor = MagicMock()
+        monkeypatch.setattr(sub_mod.logger, "warning", warnings.append)
+        monkeypatch.setattr(sub_mod, "MetaInfo", meta_ctor)
+
+        for bad_name in (None, "", "   ", 123):
+            subscribe = SimpleNamespace(
+                id=42,
+                name=bad_name,
+                year="2026",
+                season=1,
+                type=MediaType.TV.value,
+                media_source=None,
+                media_id=None,
+            )
+            assert build_subscribe_meta(subscribe, failure_context="媒体识别失败") is None
+
+        meta_ctor.assert_not_called()
+        assert len(warnings) == 4
+        assert all("id=42" in msg and "未命名订阅 S1" in msg for msg in warnings)
+
 
 class TestFormatSubscribe:
 
@@ -114,6 +139,13 @@ class TestFormatSubscribe:
         sub = SimpleNamespace(name="测试剧", season=None)
         assert format_subscribe(sub) == "测试剧"
 
+    def test_empty_or_invalid_name_falls_back_to_placeholder(self):
+        """名称缺失、空白或非字符串时始终返回非空兜底文本。"""
+        for bad_name in (None, "", "   ", 123):
+            assert format_subscribe(SimpleNamespace(name=bad_name, season=None)) == "未命名订阅"
+            assert format_subscribe(SimpleNamespace(name=bad_name, season=1)) == "未命名订阅 S1"
+
+
 class TestFormatSubscribeDesc:
 
     def test_with_total(self):
@@ -125,6 +157,11 @@ class TestFormatSubscribeDesc:
         sub = SimpleNamespace(name="测试", season=1, total_episode=0, lack_episode=0)
         result = format_subscribe_desc(sub)
         assert "测试" in result
+
+    def test_none_name_does_not_raise_type_error(self):
+        """空名称订阅格式化描述不应在 join 时抛出 TypeError。"""
+        sub = SimpleNamespace(name=None, season=None, total_episode=12, lack_episode=3)
+        assert format_subscribe_desc(sub) == "未命名订阅 (9/12)"
 
 
 class TestPendingSubscriptionEpisodes:

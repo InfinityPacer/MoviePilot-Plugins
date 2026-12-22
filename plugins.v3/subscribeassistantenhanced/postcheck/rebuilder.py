@@ -23,7 +23,8 @@ class CompletionSubscribeRebuilder:
         if not self._subscribe_chain or not self._subscribe_oper:
             return False
         payload = dict(config)
-        title = payload.pop("name", "")
+        raw_title = payload.pop("name", "")
+        title = raw_title if isinstance(raw_title, str) else ""
         year = payload.pop("year", None)
         for field in (
             "id", "type", "media_source", "media_id", "season", "episode_group",

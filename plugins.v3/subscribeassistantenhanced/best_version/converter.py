@@ -1,4 +1,5 @@
 """分集到全集转换：在原订阅上切换为全集洗版。"""
+from typing import Callable, Optional
 
 from app.application.subscription.mutation import SubscriptionActor
 from app.sdk.logging import logger
@@ -17,8 +18,10 @@ class BestVersionConverter:
                  notify_fn=None, snapshot_fn=None, format_desc_fn=None,
                  notification_image_fn=None,
                  plugin_name: str = "订阅助手（增强版）",
-                 subscribe_history_oper=None, subscription_mutation_scope=None):
-        """注入活动订阅、历史归档、事务修改及转换副作用依赖。"""
+                 subscribe_history_oper=None, subscription_mutation_scope=None,
+                 tv_save_path: str = "",
+                 resolve_save_path_fn: Optional[Callable] = None):
+        """注入活动订阅、历史归档、事务修改、洗版保存路径及转换副作用依赖。"""
         self._subscribe_oper = subscribe_oper
         self._subscribe_history_oper = subscribe_history_oper
         self._subscription_mutation_scope = subscription_mutation_scope
@@ -28,6 +31,8 @@ class BestVersionConverter:
         self._format_desc = format_desc_fn
         self._notification_image = notification_image_fn
         self._plugin_name = plugin_name
+        self._tv_save_path = str(tv_save_path or "").strip()
+        self._resolve_save_path_fn = resolve_save_path_fn
 
     def convert_to_full(self, subscribe, mediainfo=None, current_priority=None) -> bool:
         """按指定全集准入基线原地切换为全集洗版订阅。"""
@@ -38,7 +43,11 @@ class BestVersionConverter:
 
         subscribe_dict = subscribe.to_dict()
         subscribe_desc = self._format_subscribe_desc(subscribe, mediainfo)
-        full_payload = self._build_full_payload(current_priority=current_priority)
+        override_save_path = self._resolve_tv_save_path()
+        full_payload = self._build_full_payload(
+            current_priority=current_priority,
+            save_path=override_save_path,
+        )
 
         try:
             if self._snapshot:
@@ -78,11 +87,24 @@ class BestVersionConverter:
             except Exception as err:
                 logger.warning(f"{subscribe_desc} 清理旧订阅任务失败，全集洗版订阅继续运行，错误={err}")
 
-        logger.info(f"{subscribe_desc} 原因=分集洗版集数已符合目标集数，处理=已转为全集洗版订阅 (ID: {sid})")
+        save_path_suffix = f"，保存路径={override_save_path}" if override_save_path else ""
+        logger.info(
+            f"{subscribe_desc} 原因=分集洗版集数已符合目标集数，"
+            f"处理=已转为全集洗版订阅 (ID: {sid}{save_path_suffix})"
+        )
         self._notify_success(subscribe, subscribe_desc, mediainfo)
         return True
 
-    def _build_full_payload(self, current_priority=None) -> dict:
+    def _resolve_tv_save_path(self) -> Optional[str]:
+        """解析剧集全集洗版保存路径；未配置或校验降级时返回 None。"""
+        if not self._tv_save_path:
+            return None
+        if self._resolve_save_path_fn:
+            resolved = self._resolve_save_path_fn(self._tv_save_path, "分集转全集洗版")
+            return resolved if isinstance(resolved, str) and resolved.strip() else None
+        return self._tv_save_path
+
+    def _build_full_payload(self, current_priority=None, save_path: Optional[str] = None) -> dict:
         """构造全集洗版补丁。
 
         宿主按补丁语义原地更新，只提交需要切换的字段；范围、进度等其余字段保持原值。
@@ -97,6 +119,8 @@ class BestVersionConverter:
         }
         if current_priority is not None:
             payload["current_priority"] = current_priority
+        if save_path:
+            payload["save_path"] = save_path
         return payload
 
     def _format_subscribe_desc(self, subscribe, mediainfo) -> str:

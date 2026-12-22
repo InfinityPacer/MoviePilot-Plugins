@@ -64,6 +64,8 @@ describe('configuration draft contract', () => {
         draftValues[field.key] = current + (field.key === 'cadence_multiplier' ? 0.5 : 1)
       } else if (field.key === 'best_version_cron') {
         draftValues[field.key] = '5 4 * * *'
+      } else if (field.key === 'best_version_movie_save_path' || field.key === 'best_version_tv_save_path') {
+        draftValues[field.key] = `/downloads/${field.key}`
       } else {
         draftValues[field.key] = `${String(current)}\n# sae-config-round-trip`
       }

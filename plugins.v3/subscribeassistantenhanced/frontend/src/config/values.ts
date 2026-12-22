@@ -45,6 +45,8 @@ function normalizeStringArray(defaultValue: string[], incoming: unknown): string
   return [...defaultValue]
 }
 
+const trimmedStringKeys = new Set<ConfigKey>(['best_version_movie_save_path', 'best_version_tv_save_path'])
+
 /** Host 配置来自动态 JSON；这里只接受稳定键并按默认值类型重建完整持久化契约。 */
 export function normalizeSaeConfig(input: unknown): SaeConfig {
   const source =
@@ -62,7 +64,8 @@ export function normalizeSaeConfig(input: unknown): SaeConfig {
     if (typeof defaultValue === 'number') {
       return [key, normalizeNumber(defaultValue, incoming)]
     }
-    return [key, normalizeString(defaultValue, incoming)]
+    const normalized = normalizeString(defaultValue, incoming)
+    return [key, trimmedStringKeys.has(key) ? normalized.trim() : normalized]
   })
 
   return Object.fromEntries(entries) as SaeConfig

@@ -471,6 +471,16 @@ class PluginConfig:
         return max(0, self.get_int("best_version_episode_remaining_days", 0))
 
     @property
+    def best_version_movie_save_path(self) -> str:
+        """电影洗版下载保存路径；留空表示沿用原订阅保存路径。"""
+        return self.get_str("best_version_movie_save_path", "").strip()
+
+    @property
+    def best_version_tv_save_path(self) -> str:
+        """剧集洗版下载保存路径；留空表示沿用原订阅保存路径。"""
+        return self.get_str("best_version_tv_save_path", "").strip()
+
+    @property
     def best_version_episode_to_full(self) -> bool:
         """分集转全集：分集洗版订阅目标集满足时切换为整季洗版。"""
         return self.get_bool("best_version_episode_to_full", False)
