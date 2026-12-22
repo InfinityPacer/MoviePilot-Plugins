@@ -729,3 +729,65 @@ class TestLegacySnapshotMigrationAndSafety:
 
         assert format_snapshot_label({"tmdbid": 888, "season": 2, "subscribe_config": {}}) == "TMDB 888 S2"
         assert format_snapshot_label({"season": 3, "subscribe_config": {}}) == "未知媒体 S3"
+        assert format_snapshot_label("not-a-dict") == "无效快照"
+
+    def test_snapshot_edge_cases_malformed_and_non_tmdb_identities(self):
+        """非法非字典快照、非正整数 tmdbid 与非 TMDB 身份在迁移/查询/重建中安全跳过。"""
+        from app.plugins.subscribeassistantenhanced.postcheck.verifier import (
+            _migrate_snapshot_record,
+            _parse_positive_int,
+            _resolve_snapshot_identity,
+            _snap_key,
+            _snapshot_completed_at,
+        )
+
+        # 非法正整数解析边界
+        assert _parse_positive_int("") is None
+        assert _parse_positive_int("  ") is None
+        assert _parse_positive_int("abc") is None
+        assert _parse_positive_int(0) is None
+        assert _parse_positive_int(-5) is None
+        assert _parse_positive_int(True) is None
+        assert _parse_positive_int(1.5) is None
+        assert _parse_positive_int(" 42 ") == 42
+
+        # 非 dict 记录及非法 completed_at 边界
+        assert _resolve_snapshot_identity("bad") == (None, None)
+        assert _migrate_snapshot_record("bad") == ("bad", False)
+        assert _snap_key("bad") == ("__invalid__", "'bad'")
+        assert _snapshot_completed_at("bad") == float("-inf")
+        assert _snapshot_completed_at({"completed_at": True}) == float("-inf")
+
+        # 含非 dict 条目与非 TMDB 身份时迁移/查询/重建均不崩溃
+        douban_snap = {
+            "media_source": "douban",
+            "media_id": "12345",
+            "season": 1,
+            "episode_group_id": None,
+            "total_at_completion": 10,
+            "completed_at": time.time(),
+            "subscribe_config": {"name": "豆瓣剧"},
+        }
+        legacy_snap = {
+            "tmdbid": 500,
+            "season": 1,
+            "episode_group_id": None,
+            "total_at_completion": 10,
+            "completed_at": None,
+            "subscribe_config": {"name": "旧剧", "tmdbid": 500},
+        }
+        store = {"snapshots": {"list": ["bad-entry", douban_snap, legacy_snap]}}
+        v = _verifier(store, tmdb_fn=lambda *a, **kw: [object()] * 12)
+
+        assert v.migrate_snapshot_identities() == 1
+        assert v._fetch_current_total("bad-entry") is None
+        assert v._fetch_current_total(douban_snap) is None
+        assert v._rebuild("bad-entry", current_total=12) is False
+        assert v._rebuild(douban_snap, current_total=12) is False
+        assert v._has_migratable_snapshots() is False
+
+        # 无效存储结构（list 非列表）不抛异常
+        bad_store = {"snapshots": {"list": "not-a-list"}}
+        v_bad = _verifier(bad_store)
+        assert v_bad._has_migratable_snapshots() is False
+        assert v_bad.migrate_snapshot_identities() == 0

@@ -646,3 +646,6 @@ class TestResolveAiringNextEpisode:
         )
 
         assert result is None
+
+    def test_build_subscribe_meta_returns_none_for_none_subscribe(self):
+        assert build_subscribe_meta(None, "空订阅对象测试") is None

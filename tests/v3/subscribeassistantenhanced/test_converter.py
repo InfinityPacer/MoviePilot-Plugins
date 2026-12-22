@@ -371,3 +371,18 @@ class TestConvertToFull:
 
             patch_payload = mutation.update.call_args.args[1]
             assert "save_path" not in patch_payload
+
+    def test_tv_save_path_without_custom_resolver_uses_configured_path(self):
+        """未注入路径校验器时，直接使用去除首尾空白后的剧集洗版保存路径。"""
+        history_oper = MagicMock(spec=SubscribeHistoryOper)
+        scope, mutation = _mutation_scope()
+        conv = BestVersionConverter(
+            subscribe_oper=MagicMock(),
+            subscribe_history_oper=history_oper,
+            subscription_mutation_scope=scope,
+            tv_save_path="  /downloads/direct_tv  ",
+        )
+        sub = _SubscribeSnapshot(id=1, name="测试剧", season=1, save_path="/downloads/origin_tv")
+
+        assert conv.convert_to_full(sub, _mediainfo()) is True
+        assert mutation.update.call_args.args[1]["save_path"] == "/downloads/direct_tv"
