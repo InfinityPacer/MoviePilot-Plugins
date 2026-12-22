@@ -410,3 +410,17 @@ class TestBestVersionSavePath:
         )
         assert orch_downgrade.start_best_version(sub, _mediainfo()) == 22
         assert writer_downgrade.add.call_args.kwargs["payload"].to_payload()["save_path"] == "/downloads/origin_tv"
+
+    def test_movie_best_version_without_custom_resolver_uses_trimmed_path(self):
+        """未注入路径校验器时，直接使用裁剪后的电影洗版保存路径。"""
+        writer = _writer((23, ""))
+        orch = BestVersionOrchestrator(
+            priority_manager=MagicMock(spec=PriorityManager),
+            subscribe_writer=writer,
+            best_version_type="movie",
+            movie_save_path="  /downloads/direct_movie  ",
+        )
+        sub = _sub(best_version=0, type=MediaType.MOVIE, save_path="/downloads/origin")
+
+        assert orch.start_best_version(sub, _mediainfo()) == 23
+        assert writer.add.call_args.kwargs["payload"].to_payload()["save_path"] == "/downloads/direct_movie"
