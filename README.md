@@ -106,6 +106,11 @@ PLUGIN_MARKET=https://github.com/jxxghp/MoviePilot-Plugins/,https://github.com/I
 
 ### Plex
 
+#### [Cirvel](https://github.com/InfinityPacer/MoviePilot-Plugins/blob/main/plugins.v3/cirvel/README.md)
+
+- 复用 MoviePilot 现有 Plex 配置，支持同时接入多个 Plex 服务器，只读识别官方 Plex、旧版 Cirvel 与支持 `integration/v1` 的 Cirvel。
+- 自动比对真实磁盘文件推导 MoviePilot 与 Plex 的目录前缀对应，并在整理历史删除后保护混合库中的 STRM 版本、观看进度、手选海报与自定义元数据。
+
 #### [Plex演职人员刮削](https://github.com/InfinityPacer/MoviePilot-Plugins/blob/main/plugins.v3/plexpersonmeta/README.md)
 
 - 实现刮削演职人员中文名称及角色，按 TMDB 与豆瓣资料把演员姓名与角色名改写为中文。
