@@ -47,6 +47,20 @@
         },
         "release": true
     },
+    "Cirvel": {
+        "name": "Cirvel",
+        "description": "复用现有 Plex 配置，整理历史删除时保住混合库 STRM、观看进度与海报，并提供 Cirvel 服务探测与目录映射。",
+        "labels": "Plex,Cirvel",
+        "version": "0.1.0",
+        "icon": "https://raw.githubusercontent.com/InfinityPacer/MoviePilot-Plugins/main/icons/Plex_A.png",
+        "author": "InfinityPacer",
+        "level": 1,
+        "system_version": ">=3.0.0",
+        "history": {
+            "v0.1.0": "首次发布。自动复用 MoviePilot 中已配置的全部 Plex 服务器，识别官方 Plex、旧版 Cirvel 与支持 integration/v1 的 Cirvel，自动推导目录前缀映射，并在整理历史删除后保护混合库中的 STRM 版本、观看进度、手选海报与自定义元数据。"
+        },
+        "release": true
+    },
     "PlexEdition": {
         "name": "PlexEdition",
         "description": "根据入库记录修改Edition为电影版本/资源类型/特效信息。",
