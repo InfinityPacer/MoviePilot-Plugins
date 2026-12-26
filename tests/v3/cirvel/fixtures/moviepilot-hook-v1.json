@@ -24,7 +24,9 @@
             "linked_cleanup": true,
             "cloud_delete": false,
             "release_local": false,
-            "ingest_notify": false
+            "ingest_notify": false,
+            "play_notify": false,
+            "alert_notify": false
           }
         }
       },
@@ -37,7 +39,9 @@
             "linked_cleanup": false,
             "cloud_delete": false,
             "release_local": false,
-            "ingest_notify": false
+            "ingest_notify": false,
+            "play_notify": false,
+            "alert_notify": false
           }
         }
       },
@@ -218,6 +222,193 @@
             }
           ],
           "remaining_parts": []
+        }
+      },
+      "library_new_movie": {
+        "event": "library.new",
+        "Server": {
+          "title": "Home Plex",
+          "uuid": "a1b2c3d4e5f60708090a0b0c0d0e0f10"
+        },
+        "Metadata": {
+          "librarySectionID": 1,
+          "type": "movie",
+          "ratingKey": "700",
+          "key": "/library/metadata/700",
+          "title": "星际穿越",
+          "year": 2014,
+          "summary": "近未来的地球已不适合耕种，前宇航员穿越虫洞为人类寻找新家园。",
+          "Guid": [
+            { "id": "imdb://tt0816692" },
+            { "id": "tmdb://157336" }
+          ]
+        },
+        "Extra": {
+          "event_id": "11112222333344445555666677778888",
+          "time": 1766700200,
+          "kind": "movie",
+          "library_id": "1",
+          "library_name": "电影",
+          "guids": ["imdb://tt0816692", "tmdb://157336"],
+          "quality": "4K · DV · HEVC",
+          "audio": ["英语 TrueHD Atmos 7.1", "国语 AAC 2.0"],
+          "subtitles": ["简中"],
+          "size": 67001489817,
+          "source": "mixed",
+          "summary": "近未来的地球已不适合耕种，前宇航员穿越虫洞为人类寻找新家园。",
+          "rating": 8.5,
+          "duration_ms": 10140000,
+          "genres": ["科幻", "冒险"]
+        }
+      },
+      "library_new_episode": {
+        "event": "library.new",
+        "Server": {
+          "title": "Home Plex",
+          "uuid": "a1b2c3d4e5f60708090a0b0c0d0e0f10"
+        },
+        "Metadata": {
+          "librarySectionID": 2,
+          "type": "episode",
+          "ratingKey": "511",
+          "key": "/library/metadata/501",
+          "title": "粉色的研究",
+          "grandparentTitle": "神探夏洛克",
+          "parentIndex": 1,
+          "index": 1,
+          "year": 2010,
+          "summary": "华生退伍归来结识夏洛克。",
+          "Guid": [
+            { "id": "tmdb://19885" },
+            { "id": "tvdb://176941" }
+          ]
+        },
+        "Extra": {
+          "event_id": "22223333444455556666777788889999",
+          "time": 1766700300,
+          "kind": "episode",
+          "library_id": "2",
+          "library_name": "剧集",
+          "guids": ["tmdb://19885", "tvdb://176941"],
+          "season": 1,
+          "episodes": [1],
+          "episode_titles": [
+            { "index": 1, "title": "粉色的研究" }
+          ],
+          "quality": "1080P · H264",
+          "audio": ["英语 DTS-HD MA 5.1"],
+          "subtitles": ["简英双语"],
+          "size": 4509715660,
+          "source": "strm",
+          "summary": "华生退伍归来结识夏洛克。",
+          "rating": 8.7,
+          "duration_ms": 5340000,
+          "genres": ["犯罪", "剧情"]
+        }
+      },
+      "library_new_season": {
+        "event": "library.new",
+        "Server": {
+          "title": "Home Plex",
+          "uuid": "a1b2c3d4e5f60708090a0b0c0d0e0f10"
+        },
+        "Metadata": {
+          "librarySectionID": 2,
+          "type": "show",
+          "ratingKey": "501",
+          "key": "/library/metadata/501",
+          "title": "神探夏洛克 第 1 季 第 1 至 3 集",
+          "grandparentTitle": "神探夏洛克",
+          "parentIndex": 1,
+          "year": 2010,
+          "summary": "现代伦敦的侦探故事。",
+          "Guid": [
+            { "id": "tmdb://19885" },
+            { "id": "tvdb://176941" }
+          ]
+        },
+        "Extra": {
+          "event_id": "33334444555566667777888899990000",
+          "time": 1766700400,
+          "kind": "season",
+          "library_id": "2",
+          "library_name": "剧集",
+          "guids": ["tmdb://19885", "tvdb://176941"],
+          "season": 1,
+          "episodes": [1, 2, 3],
+          "episode_titles": [
+            { "index": 1, "title": "粉色的研究" },
+            { "index": 2, "title": "盲眼银行家" },
+            { "index": 3, "title": "致命游戏" }
+          ],
+          "quality": "1080P · H264",
+          "subtitles": ["简中"],
+          "size": 13529146982,
+          "source": "local",
+          "summary": "现代伦敦的侦探故事。",
+          "rating": 8.7,
+          "duration_ms": 5340000,
+          "genres": ["犯罪", "剧情"]
+        }
+      },
+      "library_new_summary": {
+        "event": "library.new",
+        "Server": {
+          "title": "Home Plex",
+          "uuid": "a1b2c3d4e5f60708090a0b0c0d0e0f10"
+        },
+        "Metadata": {
+          "type": "movie",
+          "ratingKey": "700",
+          "key": "/library/metadata/700",
+          "title": "新增 3 部影视",
+          "year": 2014,
+          "summary": "电影 2 部：星际穿越 · 千与千寻\n电视剧 1 部 · 3 集：神探夏洛克"
+        },
+        "Extra": {
+          "event_id": "44445555666677778888999900001111",
+          "time": 1766700500,
+          "kind": "summary",
+          "movie_count": 2,
+          "show_count": 1,
+          "episode_count": 3,
+          "movies": [
+            {
+              "item_id": 700,
+              "title": "星际穿越",
+              "year": 2014,
+              "library_id": "1",
+              "library_name": "电影",
+              "guids": ["imdb://tt0816692", "tmdb://157336"],
+              "source": "mixed",
+              "size": 67001489817
+            },
+            {
+              "item_id": 701,
+              "title": "千与千寻",
+              "year": 2001,
+              "library_id": "1",
+              "library_name": "电影",
+              "guids": ["imdb://tt0245429", "tmdb://129"],
+              "source": "strm"
+            }
+          ],
+          "shows": [
+            {
+              "show_id": 500,
+              "season_id": 501,
+              "title": "神探夏洛克",
+              "year": 2010,
+              "season": 1,
+              "episodes": [1, 2, 3],
+              "episode_count": 3,
+              "library_id": "2",
+              "library_name": "剧集",
+              "guids": ["tmdb://19885", "tvdb://176941"],
+              "source": "local",
+              "size": 13529146982
+            }
+          ]
         }
       }
     }
