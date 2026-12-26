@@ -883,13 +883,11 @@ class CloudDeleteManager:
         if len(part_segs) < depth:
             return []
         leaf_stripped = _strip_strm_suffix(part_segs[-1])
-        explicit_stem = _video_stem(leaf_stripped, video_exts)
-        has_explicit_ext = explicit_stem is not None
-        query_text = leaf_stripped if has_explicit_ext else leaf_stripped
-        if not query_text:
+        if not leaf_stripped:
             return []
+        has_explicit_ext = _video_stem(leaf_stripped, video_exts) is not None
 
-        rows = query_transfer_history_by_text(self._list_history_fn, query_text)
+        rows = query_transfer_history_by_text(self._list_history_fn, leaf_stripped)
         folder_tail = fold_parts(part_segs[-depth:-1])
         target_name_folded = fold_name(leaf_stripped)
         latest_by_dest: dict[tuple[str, str], Any] = {}
@@ -987,18 +985,6 @@ class CloudDeleteManager:
 
         video_exts = _cloud_video_extensions()
         server_id = task.server_key[3:] if (task.server_key and task.server_key.startswith("id:")) else None
-
-        # 兼容升级前落盘、尚未定源的旧任务：按目录对应优先一次性定下来源并落盘，此后不再切换。
-        if task.cloud_source is None:
-            matched_map = self.match_mapping(strm_path, server_id=server_id)
-            if matched_map is not None:
-                task.cloud_source = "mapping"
-                task.mapping_id = matched_map.mapping_id
-                task.cloud_storage = matched_map.storage
-            else:
-                task.cloud_source = "history"
-            if not on_task_bound(task):
-                return None
 
         target_storage: str
         target_item: Optional[FileItem] = None

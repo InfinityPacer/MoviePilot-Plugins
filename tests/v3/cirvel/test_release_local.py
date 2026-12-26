@@ -592,12 +592,16 @@ def test_release_small_cloud_confirm_stale_dedup_and_four_step_restart_recovery(
     assert all(j.phase == "wait_plex" for j in p1._release_local.get_status().active_jobs)
     assert len(plex_state["scans"]) == 2
 
-    # 模拟第 1 步后重启！Plex 迟迟不去掉本地版本 -> 绝不跳步、源文件与种子完好，满 30 秒补发扫描
+    # 模拟第 1 步后重启！Plex 迟迟不去掉本地版本 -> 绝不跳步、源文件与种子完好；35 秒不催扫且不进需要处理，满 2 分钟才补发扫描（#1 #2）
     now_box[0] += 35.0
     p2 = boot_plugin()
     p2._release_local.process_active_jobs()
     assert s1.exists() and "h-sc-qb" in qb.torrents and "h-sc-tr" in tr.torrents and TransferHistoryOper().get(hid1) is not None
-    assert (d1_dir / "poster.jpg").exists() and len(plex_state["scans"]) >= 4
+    assert (d1_dir / "poster.jpg").exists() and len(plex_state["scans"]) == 2
+    assert not any(a.item_id.startswith("release_job:") for a in p2.get_status().linked_cleanup.attention_items)
+    now_box[0] += 90.0
+    p2._release_local.process_active_jobs()
+    assert len(plex_state["scans"]) >= 4
     assert all(j.phase == "wait_plex" for j in p2._release_local.get_status().active_jobs)
 
     # Plex 终于去掉本地版本且 STRM 仍在 -> Step 2 完成后立刻模拟重启，验证 Step 3 续做
@@ -1147,4 +1151,257 @@ def test_both_switches_step4_retry_isolation_companion_history_ignore_and_confir
     acts_by_t = {a.title: a for a in plugin.get_status().linked_cleanup.recent_activities}
     assert "已释放" in acts_by_t["DualFilmA"].summary
     assert "已停止" in acts_by_t["DualFilmB"].summary and "已释放" not in acts_by_t["DualFilmB"].summary
+
+
+def test_release_300_jobs_concurrency_limit_2min_rescan_wait_attention_and_default_clock(tmp_path: Path) -> None:
+    """#1 #2 #3：300 个任务同时等 Plex 不超 5 个、Plex 请求受控且全部完成；STRM 缺失不占名额且立即提示；正常等待/扫描与查询临时失败满 10 分钟才进需要处理；默认 clock 为 time.time。"""
+    import time as _time
+    from app.plugins.cirvel.client import PlexServerEndpoint
+    from app.plugins.cirvel.release_local import ReleaseLocalManager, _CandidateGroup
+    from app.plugins.cirvel.schemas import PlexLibraryInfo, PlexServerStatus, ReleaseGroupFileSpec
+
+    # #3 默认 clock 为 time.time
+    mgr_default = ReleaseLocalManager(
+        http_client=MagicMock(),
+        downloader_bridge=MagicMock(),
+        executor=MagicMock(),
+        delete_sync=MagicMock(),
+        servers_provider=lambda: [],
+        endpoints_provider=lambda: {},
+        roots_provider=lambda: [],
+        download_roots_provider=lambda: [],
+        exclude_words_provider=lambda: [],
+        is_non_main_feature_fn=lambda *_a, **_kw: False,
+        resolve_source_and_torrents_fn=lambda *_a, **_kw: ({}, {}, {}, {}),
+        build_cleanup_plan_parts_fn=lambda *_a, **_kw: ([], [], []),
+    )
+    assert abs(mgr_default._clock() - _time.time()) < 5.0
+
+    # A. 300 个任务全流程：同时处于 wait_plex 绝不超过 5 个，每轮 Plex 请求受控，最终全部完成
+    now_box = [1_766_800_000.0]
+    known_uuid = _FIXTURE["status"]["request"]["server_uuid"]
+    lib_root = tmp_path / "media300"
+    lib_root.mkdir()
+
+    # 用内存假历史避免 300 次 SQLite 建行开销，专注测试调度器与状态机行为
+    fake_hist: dict[int, Any] = {}
+    scanned_rks: set[str] = set()
+    cleared_rks: set[str] = set()
+    plex_counts = {"scans": 0, "queries": 0}
+    tick_plex_reqs: list[int] = []
+    dir_to_rk: dict[str, str] = {}
+
+    for i in range(1, 301):
+        mdir = lib_root / f"Bulk_{i:03d} (2024)"
+        dest = mdir / f"Bulk_{i:03d} (2024).mp4"
+        _write_file(dest, b"B" * 128)
+        dir_to_rk[f"/plex/l/Bulk_{i:03d} (2024)"] = str(i)
+        fake_hist[i] = SimpleNamespace(
+            id=i, status=True, src=None, src_storage="local", src_fileitem=None,
+            dest=dest.as_posix(), dest_storage="local", dest_fileitem={"size": 128},
+            mode="move", type="电影", title=f"Bulk_{i:03d}", year="2024",
+            seasons=None, episodes=None, image=None, date="2025-12-01 00:00:00",
+            downloader=None, download_hash=None,
+        )
+
+    def plex_300(_h: str, path: str, query: dict[str, Any]):
+        if path == "/identity":
+            return 200, {"MediaContainer": {"machineIdentifier": known_uuid}}
+        if path == "/library/sections":
+            return 200, {"MediaContainer": {"Directory": [{"key": "1", "title": "Hybrid", "type": "movie", "Location": [{"path": "/plex/l"}, {"path": "/plex/s"}]}]}}
+        if path == "/library/sections/1/refresh":
+            plex_counts["scans"] += 1
+            loc = str(query.get("path") or "")
+            if (rk := dir_to_rk.get(loc)) is not None:
+                scanned_rks.add(rk)
+            return 200, {}
+        if path == "/library/sections/1/all":
+            plex_counts["queries"] += 1
+            wanted = [x for x in str(query.get("id") or "").split(",") if x]
+            meta = []
+            for rk in wanted:
+                idx = int(rk)
+                media = []
+                if rk not in cleared_rks:
+                    media.append({"id": idx * 2, "Part": [{"id": idx * 2, "file": f"/plex/l/Bulk_{idx:03d} (2024)/Bulk_{idx:03d} (2024).mp4", "size": 128}]})
+                media.append({"id": idx * 2 + 1, "Part": [{"id": 10000 + idx, "file": f"/plex/s/Bulk_{idx:03d} (2024)/Bulk_{idx:03d} (2024).strm"}]})
+                meta.append({"ratingKey": rk, "title": f"Bulk_{idx:03d}", "year": 2024, "Media": media})
+            return 200, {"MediaContainer": {"totalSize": len(meta), "size": len(meta), "Metadata": meta}}
+        return 404, {}
+
+    helper = _FakeDownloaderHelper()
+    plugin, _store, _ = _make_release_plugin(plex_300, helper, clock_box=now_box)
+    plugin._release_local._get_history_fn = lambda hid: fake_hist.get(hid)
+    plugin._linked_cleanup._executor._get_history_fn = lambda hid: fake_hist.get(hid)
+    fake_hoper = MagicMock()
+    fake_hoper.delete.side_effect = lambda hid: fake_hist.pop(hid, None)
+    plugin._linked_cleanup._executor._transfer_history_factory = lambda: fake_hoper
+    plugin._enabled = True
+    plugin._ready = True
+    plugin._release_local.configure(enabled=True, min_seeding_days=7)
+    plugin._release_local.confirm_initial_list()
+    plugin._servers["HomePlex"] = PlexServerStatus(
+        name="HomePlex", host="http://plex:32400", server_id=known_uuid, online=True,
+        libraries=[PlexLibraryInfo(id="1", title="Hybrid", type="movie", locations=["/plex/l", "/plex/s"], is_multi_root=True)],
+    )
+    plugin._endpoints["HomePlex"] = PlexServerEndpoint("HomePlex", "http://plex:32400", "tok")
+    plugin._configured_roots = (lib_root.as_posix(),)
+
+    for i in range(1, 301):
+        gid = f"single:{i}"
+        dest_p = (lib_root / f"Bulk_{i:03d} (2024)" / f"Bulk_{i:03d} (2024).mp4").as_posix()
+        plugin._release_local._cached_groups[gid] = _CandidateGroup(
+            group_id=gid, title=f"Bulk_{i:03d}", year=2024, media_type="movie", poster=None,
+            server_id=known_uuid, server_name="HomePlex", seeding_seconds=8 * 86400.0,
+            torrent_names=[], estimated_freed_bytes=128,
+            files=[ReleaseGroupFileSpec(
+                history_id=i, title=f"Bulk_{i:03d}", local_mp_path=dest_p,
+                local_plex_path=f"/plex/l/Bulk_{i:03d} (2024)/Bulk_{i:03d} (2024).mp4", local_size=128,
+                mode="move", plex_server_name="HomePlex", plex_server_id=known_uuid,
+                local_section_id="1", local_section_type="movie", local_rating_key=str(i),
+                local_plex_dir=f"/plex/l/Bulk_{i:03d} (2024)",
+                strm_section_id="1", strm_section_type="movie", strm_rating_key=str(i),
+                strm_part_id=10000 + i, strm_path=f"/plex/s/Bulk_{i:03d} (2024)/Bulk_{i:03d} (2024).strm",
+            )],
+        )
+        code, body = plugin._release_local.handle_release_result(
+            server_uuid=known_uuid, group_id=gid, checked_at=int(now_box[0]),
+            files_result=[{"strm_part_id": 10000 + i, "status": "ok", "size": 128}],
+        )
+        assert code == 200 and body["status"] == "accepted"
+
+    max_waiting = 0
+    for tick in range(120):
+        before_total = plex_counts["scans"] + plex_counts["queries"]
+        plugin._release_local.process_active_jobs()
+        tick_plex_reqs.append((plex_counts["scans"] + plex_counts["queries"]) - before_total)
+        jobs = plugin._release_local.get_status().active_jobs
+        waiting_now = sum(1 for j in jobs if j.phase == "wait_plex" and not j.strm_missing_paused)
+        max_waiting = max(max_waiting, waiting_now)
+        assert waiting_now <= 5
+        if tick == 0:
+            # 首批只启动 5 个，其余 295 个未删文件且 next_wait_seconds 返回 5 秒而非 0（避免忙轮询）
+            assert waiting_now == 5
+            assert (lib_root / "Bulk_006 (2024)" / "Bulk_006 (2024).mp4").exists()
+            assert plugin._release_local.next_wait_seconds() == pytest.approx(5.0, abs=0.5)
+            assert plugin._release_local.attention_items() == []
+        if not jobs:
+            break
+        # 模拟 Plex 完成已扫描目录的刷新
+        cleared_rks.update(scanned_rks)
+        now_box[0] += 5.0
+
+    assert plugin._release_local.get_status().active_jobs == []
+    assert max_waiting == 5
+    assert max(tick_plex_reqs) <= 20  # 每轮最多完成 5 个（2 次查）+ 启动新 5 个（1 次查 + 1 次扫）= 20 次上限
+    assert plex_counts["scans"] == 300
+    assert plex_counts["queries"] <= 950
+    assert fake_hist == {}
+    assert all(not (lib_root / f"Bulk_{i:03d} (2024)").exists() for i in range(1, 301))
+
+    # B. #1 & #2：STRM 缺失不占名额且立即进需要处理；正常等待/扫描失败/查询失败未满 10 分钟不进需要处理，满 10 分钟后才提示；排队过期静默取消
+    now_box2 = [1_766_900_000.0]
+    lib2 = tmp_path / "media_edge"
+    lib2.mkdir()
+    edge_hist: dict[int, Any] = {}
+    edge_cfg: dict[str, Any] = {"fail_scan_rks": {"2"}, "fail_query_rks": {"3"}, "strm_missing_rks": set()}
+    scan_count_by_rk: dict[str, int] = {}
+
+    for i in range(1, 8):
+        d = lib2 / f"Edge_{i} (2024)" / f"Edge_{i} (2024).mp4"
+        _write_file(d, b"E" * 128)
+        edge_hist[i] = SimpleNamespace(
+            id=i, status=True, src=None, src_storage="local", src_fileitem=None,
+            dest=d.as_posix(), dest_storage="local", dest_fileitem={"size": 128},
+            mode="move", type="电影", title=f"Edge_{i}", year="2024",
+            seasons=None, episodes=None, image=None, date="2025-12-01 00:00:00",
+            downloader=None, download_hash=None,
+        )
+
+    def plex_edge(_h: str, path: str, query: dict[str, Any]):
+        if path == "/library/sections/1/refresh":
+            loc = str(query.get("path") or "")
+            rk = loc.rsplit("Edge_", 1)[-1].split(" ", 1)[0]
+            scan_count_by_rk[rk] = scan_count_by_rk.get(rk, 0) + 1
+            return (500, {}) if rk in edge_cfg["fail_scan_rks"] else (200, {})
+        if path == "/library/sections/1/all":
+            wanted = [x for x in str(query.get("id") or "").split(",") if x]
+            if any(rk in edge_cfg["fail_query_rks"] for rk in wanted):
+                return 500, {}
+            meta = []
+            for rk in wanted:
+                idx = int(rk)
+                media = [{"id": idx * 2, "Part": [{"id": idx * 2, "file": f"/plex/l/Edge_{idx} (2024)/Edge_{idx} (2024).mp4", "size": 128}]}]
+                if rk not in edge_cfg["strm_missing_rks"]:
+                    media.append({"id": idx * 2 + 1, "Part": [{"id": 20000 + idx, "file": f"/plex/s/Edge_{idx} (2024)/Edge_{idx} (2024).strm"}]})
+                meta.append({"ratingKey": rk, "title": f"Edge_{idx}", "year": 2024, "Media": media})
+            return 200, {"MediaContainer": {"totalSize": len(meta), "size": len(meta), "Metadata": meta}}
+        return 404, {}
+
+    p2, _, _ = _make_release_plugin(plex_edge, helper, clock_box=now_box2)
+    p2._release_local._get_history_fn = lambda hid: edge_hist.get(hid)
+    p2._enabled = True
+    p2._ready = True
+    p2._release_local.configure(enabled=True, min_seeding_days=7)
+    p2._release_local.confirm_initial_list()
+    p2._servers["HomePlex"] = PlexServerStatus(
+        name="HomePlex", host="http://plex:32400", server_id=known_uuid, online=True,
+        libraries=[PlexLibraryInfo(id="1", title="Hybrid", type="movie", locations=["/plex/l", "/plex/s"], is_multi_root=True)],
+    )
+    p2._endpoints["HomePlex"] = PlexServerEndpoint("HomePlex", "http://plex:32400", "tok")
+    p2._configured_roots = (lib2.as_posix(),)
+
+    # 先让 Edge_3 启动前能通过检查（进入 wait_plex 后再注入查询失败），接 7 个任务
+    edge_cfg["fail_query_rks"].clear()
+    for i in range(1, 8):
+        gid = f"single:{i}"
+        dest_p = (lib2 / f"Edge_{i} (2024)" / f"Edge_{i} (2024).mp4").as_posix()
+        p2._release_local._cached_groups[gid] = _CandidateGroup(
+            group_id=gid, title=f"Edge_{i}", year=2024, media_type="movie", poster=None,
+            server_id=known_uuid, server_name="HomePlex", seeding_seconds=8 * 86400.0,
+            torrent_names=[], estimated_freed_bytes=128,
+            files=[ReleaseGroupFileSpec(
+                history_id=i, title=f"Edge_{i}", local_mp_path=dest_p,
+                local_plex_path=f"/plex/l/Edge_{i} (2024)/Edge_{i} (2024).mp4", local_size=128,
+                mode="move", plex_server_name="HomePlex", plex_server_id=known_uuid,
+                local_section_id="1", local_section_type="movie", local_rating_key=str(i),
+                local_plex_dir=f"/plex/l/Edge_{i} (2024)",
+                strm_section_id="1", strm_section_type="movie", strm_rating_key=str(i),
+                strm_part_id=20000 + i, strm_path=f"/plex/s/Edge_{i} (2024)/Edge_{i} (2024).strm",
+            )],
+        )
+        p2._release_local.handle_release_result(
+            server_uuid=known_uuid, group_id=gid, checked_at=int(now_box2[0]),
+            files_result=[{"strm_part_id": 20000 + i, "status": "ok", "size": 128}],
+        )
+
+    # Tick 0：前 5 个启动进入 wait_plex（Edge_2 扫描失败，Edge_1/3/4/5 正常等待），Edge_6/7 排队未删文件
+    p2._release_local.process_active_jobs()
+    assert (lib2 / "Edge_6 (2024)" / "Edge_6 (2024).mp4").exists()
+    assert (lib2 / "Edge_7 (2024)" / "Edge_7 (2024).mp4").exists()
+    assert p2._release_local.attention_items() == []  # 扫描失败未满 10 分钟不提示
+
+    # Tick 1 (+20s)：Edge_1 STRM 消失、Edge_3 查询失败 -> Edge_1 立即提示且让出名额启动 Edge_6！Edge_2/3/4/5 均不提示
+    edge_cfg["strm_missing_rks"].add("1")
+    edge_cfg["fail_query_rks"].add("3")
+    now_box2[0] += 20.0
+    p2._release_local.process_active_jobs()
+    att_titles = {a.title for a in p2._release_local.attention_items()}
+    assert att_titles == {"Edge_1"}
+    assert not (lib2 / "Edge_6 (2024)" / "Edge_6 (2024).mp4").exists()  # Edge_1 不占名额，Edge_6 立刻补位！
+    assert (lib2 / "Edge_7 (2024)" / "Edge_7 (2024).mp4").exists()  # 仍满 5 个，Edge_7 继续排队
+
+    # Tick 2 (+590s，总计 610s > 10 分钟)：正常等待(Edge_4/5)、扫描失败(Edge_2)、查询失败(Edge_3) 全部进入需要处理；满 2 分钟催扫生效
+    now_box2[0] += 590.0
+    p2._release_local.process_active_jobs()
+    att_titles2 = {a.title for a in p2._release_local.attention_items()}
+    assert {"Edge_1", "Edge_2", "Edge_3", "Edge_4", "Edge_5"}.issubset(att_titles2)
+    assert scan_count_by_rk["4"] >= 2
+
+    # Tick 3 (+7000s，总计 > 2 小时)：排队中的 Edge_7 检查结果过期 -> 静默取消不删本地文件、不进需要处理
+    now_box2[0] += 7000.0
+    p2._release_local.process_active_jobs()
+    assert (lib2 / "Edge_7 (2024)" / "Edge_7 (2024).mp4").exists()
+    assert not any(j.title == "Edge_7" for j in p2._release_local.get_status().active_jobs)
+    assert not any(a.title == "Edge_7" for a in p2._release_local.attention_items())
 

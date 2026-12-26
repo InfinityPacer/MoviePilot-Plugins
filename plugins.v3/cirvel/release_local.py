@@ -13,14 +13,14 @@ import hashlib
 import os
 import stat
 import threading
+import time
 import unicodedata
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
 from pathlib import PurePosixPath
 from typing import Any, Literal, Optional
 
-from app.schemas.query import MAX_QUERY_PAGE_SIZE, QueryPageRequest, QuerySort, QuerySortDirection, QuerySortField, TransferHistoryFilter
+from app.schemas.query import TransferHistoryFilter
 from app.sdk.logging import logger
 from app.sdk.queries import get_transfer_history, list_transfer_history
 
@@ -37,6 +37,8 @@ from .cleanup_executor import (
     is_local_storage,
     is_video_path,
     parse_optional_int,
+    parse_transfer_date,
+    query_transfer_history,
     rmdir_empty_torrent_dirs,
     sizes_match,
 )
@@ -80,9 +82,10 @@ from .schemas import (
 
 DEFAULT_RELEASE_MIN_DAYS = 7
 _CHECK_RESULT_MAX_AGE_SECONDS = 7200.0
+_MAX_CONCURRENT_WAIT_PLEX = 5
 _WAIT_PLEX_POLL_SECONDS = 5.0
-_WAIT_PLEX_RESCAN_SECONDS = 30.0
-_SORT_DESC = QuerySort(field=QuerySortField.ID, direction=QuerySortDirection.DESC)
+_WAIT_PLEX_RESCAN_SECONDS = 120.0
+_WAIT_ATTENTION_THRESHOLD_SECONDS = 600.0
 _MOVE_MODES = frozenset({"move", "rclone_move"})
 _NOTICE_PREFIXES = ("release_unsafe:", "release_unavail:", "release_nosize:")
 
@@ -193,25 +196,6 @@ def cleanup_media_library_folder(
     if delete_sync is not None:
         delete_sync.register_empty_dirs_for_cleanup(folder, dirs_for_cleanup, mp_root=stop_root, media_kind=media_kind)
     return removed_files, [], freed
-
-
-def _parse_transfer_date(raw_date: Any) -> Optional[float]:
-    if raw_date is None:
-        return None
-    if isinstance(raw_date, datetime):
-        return raw_date.timestamp()
-    text = str(raw_date).strip()
-    if not text:
-        return None
-    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d"):
-        try:
-            return datetime.strptime(text, fmt).timestamp()
-        except ValueError:
-            continue
-    try:
-        return datetime.fromisoformat(text).timestamp()
-    except ValueError:
-        return None
 
 
 def _record_media_type(raw_type: Any) -> Optional[MediaTypeKind]:
@@ -416,7 +400,7 @@ class ReleaseLocalManager:
         get_history_fn: Callable[[int], Any] = get_transfer_history,
         save_state: Callable[[dict[str, Any]], None] = lambda _: None,
         wake_worker: Callable[[], None] = lambda: None,
-        clock: Callable[[], float] = lambda: 0.0,
+        clock: Callable[[], float] = time.time,
     ) -> None:
         self._client = http_client
         self._downloaders = downloader_bridge
@@ -520,7 +504,11 @@ class ReleaseLocalManager:
                 small_confirm_items=sorted((s.model_copy(deep=True) for s in self._small_confirm_items.values()), key=lambda x: x.created_at, reverse=True),
             )
 
+    def _active_wait_plex_count_locked(self) -> int:
+        return sum(1 for j in self._active_jobs.values() if j.phase == "wait_plex" and not j.strm_missing_paused)
+
     def attention_items(self) -> list[AttentionItem]:
+        now = self._clock()
         out: list[AttentionItem] = []
         with self._lock:
             for item in self._small_confirm_items.values():
@@ -529,11 +517,14 @@ class ReleaseLocalManager:
                     reason=item.reason, size=item.local_size, retryable=False, created_at=item.created_at,
                 ))
             for job in self._active_jobs.values():
-                if job.last_error and (job.phase != "delete_media" or any(f.media_deleted for f in job.files)):
-                    out.append(AttentionItem(
-                        item_id=f"release_job:{job.job_id}", title=job.title, category="manual_check",
-                        reason=job.last_error, retryable=True, created_at=job.created_at,
-                    ))
+                if not job.last_error or (job.phase == "delete_media" and not any(f.media_deleted for f in job.files)):
+                    continue
+                if not job.strm_missing_paused and job.wait_started_at is not None and (now - job.wait_started_at) < _WAIT_ATTENTION_THRESHOLD_SECONDS:
+                    continue
+                out.append(AttentionItem(
+                    item_id=f"release_job:{job.job_id}", title=job.title, category="manual_check",
+                    reason=job.last_error, retryable=True, created_at=job.created_at,
+                ))
         return out
 
     def has_pending_jobs(self) -> bool:
@@ -545,7 +536,13 @@ class ReleaseLocalManager:
         with self._lock:
             if not self._enabled or not self._active_jobs:
                 return None
-            return min(max(0.0, j.retry_after - now) for j in self._active_jobs.values())
+            slots_full = self._active_wait_plex_count_locked() >= _MAX_CONCURRENT_WAIT_PLEX
+            waits = [
+                max(0.0, j.retry_after - now)
+                for j in self._active_jobs.values()
+                if not (slots_full and j.phase == "delete_media" and not any(f.media_deleted for f in j.files))
+            ]
+            return min(waits) if waits else None
 
     def _clear_group_notices(self, group_id: str) -> None:
         for prefix in _NOTICE_PREFIXES:
@@ -633,22 +630,6 @@ class ReleaseLocalManager:
             self._wake_worker()
         return found
 
-    def _query_all_success_history(self) -> list[Any]:
-        seen, out, page_num = set(), [], 1
-        while True:
-            page = self._list_history_fn(
-                TransferHistoryFilter(status=True),
-                QueryPageRequest(page=page_num, count=MAX_QUERY_PAGE_SIZE, sort=_SORT_DESC),
-            )
-            for rec in page.items:
-                if rec.id not in seen:
-                    seen.add(rec.id)
-                    out.append(rec)
-            if not page.items or page_num * MAX_QUERY_PAGE_SIZE >= page.total:
-                break
-            page_num += 1
-        return out
-
     def _build_plex_index(
         self,
         srv: PlexServerStatus,
@@ -684,7 +665,7 @@ class ReleaseLocalManager:
 
         # 1. 先查本地成功整理记录，提取待查路径尾段以流式过滤 Plex 列表。
         latest_by_dest: dict[str, Any] = {}
-        for rec in self._query_all_success_history():
+        for rec in query_transfer_history(self._list_history_fn, TransferHistoryFilter(status=True)):
             if rec.status is True and is_local_storage(rec.dest_storage) and (d := normalize_posix_path(str(rec.dest or ""))):
                 latest_by_dest.setdefault(d, rec)
 
@@ -855,7 +836,7 @@ class ReleaseLocalManager:
             if group_id in excluded_gids:
                 continue
             entry = strm_entries[hid]
-            rec_ts = _parse_transfer_date(entry.rec.date)
+            rec_ts = parse_transfer_date(entry.rec.date)
             if rec_ts is None or (now - rec_ts) < min_secs:
                 continue
             results.append(self._build_candidate_group(
@@ -1253,16 +1234,30 @@ class ReleaseLocalManager:
             if not self.enabled or should_stop():
                 return
             now = self._clock()
+            # 先推进已在执行中的任务以释放并发名额，再按建单顺序启动排队中的新任务。
             with self._lock:
-                due_ids = [j.job_id for j in sorted(self._active_jobs.values(), key=lambda x: x.created_at) if j.retry_after <= now]
+                due_ids = [
+                    j.job_id for j in sorted(
+                        self._active_jobs.values(),
+                        key=lambda x: (1 if (x.phase == "delete_media" and not any(f.media_deleted for f in x.files)) else 0, x.created_at),
+                    )
+                    if j.retry_after <= now
+                ]
             get_inv, peek_inv = self._new_batch_loader()
             for jid in due_ids:
                 if should_stop() or not self.enabled:
                     return
                 with self._lock:
                     job = j.model_copy(deep=True) if (j := self._active_jobs.get(jid)) is not None else None
-                if job is not None:
-                    self._step_job(job, get_inv=get_inv, peek_inv=peek_inv, should_stop=should_stop)
+                    slots_full = self._active_wait_plex_count_locked() >= _MAX_CONCURRENT_WAIT_PLEX
+                if job is None:
+                    continue
+                is_queued = job.phase == "delete_media" and not any(f.media_deleted for f in job.files)
+                if is_queued and slots_full:
+                    if (self._clock() - float(job.checked_at)) > _CHECK_RESULT_MAX_AGE_SECONDS:
+                        self._drop_job_quietly(job, "网盘校验结果已超过 2 小时")
+                    continue
+                self._step_job(job, get_inv=get_inv, peek_inv=peek_inv, should_stop=should_stop)
 
     def _step_job(
         self,
@@ -1313,41 +1308,58 @@ class ReleaseLocalManager:
                 "phase": "wait_plex",
                 "scan_sent_at": now if scan_ok else None,
                 "last_scan_retry_at": now if scan_ok else None,
+                "wait_started_at": now,
+                "strm_missing_paused": False,
                 "last_error": None if scan_ok else "发送 Plex 局部扫描失败，稍后自动重试",
-                "retry_after": now + _WAIT_PLEX_POLL_SECONDS,
+                "retry_after": now + (_WAIT_PLEX_POLL_SECONDS if scan_ok else 15.0),
             }))
             return
 
         if job.phase == "wait_plex":
             now = self._clock()
+            wait_since = job.wait_started_at if job.wait_started_at is not None else now
             if job.scan_sent_at is None:
                 if self._send_job_scans(job):
-                    job = job.model_copy(update={"scan_sent_at": now, "last_scan_retry_at": now, "last_error": None})
+                    job = job.model_copy(update={
+                        "scan_sent_at": now, "last_scan_retry_at": now,
+                        "wait_started_at": wait_since, "strm_missing_paused": False, "last_error": None,
+                    })
                     self._save_job(job)
                 else:
-                    self._save_job(job.model_copy(update={"last_error": "发送 Plex 局部扫描失败，稍后自动重试", "retry_after": now + 15.0}))
+                    self._save_job(job.model_copy(update={
+                        "wait_started_at": wait_since, "strm_missing_paused": False,
+                        "last_error": "发送 Plex 局部扫描失败，稍后自动重试", "retry_after": now + 15.0,
+                    }))
                     return
 
             st_code, st_msg = self._verify_plex_parts(job, require_local_gone=True)
             if st_code == "strm_missing":
-                # 本地文件已删后若 STRM 暂时消失，停在这一步每 10 分钟重查，不放弃也不删源文件。
-                self._save_job(job.model_copy(update={"last_error": st_msg, "retry_after": now + RETRY_INTERVAL_SECONDS}))
+                # 本地文件已删后若 STRM 暂时消失，停在这一步每 10 分钟重查，不占等待名额且立即提示。
+                self._save_job(job.model_copy(update={
+                    "strm_missing_paused": True, "last_error": st_msg, "retry_after": now + RETRY_INTERVAL_SECONDS,
+                }))
                 return
             if st_code == "error":
-                self._save_job(job.model_copy(update={"last_error": st_msg, "retry_after": now + 15.0}))
+                self._save_job(job.model_copy(update={
+                    "wait_started_at": wait_since, "strm_missing_paused": False,
+                    "last_error": st_msg, "retry_after": now + 15.0,
+                }))
                 return
             if st_code == "waiting":
                 last_retry = job.last_scan_retry_at or job.scan_sent_at or now
                 if (now - last_retry) >= _WAIT_PLEX_RESCAN_SECONDS:
                     self._send_job_scans(job)
                     last_retry = now
-                self._save_job(job.model_copy(update={"last_scan_retry_at": last_retry, "last_error": st_msg, "retry_after": now + _WAIT_PLEX_POLL_SECONDS}))
+                self._save_job(job.model_copy(update={
+                    "last_scan_retry_at": last_retry, "wait_started_at": wait_since,
+                    "strm_missing_paused": False, "last_error": st_msg, "retry_after": now + _WAIT_PLEX_POLL_SECONDS,
+                }))
                 return
 
             job = job.model_copy(update={
                 "phase": "cleanup_companions",
                 "files": [f.model_copy(update={"plex_local_gone": True}) for f in job.files],
-                "last_error": None, "retry_after": 0.0,
+                "wait_started_at": None, "strm_missing_paused": False, "last_error": None, "retry_after": 0.0,
             })
             if not self._save_job(job) or should_stop() or not self.enabled:
                 return
@@ -1371,18 +1383,31 @@ class ReleaseLocalManager:
 
         if job.phase == "cleanup_source":
             if not job.source_cleanup_task_ids:
+                now = self._clock()
                 st_code, st_msg = self._verify_plex_parts(job, require_local_gone=False)
                 if st_code == "strm_missing":
-                    self._save_job(job.model_copy(update={"last_error": st_msg, "retry_after": self._clock() + RETRY_INTERVAL_SECONDS}))
+                    self._save_job(job.model_copy(update={
+                        "strm_missing_paused": True, "last_error": st_msg, "retry_after": now + RETRY_INTERVAL_SECONDS,
+                    }))
                     return
                 if st_code == "error":
-                    self._save_job(job.model_copy(update={"last_error": st_msg, "retry_after": self._clock() + 15.0}))
+                    wait_since = job.wait_started_at if job.wait_started_at is not None else now
+                    self._save_job(job.model_copy(update={
+                        "wait_started_at": wait_since, "strm_missing_paused": False,
+                        "last_error": st_msg, "retry_after": now + 15.0,
+                    }))
                     return
                 tid = self._enqueue_source_cleanup_task(job, get_inv=get_inv)
                 if tid is None:
-                    self._save_job(job.model_copy(update={"last_error": "准备清理源文件与种子失败，稍后自动重试", "retry_after": self._clock() + 30.0}))
+                    self._save_job(job.model_copy(update={
+                        "wait_started_at": None, "strm_missing_paused": False,
+                        "last_error": "准备清理源文件与种子失败，稍后自动重试", "retry_after": now + 30.0,
+                    }))
                     return
-                job = job.model_copy(update={"source_cleanup_task_ids": [tid], "last_error": None})
+                job = job.model_copy(update={
+                    "source_cleanup_task_ids": [tid], "wait_started_at": None,
+                    "strm_missing_paused": False, "last_error": None,
+                })
                 if not self._save_job(job):
                     return
 
