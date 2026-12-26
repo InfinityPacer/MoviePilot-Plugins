@@ -97,6 +97,7 @@ class TaskFileItem(BaseModel):
     path: str = Field(description="本地文件绝对路径")
     role: Literal["source", "companion"] = Field(default="source", description="文件角色：source 源文件，companion 种子其余文件")
     size: Optional[int] = Field(default=None, ge=0, description="文件字节大小")
+    freed_size: int = Field(default=0, ge=0, description="实际释放的字节数，仅删掉最后一份硬链接时计入")
     done: bool = Field(default=False, description="是否已删除")
 
 
@@ -214,6 +215,7 @@ class CleanupFileRecord(BaseModel):
     name: str = Field(description="文件名")
     path: str = Field(description="本地文件路径")
     size: Optional[int] = Field(default=None, ge=0, description="文件字节大小")
+    freed_size: int = Field(default=0, ge=0, description="实际释放的字节数")
 
 
 class CleanupTorrentRecord(BaseModel):
@@ -221,6 +223,7 @@ class CleanupTorrentRecord(BaseModel):
 
     name: str = Field(description="种子名称")
     downloader: str = Field(description="所属下载器名称")
+    hash: str = Field(default="", description="种子哈希，用于按种子本身合并计数")
     reason: Optional[str] = Field(default=None, description="保留原因（已移除时为空）")
 
 

@@ -342,27 +342,31 @@ def _merge_kept_notes(existing: Sequence[str], incoming: Sequence[str]) -> list[
     return others
 
 
+def _torrent_record_key(t: CleanupTorrentRecord) -> tuple[str, str]:
+    return (t.downloader, t.hash or t.name)
+
+
 def _merge_activities(existing: RecentCleanupActivity, incoming: RecentCleanupActivity) -> RecentCleanupActivity:
     files_by_path: dict[str, CleanupFileRecord] = {f.path: f for f in existing.deleted_files}
     for f in incoming.deleted_files:
         files_by_path.setdefault(f.path, f)
     merged_files = list(files_by_path.values())
 
-    rem_by_key: dict[tuple[str, str], CleanupTorrentRecord] = {(t.downloader, t.name): t for t in existing.removed_torrents}
+    rem_by_key: dict[tuple[str, str], CleanupTorrentRecord] = {_torrent_record_key(t): t for t in existing.removed_torrents}
     for t in incoming.removed_torrents:
-        rem_by_key[(t.downloader, t.name)] = t
+        rem_by_key[_torrent_record_key(t)] = t
 
     kept_by_key: dict[tuple[str, str], CleanupTorrentRecord] = {
-        (t.downloader, t.name): t for t in existing.kept_torrents if (t.downloader, t.name) not in rem_by_key
+        _torrent_record_key(t): t for t in existing.kept_torrents if _torrent_record_key(t) not in rem_by_key
     }
     for t in incoming.kept_torrents:
-        if (t.downloader, t.name) not in rem_by_key:
-            kept_by_key[(t.downloader, t.name)] = t
+        if _torrent_record_key(t) not in rem_by_key:
+            kept_by_key[_torrent_record_key(t)] = t
 
     merged_hids = list(dict.fromkeys([*existing.deleted_history_ids, *incoming.deleted_history_ids]))
     merged_dirs = list(dict.fromkeys([*existing.removed_dirs, *incoming.removed_dirs]))
     merged_notes = _merge_kept_notes(existing.kept_notes, incoming.kept_notes)
-    freed = sum(f.size or 0 for f in merged_files)
+    freed = sum(f.freed_size for f in merged_files)
 
     merged = RecentCleanupActivity(
         activity_id=existing.activity_id,
@@ -417,7 +421,7 @@ def build_task_activity(
         removed_dirs=list(dict.fromkeys(removed_dirs)),
         deleted_history_count=len(hids),
         deleted_history_ids=hids,
-        freed_bytes=sum(f.size or 0 for f in files),
+        freed_bytes=sum(f.freed_size for f in files),
         completed_at=now,
     )
     return act.model_copy(update={"summary": _activity_summary(act)})
@@ -717,16 +721,17 @@ class CleanupExecutor:
                 self.finish_task(task, notice=AttentionItem(item_id=f"invalid:{task.task_id}", title=task.title, category="manual_check", reason="源文件大小已变化，可能是重新下载过的文件，已取消本次清理，请手动核对", location=entry.path, size=st.st_size, retryable=False, created_at=self._clock()))
                 return "invalid"
             actual_sz = st.st_size if stat.S_ISREG(st.st_mode) else entry.size
+            freed_sz = st.st_size if (stat.S_ISREG(st.st_mode) and st.st_nlink <= 1) else 0
             if stat.S_ISREG(st.st_mode):
                 try:
                     os.unlink(entry.path)
                 except FileNotFoundError:
-                    pass
+                    freed_sz = 0
                 except OSError as exc:
                     logger.warning(f"Cirvel 删除本地文件「{entry.path}」失败：{exc}")
                     self.defer_task(task, "删除本地文件失败，源文件与整理记录已保留，稍后会自动重试，请检查文件权限", category="disk_offline", location=entry.path)
                     return "paused"
-            task.files[idx] = entry.model_copy(update={"done": True, "size": actual_sz})
+            task.files[idx] = entry.model_copy(update={"done": True, "size": actual_sz, "freed_size": freed_sz})
             if not self.save_task(task):
                 return "paused"
         return "ok"
@@ -817,9 +822,9 @@ class CleanupExecutor:
             if not self.save_task(task):
                 return False
 
-        deleted_files = [CleanupFileRecord(name=PurePosixPath(f.path).name or f.path, path=f.path, size=f.size) for f in task.files]
-        rem_t = [CleanupTorrentRecord(name=t.name or t.hash, downloader=t.downloader) for t in task.torrents if t.action == "remove"]
-        kept_t = [CleanupTorrentRecord(name=t.name or t.hash, downloader=t.downloader, reason=_kept_torrent_reason(t.remaining_videos)) for t in task.torrents if t.action == "keep"]
+        deleted_files = [CleanupFileRecord(name=PurePosixPath(f.path).name or f.path, path=f.path, size=f.size, freed_size=f.freed_size) for f in task.files]
+        rem_t = [CleanupTorrentRecord(name=t.name or t.hash, downloader=t.downloader, hash=t.hash) for t in task.torrents if t.action == "remove"]
+        kept_t = [CleanupTorrentRecord(name=t.name or t.hash, downloader=t.downloader, hash=t.hash, reason=_kept_torrent_reason(t.remaining_videos)) for t in task.torrents if t.action == "keep"]
         notes = [f"下载器（{'、'.join(task.offline_downloaders)}）当前离线，那里的辅种未处理"] if task.offline_downloaders else []
         activity = build_task_activity(
             task, now=self._clock(), deleted_files=deleted_files, removed_torrents=rem_t,
