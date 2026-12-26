@@ -1,9 +1,10 @@
 """
 按目录对应与整理记录安全删除网盘视频文件单测。
 
-使用贴合宿主真实返回形态的存储替身（115 冷却、阿里云盘非根目录标识、OpenList 空列表与删除返回 False），
-覆盖目录对应优先、扩展名与大小校验、多记录精查、留存 STRM、停止/重整理/关开关/按映射作废、
-连续失败按存储冷却、三轮空目录收敛、配置页缓存与报错、多服务器校验及双开动态去重计数。
+使用贴合宿主真实返回形态的存储替身（115 冷却、阿里云盘非根目录标识、宿主列目录失败返回 None、
+OpenList 空列表与删除返回 False），覆盖目录对应优先、扩展名与大小校验、多记录分目录防误删、
+留存 STRM（网盘与本地清理双线）、双开重整理防误删、停止/关开关/按对应作废、连续失败按存储冷却与
+查询成功清零、空目录 10 分钟固定间隔三轮收敛（逐集推送）、配置页缓存报错及单/多台服务器校验。
 """
 
 from __future__ import annotations
@@ -21,15 +22,14 @@ from app.db.oper.downloadhistory import DownloadHistoryOper
 from app.db.oper.transferhistory import TransferHistoryOper
 from app.plugins.cirvel import Cirvel
 from app.plugins.cirvel.client import CirvelHttpClient, PlexServerEndpoint
-from app.plugins.cirvel.cloud_delete import CloudStorageAdapter
+from app.plugins.cirvel.cloud_delete import CloudDeleteBatchState, CloudStorageAdapter
 from app.plugins.cirvel.downloader_bridge import DownloaderBridge
 from app.plugins.cirvel.schemas import (
-    CloudMappingPreviewRequest,
+    CleanupTask,
     CloudPathMappingInput,
     IntegrationEvent,
     IntegrationEventItem,
     IntegrationEventPart,
-    PlexLibraryInfo,
     PlexServerStatus,
 )
 from app.schemas.exception import StorageQueryError
@@ -46,21 +46,11 @@ from tests.v3.cirvel.test_linked_cleanup import (
 
 
 def _seed_dated_history(*, date_ts: float, **kwargs: Any) -> int:
-    hid = _seed_history(**kwargs)
-    from app.db.models.transferhistory import TransferHistory
-    from app.db.session import SessionFactory
-
-    date_str = datetime.fromtimestamp(date_ts).strftime("%Y-%m-%d %H:%M:%S")
-    with SessionFactory() as db:
-        row = db.query(TransferHistory).filter(TransferHistory.id == hid).first()
-        assert row is not None
-        row.date = date_str
-        db.commit()
-    return hid
+    return _seed_history(date_ts=date_ts, **kwargs)
 
 
 class _FakeCloudChain:
-    """按宿主真实返回形态编写的 StorageChain 替身：115 冷却、阿里目录标识、OpenList 空列表与删除 False。"""
+    """按宿主真实返回形态编写的 StorageChain 替身：115 冷却、阿里目录标识、列目录失败返回 None 与删除返回 False。"""
 
     def __init__(self) -> None:
         self.files: dict[tuple[str, str], FileItem] = {}
@@ -74,6 +64,7 @@ class _FakeCloudChain:
         self.alipan_storages: set[str] = {"alipan-1"}
         self.openlist_fail_storages: set[str] = set()
         self.strict_errors: dict[tuple[str, str], Exception] = {}
+        self.list_none_dirs: set[tuple[str, str]] = set()
         self.empty_list_dirs: set[tuple[str, str]] = set()
         self.delete_fail_paths: set[tuple[str, str]] = set()
         self.delete_fail_storages: set[str] = set()
@@ -136,7 +127,9 @@ class _FakeCloudChain:
         norm = (fileitem.path or "/").rstrip("/") or "/"
         self.list_calls.append((fileitem.storage, norm, fileitem.fileid, fileitem.drive_id, recursion))
         assert recursion is False, "严禁递归列网盘目录"
-        # 宿主真实行为：115 冷却/OpenList 失败/阿里非根目录缺 fileid 均返回空列表。
+        # 宿主普通模块调度在列目录抛异常（如 115 FileNotFoundError）时吞掉异常并返回 None。
+        if (fileitem.storage, norm) in self.list_none_dirs:
+            return None
         if fileitem.storage in self.u115_cooldown_storages or fileitem.storage in self.openlist_fail_storages:
             return []
         if fileitem.storage in self.alipan_storages and norm != "/" and (not fileitem.fileid or not fileitem.drive_id):
@@ -278,7 +271,7 @@ def _clean_db() -> None:
 
 
 def test_ext_strm_positive_negative_and_folder_guard() -> None:
-    """带扩展名 STRM 正反例 + 查到文件夹拒删：确认不存在安静写动态不进需要处理（#12），绝不列目录。"""
+    """带扩展名 STRM 正反例与查到文件夹拒删：确认不存在安静写动态不进需要处理，绝不列目录。"""
     chain = _FakeCloudChain()
     chain.add_file("openlist-1", "/cloud/movies/Dune (2024)/Dune (2024).mkv", size=5000)
     chain.add_file("openlist-1", "/cloud/movies/Dune (2024)/Dune (2024).zh.srt", size=200)
@@ -300,7 +293,7 @@ def test_ext_strm_positive_negative_and_folder_guard() -> None:
     assert chain.delete_calls == [("openlist-1", "/cloud/movies/Dune (2024)/Dune (2024).mkv")]
     assert chain.list_calls == [] and chain.delete_media_file_calls == 0
 
-    # 2. #12 确认不存在 -> 结束并写进最近动态，不进需要处理
+    # 2. 确认不存在 -> 结束并写进最近动态，不进需要处理
     plugin._linked_cleanup.accept_events("id:srv1", [_strm_event("ev-ext-miss", "/plex/strm/movies/Ghost (2024)/Ghost (2024).mkv.strm", title="Ghost")])
     plugin._linked_cleanup.process_pending()
     assert len(chain.delete_calls) == 1
@@ -315,8 +308,8 @@ def test_ext_strm_positive_negative_and_folder_guard() -> None:
     assert any("DirTrap" in a.title and "文件夹" in a.reason for a in plugin.get_status().linked_cleanup.attention_items)
 
 
-def test_no_ext_strm_positive_negative_batch_list_once_ambiguous_empty_and_over_500() -> None:
-    """不带扩展名 STRM：同目录一批只列一次、重名不删、超 500 项照删、确认不存在写动态（#12）、空目录 3 轮收敛（#12）与恢复。"""
+def test_no_ext_strm_batch_cache_over_500_empty_dir_one_by_one_and_list_none_error() -> None:
+    """不带扩展名 STRM：同目录一批只列一次、超 500 项照删不误伤邻项、空目录按逐条推送 10 分钟重查且不停整盘、列目录返回 None 按失败重试绝不弃删。"""
     chain = _FakeCloudChain()
     for ep in ("S01E01", "S01E02", "S01E03", "S01E04"):
         chain.add_file("openlist-1", f"/cloud/tv/Show (2024)/Season 01/Show - {ep}.mkv", size=2000)
@@ -350,7 +343,7 @@ def test_no_ext_strm_positive_negative_batch_list_once_ambiguous_empty_and_over_
     assert ("openlist-1", "/cloud/tv/Show (2024)/Season 01/Show - S01E04.mkv") in chain.files
     assert ("openlist-1", "/cloud/tv/Show (2024)/Season 01/Show - S01E01.srt") in chain.files
 
-    # B/C/D/E 一起跑：非空目录里没有 Missing -> 安静结束写动态（#12），Twin/OnlyDir 仍进需要处理
+    # B/C/D/E：超 500 项删第 620 项，相邻第 619/621 项完好；非空目录无匹配写动态
     plugin._linked_cleanup.accept_events("id:srv1", [
         _strm_event("ev-twin", "/plex/strm/movies/Twin (2024)/Twin (2024).strm", title="Twin"),
         _strm_event("ev-none", "/plex/strm/movies/Other (2024)/Missing (2024).strm", title="Missing"),
@@ -363,43 +356,82 @@ def test_no_ext_strm_positive_negative_batch_list_once_ambiguous_empty_and_over_
     assert ("openlist-1", "/cloud/movies/Other (2024)/Other (2024).mkv") in chain.files
     assert ("openlist-1", "/cloud/movies/OnlyDir (2024)/OnlyDir (2024)") in chain.dirs
     assert ("openlist-1", "/cloud/movies/BigDir/Item_0620.mkv") not in chain.files
+    assert ("openlist-1", "/cloud/movies/BigDir/Item_0619.mkv") in chain.files
+    assert ("openlist-1", "/cloud/movies/BigDir/Item_0621.mkv") in chain.files
     att_by_title = {a.title: a for a in plugin.get_status().linked_cleanup.attention_items}
     assert att_by_title["Twin (2024)"].category == "cloud_ambiguous"
     assert "文件夹" in att_by_title["OnlyDir (2024)"].reason
     assert "Missing (2024)" not in att_by_title
     assert any("Missing" in a.title and "已不存在" in a.summary for a in plugin.get_status().linked_cleanup.recent_activities)
 
-    # F. 列表为空先重试，恢复后正常删除；持续空目录连续 3 轮后按已不存在结束（#12）
+    # F. 空目录固定 10 分钟重查且不计入连续失败：恢复前不误弃，60 秒未到不重查，满 10 分钟恢复后删掉
     chain.add_file("openlist-1", "/cloud/movies/EmptyRetry/EmptyRetry.mkv", size=1234)
     chain.empty_list_dirs.add(("openlist-1", "/cloud/movies/EmptyRetry"))
     plugin._linked_cleanup.accept_events("id:srv1", [_strm_event("ev-empty", "/plex/strm/movies/EmptyRetry/EmptyRetry.strm", title="EmptyRetry")])
     plugin._linked_cleanup.process_pending()
     assert ("openlist-1", "/cloud/movies/EmptyRetry/EmptyRetry.mkv") in chain.files
     assert len(plugin.get_status().linked_cleanup.tasks) == 1
+    assert plugin._linked_cleanup.cloud_delete.storage_paused_remaining("openlist-1") is None
 
     chain.empty_list_dirs.clear()
-    clock_box[0] += 60.0
+    clock_box[0] += 60.0  # 未满 10 分钟不到重查时间
+    plugin._linked_cleanup.process_pending()
+    assert ("openlist-1", "/cloud/movies/EmptyRetry/EmptyRetry.mkv") in chain.files
+    clock_box[0] += 550.0  # 满 10 分钟后恢复删除
     plugin._linked_cleanup.process_pending()
     assert ("openlist-1", "/cloud/movies/EmptyRetry/EmptyRetry.mkv") not in chain.files
 
-    # 真·空目录连续 3 轮（含跨存储冷却等待）-> 第 3 轮直接结束写动态
+    # G. 真实逐条推送（一集一次推送）删空目录整季：不触发整盘停 10 分钟（同盘其他电影立刻可删），
+    #    后续同一批第 3 轮只列 1 次目录，连续 3 轮（间隔各 10 分钟）后收敛为 1 条动态
     chain.add_dir("openlist-1", "/cloud/tv/GoneShow/Season 01")
-    plugin._linked_cleanup.accept_events("id:srv1", [
-        _strm_event(f"ev-emp3-{i}", f"/plex/strm/tv/GoneShow/Season 01/S01E0{i}.strm", item_type="episode", show_title="GoneShow", season=1, episode=i, request_id="req-emp3")
-        for i in (1, 2, 3)
-    ])
-    for step in range(3):
+    chain.add_file("openlist-1", "/cloud/movies/NormalNow/NormalNow.mkv", size=2000)
+    for i in (1, 2, 3):
+        plugin._linked_cleanup.accept_events("id:srv1", [
+            _strm_event(f"ev-emp3-{i}", f"/plex/strm/tv/GoneShow/Season 01/S01E0{i}.strm", item_type="episode", show_title="GoneShow", season=1, episode=i, request_id="req-emp3")
+        ])
         plugin._linked_cleanup.process_pending()
-        if step < 2:
-            assert len(plugin.get_status().linked_cleanup.tasks) == 3
-            clock_box[0] += 610.0
+    assert plugin._linked_cleanup.cloud_delete.storage_paused_remaining("openlist-1") is None
+    assert len(plugin.get_status().linked_cleanup.tasks) == 3
+
+    # 同存储上的正常电影不受空目录影响，立刻删掉
+    plugin._linked_cleanup.accept_events("id:srv1", [_strm_event("ev-norm-now", "/plex/strm/movies/NormalNow/NormalNow.mkv.strm", title="NormalNow")])
+    plugin._linked_cleanup.process_pending()
+    assert ("openlist-1", "/cloud/movies/NormalNow/NormalNow.mkv") not in chain.files
+
+    # 第 2 轮（+610s）与第 3 轮（+610s）：每轮整季同目录只列 1 次，第 3 轮全部收敛合并为 1 条动态
+    clock_box[0] += 610.0
+    before_r2 = len([c for c in chain.list_calls if c[1] == "/cloud/tv/GoneShow/Season 01"])
+    plugin._linked_cleanup.process_pending()
+    assert len([c for c in chain.list_calls if c[1] == "/cloud/tv/GoneShow/Season 01"]) == before_r2 + 1
+    assert len(plugin.get_status().linked_cleanup.tasks) == 3
+
+    clock_box[0] += 610.0
+    before_r3 = len([c for c in chain.list_calls if c[1] == "/cloud/tv/GoneShow/Season 01"])
+    plugin._linked_cleanup.process_pending()
+    assert len([c for c in chain.list_calls if c[1] == "/cloud/tv/GoneShow/Season 01"]) == before_r3 + 1
     assert plugin.get_status().linked_cleanup.tasks == []
     emp3_acts = [a for a in plugin.get_status().linked_cleanup.recent_activities if a.title == "GoneShow"]
     assert len(emp3_acts) == 1 and emp3_acts[0].item_count == 3 and "已不存在" in emp3_acts[0].summary
 
+    # H. 宿主 list_files 返回 None 算读取失败，绝不当空目录累计三轮弃删，恢复后正常删掉
+    chain.add_file("openlist-1", "/cloud/movies/ListNone/ListNone.mkv", size=2000)
+    chain.list_none_dirs.add(("openlist-1", "/cloud/movies/ListNone"))
+    plugin._linked_cleanup.accept_events("id:srv1", [_strm_event("ev-lnone", "/plex/strm/movies/ListNone/ListNone.strm", title="ListNone")])
+    for _ in range(4):
+        plugin._linked_cleanup.process_pending()
+        clock_box[0] += 610.0
+    assert ("openlist-1", "/cloud/movies/ListNone/ListNone.mkv") in chain.files
+    assert len(plugin.get_status().linked_cleanup.tasks) == 1
+    assert plugin.get_status().linked_cleanup.tasks[0].empty_dir_rounds == 0
 
-def test_115_cooldown_consecutive_failure_pause_storage_isolation_attempts_order_and_restart() -> None:
-    """#13 & #19：115 冷却真实返回形态、连续 2 次状态无法确认（含删除 False）按存储停 10 分钟、跨逐条推送生效、他盘不受影响、少重试先做、重启续做。"""
+    chain.list_none_dirs.clear()
+    plugin._linked_cleanup.process_pending()
+    assert ("openlist-1", "/cloud/movies/ListNone/ListNone.mkv") not in chain.files
+    assert plugin.get_status().linked_cleanup.tasks == []
+
+
+def test_115_cooldown_cache_pause_query_success_reset_attempts_order_and_restart() -> None:
+    """115 冷却真实返回形态、暂停检查先于目录缓存、查询成功清零连续失败、他盘不受影响、少重试先做与重启续做。"""
     chain = _FakeCloudChain()
     for i in range(1, 5):
         chain.add_file("u115-1", f"/115/movies/M{i}/M{i}.mkv", size=2000)
@@ -414,7 +446,7 @@ def test_115_cooldown_consecutive_failure_pause_storage_isolation_attempts_order
     ])
     p1._linked_cleanup.configure(enabled=False, protected_tags=["H&R"], cloud_delete_enabled=True)
 
-    # 模拟逐条推送（每次 accept + process）：115 处于冷却期，M1 失败(1次)、M2 失败(2次 -> u115-1 停 10 分钟)
+    # 1. 逐条推送：115 冷却时 M1 失败(1次)、M2 失败(2次 -> u115-1 停 10 分钟)，M3 期间零请求，openlist-1 照删
     chain.u115_cooldown_storages.add("u115-1")
     p1._linked_cleanup.accept_events("id:srv1", [_strm_event("ev-c1", "/plex/115/movies/M1/M1.mkv.strm", title="M1")])
     p1._linked_cleanup.process_pending()
@@ -426,7 +458,6 @@ def test_115_cooldown_consecutive_failure_pause_storage_isolation_attempts_order
     assert len(chain.strict_calls) == 2
     assert p1._linked_cleanup.cloud_delete.storage_paused_remaining("u115-1") == pytest.approx(600.0, abs=2.0)
 
-    # M3、M4 在 10 分钟内逐条到达：绝不向 u115-1 发请求！而 openlist-1 上的 OL1 正常立刻删掉（他盘不受影响）
     p1._linked_cleanup.accept_events("id:srv1", [_strm_event("ev-c3", "/plex/115/movies/M3/M3.mkv.strm", title="M3")])
     p1._linked_cleanup.process_pending()
     p1._linked_cleanup.accept_events("id:srv1", [_strm_event("ev-ol1", "/plex/ol/movies/OL1/OL1.mkv.strm", title="OL1")])
@@ -437,9 +468,8 @@ def test_115_cooldown_consecutive_failure_pause_storage_isolation_attempts_order
     ]
     assert ("openlist-1", "/ol/movies/OL1/OL1.mkv") not in chain.files
 
-    # 验证少尝试次数优先：M3 attempts=0，M1/M2 attempts=1 -> 10 分钟后恢复时先处理 M3 再处理 M1/M2
+    # 2. 少尝试次数优先 + 重启续做：M3(attempts=0) 在 M1(attempts=1) 前先删
     chain.u115_cooldown_storages.clear()
-    # 故意让 M1 删除返回 False，确认 M3(attempts=0) 在 M1(attempts=1) 之前先删掉！
     chain.delete_fail_paths.add(("u115-1", "/115/movies/M1/M1.mkv"))
     clock_box[0] += 605.0
     p2, _ = _make_cloud_plugin(chain, store=store, clock_box=clock_box)
@@ -455,35 +485,46 @@ def test_115_cooldown_consecutive_failure_pause_storage_isolation_attempts_order
     assert u115_del_order[0] == "/115/movies/M3/M3.mkv"
     assert ("u115-1", "/115/movies/M3/M3.mkv") not in chain.files
     assert ("u115-1", "/115/movies/M2/M2.mkv") not in chain.files
-    assert ("u115-1", "/115/movies/M1/M1.mkv") in chain.files  # 删除返回 False 留待重试
+    assert ("u115-1", "/115/movies/M1/M1.mkv") in chain.files
 
-    # 连续两次删除返回 False 同样触发 10 分钟停盘（即使精确查询每次都成功！），一次成功后计数清零
-    chain.add_file("u115-1", "/115/movies/DF1/DF1.mkv", size=2000)
-    chain.add_file("u115-1", "/115/movies/DF2/DF2.mkv", size=2000)
-    chain.delete_fail_storages.add("u115-1")
-    p2._linked_cleanup.accept_events("id:srv1", [_strm_event("ev-df1", "/plex/115/movies/DF1/DF1.mkv.strm", title="DF1")])
+    # 3. 查询成功即清零连续失败：M1 刚删除失败(streak=1) -> M4 精确查询成功(streak 清零) -> M4 删除返回 False(streak=1，不停盘！)
+    chain.delete_fail_paths.add(("u115-1", "/115/movies/M4/M4.mkv"))
+    p2._linked_cleanup.accept_events("id:srv1", [_strm_event("ev-c4", "/plex/115/movies/M4/M4.mkv.strm", title="M4")])
     p2._linked_cleanup.process_pending()
     assert p2._linked_cleanup.cloud_delete.storage_paused_remaining("u115-1") is None
-    p2._linked_cleanup.accept_events("id:srv1", [_strm_event("ev-df2", "/plex/115/movies/DF2/DF2.mkv.strm", title="DF2")])
+
+    # 4. 暂停检查先于目录缓存：同季 3 集（不带扩展名）列目录命中缓存后，前两集连续删除返回 False 触发暂停，第 3 集绝不发删除请求！
+    chain.delete_fail_paths.clear()
+    for ep in (1, 2, 3):
+        chain.add_file("u115-1", f"/115/tv/BatchFail/Season 01/S01E0{ep}.mkv", size=2000)
+    chain.delete_fail_storages.add("u115-1")
+    before_del = len(chain.delete_calls)
+    p2._linked_cleanup.accept_events("id:srv1", [
+        _strm_event(f"ev-bf-{ep}", f"/plex/115/tv/BatchFail/Season 01/S01E0{ep}.strm", item_type="episode", show_title="BatchFail", season=1, episode=ep, request_id="req-bf")
+        for ep in (1, 2, 3)
+    ])
     p2._linked_cleanup.process_pending()
+    bf_dels = [p for st, p in chain.delete_calls[before_del:] if st == "u115-1" and "BatchFail" in p]
+    assert len(bf_dels) == 2
     assert p2._linked_cleanup.cloud_delete.storage_paused_remaining("u115-1") is not None
 
-    # 冷却结束且恢复后，剩余任务全部删完且失败计数清零
+    # 冷却结束且恢复后，剩余全部删完且失败计数清零
     chain.delete_fail_storages.clear()
-    chain.delete_fail_paths.clear()
     clock_box[0] += 610.0
     p2._linked_cleanup.process_pending()
     assert p2._linked_cleanup.get_status().tasks == []
     assert p2._linked_cleanup.cloud_delete.storage_paused_remaining("u115-1") is None
 
 
-def test_overlapping_mappings_per_mapping_id_invalidation_and_switch_off_cancel(tmp_path: Path) -> None:
-    """#9 & #10：重叠映射取更深前缀；加无关对应不作废旧任务；改删用到的对应才作废并写「网盘文件未删除」；关开关作废待办，停用整个插件不作废。"""
+def test_overlapping_mappings_match_based_invalidation_and_switch_off_cancel(tmp_path: Path) -> None:
+    """重叠映射取更深前缀；加无关对应不作废旧任务；改删对应、新增更具体子目录对应或给无对应任务补配对应均作废；关开关作废，停用插件不作废。"""
     chain = _FakeCloudChain()
     chain.add_file("openlist-1", "/all/movies/Overlap/Overlap.mkv", size=2000)
     chain.add_file("openlist-1", "/dedicated/Overlap/Overlap.mkv", size=2000)
     chain.add_file("openlist-1", "/dedicated/Stale/Stale.mkv", size=2000)
     chain.add_file("openlist-1", "/dedicated/KeepRunning/KeepRunning.mkv", size=2000)
+    chain.add_file("openlist-1", "/all/archive/SubShow/S01E01.mkv", size=2000)
+    chain.add_file("u115-1", "/u/LateMapped/LateMapped.mkv", size=2000)
     chain.add_file("openlist-1", "/dedicated/LocalOnly/LocalOnly.mkv", size=2000)
     chain.add_file("openlist-1", "/new-target/SwitchOff/SwitchOff.mkv", size=2000)
 
@@ -497,6 +538,13 @@ def test_overlapping_mappings_per_mapping_id_invalidation_and_switch_off_cancel(
         dest_fileitem={"storage": "openlist-1", "path": "/new-target/SwitchOff/SwitchOff.mkv", "size": 2000},
         title="SwitchOff", downloader="qb", download_hash="h-sw-off",
     )
+    _seed_history(
+        src=tmp_path / "lm.mkv",
+        dest=Path("/u/LateMapped/LateMapped.mkv"),
+        dest_storage="u115-1",
+        dest_fileitem={"storage": "u115-1", "path": "/u/LateMapped/LateMapped.mkv", "size": 2000},
+        title="LateMapped", downloader=None, download_hash=None, add_download_file=False,
+    )
     qb = _FakeQbClient()
     qb.add_torrent(thash="h-sw-off", name="SwitchOff", save_path=(dl_root / "qb").as_posix(), files=[{"id": 0, "name": "SwitchOff/SwitchOff.mkv", "size": 2000, "priority": 1}])
     dl_helper = _FakeDownloaderHelper()
@@ -505,7 +553,7 @@ def test_overlapping_mappings_per_mapping_id_invalidation_and_switch_off_cancel(
     clock_box = [time.time() + 10.0]
     plugin, _ = _make_cloud_plugin(chain, dl_helper=dl_helper, clock_box=clock_box)
     plugin._download_roots = (dl_root.as_posix(),)
-    saved1, _ = plugin._linked_cleanup.cloud_delete.save_mappings([
+    saved1 = plugin._linked_cleanup.cloud_delete.save_mappings([
         CloudPathMappingInput(plex_prefix="/plex/strm", storage="openlist-1", cloud_prefix="/all"),
         CloudPathMappingInput(plex_prefix="/plex/strm/movies", storage="openlist-1", cloud_prefix="/dedicated"),
     ])
@@ -530,43 +578,47 @@ def test_overlapping_mappings_per_mapping_id_invalidation_and_switch_off_cancel(
     plugin._linked_cleanup.process_pending()
     assert ("openlist-1", "/dedicated/LocalOnly/LocalOnly.mkv") in chain.files
 
-    # 3. #10 新增一条无关对应 -> 原对应 mapping_id 不变，旧待办 KeepRunning 不作废照常删！
-    plugin._linked_cleanup.accept_events("id:srv1", [_strm_event("ev-keep-run", "/plex/strm/movies/KeepRunning/KeepRunning.mkv.strm", title="KeepRunning")])
-    saved2, removed2 = plugin._linked_cleanup.cloud_delete.save_mappings([
+    # 3. 新增无关对应 -> KeepRunning 不受影响；新增更具体子目录对应 -> 覆盖到的 SubShow 作废；给无对应任务补配对应 -> LateMapped 作废
+    plugin._linked_cleanup.accept_events("id:srv1", [
+        _strm_event("ev-keep-run", "/plex/strm/movies/KeepRunning/KeepRunning.mkv.strm", title="KeepRunning"),
+        _strm_event("ev-child-cov", "/plex/strm/archive/SubShow/S01E01.mkv.strm", title="SubShow"),
+        _strm_event("ev-late-map", "/plex/late/LateMapped/LateMapped.mkv.strm", title="LateMapped"),
+    ])
+    saved2 = plugin._linked_cleanup.cloud_delete.save_mappings([
         CloudPathMappingInput(plex_prefix="/plex/strm", storage="openlist-1", cloud_prefix="/all"),
         CloudPathMappingInput(plex_prefix="/plex/strm/movies", storage="openlist-1", cloud_prefix="/dedicated"),
+        CloudPathMappingInput(plex_prefix="/plex/strm/archive", storage="u115-1", cloud_prefix="/archive"),
+        CloudPathMappingInput(plex_prefix="/plex/late", storage="openlist-1", cloud_prefix="/late"),
         CloudPathMappingInput(plex_prefix="/plex/other", storage="u115-1", cloud_prefix="/other"),
     ])
-    assert removed2 == set()
     assert next(m.mapping_id for m in saved2 if m.plex_prefix == "/plex/strm/movies") == mid_movies
-    assert plugin._linked_cleanup.invalidate_mapping_cloud_tasks(removed2) == 0
+    assert plugin._linked_cleanup.invalidate_mapping_cloud_tasks() == 2
     plugin._linked_cleanup.process_pending()
     assert ("openlist-1", "/dedicated/KeepRunning/KeepRunning.mkv") not in chain.files
+    assert ("openlist-1", "/all/archive/SubShow/S01E01.mkv") in chain.files
+    assert ("u115-1", "/u/LateMapped/LateMapped.mkv") in chain.files
 
-    # 4. #10 修改用到的那条对应 -> 仅作废它的待办，提示写「网盘文件未删除」，不写「无需处理」
+    # 4. 修改用到的那条对应 -> 仅作废它的待办，提示写「网盘文件未删除」，不写「无需处理」
     plugin._linked_cleanup.accept_events("id:srv1", [_strm_event("ev-stale-map", "/plex/strm/movies/Stale/Stale.mkv.strm", title="Stale")])
-    _, removed3 = plugin._linked_cleanup.cloud_delete.save_mappings([
+    plugin._linked_cleanup.cloud_delete.save_mappings([
         CloudPathMappingInput(plex_prefix="/plex/strm/movies", storage="openlist-1", cloud_prefix="/new-target"),
     ])
-    assert mid_movies in removed3
-    assert plugin._linked_cleanup.invalidate_mapping_cloud_tasks(removed3) == 1
+    assert plugin._linked_cleanup.invalidate_mapping_cloud_tasks() == 1
     plugin._linked_cleanup.process_pending()
     assert ("openlist-1", "/dedicated/Stale/Stale.mkv") in chain.files
     stale_act = next(a for a in plugin.get_status().linked_cleanup.recent_activities if "Stale" in a.title)
     assert "网盘文件未删除" in stale_act.summary and "无需处理" not in stale_act.summary
 
-    # 5. #9 停用整个插件不作废未删完待办；关掉「删除网盘文件」开关才作废并写「已停止，还有 N 个网盘文件未删除」
+    # 5. 停用整个插件不作废待办；关「删除网盘文件」作废并写「已停止，还有 2 个网盘文件未删除」，重开不再删旧文件
     chain.add_file("openlist-1", "/new-target/PendA/PendA.mkv", size=2000)
     chain.add_file("openlist-1", "/new-target/PendB/PendB.mkv", size=2000)
     plugin._linked_cleanup.accept_events("id:srv1", [
         _strm_event("ev-pa", "/plex/strm/movies/PendA/PendA.mkv.strm", title="PendA", request_id="req-pend"),
         _strm_event("ev-pb", "/plex/strm/movies/PendB/PendB.mkv.strm", title="PendB", request_id="req-pend"),
     ])
-    # 停用整个插件 -> 待办保留
     plugin._linked_cleanup.configure(enabled=False, protected_tags=["H&R"], cloud_delete_enabled=False, plugin_enabled=False)
     assert len([t for t in plugin.get_status().linked_cleanup.tasks if t.kind == "cloud_delete"]) == 2
 
-    # 仅关掉「删除网盘文件」（插件整体仍启用）-> 立即作废并写动态，之后重开也不再删旧文件
     plugin._linked_cleanup.configure(enabled=True, protected_tags=["H&R"], cloud_delete_enabled=False, plugin_enabled=True)
     assert [t for t in plugin.get_status().linked_cleanup.tasks if t.kind == "cloud_delete"] == []
     assert any("已停止，还有 2 个网盘文件未删除" in a.summary for a in plugin.get_status().linked_cleanup.recent_activities)
@@ -579,7 +631,6 @@ def test_overlapping_mappings_per_mapping_id_invalidation_and_switch_off_cancel(
     assert ("openlist-1", "/new-target/SwitchOff/SwitchOff.mkv") in chain.files
     assert not src_off.exists() and "h-sw-off" not in qb.torrents and TransferHistoryOper().get(hid_off) is None
 
-    # 重开开关后旧 PendA/PendB 绝不会突然被删
     plugin._linked_cleanup.configure(enabled=True, protected_tags=["H&R"], cloud_delete_enabled=True, plugin_enabled=True)
     plugin._linked_cleanup.process_pending()
     assert ("openlist-1", "/new-target/PendA/PendA.mkv") in chain.files
@@ -587,7 +638,7 @@ def test_overlapping_mappings_per_mapping_id_invalidation_and_switch_off_cancel(
 
 
 def test_history_cloud_delete_without_mapping_size_rules_and_dual_switch_dedup(tmp_path: Path) -> None:
-    """#4 & #17：无对应按整理记录直删；115 旧记录目标大小不准但源大小准放行、缺大小不拒删、两侧都不等才停；双开同集动态只算 1 项。"""
+    """无对应按整理记录直删：115 旧记录源大小准放行、缺大小不拒删、两侧不等才停；双开离线续做与动态同集只算 1 项。"""
     chain = _FakeCloudChain()
     chain.add_file("openlist-1", "/115/movies/HistCloudOk (2024)/HistCloudOk (2024).mkv", size=4096)
     chain.add_file("openlist-1", "/115/movies/HistCloudDiff (2024)/HistCloudDiff (2024).mkv", size=9999)
@@ -607,14 +658,12 @@ def test_history_cloud_delete_without_mapping_size_rules_and_dual_switch_dedup(t
         dest_storage="openlist-1", dest_fileitem={"storage": "openlist-1", "path": "/115/movies/HistCloudDiff (2024)/HistCloudDiff (2024).mkv", "size": 4096},
         title="HistCloudDiff", year="2024", downloader=None, download_hash=None, add_download_file=False,
     )
-    # #4：115 旧记录目标大小不准（按 3.2MB 约数），源大小 3412345 准确 -> 照删
     _seed_dated_history(
         src=tmp_path / "s3.mkv", dest=Path("/115/movies/Old115Fast (2024)/Old115Fast (2024).mkv"), date_ts=base_ts,
         src_storage="local", src_fileitem={"storage": "local", "path": (tmp_path / "s3.mkv").as_posix(), "size": 3412345},
         dest_storage="u115-1", dest_fileitem={"storage": "u115-1", "path": "/115/movies/Old115Fast (2024)/Old115Fast (2024).mkv", "size": 3400000},
         title="Old115Fast", year="2024", downloader=None, download_hash=None, add_download_file=False,
     )
-    # #4：网盘返回 size=None -> 取不到大小不比，不拒删
     _seed_dated_history(
         src=tmp_path / "s4.mkv", dest=Path("/115/movies/NoCloudSize (2024)/NoCloudSize (2024).mkv"), date_ts=base_ts,
         src_storage="local", src_fileitem={"storage": "local", "path": (tmp_path / "s4.mkv").as_posix(), "size": 4096},
@@ -640,7 +689,7 @@ def test_history_cloud_delete_without_mapping_size_rules_and_dual_switch_dedup(t
     act = next(a for a in plugin.get_status().linked_cleanup.recent_activities if "HistCloudOk" in a.title)
     assert act.poster == "https://img/hc.jpg" and act.freed_bytes == 4096
 
-    # 双开回归 + #17：网盘先离线（本地先清记录），恢复后凭绑定目标照删；同集本地+网盘合成 1 项（不翻倍成 2）
+    # 双开离线续做 + 同集动态只算 1 项
     dl_root = tmp_path / "dl-dual"
     s_both = dl_root / "HistBoth (2024).mkv"
     _write_file(s_both, b"R" * 4096)
@@ -662,22 +711,24 @@ def test_history_cloud_delete_without_mapping_size_rules_and_dual_switch_dedup(t
     p_both._linked_cleanup.process_pending()
     assert not s_both.exists() and TransferHistoryOper().get(hid_both) is None
     assert ("openlist-1", "/115/movies/HistBoth (2024)/HistBoth (2024).mkv") in chain.files
+    assert len(p_both.get_status().linked_cleanup.tasks) == 1
 
     chain.openlist_fail_storages.clear()
     clock_box[0] += 60.0
     p_both._linked_cleanup.process_pending()
     assert ("openlist-1", "/115/movies/HistBoth (2024)/HistBoth (2024).mkv") not in chain.files
+    assert p_both.get_status().linked_cleanup.tasks == []
     both_acts = [a for a in p_both.get_status().linked_cleanup.recent_activities if a.title == "HistBoth"]
     assert len(both_acts) == 1 and both_acts[0].item_count == 1
 
 
-def test_mapping_priority_extension_guard_strm_exclusion_and_multi_history(tmp_path: Path) -> None:
-    """#1 #2 #3 #5：目录对应优先于同名整理记录；带扩展名要求完整文件名一致（含 linked_cleanup）；网盘排除 .strm；多条记录逐条精查。"""
+def test_mapping_priority_extension_strm_exclusion_and_multi_history_cross_dir_guard(tmp_path: Path) -> None:
+    """目录对应优先；带扩展名完整匹配；排除 .strm；无对应且缺大小时跨目录/跨盘多记录停下提示配对应，同目录换后缀或已知大小照删。"""
     chain = _FakeCloudChain()
     base_ts = time.time() - 3600.0
     dl_root = tmp_path / "dl"
 
-    # #1 & #2：u115-1 有 4K 整理记录（含本地源），openlist-1 配了 1080p 目录对应 -> 删 1080p STRM 只删 openlist-1，不动 u115-1 也不动 4K 本地源！
+    # 1. 目录对应优先：u115 有 4K 整理记录与本地源，openlist 配了 1080p 对应 -> 只删 openlist 1080p，不动 u115 与本地源
     src_4k = dl_root / "Foo.4K.mkv"
     _write_file(src_4k, b"4" * 5000)
     hid_4k = _seed_dated_history(
@@ -689,7 +740,7 @@ def test_mapping_priority_extension_guard_strm_exclusion_and_multi_history(tmp_p
     chain.add_file("u115-1", "/4k/Foo (2024)/Foo (2024).mkv", size=5000)
     chain.add_file("openlist-1", "/1080p/Foo (2024)/Foo (2024).mkv", size=2000)
 
-    # #2：带扩展名 STRM（Bar.mp4.strm）绝不匹配 Bar.mkv 整理记录（云端与本地均不误删）
+    # 2. 带扩展名 STRM（Bar.mp4.strm）绝不匹配 Bar.mkv 记录
     src_bar = dl_root / "Bar.mkv"
     _write_file(src_bar, b"B" * 3000)
     hid_bar = _seed_dated_history(
@@ -700,7 +751,7 @@ def test_mapping_priority_extension_guard_strm_exclusion_and_multi_history(tmp_p
     )
     chain.add_file("u115-1", "/u/Bar (2024)/Bar (2024).mkv", size=3000)
 
-    # #3：网盘同目录并存 .mkv 与 .strm -> 只删 .mkv 不报重名；目录里只有 .strm 不误删；整理记录 dest 为 .strm 跳过
+    # 3. 排除网盘 .strm 候选与目标为 .strm 的整理记录
     chain.add_file("openlist-1", "/1080p/MixStrm (2024)/MixStrm (2024).mkv", size=2000)
     chain.add_file("openlist-1", "/1080p/MixStrm (2024)/MixStrm (2024).strm", size=80)
     chain.add_file("openlist-1", "/1080p/OnlyStrm (2024)/OnlyStrm (2024).strm", size=80)
@@ -712,7 +763,7 @@ def test_mapping_priority_extension_guard_strm_exclusion_and_multi_history(tmp_p
     )
     chain.add_file("u115-1", "/u/RecStrm (2024)/RecStrm (2024).strm", size=80)
 
-    # #5：多条匹配记录（洗版换后缀 mkv -> mp4）：旧 mkv 已不在，只剩 mp4 -> 照删；两条都还在 -> 停下
+    # 4a. 同目录洗版换后缀（mkv 已删，mp4 仍在），缺大小也照删
     _seed_dated_history(
         src=tmp_path / "u1.mkv", dest=Path("/u/Upgraded (2024)/Upgraded (2024).mkv"), date_ts=base_ts,
         src_storage="local", dest_storage="u115-1",
@@ -727,6 +778,7 @@ def test_mapping_priority_extension_guard_strm_exclusion_and_multi_history(tmp_p
     )
     chain.add_file("u115-1", "/u/Upgraded (2024)/Upgraded (2024).mp4", size=3500)
 
+    # 4b. 同目录两条都还在 -> 停下
     _seed_dated_history(
         src=tmp_path / "b1.mkv", dest=Path("/u/BothLive (2024)/BothLive (2024).mkv"), date_ts=base_ts,
         src_storage="local", dest_storage="u115-1",
@@ -741,6 +793,36 @@ def test_mapping_priority_extension_guard_strm_exclusion_and_multi_history(tmp_p
     )
     chain.add_file("u115-1", "/u/BothLive (2024)/BothLive (2024).mkv", size=3000)
     chain.add_file("u115-1", "/u/BothLive (2024)/BothLive (2024).mp4", size=3500)
+
+    # 4c. 跨目录多记录（1080p 早已不在，只剩 4K）且 STRM 大小未知 -> 绝不能改删 4K，必须停下提示配目录对应！
+    _seed_dated_history(
+        src=tmp_path / "cd1.mkv", dest=Path("/1080p/CrossDir (2024)/CrossDir (2024).mkv"), date_ts=base_ts,
+        src_storage="local", dest_storage="u115-1",
+        dest_fileitem={"storage": "u115-1", "path": "/1080p/CrossDir (2024)/CrossDir (2024).mkv", "size": 2000},
+        title="CrossDir", year="2024", downloader=None, download_hash=None, add_download_file=False,
+    )
+    _seed_dated_history(
+        src=tmp_path / "cd2.mkv", dest=Path("/4k/CrossDir (2024)/CrossDir (2024).mkv"), date_ts=base_ts + 60,
+        src_storage="local", dest_storage="u115-1",
+        dest_fileitem={"storage": "u115-1", "path": "/4k/CrossDir (2024)/CrossDir (2024).mkv", "size": 8000},
+        title="CrossDir", year="2024", downloader=None, download_hash=None, add_download_file=False,
+    )
+    chain.add_file("u115-1", "/4k/CrossDir (2024)/CrossDir (2024).mkv", size=8000)
+
+    # 4d. 跨目录多记录但 STRM 大小已知（匹配唯一大小）-> 照常删除
+    _seed_dated_history(
+        src=tmp_path / "ks1.mkv", dest=Path("/dir-a/KnownSz (2024)/KnownSz (2024).mkv"), date_ts=base_ts,
+        src_storage="local", dest_storage="u115-1",
+        dest_fileitem={"storage": "u115-1", "path": "/dir-a/KnownSz (2024)/KnownSz (2024).mkv", "size": 7777},
+        title="KnownSz", year="2024", downloader=None, download_hash=None, add_download_file=False,
+    )
+    _seed_dated_history(
+        src=tmp_path / "ks2.mkv", dest=Path("/dir-b/KnownSz (2024)/KnownSz (2024).mkv"), date_ts=base_ts + 60,
+        src_storage="local", dest_storage="openlist-1",
+        dest_fileitem={"storage": "openlist-1", "path": "/dir-b/KnownSz (2024)/KnownSz (2024).mkv", "size": 7777},
+        title="KnownSz", year="2024", downloader=None, download_hash=None, add_download_file=False,
+    )
+    chain.add_file("openlist-1", "/dir-b/KnownSz (2024)/KnownSz (2024).mkv", size=7777)
 
     plugin, _ = _make_cloud_plugin(chain)
     plugin._download_roots = (dl_root.as_posix(),)
@@ -757,67 +839,93 @@ def test_mapping_priority_extension_guard_strm_exclusion_and_multi_history(tmp_p
         _strm_event("ev-recs", "/unmapped/RecStrm (2024)/RecStrm (2024).strm", title="RecStrm"),
         _strm_event("ev-upg", "/unmapped/Upgraded (2024)/Upgraded (2024).strm", title="Upgraded"),
         _strm_event("ev-both", "/unmapped/BothLive (2024)/BothLive (2024).strm", title="BothLive"),
+        _strm_event("ev-xdir", "/unmapped/CrossDir (2024)/CrossDir (2024).strm", size=None, title="CrossDir"),
+        _strm_event("ev-ksz", "/unmapped/KnownSz (2024)/KnownSz (2024).strm", size=7777, title="KnownSz"),
     ])
     plugin._linked_cleanup.process_pending()
 
-    # #1 & #2：Foo 1080p 已删，u115 4K 与本地源完好
     assert ("openlist-1", "/1080p/Foo (2024)/Foo (2024).mkv") not in chain.files
     assert ("u115-1", "/4k/Foo (2024)/Foo (2024).mkv") in chain.files
     assert src_4k.exists() and TransferHistoryOper().get(hid_4k) is not None
-    # #2：Bar.mp4.strm 未误删 Bar.mkv
     assert ("u115-1", "/u/Bar (2024)/Bar (2024).mkv") in chain.files
     assert src_bar.exists() and TransferHistoryOper().get(hid_bar) is not None
-    # #3：MixStrm 只删 .mkv 留 .strm；OnlyStrm 和 RecStrm 的 .strm 均完好
     assert ("openlist-1", "/1080p/MixStrm (2024)/MixStrm (2024).mkv") not in chain.files
     assert ("openlist-1", "/1080p/MixStrm (2024)/MixStrm (2024).strm") in chain.files
     assert ("openlist-1", "/1080p/OnlyStrm (2024)/OnlyStrm (2024).strm") in chain.files
     assert ("u115-1", "/u/RecStrm (2024)/RecStrm (2024).strm") in chain.files
-    # #5：Upgraded 删掉唯一存活的 mp4；BothLive 两个都在 -> 停下
     assert ("u115-1", "/u/Upgraded (2024)/Upgraded (2024).mp4") not in chain.files
     assert ("u115-1", "/u/BothLive (2024)/BothLive (2024).mkv") in chain.files
     assert ("u115-1", "/u/BothLive (2024)/BothLive (2024).mp4") in chain.files
-    assert any("BothLive" in a.title and a.category == "cloud_ambiguous" for a in plugin.get_status().linked_cleanup.attention_items)
+    assert ("u115-1", "/4k/CrossDir (2024)/CrossDir (2024).mkv") in chain.files
+    assert any("CrossDir" in a.title and "目录对应" in a.reason for a in plugin.get_status().linked_cleanup.attention_items)
+    assert ("openlist-1", "/dir-b/KnownSz (2024)/KnownSz (2024).mkv") not in chain.files
 
 
-def test_remaining_strm_stop_before_delete_retransfer_and_alipan_non_root(tmp_path: Path) -> None:
-    """#6 #7 #8 #11：留存 STRM 指向同一网盘文件不删（0请求）；发删前停止/忽略/改映射拦截；重整理作废；阿里云盘非根目录先查目录项再列。"""
+def test_remaining_strm_both_lines_dual_retransfer_stop_guard_and_alipan_non_root(tmp_path: Path) -> None:
+    """留存 STRM 同时保护网盘与本地清理（含无关版本照删）；双开离线期间重整理两端均不删；发删前停手拦截；阿里云盘非根目录先查目录项再列。"""
     chain = _FakeCloudChain()
     base_ts = time.time() - 3600.0
+    dl_root = tmp_path / "dl"
 
-    # #6 映射分支：两个 Plex 目录对应同一网盘目录（或 .strm 与 .mkv.strm 共存），不发请求、写「另一个版本还在用这份网盘文件」
+    # A. 映射分支留存同文件 STRM（双开）：网盘文件与本地源文件、种子、整理记录全部保留，且零网盘请求
+    src_same = dl_root / "qb" / "Same" / "Same.mkv"
+    _write_file(src_same, b"S" * 2000)
+    hid_same = _seed_dated_history(
+        src=src_same, dest=Path("/shared/Same (2024)/Same (2024).mkv"), date_ts=base_ts,
+        src_storage="local", dest_storage="openlist-1",
+        dest_fileitem={"storage": "openlist-1", "path": "/shared/Same (2024)/Same (2024).mkv", "size": 2000},
+        title="Same", year="2024", downloader="qb", download_hash="h-same",
+    )
     chain.add_file("openlist-1", "/shared/Same (2024)/Same (2024).mkv", size=2000)
+
+    # B. 无映射分支留存同名未知大小 STRM（双开）：网盘与本地清理均拒删并提示配目录对应，4K 本地源与种子完好
+    src_hs = dl_root / "qb" / "HistSame" / "HistSame.mkv"
+    _write_file(src_hs, b"H" * 3000)
+    hid_hs = _seed_dated_history(
+        src=src_hs, dest=Path("/u/HistSame (2024)/HistSame (2024).mkv"), date_ts=base_ts,
+        src_storage="local", dest_storage="u115-1",
+        dest_fileitem={"storage": "u115-1", "path": "/u/HistSame (2024)/HistSame (2024).mkv", "size": 3000},
+        title="HistSame", year="2024", downloader="qb", download_hash="h-hs",
+    )
+    chain.add_file("u115-1", "/u/HistSame (2024)/HistSame (2024).mkv", size=3000)
+
+    # C. 无关留存版本（不同扩展名 / 明确不同大小）：网盘与本地清理照常清净
+    src_hd = dl_root / "qb" / "HistDiffSz" / "HistDiffSz.mkv"
+    _write_file(src_hd, b"D" * 3000)
+    hid_hd = _seed_dated_history(
+        src=src_hd, dest=Path("/u/HistDiffSz (2024)/HistDiffSz (2024).mkv"), date_ts=base_ts,
+        src_storage="local", dest_storage="u115-1",
+        dest_fileitem={"storage": "u115-1", "path": "/u/HistDiffSz (2024)/HistDiffSz (2024).mkv", "size": 3000},
+        title="HistDiffSz", year="2024", downloader="qb", download_hash="h-hd",
+    )
+    chain.add_file("u115-1", "/u/HistDiffSz (2024)/HistDiffSz (2024).mkv", size=3000)
     chain.add_file("openlist-1", "/shared/DiffExt (2024)/DiffExt (2024).mp4", size=2000)
     chain.add_file("openlist-1", "/shared/DiffExt (2024)/DiffExt (2024).mkv", size=4000)
 
-    # #6 整理记录分支：留存同名 STRM 大小未知 -> 拒删并提示配目录对应；留存 STRM 大小明确不同 -> 照删
-    _seed_dated_history(
-        src=tmp_path / "hs.mkv", dest=Path("/u/HistSame (2024)/HistSame (2024).mkv"), date_ts=base_ts,
-        src_storage="local", dest_storage="u115-1",
-        dest_fileitem={"storage": "u115-1", "path": "/u/HistSame (2024)/HistSame (2024).mkv", "size": 3000},
-        title="HistSame", year="2024", downloader=None, download_hash=None, add_download_file=False,
-    )
-    chain.add_file("u115-1", "/u/HistSame (2024)/HistSame (2024).mkv", size=3000)
-    _seed_dated_history(
-        src=tmp_path / "hd.mkv", dest=Path("/u/HistDiffSz (2024)/HistDiffSz (2024).mkv"), date_ts=base_ts,
-        src_storage="local", dest_storage="u115-1",
-        dest_fileitem={"storage": "u115-1", "path": "/u/HistDiffSz (2024)/HistDiffSz (2024).mkv", "size": 3000},
-        title="HistDiffSz", year="2024", downloader=None, download_hash=None, add_download_file=False,
-    )
-    chain.add_file("u115-1", "/u/HistDiffSz (2024)/HistDiffSz (2024).mkv", size=3000)
-
-    # #11 阿里云盘非根目录：先 get_file_item_strict 拿 fileid+drive_id 再 list_files；父目录不存在则直接按已不存在结束
+    # D. 阿里云盘非根目录
     chain.add_file("alipan-1", "/ali/movies/AliHit (2024)/AliHit (2024).mkv", size=2048)
 
+    qb = _FakeQbClient()
+    for th, name, rel, sz in (
+        ("h-same", "Same", "Same/Same.mkv", 2000),
+        ("h-hs", "HistSame", "HistSame/HistSame.mkv", 3000),
+        ("h-hd", "HistDiffSz", "HistDiffSz/HistDiffSz.mkv", 3000),
+    ):
+        qb.add_torrent(thash=th, name=name, save_path=(dl_root / "qb").as_posix(), files=[{"id": 0, "name": rel, "size": sz, "priority": 1}])
+    dl_helper = _FakeDownloaderHelper()
+    dl_helper.register("qb", "qbittorrent", qb)
+
     clock_box = [time.time() + 10.0]
-    plugin, _ = _make_cloud_plugin(chain, clock_box=clock_box)
+    plugin, _ = _make_cloud_plugin(chain, dl_helper=dl_helper, clock_box=clock_box)
+    plugin._download_roots = (dl_root.as_posix(),)
     plugin._linked_cleanup.cloud_delete.save_mappings([
         CloudPathMappingInput(plex_prefix="/plex/old", storage="openlist-1", cloud_prefix="/shared"),
         CloudPathMappingInput(plex_prefix="/plex/new", storage="openlist-1", cloud_prefix="/shared"),
         CloudPathMappingInput(plex_prefix="/plex/ali", storage="alipan-1", cloud_prefix="/ali"),
     ])
-    plugin._linked_cleanup.configure(enabled=False, protected_tags=["H&R"], cloud_delete_enabled=True)
+    plugin._linked_cleanup.configure(enabled=True, protected_tags=["H&R"], cloud_delete_enabled=True)
 
-    # #6 映射分支：同一文件留着另一份 STRM -> 不发网盘请求
+    # A. 映射留存同一网盘文件 -> 0 网盘请求、网盘与本地源/种子/记录全保留
     before_req = len(chain.strict_calls) + len(chain.list_calls) + len(chain.delete_calls)
     plugin._linked_cleanup.accept_events("id:srv1", [
         _strm_event(
@@ -828,9 +936,10 @@ def test_remaining_strm_stop_before_delete_retransfer_and_alipan_non_root(tmp_pa
     plugin._linked_cleanup.process_pending()
     assert (len(chain.strict_calls) + len(chain.list_calls) + len(chain.delete_calls)) == before_req
     assert ("openlist-1", "/shared/Same (2024)/Same (2024).mkv") in chain.files
+    assert src_same.exists() and "h-same" in qb.torrents and TransferHistoryOper().get(hid_same) is not None
     assert any("另一个版本还在用这份网盘文件" in a.summary for a in plugin.get_status().linked_cleanup.recent_activities)
 
-    # #6 映射分支不同扩展名照删；整理记录分支留存同名未知大小拒删并提示配目录对应；明确不同大小照删
+    # B/C/D：无映射留存同名未知大小双线均保住；无关留存版本双线均清净；阿里非根目录正常删
     plugin._linked_cleanup.accept_events("id:srv1", [
         _strm_event(
             "ev-rem-diffext", "/plex/old/DiffExt (2024)/DiffExt (2024).mp4.strm", title="DiffExt",
@@ -852,50 +961,58 @@ def test_remaining_strm_stop_before_delete_retransfer_and_alipan_non_root(tmp_pa
     assert ("openlist-1", "/shared/DiffExt (2024)/DiffExt (2024).mp4") not in chain.files
     assert ("openlist-1", "/shared/DiffExt (2024)/DiffExt (2024).mkv") in chain.files
     assert ("u115-1", "/u/HistSame (2024)/HistSame (2024).mkv") in chain.files
+    assert src_hs.exists() and "h-hs" in qb.torrents and TransferHistoryOper().get(hid_hs) is not None
     assert any("HistSame" in a.title and "目录对应" in a.reason for a in plugin.get_status().linked_cleanup.attention_items)
     assert ("u115-1", "/u/HistDiffSz (2024)/HistDiffSz (2024).mkv") not in chain.files
-    # #11 阿里云盘非根目录删除成功，且不存在的父目录不调 list_files 直接结束写动态
+    assert not src_hd.exists() and "h-hd" not in qb.torrents and TransferHistoryOper().get(hid_hd) is None
     assert ("alipan-1", "/ali/movies/AliHit (2024)/AliHit (2024).mkv") not in chain.files
     assert not any(c[1] == "/ali/movies/NoSuchDir (2024)" for c in chain.list_calls)
     assert any("NoSuchDir" in a.title and "已不存在" in a.summary for a in plugin.get_status().linked_cleanup.recent_activities)
 
-    # #8 重新整理过的不删（两种来源同一规则，即使同路径同大小）
+    # E. 双开时重新整理：事件 T 后重新整理了同路径同大小新源文件与新网盘文件，网盘先离线 ->
+    #    本地清理不删新源也不核销新记录，网盘恢复后同样看到新记录不删新网盘文件！
     ev_ts = int(clock_box[0])
+    src_rx_new = dl_root / "qb" / "ReXferDual" / "ReXferDual.mkv"
+    _write_file(src_rx_new, b"N" * 4000)
+    chain.add_file("u115-1", "/u/ReXferDual (2024)/ReXferDual (2024).mkv", size=4000)
     chain.add_file("openlist-1", "/shared/ReXferMap (2024)/ReXferMap (2024).mkv", size=4000)
-    chain.add_file("u115-1", "/u/ReXferHist (2024)/ReXferHist (2024).mkv", size=4000)
-    _seed_dated_history(
-        src=tmp_path / "rx1.mkv", dest=Path("/u/ReXferHist (2024)/ReXferHist (2024).mkv"), date_ts=base_ts,
+    # 模拟事件延迟送达期间已完成重新整理（记录时间晚于事件时刻 T）
+    hid_rx_new = _seed_dated_history(
+        src=src_rx_new, dest=Path("/u/ReXferDual (2024)/ReXferDual (2024).mkv"), date_ts=ev_ts + 120,
         src_storage="local", dest_storage="u115-1",
-        dest_fileitem={"storage": "u115-1", "path": "/u/ReXferHist (2024)/ReXferHist (2024).mkv", "size": 4000},
-        title="ReXferHist", year="2024", downloader=None, download_hash=None, add_download_file=False,
+        dest_fileitem={"storage": "u115-1", "path": "/u/ReXferDual (2024)/ReXferDual (2024).mkv", "size": 4000},
+        title="ReXferDual", year="2024", downloader=None, download_hash=None, add_download_file=False,
     )
-    # 断线期间入队，随后重新整理同路径同大小文件（晚于事件时刻）
-    plugin._linked_cleanup.accept_events("id:srv1", [
-        _strm_event("ev-rx-map", "/plex/old/ReXferMap (2024)/ReXferMap (2024).mkv.strm", size=4000, title="ReXferMap", event_time=ev_ts),
-        _strm_event("ev-rx-hist", "/unmapped/ReXferHist (2024)/ReXferHist (2024).mkv.strm", size=4000, title="ReXferHist", event_time=ev_ts),
-    ])
     _seed_dated_history(
-        src=tmp_path / "rx_new1.mkv", dest=Path("/shared/ReXferMap (2024)/ReXferMap (2024).mkv"), date_ts=ev_ts + 120,
+        src=tmp_path / "rx_map.mkv", dest=Path("/shared/ReXferMap (2024)/ReXferMap (2024).mkv"), date_ts=ev_ts + 120,
         src_storage="local", dest_storage="openlist-1",
         dest_fileitem={"storage": "openlist-1", "path": "/shared/ReXferMap (2024)/ReXferMap (2024).mkv", "size": 4000},
         title="ReXferMap", year="2024", downloader=None, download_hash=None, add_download_file=False,
     )
-    _seed_dated_history(
-        src=tmp_path / "rx_new2.mkv", dest=Path("/u/ReXferHist (2024)/ReXferHist (2024).mkv"), date_ts=ev_ts + 120,
-        src_storage="local", dest_storage="u115-1",
-        dest_fileitem={"storage": "u115-1", "path": "/u/ReXferHist (2024)/ReXferHist (2024).mkv", "size": 4000},
-        title="ReXferHist", year="2024", downloader=None, download_hash=None, add_download_file=False,
-    )
+    chain.u115_cooldown_storages.add("u115-1")
+    plugin._linked_cleanup.accept_events("id:srv1", [
+        _strm_event("ev-rx-dual", "/unmapped/ReXferDual (2024)/ReXferDual (2024).mkv.strm", size=4000, title="ReXferDual", event_time=ev_ts),
+        _strm_event("ev-rx-map", "/plex/old/ReXferMap (2024)/ReXferMap (2024).mkv.strm", size=4000, title="ReXferMap", event_time=ev_ts),
+    ])
     plugin._linked_cleanup.process_pending()
+    # 离线期间本地任务已作废，新源文件与新整理记录均未被删
+    assert src_rx_new.exists() and TransferHistoryOper().get(hid_rx_new) is not None
     assert ("openlist-1", "/shared/ReXferMap (2024)/ReXferMap (2024).mkv") in chain.files
-    assert ("u115-1", "/u/ReXferHist (2024)/ReXferHist (2024).mkv") in chain.files
+
+    # 网盘恢复 -> 网盘任务同样识别到新记录并作废，新网盘文件完好
+    chain.u115_cooldown_storages.clear()
+    clock_box[0] += 610.0
+    plugin._linked_cleanup.process_pending()
+    assert ("u115-1", "/u/ReXferDual (2024)/ReXferDual (2024).mkv") in chain.files
+    assert src_rx_new.exists() and TransferHistoryOper().get(hid_rx_new) is not None
     assert sum(1 for a in plugin.get_status().linked_cleanup.recent_activities if "已重新整理，未删除" in a.summary) >= 2
 
-    # #7 发删除前查询期间触发停止/忽略/修改映射，以及 on_task_bound 保存失败 -> 绝不发出 delete_file
+    # F. 发删前查询期间触发停止/忽略/修改映射及 on_task_bound 保存失败 -> 绝不发出 delete_file
     chain.add_file("openlist-1", "/shared/InFlightStop/InFlightStop.mkv", size=2000)
     chain.add_file("openlist-1", "/shared/InFlightIgnore/InFlightIgnore.mkv", size=2000)
     chain.add_file("openlist-1", "/shared/InFlightMapEdit/InFlightMapEdit.mkv", size=2000)
     stop_flag = {"stop": False}
+    plugin._linked_cleanup.configure(enabled=False, protected_tags=["H&R"], cloud_delete_enabled=True)
     plugin._linked_cleanup.accept_events("id:srv1", [
         _strm_event("ev-stop", "/plex/old/InFlightStop/InFlightStop.mkv.strm", title="InFlightStop"),
         _strm_event("ev-ign", "/plex/old/InFlightIgnore/InFlightIgnore.mkv.strm", title="InFlightIgnore"),
@@ -924,7 +1041,6 @@ def test_remaining_strm_stop_before_delete_retransfer_and_alipan_non_root(tmp_pa
     assert ("openlist-1", "/shared/InFlightMapEdit/InFlightMapEdit.mkv") in chain.files
     assert not any("InFlightIgnore" in p or "InFlightMapEdit" in p for _, p in chain.delete_calls)
 
-    # #7 on_task_bound 保存失败立即停手不删除
     chain.on_strict = None
     chain.add_file("u115-1", "/u/BindFail (2024)/BindFail (2024).mkv", size=3000)
     _seed_dated_history(
@@ -933,9 +1049,6 @@ def test_remaining_strm_stop_before_delete_retransfer_and_alipan_non_root(tmp_pa
         dest_fileitem={"storage": "u115-1", "path": "/u/BindFail (2024)/BindFail (2024).mkv", "size": 3000},
         title="BindFail", year="2024", downloader=None, download_hash=None, add_download_file=False,
     )
-    from app.plugins.cirvel.cloud_delete import CloudDeleteBatchState
-    from app.plugins.cirvel.schemas import CleanupTask
-
     bf_task = CleanupTask(
         task_id="cloud:bind-fail", kind="cloud_delete", title="BindFail", created_at=clock_box[0],
         part_path="/unmapped/BindFail (2024)/BindFail (2024).strm", part_kind="strm", cloud_source="history",
@@ -946,8 +1059,8 @@ def test_remaining_strm_stop_before_delete_retransfer_and_alipan_non_root(tmp_pa
     assert ("u115-1", "/u/BindFail (2024)/BindFail (2024).mkv") in chain.files
 
 
-def test_cloud_mapping_api_candidates_cache_errors_per_work_sample_and_multi_plex_server_id() -> None:
-    """#14 #15 #16：管理接口权限与虚拟库过滤；子目录 10 分钟缓存与阿里非根目录浏览；试算每部剧只取 1 条；Plex 报错返回原因；多台 Plex 必须带 server_id。"""
+def test_cloud_mapping_api_candidates_preview_cache_errors_and_server_id_autofill() -> None:
+    """管理接口权限与虚拟库/本地存储过滤；10 分钟子目录缓存；试算命中缺失且不删；每部剧取 1 条；Plex 报错；单台自动填 server_id、多台必带。"""
     known_uuid = _FIXTURE["status"]["request"]["server_uuid"]
     chain = _FakeCloudChain()
     chain.add_dir("openlist-1", "/cloud/movies/SubA")
@@ -993,7 +1106,6 @@ def test_cloud_mapping_api_candidates_cache_errors_per_work_sample_and_multi_ple
             plex_state["all_calls"] += 1
             if plex_state["fail_all"]:
                 return 500, {}
-            # 剧 A 有 3 集，剧 B 有 1 集 -> 试算每部剧只取 1 条，不会全取剧 A 的 3 集
             return 200, {
                 "MediaContainer": {
                     "totalSize": 4, "size": 4,
@@ -1031,17 +1143,17 @@ def test_cloud_mapping_api_candidates_cache_errors_per_work_sample_and_multi_ple
             st_resp = admin_client.post(_FIXTURE["status"]["path"], json={"server_uuid": known_uuid}, headers={_FIXTURE["header"]: key})
             assert st_resp.status_code == 200 and st_resp.json()["features"]["cloud_delete"] is True
 
-            # 2. #15 & #11：候选列表排除虚拟库、支持阿里云盘非根目录浏览，且 10 分钟内复用同库 Plex 子目录扫描不重发请求
+            # 2. 候选列表排除虚拟库与本地存储，支持阿里非根目录浏览，10 分钟内复用同库 Plex 扫描
             c1 = admin_client.get(
                 "/api/v1/plugin/Cirvel/cloud-mappings/candidates",
                 params={"plex_server": "HomePlex", "plex_section_id": "3", "plex_parent": "/plex/strm/movies", "storage": "alipan-1", "cloud_parent": "/ali/movies"},
             ).json()["data"]
             assert [r["path"] for r in c1["plex_roots"] if r["library_id"] == "3"] == ["/plex/strm/movies"]
             assert c1["plex_subdirs"] == ["/plex/strm/movies/SubA"] and c1["plex_error"] is None
+            assert all(s["id"] != "local" for s in c1["storages"])
             assert [d["path"] for d in c1["cloud_dirs"]] == ["/ali/movies/SubAli"]
             calls_after_c1 = plex_state["all_calls"]
 
-            # 展开下一层子目录命中 10 分钟缓存 -> Plex 请求数零增长
             c2 = admin_client.get(
                 "/api/v1/plugin/Cirvel/cloud-mappings/candidates",
                 params={"plex_server": "HomePlex", "plex_section_id": "3", "plex_parent": "/plex/strm/movies/SubA"},
@@ -1049,7 +1161,15 @@ def test_cloud_mapping_api_candidates_cache_errors_per_work_sample_and_multi_ple
             assert c2["plex_subdirs"] == ["/plex/strm/movies/SubA/Hit (2024)", "/plex/strm/movies/SubA/Miss (2024)"]
             assert plex_state["all_calls"] == calls_after_c1
 
-            # 3. #15：试算每部剧只取 1 条样本（ShowA + ShowB = 2 条，不取 ShowA 全部 3 集）
+            # 3. 电影试算返回命中与缺失且绝不删文件；剧集试算每部剧只取 1 条样本
+            p_mv = admin_client.post(
+                "/api/v1/plugin/Cirvel/cloud-mappings/preview",
+                json={"plex_prefix": "/plex/strm/movies/SubA", "storage": "openlist-1", "cloud_prefix": "/cloud/movies/SubA"},
+            ).json()["data"]
+            assert p_mv["sample_count"] == 2 and p_mv["matched_count"] == 1
+            assert {it["status"] for it in p_mv["items"]} == {"matched", "missing"}
+            assert chain.delete_calls == []
+
             p_show = admin_client.post(
                 "/api/v1/plugin/Cirvel/cloud-mappings/preview",
                 json={"plex_prefix": "/plex/strm/shows", "storage": "openlist-1", "cloud_prefix": "/cloud/shows", "sample_limit": 5},
@@ -1060,9 +1180,9 @@ def test_cloud_mapping_api_candidates_cache_errors_per_work_sample_and_multi_ple
                 "/plex/strm/shows/ShowB/S01/E01.mkv.strm",
             ]
 
-            # 4. #14：Plex 失败时，候选与试算都返回 plex_error 原因
+            # 4. Plex 失败时候选与试算均返回 plex_error
             plex_state["fail_all"] = True
-            clock_box[0] += 700.0  # 超过 10 分钟缓存
+            clock_box[0] += 700.0
             c_err = admin_client.get(
                 "/api/v1/plugin/Cirvel/cloud-mappings/candidates",
                 params={"plex_server": "HomePlex", "plex_section_id": "3", "plex_parent": "/plex/strm/movies"},
@@ -1075,7 +1195,7 @@ def test_cloud_mapping_api_candidates_cache_errors_per_work_sample_and_multi_ple
             assert p_err["plex_error"] and "失败" in p_err["plex_error"]
             plex_state["fail_all"] = False
 
-            # 5. 保存校验与多台 Plex（#16）必须带 server_id
+            # 5. 拒绝虚拟库；单台 Plex 未传 server_id 时自动填入该服务器 ID，并通过 GET 回读验证
             bad_resp = admin_client.put(
                 "/api/v1/plugin/Cirvel/cloud-mappings",
                 json={"mappings": [{"plex_prefix": "/cirvel/vlib/virtual-movies", "storage": "openlist-1", "cloud_prefix": "/cloud/movies"}]},
@@ -1087,10 +1207,18 @@ def test_cloud_mapping_api_candidates_cache_errors_per_work_sample_and_multi_ple
                 json={"mappings": [{"plex_prefix": "/plex/strm/movies/SubA", "storage": "openlist-1", "cloud_prefix": "/cloud/movies/SubA"}]},
             )
             assert save_resp.status_code == 200 and save_resp.json()["success"] is True
-            assert len(save_resp.json()["data"]["mappings"]) == 1 and save_resp.json()["data"]["mappings"][0]["mapping_id"]
+            assert len(save_resp.json()["data"]["mappings"]) == 1
+            assert save_resp.json()["data"]["mappings"][0]["server_id"] == known_uuid
 
-            # 加入第二台 Plex -> 保存不带 server_id 必须报错，带上 server_id 成功
+            get_resp = admin_client.get("/api/v1/plugin/Cirvel/cloud-mappings")
+            assert get_resp.status_code == 200 and get_resp.json()["data"]["enabled"] is True
+            assert get_resp.json()["data"]["mappings"][0]["plex_prefix"] == "/plex/strm/movies/SubA"
+
+            # 6. 加入第二台 Plex 后：旧映射已绑定第一台，绝不会套到第二台；新保存不带 server_id 报错、带上通过
             plugin._servers["SecondPlex"] = PlexServerStatus(name="SecondPlex", host="http://plex2:32400", server_id="srv-uuid-2", online=True, libraries=[])
+            assert plugin._linked_cleanup.cloud_delete.match_mapping("/plex/strm/movies/SubA/Hit (2024)/Hit (2024).mkv.strm", server_id="srv-uuid-2") is None
+            assert plugin._linked_cleanup.cloud_delete.match_mapping("/plex/strm/movies/SubA/Hit (2024)/Hit (2024).mkv.strm", server_id=known_uuid) is not None
+
             no_sid = admin_client.put(
                 "/api/v1/plugin/Cirvel/cloud-mappings",
                 json={"mappings": [{"plex_prefix": "/plex/strm/movies/SubA", "storage": "openlist-1", "cloud_prefix": "/cloud/movies/SubA"}]},

@@ -6,13 +6,13 @@ from __future__ import annotations
 
 import pytest
 
-from app.application.query import DataQueryService, configure_data_query_service, reset_data_query_service
-from app.db.adapters.query import SqlAlchemyDataQueryAdapter
-from app.db.session import SessionFactory
-
 
 @pytest.fixture(scope="session", autouse=True)
 def _wire_host_data_query_service():
+    from app.application.query import DataQueryService, configure_data_query_service, reset_data_query_service
+    from app.db.adapters.query import SqlAlchemyDataQueryAdapter
+    from app.db.session import SessionFactory
+
     adapter = SqlAlchemyDataQueryAdapter(SessionFactory)
     configure_data_query_service(
         DataQueryService(subscriptions=adapter, histories=adapter, async_executor=None)  # type: ignore[arg-type]

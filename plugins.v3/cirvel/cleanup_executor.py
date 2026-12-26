@@ -90,15 +90,18 @@ def parse_transfer_date(raw_date: Any) -> Optional[float]:
     text = str(raw_date).strip()
     if not text:
         return None
-    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d"):
-        try:
-            return datetime.strptime(text, fmt).timestamp()
-        except ValueError:
-            continue
     try:
         return datetime.fromisoformat(text).timestamp()
     except ValueError:
         return None
+
+
+def is_record_newer_than(raw_date: Any, after_ts: Optional[float]) -> bool:
+    """判断整理记录时间是否晚于删除事件时刻，用于识别重新整理。"""
+    if after_ts is None:
+        return False
+    rec_ts = parse_transfer_date(raw_date)
+    return rec_ts is not None and rec_ts > after_ts
 
 
 class _TaskError(RuntimeError):
@@ -712,13 +715,13 @@ class CleanupExecutor:
             "attempts": attempts, "retry_after": self._clock() + delay,
         }))
 
-    def cancel_tasks(self, predicate: Callable[[CleanupTask], bool]) -> list[CleanupTask]:
-        """原子移除满足条件的待办任务，并在无剩余同事件子任务时标事件已处理，返回被取消任务列表。"""
+    def _remove_tasks(self, select: Callable[[dict[str, CleanupTask]], list[CleanupTask]]) -> list[CleanupTask]:
+        """原子移除选中的待办任务，并在无剩余同事件子任务时标事件已处理。"""
         removed: list[CleanupTask] = []
 
         def _pop(d: dict[str, CleanupTask]) -> bool:
             removed.clear()
-            victims = [t for t in d.values() if predicate(t)]
+            victims = select(d)
             if not victims:
                 return False
             victim_ids = {t.task_id for t in victims}
@@ -732,6 +735,9 @@ class CleanupExecutor:
 
         self._commit_tasks(_pop)
         return removed
+
+    def cancel_tasks(self, predicate: Callable[[CleanupTask], bool]) -> list[CleanupTask]:
+        return self._remove_tasks(lambda d: [t for t in d.values() if predicate(t)])
 
     def finish_task(self, task: CleanupTask, *, notice: Optional[AttentionItem] = None, activity: Optional[RecentCleanupActivity] = None) -> bool:
         def _pop(d: dict[str, CleanupTask]) -> bool:
@@ -772,20 +778,7 @@ class CleanupExecutor:
         if not raw:
             return False
         tid = raw.removeprefix("task:")
-
-        def _ignore(d: dict[str, CleanupTask]) -> bool:
-            if (target := d.get(tid)) is None:
-                return False
-            victims = [t for t in d.values() if _same_attention_group(t, target)]
-            victim_ids = {t.task_id for t in victims}
-            for ek in dict.fromkeys(t.event_key for t in victims if t.event_key):
-                if not any(t.event_key == ek and t.task_id not in victim_ids for t in d.values()):
-                    self.mark_event_processed(ek)
-            for vid in victim_ids:
-                d.pop(vid, None)
-            return True
-
-        if self._commit_tasks(_ignore):
+        if self._remove_tasks(lambda d: [t for t in d.values() if _same_attention_group(t, target)] if (target := d.get(tid)) is not None else []):
             return True
         with self._lock:
             has_notice = raw in self._notices

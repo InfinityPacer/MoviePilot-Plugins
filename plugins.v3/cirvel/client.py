@@ -504,28 +504,6 @@ class CirvelHttpClient:
                         dirs.add(parent)
         return frozenset(dirs)
 
-    def list_section_strm_subdirs(
-        self,
-        endpoint: PlexServerEndpoint,
-        section_id: str,
-        section_type: str,
-        *,
-        parent_path: str,
-        page_size: int = 500,
-    ) -> list[str]:
-        """提取指定父目录下的直接子目录（仅用于选目录，不访问磁盘）。"""
-        norm_parent = normalize_posix_path(parent_path)
-        if not norm_parent or is_vlib_path(norm_parent):
-            return []
-        parent_len = len(path_parts(norm_parent))
-        subdirs: set[str] = set()
-        for d in self.collect_section_strm_dirs(endpoint, section_id, section_type, page_size=page_size):
-            if is_relative_to(d, norm_parent, strict=True):
-                segs = path_parts(d)
-                if len(segs) >= parent_len + 1:
-                    subdirs.add("/" + "/".join(segs[: parent_len + 1]))
-        return sorted(subdirs)
-
     @staticmethod
     def _extract_guids(raw_item: dict[str, Any]) -> tuple[str, ...]:
         out: list[str] = []
