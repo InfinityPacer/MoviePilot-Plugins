@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import stat
@@ -450,18 +451,53 @@ def _task_group_key(task: CleanupTask) -> Optional[str]:
     return None
 
 
+def _attention_group_key(task: CleanupTask) -> Optional[str]:
+    if task.request_id:
+        return f"req:{task.server_key or ''}:{task.request_id}"
+    if task.event_key:
+        return f"ev:{task.event_key}"
+    if task.kind == "history_source_cleanup" and task.history_hash:
+        return f"hash:{task.history_hash}"
+    return None
+
+
+def build_attention_notice_id(group_key: Optional[str], reason: str, *, fallback_id: str, prefix: str = "block") -> str:
+    """同一次删除且同一原因复用同一个提示编号，避免联动清理与删网盘各出一条重复提示。"""
+    if group_key and reason:
+        digest = hashlib.sha1(reason.encode("utf-8")).hexdigest()[:10]
+        return f"{prefix}:{group_key}:{digest}"
+    return f"{prefix}:{fallback_id}"
+
+
+def task_notice_id(task: CleanupTask, reason: str, *, prefix: str = "block") -> str:
+    return build_attention_notice_id(_attention_group_key(task), reason, fallback_id=task.task_id, prefix=prefix)
+
+
 def _same_attention_group(cand: CleanupTask, target: CleanupTask) -> bool:
     if cand.task_id == target.task_id:
         return True
-    gk = _task_group_key(target)
-    return bool(gk and target.last_reason and _task_group_key(cand) == gk and cand.last_reason == target.last_reason)
+    gk = _attention_group_key(target)
+    return bool(gk and target.last_reason and _attention_group_key(cand) == gk and cand.last_reason == target.last_reason)
+
+
+def _distinct_task_items(group: list[CleanupTask]) -> list[CleanupTask]:
+    """同一次删除拆出的网盘与本地双任务共用同一事件路径，按条目去重计数。"""
+    seen: set[Any] = set()
+    unique: list[CleanupTask] = []
+    for t in group:
+        key = (t.event_key, t.part_path) if t.event_key else ("id", t.task_id)
+        if key not in seen:
+            seen.add(key)
+            unique.append(t)
+    return unique
 
 
 def _group_title(group: list[CleanupTask]) -> str:
-    if len(group) == 1:
-        return group[0].title
-    unit = "集" if any(t.item_type == "episode" or _EP_TITLE_RE.search(t.title) for t in group) else "项"
-    return f"{group[0].title} 等 {len(group)} {unit}"
+    distinct = _distinct_task_items(group)
+    if len(distinct) == 1:
+        return distinct[0].title
+    unit = "集" if any(t.item_type == "episode" or _EP_TITLE_RE.search(t.title) for t in distinct) else "项"
+    return f"{distinct[0].title} 等 {len(distinct)} {unit}"
 
 
 def _kept_torrent_reason(remaining_videos: Sequence[str]) -> str:
@@ -714,14 +750,18 @@ class CleanupExecutor:
             grouped: dict[Any, list[CleanupTask]] = {}
             for t in tasks:
                 if t.last_reason:
-                    gk = _task_group_key(t)
+                    gk = _attention_group_key(t)
                     grouped.setdefault((gk, t.last_reason) if gk else ("id", t.task_id), []).append(t)
             for group in grouped.values():
                 head = group[0]
+                distinct = _distinct_task_items(group)
+                reason = head.last_reason or ""
+                if gk := _attention_group_key(head):
+                    merged.pop(build_attention_notice_id(gk, reason, fallback_id=head.task_id), None)
                 merged[f"task:{head.task_id}"] = AttentionItem(
-                    item_id=f"task:{head.task_id}", title=_group_title(group), category=head.last_category,
-                    reason=head.last_reason or "", location=head.last_location or head.part_path or head.history_src,
-                    size=(head.last_size if head.last_size is not None else head.part_size) if len(group) == 1 else None,
+                    item_id=f"task:{head.task_id}", title=_group_title(distinct), category=head.last_category,
+                    reason=reason, location=head.last_location or head.part_path or head.history_src,
+                    size=(head.last_size if head.last_size is not None else head.part_size) if len(distinct) == 1 else None,
                     retryable=True, created_at=head.created_at,
                 )
             return tasks, sorted(merged.values(), key=lambda a: a.created_at, reverse=True), list(reversed([a.model_copy(deep=True) for a in self._recent]))
@@ -891,7 +931,15 @@ class CleanupExecutor:
         if not raw:
             return False
         tid = raw.removeprefix("task:")
-        if self._remove_tasks(lambda d: [t for t in d.values() if _same_attention_group(t, target)] if (target := d.get(tid)) is not None else []):
+        removed = self._remove_tasks(lambda d: [t for t in d.values() if _same_attention_group(t, target)] if (target := d.get(tid)) is not None else [])
+        if removed:
+            notice_ids = {
+                task_notice_id(t, t.last_reason)
+                for t in removed
+                if t.last_reason and _attention_group_key(t)
+            }
+            if notice_ids and self._attention.clear(*notice_ids):
+                self._persist_log()
             return True
         if self._attention.ignore(raw):
             self._persist_log()

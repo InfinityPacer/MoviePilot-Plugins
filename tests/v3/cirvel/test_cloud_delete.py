@@ -960,7 +960,8 @@ def test_remaining_strm_both_lines_dual_retransfer_stop_guard_and_alipan_non_roo
     assert ("openlist-1", "/shared/DiffExt (2024)/DiffExt (2024).mkv") in chain.files
     assert ("u115-1", "/u/HistSame (2024)/HistSame (2024).mkv") in chain.files
     assert src_hs.exists() and "h-hs" in qb.torrents and TransferHistoryOper().get(hid_hs) is not None
-    assert any("HistSame" in a.title and "目录对应" in a.reason for a in plugin.get_status().linked_cleanup.attention_items)
+    hs_atts = [a for a in plugin.get_status().linked_cleanup.attention_items if "HistSame" in a.title]
+    assert len(hs_atts) == 1 and "目录对应" in hs_atts[0].reason
     assert ("u115-1", "/u/HistDiffSz (2024)/HistDiffSz (2024).mkv") not in chain.files
     assert not src_hd.exists() and "h-hd" not in qb.torrents and TransferHistoryOper().get(hid_hd) is None
     assert ("alipan-1", "/ali/movies/AliHit (2024)/AliHit (2024).mkv") not in chain.files
@@ -1231,3 +1232,119 @@ def test_cloud_mapping_api_candidates_preview_cache_errors_and_server_id_autofil
             assert with_sid.json()["data"]["mappings"][0]["server_id"] == known_uuid
         finally:
             plugin.stop_service()
+
+
+def test_dual_enabled_same_deletion_same_reason_merges_attention_and_actions(tmp_path: Path):
+    """联动清理与删网盘同时开启时，同一次删除同原因只出一条需要处理，忽略或重试对两边同时生效。"""
+    base_ts = time.time() - 3600.0
+    clock_box = [time.time() + 10.0]
+    chain = _FakeCloudChain()
+    dl_root = tmp_path / "dl"
+    qb = _FakeQbClient()
+    dl_helper = _FakeDownloaderHelper()
+    dl_helper.register("qb", "qbittorrent", qb)
+
+    plugin, _ = _make_cloud_plugin(chain, dl_helper=dl_helper, clock_box=clock_box)
+    try:
+        plugin._linked_cleanup.configure(enabled=True, protected_tags=["H&R"], cloud_delete_enabled=True, plugin_enabled=True)
+        ex = plugin._linked_cleanup.executor
+
+        # 1. 永久阻断（真实 115 场景：无映射且留存同名 STRM，带与不带 request_id 均只合成一条，忽略一次即清干净）
+        src_a = dl_root / "qb" / "DupBlockA" / "DupBlockA.mkv"
+        _write_file(src_a, b"A" * 2048)
+        chain.add_file("u115-1", "/u/DupBlockA (2024)/DupBlockA (2024).mkv", size=2048)
+        _seed_dated_history(
+            src=src_a, dest=Path("/u/DupBlockA (2024)/DupBlockA (2024).mkv"), date_ts=base_ts,
+            src_storage="local", dest_storage="u115-1",
+            dest_fileitem={"storage": "u115-1", "path": "/u/DupBlockA (2024)/DupBlockA (2024).mkv", "size": 2048},
+            title="DupBlockA", year="2024", downloader="qb", download_hash="h-ba",
+        )
+        qb.add_torrent(thash="h-ba", name="DupBlockA", save_path=(dl_root / "qb").as_posix(), files=[{"id": 0, "name": "DupBlockA/DupBlockA.mkv", "size": 2048, "priority": 1}], completion_on=int(base_ts))
+
+        src_b = dl_root / "qb" / "DupBlockB" / "DupBlockB.mkv"
+        _write_file(src_b, b"B" * 2048)
+        chain.add_file("u115-1", "/u/DupBlockB (2024)/DupBlockB (2024).mkv", size=2048)
+        _seed_dated_history(
+            src=src_b, dest=Path("/u/DupBlockB (2024)/DupBlockB (2024).mkv"), date_ts=base_ts,
+            src_storage="local", dest_storage="u115-1",
+            dest_fileitem={"storage": "u115-1", "path": "/u/DupBlockB (2024)/DupBlockB (2024).mkv", "size": 2048},
+            title="DupBlockB", year="2024", downloader="qb", download_hash="h-bb",
+        )
+        qb.add_torrent(thash="h-bb", name="DupBlockB", save_path=(dl_root / "qb").as_posix(), files=[{"id": 0, "name": "DupBlockB/DupBlockB.mkv", "size": 2048, "priority": 1}], completion_on=int(base_ts))
+
+        ev_no_req = _strm_event(
+            "ev-dup-noreq", "/unmapped/DupBlockB (2024)/DupBlockB (2024).strm", title="DupBlockB",
+            remaining_parts=[IntegrationEventPart(path="/other/DupBlockB (2024)/DupBlockB (2024).strm", kind="strm", size=None)],
+        ).model_copy(update={"request_id": None})
+        plugin._linked_cleanup.accept_events("id:srv1", [
+            _strm_event(
+                "ev-dup-req", "/unmapped/DupBlockA (2024)/DupBlockA (2024).strm", title="DupBlockA", request_id="req-dup-a",
+                remaining_parts=[IntegrationEventPart(path="/other/DupBlockA (2024)/DupBlockA (2024).strm", kind="strm", size=None)],
+            ),
+            ev_no_req,
+        ])
+        plugin._linked_cleanup.process_pending()
+
+        atts_a = [a for a in plugin.get_status().linked_cleanup.attention_items if "DupBlockA" in a.title]
+        atts_b = [a for a in plugin.get_status().linked_cleanup.attention_items if "DupBlockB" in a.title]
+        assert len(atts_a) == 1 and len(atts_b) == 1
+        assert "目录对应" in atts_a[0].reason and "目录对应" in atts_b[0].reason
+        assert plugin._linked_cleanup.ignore_task(atts_a[0].item_id) is True
+        assert plugin._linked_cleanup.ignore_task(atts_b[0].item_id) is True
+        assert plugin.get_status().linked_cleanup.attention_items == []
+
+        # 2. 可重试双任务同一次删除同原因（带 request_id 与无 request_id）：合成 1 条且标题不误报“等 2 项”，重试与忽略同时作用到两边
+        for suffix, req_id in (("withreq", "req-retry-1"), ("noreq", None)):
+            ek = f"id:srv1:ev-defer-{suffix}"
+            part = f"/plex/m/DualRetry_{suffix} (2024)/DualRetry_{suffix} (2024).strm"
+            t_cloud = CleanupTask(
+                task_id=f"cloud:{ek}:0", kind="cloud_delete", phase="waiting",
+                title=f"DualRetry_{suffix}", created_at=clock_box[0], event_key=ek, request_id=req_id,
+                server_key="id:srv1", part_path=part, part_kind="strm", part_size=4096,
+                last_reason="同一临时原因，稍后重试", last_category="disk_offline", retry_after=clock_box[0] + 600.0,
+            )
+            t_plex = CleanupTask(
+                task_id=f"plex:{ek}:0", kind="plex_delete", phase="waiting",
+                title=f"DualRetry_{suffix}", created_at=clock_box[0] + 0.01, event_key=ek, request_id=req_id,
+                server_key="id:srv1", part_path=part, part_kind="strm", part_size=4096,
+                last_reason="同一临时原因，稍后重试", last_category="disk_offline", retry_after=clock_box[0] + 600.0,
+            )
+            ex.accept_tasks([t_cloud, t_plex])
+
+            atts = [a for a in plugin.get_status().linked_cleanup.attention_items if a.title.startswith(f"DualRetry_{suffix}")]
+            assert len(atts) == 1
+            assert atts[0].title == f"DualRetry_{suffix}"
+            assert atts[0].size == 4096 and atts[0].retryable is True
+
+            assert plugin._linked_cleanup.retry_task_now(atts[0].item_id) is True
+            assert ex.get_task(t_cloud.task_id).retry_after == 0.0  # type: ignore[union-attr]
+            assert ex.get_task(t_plex.task_id).retry_after == 0.0  # type: ignore[union-attr]
+
+            assert plugin._linked_cleanup.ignore_task(atts[0].item_id) is True
+            assert ex.get_task(t_cloud.task_id) is None and ex.get_task(t_plex.task_id) is None
+            assert ex.is_event_known(ek) is True
+
+        # 3. 同一次删除不同原因：仍分别展示，忽略一条不影响另一条
+        ek_diff = "id:srv1:ev-diff-reason"
+        ex.accept_tasks([
+            CleanupTask(
+                task_id=f"cloud:{ek_diff}:0", kind="cloud_delete", phase="waiting",
+                title="DiffReason", created_at=clock_box[0], event_key=ek_diff, request_id="req-diff",
+                server_key="id:srv1", part_path="/plex/m/DiffReason/DiffReason.strm", part_kind="strm",
+                last_reason="网盘限流", last_category="cloud_rate_limit", retry_after=clock_box[0] + 600.0,
+            ),
+            CleanupTask(
+                task_id=f"plex:{ek_diff}:0", kind="plex_delete", phase="waiting",
+                title="DiffReason", created_at=clock_box[0] + 0.01, event_key=ek_diff, request_id="req-diff",
+                server_key="id:srv1", part_path="/plex/m/DiffReason/DiffReason.strm", part_kind="strm",
+                last_reason="种子带保护标签", last_category="protected_tag", retry_after=clock_box[0] + 600.0,
+            ),
+        ])
+        diff_atts = [a for a in plugin.get_status().linked_cleanup.attention_items if a.title == "DiffReason"]
+        assert len(diff_atts) == 2
+        cloud_att = next(a for a in diff_atts if a.reason == "网盘限流")
+        assert plugin._linked_cleanup.ignore_task(cloud_att.item_id) is True
+        remain = [a for a in plugin.get_status().linked_cleanup.attention_items if a.title == "DiffReason"]
+        assert len(remain) == 1 and remain[0].reason == "种子带保护标签"
+    finally:
+        plugin.stop_service()
