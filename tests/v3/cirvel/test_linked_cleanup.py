@@ -319,13 +319,20 @@ def _make_manager(
     store: Optional[dict[str, Any]] = None,
     protected_tags: Optional[list[str]] = None,
     clock_box: Optional[list[float]] = None,
+    on_save_manifests: Optional[Any] = None,
 ) -> tuple[LinkedCleanupManager, dict[str, Any]]:
     data = store if store is not None else {}
     now_box = clock_box if clock_box is not None else [1000.0]
+
+    def _save_m(p: list[dict[str, Any]]) -> None:
+        data["manifests"] = p
+        if on_save_manifests is not None:
+            on_save_manifests(p)
+
     mgr = LinkedCleanupManager(
         downloader_bridge=DownloaderBridge(helper_factory=lambda: helper),  # type: ignore[arg-type]
         library_roots_provider=lambda: list(library_roots),
-        save_manifests=lambda p: data.__setitem__("manifests", p),
+        save_manifests=_save_m,
         save_retries=lambda p: data.__setitem__("retries", p),
         save_processed_ids=lambda p: data.__setitem__("processed", p),
         save_download_deleted=lambda p: data.__setitem__("dd", p),
@@ -835,42 +842,63 @@ def test_blocks_protected_tag_downloading_downloader_error_disabled_and_recovers
     clock_box = [2000.0]
     mgr, _ = _make_manager(helper, library_roots=[lib_root.as_posix()], clock_box=clock_box)
 
-    # 1. 保护标签（辅种带 h&r，忽略大小写）：整单一样不删
+    # 1. 保护标签（辅种带 h&r，忽略大小写）：整单一样不删，并入每小时重查队列
     s_hr, hid_hr, ev_hr = make_case("HRMovie", "h-hr-main")
     qb.add_torrent(thash="h-hr-main", name="HRMovie", save_path=(dl_root / "HRMovie").as_posix(), files=[{"id": 0, "name": "HRMovie.mp4", "size": len(payload), "priority": 1}])
     tr.add_torrent(thash="h-hr-cross", name="HRMovie.Cross", download_dir=(dl_root / "HRMovie").as_posix(), files=[_FakeTrFile(id=0, name="HRMovie.mp4", size=len(payload))], labels=["h&r"])
     mgr.handle_events("id:srv1", [ev_hr])
     assert s_hr.exists() and "h-hr-main" in qb.torrents and "h-hr-cross" in tr.torrents and TransferHistoryOper().get(hid_hr) is not None
     assert any("保护标签" in a.reason for a in mgr.get_status().attention_items)
+    hr_retry = next(r for r in mgr.get_status().pending_retries if r.retry_id == "plex:ev-HRMovie:0")
+    assert hr_retry.retry_after == 2000.0 + 3600.0
 
-    # 2. 下载中：一样不删
+    # 2. 下载中：一样不删，并入每小时重查队列
     s_dl, hid_dl, ev_dl = make_case("DLMovie", "h-dl-main")
     qb.add_torrent(thash="h-dl-main", name="DLMovie", save_path=(dl_root / "DLMovie").as_posix(), files=[{"id": 0, "name": "DLMovie.mp4", "size": len(payload), "priority": 1}], state="downloading", progress=0.5, amount_left=10)
     mgr.handle_events("id:srv1", [ev_dl])
     assert s_dl.exists() and "h-dl-main" in qb.torrents and TransferHistoryOper().get(hid_dl) is not None
     assert any("下载中" in a.reason for a in mgr.get_status().attention_items)
+    dl_retry = next(r for r in mgr.get_status().pending_retries if r.retry_id == "plex:ev-DLMovie:0")
+    assert dl_retry.retry_after == 2000.0 + 3600.0
 
-    # 3. 另一台已启用下载器返回错误标志（绝不当成没有种子！）：一样不删并入重试，恢复后成功
+    # 3. 另一台已启用下载器返回错误标志（绝不当成没有种子！）：一样不删并入短期重试，恢复后成功
     s_err, hid_err, ev_err = make_case("ErrMovie", "h-err-main")
     qb.add_torrent(thash="h-err-main", name="ErrMovie", save_path=(dl_root / "ErrMovie").as_posix(), files=[{"id": 0, "name": "ErrMovie.mp4", "size": len(payload), "priority": 1}])
     tr.error_flag = True
     mgr.handle_events("id:srv1", [ev_err])
     assert s_err.exists() and "h-err-main" in qb.torrents and TransferHistoryOper().get(hid_err) is not None
-    assert len(mgr.get_status().pending_retries) == 1
+    err_retry = next(r for r in mgr.get_status().pending_retries if r.retry_id == "plex:ev-ErrMovie:0")
+    assert err_retry.retry_after == 2000.0 + 15.0
 
-    # 恢复 TR 并推进时钟，自动从头重查并清理完成
+    # 恢复 TR 并推进 60 秒：仅 ErrMovie 到期清理，HRMovie/DLMovie 尚未满 1 小时不重查
     tr.error_flag = False
     clock_box[0] += 60.0
     mgr.process_pending()
     assert not s_err.exists() and "h-err-main" not in qb.torrents and TransferHistoryOper().get(hid_err) is None
-    assert mgr.get_status().pending_retries == []
+    assert s_hr.exists() and s_dl.exists()
 
-    # 4. 整理记录对应的下载器已停用：一样不删
+    # 4. 整理记录对应的下载器已停用：一样不删，并入每小时重查队列
     s_dis, hid_dis, ev_dis = make_case("DisMovie", "h-dis-main")
+    qb.add_torrent(thash="h-dis-main", name="DisMovie", save_path=(dl_root / "DisMovie").as_posix(), files=[{"id": 0, "name": "DisMovie.mp4", "size": len(payload), "priority": 1}])
     helper.register("qb", "qbittorrent", qb, enabled=False)
     mgr.handle_events("id:srv1", [ev_dis])
     assert s_dis.exists() and TransferHistoryOper().get(hid_dis) is not None
     assert any("已停用" in a.reason for a in mgr.get_status().attention_items)
+    dis_retry = next(r for r in mgr.get_status().pending_retries if r.retry_id == "plex:ev-DisMovie:0")
+    assert dis_retry.retry_after == clock_box[0] + 3600.0
+
+    # 去掉保护标签、完成下载、重新启用 qb，满 1 小时后三项全部自动重查并清理完成
+    tr.torrents["h-hr-cross"].labels = []
+    qb.torrents["h-dl-main"].update({"state": "uploading", "progress": 1.0, "amount_left": 0})
+    helper.register("qb", "qbittorrent", qb, enabled=True)
+    clock_box[0] += 3600.0
+    mgr.process_pending()
+    assert not s_hr.exists() and not s_dl.exists() and not s_dis.exists()
+    assert qb.torrents == {} and tr.torrents == {}
+    assert TransferHistoryOper().get(hid_hr) is None
+    assert TransferHistoryOper().get(hid_dl) is None
+    assert TransferHistoryOper().get(hid_dis) is None
+    assert mgr.get_status().pending_retries == []
 
 
 def test_blocks_drop_mount_symlink_mismatch_multiple_records_and_strm_only(tmp_path: Path) -> None:
@@ -967,6 +995,10 @@ def test_blocks_drop_mount_symlink_mismatch_multiple_records_and_strm_only(tmp_p
     assert not src_d1.exists() and src_d2.exists()
     assert TransferHistoryOper().get(hid_d1) is None and TransferHistoryOper().get(hid_d2) is not None
 
+    # 不可自动恢复的永久阻断（软链接、大小不符、修改时间不符、同名多条）均不得入重试队列
+    permanent_ids = {"plex:ev-sym:0", "plex:ev-sz:0", "plex:ev-mt:0", "plex:ev-dup-both:0"}
+    assert permanent_ids.isdisjoint({r.retry_id for r in mgr.get_status().pending_retries})
+
     # 5. 只删 STRM 版本（本地版本还在）：源文件、种子与记录全部不动
     src_strm = dl_root / "strm-case" / "Hybrid.mp4"
     dest_strm = lib_a / "Hybrid (2020)" / "Hybrid (2020).mp4"
@@ -1012,18 +1044,13 @@ def test_crash_resume_and_redownload_invalidates_manifest(tmp_path: Path) -> Non
     helper.register("tr", "transmission", tr)
 
     store: dict[str, Any] = {}
-    mgr1, _ = _make_manager(helper, library_roots=[lib_root.as_posix()], store=store)
-
-    # 截停在删完第 1 个文件之后（模拟进程崩溃/重启）
     stop_after_one = {"n": 0}
-    orig_save = mgr1._save_manifests
 
     def save_and_crash(payload_list: list[dict[str, Any]]) -> None:
-        orig_save(payload_list)
         if payload_list and sum(1 for f in payload_list[0]["files"] if f["done"]) == 1:
             stop_after_one["n"] += 1
 
-    mgr1._save_manifests = save_and_crash
+    mgr1, _ = _make_manager(helper, library_roots=[lib_root.as_posix()], store=store, on_save_manifests=save_and_crash)
     mgr1.handle_events(
         "id:srv1",
         [_make_event(event_id="ev-crash", plex_path="/plex/CrashMovie (2023)/CrashMovie (2023).mp4", size=len(payload))],
@@ -1057,16 +1084,13 @@ def test_crash_resume_and_redownload_invalidates_manifest(tmp_path: Path) -> Non
     tr.add_torrent(thash="h-b2", name="Redown", download_dir=(dl_root / "bb").as_posix(), files=[_FakeTrFile(id=0, name="Redown/Redown.mp4", size=len(payload))])
 
     store_b: dict[str, Any] = {}
-    mgr_b1, _ = _make_manager(helper, library_roots=[lib_root.as_posix()], store=store_b)
     stop_b = {"n": 0}
-    orig_save_b = mgr_b1._save_manifests
 
     def save_and_crash_b(payload_list: list[dict[str, Any]]) -> None:
-        orig_save_b(payload_list)
         if payload_list and sum(1 for f in payload_list[0]["files"] if f["done"]) == 1:
             stop_b["n"] += 1
 
-    mgr_b1._save_manifests = save_and_crash_b
+    mgr_b1, _ = _make_manager(helper, library_roots=[lib_root.as_posix()], store=store_b, on_save_manifests=save_and_crash_b)
     mgr_b1.handle_events(
         "id:srv1",
         [_make_event(event_id="ev-redown", plex_path="/plex/Redown (2023)/Redown (2023).mp4", size=len(payload))],
@@ -1275,4 +1299,309 @@ def test_resume_invalidates_when_history_mutated_and_blocks_when_tag_added_or_de
     mgr5.process_pending()
     assert src2.exists() and "h-tag2" in qb.torrents and TransferHistoryOper().get(hid2) is not None
     assert any("保护标签" in a.reason for a in mgr5.get_status().attention_items)
+
+
+def test_companion_files_movie_season_shared_symlink_sample_and_empty_dir_rmdir(tmp_path: Path) -> None:
+    """附带文件清理、共享附带保护、软链接附带不删、样片留种说明与空文件夹 rmdir（含 rTorrent 上一级边界）。"""
+    dl_root = tmp_path / "dl"
+    lib_root = tmp_path / "media"
+    (lib_root / "movies").mkdir(parents=True)
+    (lib_root / "tv").mkdir(parents=True)
+    vid = b"movie-video-bytes-0123456789"
+
+    qb = _FakeQbClient()
+    tr = _FakeTrClient()
+    helper = _FakeDownloaderHelper()
+    helper.register("qb", "qbittorrent", qb)
+    helper.register("tr", "transmission", tr)
+    mgr, store = _make_manager(helper, library_roots=[(lib_root / "movies").as_posix(), (lib_root / "tv").as_posix()])
+
+    # 1. 电影带 .nfo / .srt / .jpg：全部随清单删除，种子移除，空任务目录 rmdir 掉且保存目录本身保留
+    save_m = dl_root / "qb-m"
+    m_dir = save_m / "CompMovie"
+    m_vid = m_dir / "CompMovie.mp4"
+    m_nfo = m_dir / "CompMovie.nfo"
+    m_srt = m_dir / "CompMovie.zh.srt"
+    m_jpg = m_dir / "poster.jpg"
+    _write_file(m_vid, vid, mtime=1700010000.0)
+    _write_file(m_nfo, b"<movie/>")
+    _write_file(m_srt, b"1\n00:00:00,000 --> 00:00:01,000\nhi\n")
+    _write_file(m_jpg, b"\xff\xd8\xff\xd9")
+    m_dest = lib_root / "movies" / "CompMovie (2024)" / "CompMovie (2024).mp4"
+    _write_file(m_dest, vid, mtime=1700010000.0)
+    hid_m = _seed_history(src=m_vid, dest=m_dest, title="CompMovie", downloader="qb", download_hash="h-comp-m")
+    m_dest.unlink()
+
+    qb.add_torrent(
+        thash="h-comp-m",
+        name="CompMovie",
+        save_path=save_m.as_posix(),
+        files=[
+            {"id": 0, "name": "CompMovie/CompMovie.mp4", "size": len(vid), "priority": 1},
+            {"id": 1, "name": "CompMovie/CompMovie.nfo", "size": m_nfo.stat().st_size, "priority": 1},
+            {"id": 2, "name": "CompMovie/CompMovie.zh.srt", "size": m_srt.stat().st_size, "priority": 1},
+            {"id": 3, "name": "CompMovie/poster.jpg", "size": m_jpg.stat().st_size, "priority": 1},
+        ],
+    )
+    mgr.handle_events("id:srv1", [_make_event(event_id="ev-comp-m", plex_path="/plex/CompMovie (2024)/CompMovie (2024).mp4", size=len(vid))])
+    assert not m_vid.exists() and not m_nfo.exists() and not m_srt.exists() and not m_jpg.exists()
+    assert not m_dir.exists() and save_m.exists()
+    assert "h-comp-m" not in qb.torrents and TransferHistoryOper().get(hid_m) is None
+
+    # 2. 种子带样片（sample.mp4）：样片也是视频，种子与 .nfo 都保留并说明原因；主片记录清掉
+    save_s = dl_root / "qb-sample"
+    s_dir = save_s / "SampleMovie"
+    s_vid = s_dir / "SampleMovie.mp4"
+    s_sample = s_dir / "Sample" / "sample.mp4"
+    s_nfo = s_dir / "SampleMovie.nfo"
+    _write_file(s_vid, vid, mtime=1700010100.0)
+    _write_file(s_sample, b"sample-video")
+    _write_file(s_nfo, b"<movie/>")
+    s_dest = lib_root / "movies" / "SampleMovie (2024)" / "SampleMovie (2024).mp4"
+    _write_file(s_dest, vid, mtime=1700010100.0)
+    hid_s = _seed_history(src=s_vid, dest=s_dest, title="SampleMovie", downloader="qb", download_hash="h-sample")
+    s_dest.unlink()
+    qb.add_torrent(
+        thash="h-sample",
+        name="SampleMovie",
+        save_path=save_s.as_posix(),
+        files=[
+            {"id": 0, "name": "SampleMovie/SampleMovie.mp4", "size": len(vid), "priority": 1},
+            {"id": 1, "name": "SampleMovie/Sample/sample.mp4", "size": len(b"sample-video"), "priority": 1},
+            {"id": 2, "name": "SampleMovie/SampleMovie.nfo", "size": s_nfo.stat().st_size, "priority": 1},
+        ],
+    )
+    mgr.handle_events("id:srv1", [_make_event(event_id="ev-sample", plex_path="/plex/SampleMovie (2024)/SampleMovie (2024).mp4", size=len(vid))])
+    assert not s_vid.exists() and s_sample.exists() and s_nfo.exists() and "h-sample" in qb.torrents
+    assert TransferHistoryOper().get(hid_s) is None
+    assert any("sample.mp4" in a.reason for a in mgr.get_status().attention_items)
+
+    # 3. 共享附带文件不被删（单季种与全剧种共用 tvshow.nfo）；软链接附带不删且保留种子
+    save_sh = dl_root / "shared-comp"
+    sh_dir = save_sh / "SharedShow"
+    e1 = sh_dir / "S01E01.mp4"
+    e2 = sh_dir / "S02E01.mp4"
+    shared_nfo = sh_dir / "tvshow.nfo"
+    _write_file(e1, vid, mtime=1700010200.0)
+    _write_file(e2, vid + b"2", mtime=1700010200.0)
+    _write_file(shared_nfo, b"<tvshow/>")
+    e1_dest = lib_root / "tv" / "SharedShow (2024)" / "Season 01" / "SharedShow - S01E01.mp4"
+    _write_file(e1_dest, vid, mtime=1700010200.0)
+    _seed_history(src=e1, dest=e1_dest, mtype="电视剧", title="SharedShow", seasons="S01", episodes="E01", downloader="qb", download_hash="h-s1-only")
+    e1_dest.unlink()
+    qb.add_torrent(
+        thash="h-s1-only",
+        name="SharedShow.S01",
+        save_path=save_sh.as_posix(),
+        files=[
+            {"id": 0, "name": "SharedShow/S01E01.mp4", "size": len(vid), "priority": 1},
+            {"id": 1, "name": "SharedShow/tvshow.nfo", "size": shared_nfo.stat().st_size, "priority": 1},
+        ],
+    )
+    tr.add_torrent(
+        thash="h-all-seasons",
+        name="SharedShow.Complete",
+        download_dir=save_sh.as_posix(),
+        files=[
+            _FakeTrFile(id=0, name="SharedShow/S01E01.mp4", size=len(vid)),
+            _FakeTrFile(id=1, name="SharedShow/S02E01.mp4", size=len(vid) + 1),
+            _FakeTrFile(id=2, name="SharedShow/tvshow.nfo", size=shared_nfo.stat().st_size),
+        ],
+    )
+    mgr.handle_events(
+        "id:srv1",
+        [_make_event(event_id="ev-shared-nfo", plex_path="/plex/SharedShow (2024)/Season 01/SharedShow - S01E01.mp4", size=len(vid), item_type="episode", show_title="SharedShow", season=1, episode=1)],
+    )
+    assert not e1.exists() and e2.exists() and shared_nfo.exists() and "h-all-seasons" in tr.torrents
+
+    # 软链接附带文件不删
+    save_sym = dl_root / "qb-symc"
+    sym_dir = save_sym / "SymComp"
+    sym_vid = sym_dir / "SymComp.mp4"
+    real_nfo = dl_root / "outside.nfo"
+    sym_nfo = sym_dir / "SymComp.nfo"
+    _write_file(sym_vid, vid, mtime=1700010300.0)
+    _write_file(real_nfo, b"<keep/>")
+    os.symlink(real_nfo, sym_nfo)
+    sym_dest = lib_root / "movies" / "SymComp (2024)" / "SymComp (2024).mp4"
+    _write_file(sym_dest, vid, mtime=1700010300.0)
+    _seed_history(src=sym_vid, dest=sym_dest, title="SymComp", downloader="qb", download_hash="h-symc")
+    sym_dest.unlink()
+    qb.add_torrent(
+        thash="h-symc",
+        name="SymComp",
+        save_path=save_sym.as_posix(),
+        files=[
+            {"id": 0, "name": "SymComp/SymComp.mp4", "size": len(vid), "priority": 1},
+            {"id": 1, "name": "SymComp/SymComp.nfo", "size": real_nfo.stat().st_size, "priority": 1},
+        ],
+    )
+    mgr.handle_events("id:srv1", [_make_event(event_id="ev-symc", plex_path="/plex/SymComp (2024)/SymComp (2024).mp4", size=len(vid))])
+    assert not sym_vid.exists() and sym_nfo.is_symlink() and real_nfo.exists() and "h-symc" in qb.torrents
+    assert any("附带文件是软链接" in a.reason for a in mgr.get_status().attention_items)
+
+    # 4. rTorrent 多文件保存目录即任务目录：移除种子后按上一级为边界清掉空任务目录，不删上级目录，也不删非空目录
+    rt_root = dl_root / "rt"
+    rt_task = rt_root / "RtPack"
+    rt_sub = rt_task / "Sub"
+    rt_vid = rt_sub / "RtPack.mp4"
+    _write_file(rt_vid, vid, mtime=1700010400.0)
+    rt_dest = lib_root / "movies" / "RtPack (2024)" / "RtPack (2024).mp4"
+    _write_file(rt_dest, vid, mtime=1700010400.0)
+    _seed_history(src=rt_vid, dest=rt_dest, title="RtPack", downloader="rt", download_hash="h-rt")
+    rt_dest.unlink()
+
+    class _FakeRt:
+        def __init__(self) -> None:
+            self.torrents = {
+                "h-rt": {
+                    "hash": "h-rt",
+                    "name": "RtPack",
+                    "total_size": len(vid),
+                    "save_path": rt_task.as_posix(),
+                    "content_path": rt_task.as_posix(),
+                    "tags": "",
+                    "complete": 1,
+                }
+            }
+            self.deleted_calls: list[tuple[bool, Any]] = []
+
+        def get_torrents(self, ids: Any = None, status: Any = None, tags: Any = None):
+            items = list(self.torrents.values())
+            if ids:
+                wanted = {ids.lower()} if isinstance(ids, str) else {i.lower() for i in ids}
+                items = [t for t in items if t["hash"] in wanted]
+            return items, False
+
+        def get_files(self, tid: str):
+            return [{"id": 0, "name": "Sub/RtPack.mp4", "size": len(vid), "priority": 1}] if tid in self.torrents else None
+
+        def delete_torrents(self, delete_file: bool, ids: Any) -> bool:
+            self.deleted_calls.append((delete_file, ids))
+            self.torrents.pop(ids, None)
+            return True
+
+    rt = _FakeRt()
+    helper.register("rt", "rtorrent", rt)
+    mgr.handle_events("id:srv1", [_make_event(event_id="ev-rt", plex_path="/plex/RtPack (2024)/RtPack (2024).mp4", size=len(vid))])
+    assert not rt_vid.exists() and not rt_sub.exists() and not rt_task.exists() and rt_root.exists()
+    assert rt.deleted_calls == [(False, "h-rt")]
+
+
+def test_history_deleted_cleans_companion_files_empty_dirs_and_hourly_retries_protected(tmp_path: Path) -> None:
+    """历史页删源收尾同样清理附带文件与空文件夹，并保护被 H&R 辅种共用的附带文件，去标签满 1 小时后自动收尾。"""
+    dl_root = tmp_path / "dl"
+    save_dir = dl_root / "shared"
+    task_dir = save_dir / "HistComp"
+    src_vid = task_dir / "HistComp.mp4"
+    comp_nfo = task_dir / "HistComp.nfo"
+    _write_file(comp_nfo, b"<movie/>")  # 视频已由宿主删掉，仅剩附带文件 .nfo
+
+    tr = _FakeTrClient()
+    tr.add_torrent(
+        thash="h-hist-hr",
+        name="HistComp.HR",
+        download_dir=save_dir.as_posix(),
+        files=[
+            _FakeTrFile(id=0, name="HistComp/HistComp.mp4", size=100),
+            _FakeTrFile(id=1, name="HistComp/HistComp.nfo", size=comp_nfo.stat().st_size),
+        ],
+        labels=["H&R"],
+    )
+    qb = _FakeQbClient()
+    qb.add_torrent(
+        thash="h-hist-free",
+        name="HistComp",
+        save_path=save_dir.as_posix(),
+        files=[
+            {"id": 0, "name": "HistComp/HistComp.mp4", "size": 100, "priority": 1},
+            {"id": 1, "name": "HistComp/HistComp.nfo", "size": comp_nfo.stat().st_size, "priority": 1},
+        ],
+    )
+    helper = _FakeDownloaderHelper()
+    helper.register("qb", "qbittorrent", qb)
+    helper.register("tr", "transmission", tr)
+    clock_box = [10000.0]
+    mgr, _ = _make_manager(helper, library_roots=[tmp_path.as_posix()], clock_box=clock_box)
+
+    # 首次执行：TR 带 H&R 留存 -> 共用 .nfo 必须保护不删，两颗种子都暂留，且入每小时重查
+    assert mgr.enqueue_history_deleted({"history_id": 88, "src": src_vid.as_posix(), "src_storage": "local", "source_status": "deleted"}) is True
+    mgr.process_pending()
+    assert comp_nfo.exists() and "h-hist-hr" in tr.torrents and "h-hist-free" in qb.torrents
+    assert len(mgr.get_status().pending_retries) == 1
+    assert mgr.get_status().pending_retries[0].retry_after == 13600.0
+
+    # 去掉 H&R 并推进满 1 小时 -> 删除 .nfo、移除两颗种子并 rmdir 清空 HistComp 目录，save_dir 保留
+    tr.torrents["h-hist-hr"].labels = []
+    clock_box[0] += 3600.0
+    mgr.process_pending()
+    assert not comp_nfo.exists() and not task_dir.exists() and save_dir.exists()
+    assert tr.torrents == {} and qb.torrents == {}
+    assert mgr.get_status().pending_retries == []
+
+
+def test_batch_shares_single_full_downloader_read_and_targets_manifest_torrents_only(tmp_path: Path) -> None:
+    """批量删除 10 集（200 个种子）：规划阶段整批每下载器仅全量读 1 次，无关种子不拉文件清单。"""
+    dl_root = tmp_path / "dl"
+    lib_root = tmp_path / "media" / "tv"
+    lib_root.mkdir(parents=True)
+    pack_dir = dl_root / "shared" / "BatchShow.S01"
+    pack_dir.mkdir(parents=True)
+
+    qb = _FakeQbClient()
+    tr = _FakeTrClient()
+    counts = {"qb_all": 0, "qb_ids": 0, "qb_files": 0, "tr_all": 0, "tr_ids": 0, "tr_files": 0}
+    orig_qb_gt, orig_qb_gf = qb.get_torrents, qb.get_files
+    orig_tr_gt, orig_tr_gf = tr.get_torrents, tr.get_files
+
+    def spy_qb_gt(ids=None, **kw):
+        counts["qb_ids" if ids else "qb_all"] += 1
+        return orig_qb_gt(ids=ids, **kw)
+
+    def spy_qb_gf(tid):
+        counts["qb_files"] += 1
+        return orig_qb_gf(tid)
+
+    def spy_tr_gt(ids=None, **kw):
+        counts["tr_ids" if ids else "tr_all"] += 1
+        return orig_tr_gt(ids=ids, **kw)
+
+    def spy_tr_gf(tid):
+        counts["tr_files"] += 1
+        return orig_tr_gf(tid)
+
+    qb.get_torrents, qb.get_files = spy_qb_gt, spy_qb_gf  # type: ignore[method-assign]
+    tr.get_torrents, tr.get_files = spy_tr_gt, spy_tr_gf  # type: ignore[method-assign]
+
+    qb_files, events = [], []
+    for i in range(1, 11):
+        ep = f"E{i:02d}"
+        data = f"batch-ep-{i:02d}".encode()
+        s = pack_dir / f"{ep}.mp4"
+        d = lib_root / "BatchShow (2025)" / "Season 01" / f"BatchShow - S01{ep}.mp4"
+        _write_file(s, data, mtime=1700020000.0)
+        d.parent.mkdir(parents=True, exist_ok=True)
+        os.link(s, d)
+        _seed_history(src=s, dest=d, mtype="电视剧", title="BatchShow", seasons="S01", episodes=ep, downloader="qb", download_hash="h-batch")
+        d.unlink()
+        qb_files.append({"id": i - 1, "name": f"BatchShow.S01/{ep}.mp4", "size": len(data), "priority": 1})
+        events.append(_make_event(event_id=f"ev-b-{i}", cursor=i, plex_path=f"/plex/BatchShow (2025)/Season 01/BatchShow - S01{ep}.mp4", size=len(data), item_type="episode", show_title="BatchShow", season=1, episode=i))
+
+    qb.add_torrent(thash="h-batch", name="BatchShow.S01", save_path=(dl_root / "shared").as_posix(), files=qb_files)
+    for n in range(99):
+        qb.add_torrent(thash=f"h-qn-{n:03d}", name=f"NoiseQ.{n}", save_path=(dl_root / "nq").as_posix(), files=[{"id": 0, "name": f"NoiseQ.{n}/a.mp4", "size": 5000 + n, "priority": 1}])
+    for n in range(100):
+        tr.add_torrent(thash=f"h-tn-{n:03d}", name=f"NoiseT.{n}", download_dir=(dl_root / "nt").as_posix(), files=[_FakeTrFile(id=0, name=f"NoiseT.{n}/a.mp4", size=6000 + n)])
+
+    helper = _FakeDownloaderHelper()
+    helper.register("qb", "qbittorrent", qb)
+    helper.register("tr", "transmission", tr)
+    mgr, _ = _make_manager(helper, library_roots=[lib_root.as_posix()])
+
+    mgr.handle_events("id:srv1", events)
+    assert "h-batch" not in qb.torrents and not pack_dir.exists()
+    assert counts["qb_all"] == 1 and counts["tr_all"] == 1
+    assert counts["qb_ids"] == 10 and counts["tr_ids"] == 0
+    assert counts["qb_files"] == 11 and counts["tr_files"] == 0
+
 

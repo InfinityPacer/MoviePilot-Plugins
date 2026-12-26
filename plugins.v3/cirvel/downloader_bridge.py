@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Optional
@@ -146,6 +147,25 @@ def map_downloader_return_path(
         return mapped, False
     norm = normalize_posix_path(pure_path)
     return norm, bool(norm and norm.startswith("/"))
+
+
+def torrent_rmdir_stop_dir(torrent: TorrentSnapshot) -> str:
+    """
+    计算种子移除后清理空文件夹的停止边界。
+
+    qBittorrent 与 Transmission 止于保存目录本身；rTorrent 多文件任务的保存目录就是任务目录，
+    需退到其上一级目录作为停止边界，确保空任务目录能被清掉而上级目录不被删。
+    """
+    save_dir = normalize_posix_path(torrent.mapped_save_path)
+    if not save_dir:
+        return ""
+    if torrent.downloader_type == "rtorrent":
+        content_dir = normalize_posix_path(torrent.mapped_content_path)
+        if content_dir and save_dir == content_dir:
+            parent = PurePosixPath(save_dir).parent.as_posix()
+            if parent and parent != "/":
+                return parent
+    return save_dir
 
 
 def _canonical_rel_path(
@@ -344,7 +364,7 @@ def _parse_rt_torrent(
 
 
 class DownloaderInventory:
-    """单次巡检中全部已启用下载器的只读视图与按需文件清单缓存。"""
+    """单次巡检中全部已启用下载器的只读视图、路径/大小索引与按需文件清单缓存。"""
 
     def __init__(
         self,
@@ -356,12 +376,55 @@ class DownloaderInventory:
         self.enabled_configs = enabled_configs
         self.services = services
         self.torrents_by_downloader = torrents_by_downloader
+        self._by_size: Optional[dict[int, list[TorrentSnapshot]]] = None
+        self._by_save_dir: Optional[dict[str, list[TorrentSnapshot]]] = None
+        self._by_content_path: Optional[dict[str, list[TorrentSnapshot]]] = None
+
+    def _ensure_indexes(self) -> None:
+        if self._by_size is not None:
+            return
+        by_size: dict[int, list[TorrentSnapshot]] = {}
+        by_save: dict[str, list[TorrentSnapshot]] = {}
+        by_content: dict[str, list[TorrentSnapshot]] = {}
+        for items in self.torrents_by_downloader.values():
+            for t in items:
+                by_size.setdefault(t.total_size, []).append(t)
+                if t.save_path_is_local and t.mapped_save_path:
+                    by_save.setdefault(t.mapped_save_path, []).append(t)
+                if t.content_path_is_local and t.mapped_content_path:
+                    by_content.setdefault(t.mapped_content_path, []).append(t)
+        self._by_size, self._by_save_dir, self._by_content_path = by_size, by_save, by_content
 
     def all_torrents(self) -> list[TorrentSnapshot]:
-        result: list[TorrentSnapshot] = []
-        for items in self.torrents_by_downloader.values():
-            result.extend(items)
-        return result
+        return [t for items in self.torrents_by_downloader.values() for t in items]
+
+    def by_total_size(self, total_size: int) -> list[TorrentSnapshot]:
+        self._ensure_indexes()
+        return list((self._by_size or {}).get(total_size, ()))
+
+    def candidates_for_paths(self, paths: Sequence[str]) -> list[TorrentSnapshot]:
+        """按保存目录前缀与精确内容路径返回可能命中规则 1 的种子，避免逐个扫全部种子。"""
+        self._ensure_indexes()
+        norm_paths = [normalize_posix_path(p) for p in paths if normalize_posix_path(p)]
+        if not norm_paths:
+            return []
+        seen: set[tuple[str, str]] = set()
+        hits: list[TorrentSnapshot] = []
+        for p in norm_paths:
+            for t in (self._by_content_path or {}).get(p, ()):
+                key = (t.downloader, t.hash)
+                if key not in seen:
+                    seen.add(key)
+                    hits.append(t)
+        for save_dir, torrents in (self._by_save_dir or {}).items():
+            prefix = "/" if save_dir == "/" else save_dir + "/"
+            if any(p == save_dir or p.startswith(prefix) for p in norm_paths):
+                for t in torrents:
+                    key = (t.downloader, t.hash)
+                    if key not in seen:
+                        seen.add(key)
+                        hits.append(t)
+        return hits
 
     def find_torrent(self, downloader: str, torrent_hash: str) -> Optional[TorrentSnapshot]:
         target = torrent_hash.strip().lower()
@@ -369,6 +432,14 @@ class DownloaderInventory:
             if item.hash == target:
                 return item
         return None
+
+    def mark_removed(self, downloader: str, torrent_hash: str) -> None:
+        """在批次共享视图中同步移除已被步骤 2 删掉的种子，并失效索引。"""
+        target = torrent_hash.strip().lower()
+        items = self.torrents_by_downloader.get(downloader)
+        if items is not None:
+            self.torrents_by_downloader[downloader] = [t for t in items if t.hash != target]
+            self._by_size = self._by_save_dir = self._by_content_path = None
 
     def get_files(self, torrent: TorrentSnapshot) -> list[TorrentFileEntry]:
         """读取并缓存单个种子的文件清单；下载器返回 None 或报错时立即抛错。"""
@@ -447,13 +518,11 @@ class DownloaderBridge:
     def __init__(self, *, helper_factory: Callable[[], DownloaderHelper] = DownloaderHelper) -> None:
         self._helper_factory = helper_factory
 
-    def inspect_all(self, *, required_downloader: Optional[str] = None) -> DownloaderInventory:
-        """
-        逐个查询全部已启用下载器的全量种子（不按标签筛选）。
-
-        任一已启用下载器无运行实例、返回错误标志或抛出异常，或记录对应的下载器已停用，
-        均立即抛出 DownloaderQueryError，绝不把查询失败当成没有种子。
-        """
+    def _load_config_and_services(
+        self,
+        *,
+        required_downloader: Optional[str] = None,
+    ) -> tuple[dict[str, DownloaderConf], dict[str, ServiceInfo]]:
         try:
             helper = self._helper_factory()
             enabled_configs = helper.get_configs()
@@ -465,49 +534,98 @@ class DownloaderBridge:
             raise DownloaderDisabledError(f"整理记录对应的下载器「{required_downloader}」已停用，未执行清理")
 
         services_by_name: dict[str, ServiceInfo] = {}
-        torrents_by_downloader: dict[str, list[TorrentSnapshot]] = {}
-
         for name in sorted(enabled_configs):
-            conf = enabled_configs[name]
             service = running_services.get(name)
             if service is None or service.instance is None:
                 raise DownloaderQueryError(f"下载器「{name}」未连接，恢复后会自动继续")
-            client = service.instance
-            try:
-                raw_result = client.get_torrents()
-            except Exception as exc:  # noqa: BLE001
-                raise DownloaderQueryError(f"查询下载器「{name}」任务失败：{exc}") from exc
-            if not isinstance(raw_result, tuple) or len(raw_result) != 2:
-                raise DownloaderQueryError(f"下载器「{name}」返回的任务结果格式异常")
-            raw_torrents, query_error = raw_result
-            if query_error:
-                raise DownloaderQueryError(f"下载器「{name}」查询任务出错，恢复后会自动继续")
-
-            dl_type = str(service.type or conf.type or "").strip().lower()
-            parsed: list[TorrentSnapshot] = []
-            try:
-                for raw_item in raw_torrents or ():
-                    if dl_type == "qbittorrent":
-                        snap = _parse_qb_torrent(name, service, conf, raw_item)
-                    elif dl_type == "transmission":
-                        snap = _parse_tr_torrent(name, service, conf, raw_item)
-                    elif dl_type == "rtorrent":
-                        snap = _parse_rt_torrent(name, service, conf, raw_item)
-                    else:
-                        raise DownloaderQueryError(f"下载器「{name}」类型「{dl_type}」暂不支持安全核对，未执行清理")
-                    if snap is not None:
-                        parsed.append(snap)
-            finally:
-                clear_fn = getattr(raw_torrents, "clear", None)
-                if callable(clear_fn):
-                    try:
-                        clear_fn()
-                    except Exception:  # noqa: BLE001
-                        pass
-
             services_by_name[name] = service
-            torrents_by_downloader[name] = parsed
+        return enabled_configs, services_by_name
 
+    @staticmethod
+    def _query_client_torrents(
+        name: str,
+        service: ServiceInfo,
+        conf: DownloaderConf,
+        *,
+        ids: Optional[list[str]] = None,
+    ) -> list[TorrentSnapshot]:
+        client = service.instance
+        try:
+            raw_result = client.get_torrents(ids=ids) if ids is not None else client.get_torrents()
+        except Exception as exc:  # noqa: BLE001
+            raise DownloaderQueryError(f"查询下载器「{name}」任务失败：{exc}") from exc
+        if not isinstance(raw_result, tuple) or len(raw_result) != 2:
+            raise DownloaderQueryError(f"下载器「{name}」返回的任务结果格式异常")
+        raw_torrents, query_error = raw_result
+        if query_error:
+            raise DownloaderQueryError(f"下载器「{name}」查询任务出错，恢复后会自动继续")
+
+        dl_type = str(service.type or conf.type or "").strip().lower()
+        parsed: list[TorrentSnapshot] = []
+        try:
+            for raw_item in raw_torrents or ():
+                if dl_type == "qbittorrent":
+                    snap = _parse_qb_torrent(name, service, conf, raw_item)
+                elif dl_type == "transmission":
+                    snap = _parse_tr_torrent(name, service, conf, raw_item)
+                elif dl_type == "rtorrent":
+                    snap = _parse_rt_torrent(name, service, conf, raw_item)
+                else:
+                    raise DownloaderQueryError(f"下载器「{name}」类型「{dl_type}」暂不支持安全核对，未执行清理")
+                if snap is not None:
+                    parsed.append(snap)
+        finally:
+            clear_fn = getattr(raw_torrents, "clear", None)
+            if callable(clear_fn):
+                try:
+                    clear_fn()
+                except Exception:  # noqa: BLE001
+                    pass
+        return parsed
+
+    def inspect_all(self, *, required_downloader: Optional[str] = None) -> DownloaderInventory:
+        """
+        逐个查询全部已启用下载器的全量种子（不按标签筛选）。
+
+        任一已启用下载器无运行实例、返回错误标志或抛出异常，或记录对应的下载器已停用，
+        均立即抛出 DownloaderQueryError，绝不把查询失败当成没有种子。
+        """
+        enabled_configs, services_by_name = self._load_config_and_services(required_downloader=required_downloader)
+        torrents_by_downloader = {
+            name: self._query_client_torrents(name, services_by_name[name], enabled_configs[name])
+            for name in sorted(enabled_configs)
+        }
+        return DownloaderInventory(
+            enabled_configs=enabled_configs,
+            services=services_by_name,
+            torrents_by_downloader=torrents_by_downloader,
+        )
+
+    def inspect_targets(
+        self,
+        targets: Sequence[tuple[str, str]],
+        *,
+        required_downloader: Optional[str] = None,
+    ) -> DownloaderInventory:
+        """
+        动手前定向现读单子里涉及的种子，仍校验全部已启用下载器连接状态与必需下载器启用状态。
+        """
+        enabled_configs, services_by_name = self._load_config_and_services(required_downloader=required_downloader)
+        hashes_by_dl: dict[str, list[str]] = {}
+        for dl_name, thash in targets:
+            if dl_name not in enabled_configs:
+                raise DownloaderDisabledError(f"关联种子对应的下载器「{dl_name}」已停用，暂缓清理")
+            norm_hash = thash.strip().lower()
+            if norm_hash:
+                bucket = hashes_by_dl.setdefault(dl_name, [])
+                if norm_hash not in bucket:
+                    bucket.append(norm_hash)
+
+        torrents_by_downloader: dict[str, list[TorrentSnapshot]] = {name: [] for name in enabled_configs}
+        for dl_name, hashes in hashes_by_dl.items():
+            torrents_by_downloader[dl_name] = self._query_client_torrents(
+                dl_name, services_by_name[dl_name], enabled_configs[dl_name], ids=hashes
+            )
         return DownloaderInventory(
             enabled_configs=enabled_configs,
             services=services_by_name,
