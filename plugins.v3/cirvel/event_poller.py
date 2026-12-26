@@ -142,8 +142,11 @@ class IntegrationEventPoller:
         *,
         server_id: Optional[str] = None,
         limit: int = DEFAULT_LIMIT,
+        should_stop: Callable[[], bool] = lambda: False,
     ) -> list[IntegrationEvent]:
         """对单个 Cirvel 服务器拉取一次事件；首次取游标失败不落盘，稍后重试。"""
+        if should_stop():
+            return []
         with self._lock:
             key, state = self._find_state_locked(endpoint.name, server_id)
 
@@ -153,6 +156,8 @@ class IntegrationEventPoller:
             except PlexClientError as exc:
                 with self._lock:
                     self._init_errors[endpoint.name] = str(exc)
+                return []
+            if should_stop():
                 return []
             resolved_id = info.server_id or server_id
             resolved_key = self.cursor_key(endpoint.name, resolved_id)
@@ -171,11 +176,15 @@ class IntegrationEventPoller:
         collected: list[IntegrationEvent] = []
         boot_resets = 0
         for _ in range(self.MAX_PAGES_PER_POLL):
+            if should_stop():
+                break
             try:
                 page = self._client.fetch_integration_events(endpoint, after=state.cursor, limit=limit)
             except PlexClientError as exc:
                 self._set_cursor_error(key, endpoint.name, str(exc))
                 return collected
+            if should_stop():
+                break
 
             if state.boot_id and page.boot_id != state.boot_id:
                 logger.warning(f"Cirvel 服务器「{endpoint.name}」已重启，事件游标重置为 0 重新拉取")

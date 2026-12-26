@@ -1,9 +1,10 @@
 """
 整理历史删除保护核心逻辑单测。
 
-覆盖：按末尾文件夹名匹配（NFC 与忽略大小写）、同名两份一起删、最后一集未入库保护、
-同服两个混合库、移除一台 Plex、24 小时兜底与重启续算、坏挂载不拖住好盘、旧记录缺省存储字段、
-两季连删间隙、慢数据库不拖住事件、跨盘掉线保护与停止标志防旧线程删目录。
+覆盖：按末尾文件夹名匹配（含 NFC、大小写与 Windows 盘符路径）、同名两份一起删、最后一集未入库保护、
+同服两个混合库、移除/换台/删库裁剪、扫描完成判定规则（找到刚发扫、发扫失败、Plex 停机恢复、
+停用重启、未找到满 2 分钟且不在扫描、退避轮询）、大库索引定位、确定性并发 mkdir/rmdir、
+2 秒防抖重置、状态页旧警告清除、坏挂载不拖住好盘与停止标志防旧线程删目录。
 """
 
 from __future__ import annotations
@@ -18,7 +19,7 @@ from typing import Any, Optional
 
 from app.plugins.cirvel.client import ActivePlexPart, PlexClientError, PlexServerEndpoint
 from app.plugins.cirvel.delete_sync import (
-    RETENTION_SECONDS,
+    SCAN_SETTLE_SECONDS,
     CachedLibraryContext,
     DeleteSyncManager,
     match_part_to_mp_dir,
@@ -40,18 +41,21 @@ class _FakeClock:
 
 
 class _ScriptedPlexClient:
-    """可控的 Plex 客户端测试桩，记录全库读次数、局部扫描路径与分区编号筛选查询。"""
+    """可控的 Plex 客户端测试桩，记录全库读次数、局部扫描路径、扫描状态与条目查询先后顺序。"""
 
     def __init__(self) -> None:
-        # `(server_name, section_id) -> list[ActivePlexPart]`
         self.section_parts: dict[tuple[str, str], list[ActivePlexPart]] = {}
-        # `(server_name, section_id, rating_key) -> list[ActivePlexPart]`
         self.item_parts: dict[tuple[str, str, str], list[ActivePlexPart]] = {}
         self.section_error: dict[str, Exception] = {}
         self.item_error: dict[str, Exception] = {}
+        self.refresh_error: dict[str, Exception] = {}
+        self.scanning: dict[str, bool] = {}
+        self.scanning_error: dict[str, Exception] = {}
         self.section_calls: list[tuple[str, str]] = []
         self.refresh_calls: list[tuple[str, str, str]] = []
         self.item_calls: list[tuple[str, str, str, tuple[str, ...]]] = []
+        self.scan_status_calls: list[str] = []
+        self.call_log: list[str] = []
 
     def fetch_section_active_parts(
         self,
@@ -62,6 +66,7 @@ class _ScriptedPlexClient:
         page_size: int = 500,
     ) -> list[ActivePlexPart]:
         self.section_calls.append((ep.name, section_id))
+        self.call_log.append(f"section:{ep.name}:{section_id}")
         if ep.name in self.section_error:
             raise self.section_error[ep.name]
         return list(self.section_parts.get((ep.name, section_id), []))
@@ -76,6 +81,7 @@ class _ScriptedPlexClient:
         batch_size: int = 50,
     ) -> dict[str, list[ActivePlexPart]]:
         self.item_calls.append((ep.name, section_id, section_type, tuple(rating_keys)))
+        self.call_log.append(f"items:{ep.name}:{section_id}")
         if ep.name in self.item_error:
             raise self.item_error[ep.name]
         return {
@@ -86,6 +92,16 @@ class _ScriptedPlexClient:
 
     def refresh_section_path(self, ep: PlexServerEndpoint, section_id: str, plex_dir: str) -> None:
         self.refresh_calls.append((ep.name, section_id, plex_dir))
+        self.call_log.append(f"refresh:{ep.name}:{section_id}")
+        if ep.name in self.refresh_error:
+            raise self.refresh_error[ep.name]
+
+    def is_server_scanning(self, ep: PlexServerEndpoint) -> bool:
+        self.scan_status_calls.append(ep.name)
+        self.call_log.append(f"scan_status:{ep.name}")
+        if ep.name in self.scanning_error:
+            raise self.scanning_error[ep.name]
+        return bool(self.scanning.get(ep.name, False))
 
 
 def _ctx(
@@ -105,12 +121,13 @@ def _srv(
     name: str,
     libraries: list[PlexLibraryInfo],
     *,
+    host: str = "http://127.0.0.1:32400",
     synced_at: Optional[float] = 100.0,
     lib_error: Optional[str] = None,
 ) -> PlexServerStatus:
     return PlexServerStatus(
         name=name,
-        host="http://127.0.0.1:32400",
+        host=host,
         kind="official_plex",
         server_id=f"id-{name}",
         libraries=libraries,
@@ -163,6 +180,25 @@ def test_folder_matching_normalizes_unicode_nfc_and_case_and_skips_strm() -> Non
             mp_dir="/mp/movies/avatar (2009)",
         )
         == "/plex/movies/Avatar (2009)"
+    )
+    # Windows Plex 盘符路径不得错误拼接前导斜杠
+    assert (
+        match_part_to_mp_dir(
+            "D:/Media/Movies/Matrix (1999)/Matrix (1999).mp4",
+            section_type="movie",
+            locations=["D:/Media/Movies", "D:/Media/STRM"],
+            mp_dir="/mp/movies/Matrix (1999)",
+        )
+        == "D:/Media/Movies/Matrix (1999)"
+    )
+    assert (
+        match_part_to_mp_dir(
+            "E:/Shows/Breaking Bad (2008)/Season 1/S01E01.mp4",
+            section_type="show",
+            locations=["E:/Shows", "E:/Shows-STRM"],
+            mp_dir="/mp/tv/Breaking Bad (2008)/Season 1",
+        )
+        == "E:/Shows/Breaking Bad (2008)/Season 1"
     )
 
 
@@ -399,8 +435,8 @@ def test_removing_plex_server_unblocks_pending_cleanup(tmp_path: Path) -> None:
         mgr.stop()
 
 
-def test_24h_retention_persists_across_restart_and_waits_if_plex_unreadable(tmp_path: Path) -> None:
-    """未找到或另有同名副本时留满 24 小时，重启后接着算；满 24 小时但 Plex 读不到媒体库时继续留着。"""
+def test_unfound_waits_settle_and_all_multi_root_servers_idle_across_restart(tmp_path: Path) -> None:
+    """规则 3：一开始未找到的空文件夹，需最后一次补回满 2 分钟且所有多目录库读到且均不在扫描才清理。"""
     clock = _FakeClock(start=10_000.0)
     mp_root = tmp_path / "mp-movies"
     mp_root.mkdir()
@@ -408,7 +444,7 @@ def test_24h_retention_persists_across_restart_and_waits_if_plex_unreadable(tmp_
     persisted: list[dict[str, Any]] = []
 
     client = _ScriptedPlexClient()
-    client.section_parts[("LabPlex", "5")] = []  # 混合库里查不到
+    client.section_parts[("LabPlex", "5")] = []
     ep = PlexServerEndpoint("LabPlex", "http://127.0.0.1:32400", "tok")
     readable_ctx = _ctx(
         [_srv("LabPlex", [PlexLibraryInfo(id="5", title="H", type="movie", locations=["/a", "/b"], is_multi_root=True)])],
@@ -428,16 +464,17 @@ def test_24h_retention_persists_across_restart_and_waits_if_plex_unreadable(tmp_
         assert plan is not None
         mgr1.execute_plan_on_fs_thread(plan)
 
-        # 一开始就没找到：不立刻 rmdir，且退出 2 秒快速轮询
+        # 未满 2 分钟：不删，且安排精确等到满 2 分钟再检查，不提前查扫描状态
         summary = mgr1.process_pending_once({"LabPlex": ep})
         assert mv_dir.is_dir()
-        assert summary.has_fast_watch is False
+        assert summary.next_poll_seconds == SCAN_SETTLE_SECONDS
+        assert client.scan_status_calls == []
         assert persisted and persisted[0]["recreated_at"] == 10_000.0
     finally:
         mgr1.stop()
 
-    # 过了 23 小时后重启，recreated_at 沿用 10_000.0
-    clock.advance(23 * 3600.0)
+    # 过 100 秒重启：recreated_at 沿用 10_000.0，仍未满 2 分钟
+    clock.advance(100.0)
     mgr2 = DeleteSyncManager(
         client=client,  # type: ignore[arg-type]
         save_pending=lambda p: (persisted.clear(), persisted.extend(p)),
@@ -448,26 +485,383 @@ def test_24h_retention_persists_across_restart_and_waits_if_plex_unreadable(tmp_
     mgr2.update_context(readable_ctx)
     mgr2.load_pending(persisted)
     try:
-        mgr2.process_pending_once({"LabPlex": ep}, include_slow=True)
-        assert mv_dir.is_dir(), "未满 24 小时不应清理"
+        summary_pre = mgr2.process_pending_once({"LabPlex": ep})
+        assert mv_dir.is_dir()
+        assert summary_pre.next_poll_seconds == 20.0
 
-        # 满 24 小时，但启用的 Plex 读不到媒体库 -> 继续留着！
-        clock.advance(3600.0)
-        unreadable_ctx = _ctx(
-            [_srv("LabPlex", [], synced_at=None, lib_error="连接超时")],
-            roots=(str(mp_root),),
-        )
+        # 满 2 分钟，但启用的 Plex 读不到媒体库 -> 留着
+        clock.advance(20.0)
+        unreadable_ctx = _ctx([_srv("LabPlex", [], synced_at=None, lib_error="连接超时")], roots=(str(mp_root),))
         mgr2.update_context(unreadable_ctx)
-        mgr2.process_pending_once({"LabPlex": ep}, include_slow=True)
-        assert mv_dir.is_dir(), "满 24 小时仍有启用 Plex 读不到媒体库时必须继续留着"
+        s_unreadable = mgr2.process_pending_once({"LabPlex": ep})
+        assert mv_dir.is_dir()
+        assert s_unreadable.needs_library_refresh is True
 
-        # Plex 恢复可读 -> 立即清理！
+        # 媒体库恢复可读，但 Plex 正在扫描 -> 继续留着并退避轮询
         mgr2.update_context(readable_ctx)
-        mgr2.process_pending_once({"LabPlex": ep}, include_slow=True)
+        client.scanning["LabPlex"] = True
+        s_scanning = mgr2.process_pending_once({"LabPlex": ep})
+        assert mv_dir.is_dir()
+        assert s_scanning.next_poll_seconds == 5.0
+
+        # Plex 扫完空闲 -> 立即清理
+        client.scanning["LabPlex"] = False
+        s_done = mgr2.process_pending_once({"LabPlex": ep})
         assert not mv_dir.exists()
         assert persisted == []
+        assert s_done.next_poll_seconds is None
     finally:
         mgr2.stop()
+
+
+def test_found_still_registered_requires_scan_sent_settle_idle_then_query(tmp_path: Path) -> None:
+    """规则 2 阻断测试：找到但扫描刚发出/未满 2 分钟/仍在扫描/发扫失败均不得删，扫完且之后查过一次才删。"""
+    clock = _FakeClock(start=20_000.0)
+    mp_root = tmp_path / "mp-movies"
+    mp_root.mkdir()
+    mv_dir = mp_root / "DupCopy (2022)"
+
+    client = _ScriptedPlexClient()
+    other_copy = ActivePlexPart("77", "/plex/disk2/DupCopy (2022)/DupCopy (2022).mp4", "/plex/disk2/DupCopy (2022)")
+    client.section_parts[("LabPlex", "5")] = [other_copy]
+    client.item_parts[("LabPlex", "5", "77")] = [other_copy]
+
+    ep = PlexServerEndpoint("LabPlex", "http://127.0.0.1:32400", "tok")
+    mgr = DeleteSyncManager(client=client, save_pending=lambda _: None, wake_worker=lambda: None, clock=clock)  # type: ignore[arg-type]
+    mgr.start(active=True)
+    mgr.update_context(
+        _ctx([_srv("LabPlex", [PlexLibraryInfo(id="5", title="Hybrid", type="movie", locations=["/plex/disk1", "/plex/disk2", "/plex/strm"], is_multi_root=True)])], roots=(str(mp_root),))
+    )
+    try:
+        plan = mgr.plan_event({"dest": str(mv_dir / "DupCopy (2022).mp4"), "dest_storage": "local", "destination_status": "deleted"})
+        assert plan is not None
+        mgr.execute_plan_on_fs_thread(plan)
+
+        # 1. 发扫一直失败：哪怕过了 30 分钟也绝不能删
+        client.refresh_error["LabPlex"] = PlexClientError("连接失败")
+        mgr.process_pending_once({"LabPlex": ep})
+        assert mv_dir.is_dir()
+        assert mgr.get_status().pending_cleanups[0].last_error is not None
+        clock.advance(1800.0)
+        s_fail = mgr.process_pending_once({"LabPlex": ep})
+        assert mv_dir.is_dir(), "局部扫描一直没发成，不得清理！"
+        assert s_fail.next_poll_seconds is not None and s_fail.next_poll_seconds <= 60.0
+
+        # 2. 恢复后发扫成功（此时距 recreated_at 已过 30 分钟，但距 scan_sent_at 刚 0 秒！）：绝不能删，且旧告警应清除
+        client.refresh_error.clear()
+        mgr.process_pending_once({"LabPlex": ep})
+        assert mv_dir.is_dir(), "扫描刚发出，绝不能按 recreated_at 立即删！"
+        assert mgr.get_status().pending_cleanups[0].last_error is None
+
+        # 3. 发扫后 119 秒，即使 Plex 空闲：未满 2 分钟不得删
+        clock.advance(SCAN_SETTLE_SECONDS - 1.0)
+        s_119 = mgr.process_pending_once({"LabPlex": ep})
+        assert mv_dir.is_dir()
+        assert s_119.next_poll_seconds == 1.0
+
+        # 4. 满 2 分钟，但 Plex 仍在扫描（例如另一库大扫描）：继续等、退避轮询、不得删
+        clock.advance(1.0)
+        client.scanning["LabPlex"] = True
+        s_busy1 = mgr.process_pending_once({"LabPlex": ep})
+        assert mv_dir.is_dir(), "Plex 仍在扫描，不得删除！"
+        assert s_busy1.next_poll_seconds == 5.0
+
+        clock.advance(60.0)
+        s_busy2 = mgr.process_pending_once({"LabPlex": ep})
+        assert mv_dir.is_dir()
+        assert s_busy2.next_poll_seconds == 10.0
+
+        clock.advance(1000.0)
+        s_busy3 = mgr.process_pending_once({"LabPlex": ep})
+        assert mv_dir.is_dir()
+        assert s_busy3.next_poll_seconds == 60.0
+
+        # 5. Plex 扫完空闲，但条目查询本身出错：不得删，且重置 scan_sent_at 以便恢复后重发扫描
+        client.scanning["LabPlex"] = False
+        client.item_error["LabPlex"] = PlexClientError("临时断连")
+        mgr.process_pending_once({"LabPlex": ep})
+        assert mv_dir.is_dir(), "扫完后的查询出错，不得清理！"
+
+        # 6. 恢复后重新发扫 -> 刚重发 0 秒不得删 -> 再满 2 分钟 + 扫完 + 之后查询成功 -> 清理，且严格先查扫描状态再查条目
+        client.item_error.clear()
+        mgr.process_pending_once({"LabPlex": ep})
+        assert mv_dir.is_dir()
+        clock.advance(SCAN_SETTLE_SECONDS)
+        client.call_log.clear()
+        mgr.process_pending_once({"LabPlex": ep})
+        assert not mv_dir.exists()
+        assert client.call_log == ["scan_status:LabPlex", "items:LabPlex:5"]
+    finally:
+        mgr.stop()
+
+
+def test_plex_outage_and_plugin_disable_recovery_never_delete_before_scan(tmp_path: Path) -> None:
+    """阻断测试：Plex 停机很久后恢复、插件停用很久后重启，只要 Plex 仍有登记均先发扫再等确认。"""
+    clock = _FakeClock(start=50_000.0)
+    mp_root = tmp_path / "mp-movies"
+    mp_root.mkdir()
+    dir_outage = mp_root / "OutageMovie (2021)"
+    dir_disable = mp_root / "DisableMovie (2021)"
+    persisted: list[dict[str, Any]] = []
+
+    client = _ScriptedPlexClient()
+    p_out = ActivePlexPart("101", "/plex/local/OutageMovie (2021)/OutageMovie (2021).mp4", "/plex/local/OutageMovie (2021)")
+    p_dis = ActivePlexPart("102", "/plex/local/DisableMovie (2021)/DisableMovie (2021).mp4", "/plex/local/DisableMovie (2021)")
+    client.section_parts[("LabPlex", "5")] = [p_out, p_dis]
+    client.item_parts[("LabPlex", "5", "101")] = [p_out]
+    client.item_parts[("LabPlex", "5", "102")] = [p_dis]
+
+    ep = PlexServerEndpoint("LabPlex", "http://127.0.0.1:32400", "tok")
+    readable_ctx = _ctx(
+        [_srv("LabPlex", [PlexLibraryInfo(id="5", title="H", type="movie", locations=["/plex/local", "/plex/strm"], is_multi_root=True)])],
+        roots=(str(mp_root),),
+    )
+
+    # A. Plex 停机时删片，停机超过 24 小时后恢复
+    mgr1 = DeleteSyncManager(
+        client=client,  # type: ignore[arg-type]
+        save_pending=lambda p: (persisted.clear(), persisted.extend(p)),
+        wake_worker=lambda: None,
+        clock=clock,
+    )
+    mgr1.start(active=True)
+    mgr1.update_context(readable_ctx)
+    try:
+        plan_o = mgr1.plan_event({"dest": str(dir_outage / "OutageMovie (2021).mp4"), "dest_storage": "local", "destination_status": "deleted"})
+        assert plan_o is not None
+        mgr1.execute_plan_on_fs_thread(plan_o)
+
+        client.section_error["LabPlex"] = PlexClientError("Plex 停机中")
+        mgr1.process_pending_once({"LabPlex": ep})
+        clock.advance(26 * 3600.0)
+        mgr1.process_pending_once({"LabPlex": ep})
+        assert dir_outage.is_dir(), "Plex 停机期间绝不得删！"
+
+        # Plex 恢复上线：首次定位找到并立刻发扫，但尚未确认消失前绝不因为停机超过 2 分钟/24 小时就秒删
+        client.section_error.clear()
+        mgr1.process_pending_once({"LabPlex": ep})
+        assert ("LabPlex", "5", "/plex/local/OutageMovie (2021)") in client.refresh_calls
+        assert dir_outage.is_dir(), "刚恢复发出局部扫描，未确认消失前必须保留！"
+
+        # Plex 扫描完成、本地登记消失 -> 立刻清理
+        client.item_parts[("LabPlex", "5", "101")] = []
+        mgr1.process_pending_once({"LabPlex": ep})
+        assert not dir_outage.exists()
+
+        # B. 补回 DisableMovie 后插件停用超过 24 小时，重启恢复
+        plan_d = mgr1.plan_event({"dest": str(dir_disable / "DisableMovie (2021).mp4"), "dest_storage": "local", "destination_status": "deleted"})
+        assert plan_d is not None
+        mgr1.execute_plan_on_fs_thread(plan_d)
+        mgr1.flush_pending()
+    finally:
+        mgr1.stop()
+
+    clock.advance(25 * 3600.0)
+    mgr2 = DeleteSyncManager(
+        client=client,  # type: ignore[arg-type]
+        save_pending=lambda p: (persisted.clear(), persisted.extend(p)),
+        wake_worker=lambda: None,
+        clock=clock,
+    )
+    mgr2.start(active=True)
+    mgr2.update_context(readable_ctx)
+    mgr2.load_pending(persisted)
+    try:
+        # 重启后首次运行：在 Plex 里找到了登记 -> 必须发局部扫描并等待，绝不能直接删！
+        mgr2.process_pending_once({"LabPlex": ep})
+        assert ("LabPlex", "5", "/plex/local/DisableMovie (2021)") in client.refresh_calls
+        assert dir_disable.is_dir(), "插件停用重启后本地登记仍在，刚发扫不得删！"
+
+        # Plex 扫完移除本地登记 -> 立即清理
+        client.item_parts[("LabPlex", "5", "102")] = []
+        mgr2.process_pending_once({"LabPlex": ep})
+        assert not dir_disable.exists()
+    finally:
+        mgr2.stop()
+
+
+def test_concurrent_season2_mkdir_recovers_when_background_rmdir_deletes_show_dir(tmp_path: Path, monkeypatch) -> None:
+    """C-B1 阻断测试（可控时序）：后台删完第一季正要删剧目录时前台补第二季，不丢第二季且不误删剧目录。"""
+    clock = _FakeClock()
+    mp_root = tmp_path / "mp-tv"
+    mp_root.mkdir()
+    show_dir = mp_root / "Andor (2022)"
+    s1_dir = show_dir / "Season 1"
+    s2_dir = show_dir / "Season 2"
+
+    client = _ScriptedPlexClient()
+    p1 = ActivePlexPart("11", "/plex/tv/Andor (2022)/Season 1/S01E01.mp4", "/plex/tv/Andor (2022)/Season 1")
+    client.section_parts[("LabPlex", "6")] = [p1]
+    client.item_parts[("LabPlex", "6", "11")] = []
+
+    ep = PlexServerEndpoint("LabPlex", "http://127.0.0.1:32400", "tok")
+    mgr = DeleteSyncManager(client=client, save_pending=lambda _: None, wake_worker=lambda: None, clock=clock)  # type: ignore[arg-type]
+    mgr.start(active=True)
+    mgr.update_context(
+        _ctx([_srv("LabPlex", [PlexLibraryInfo(id="6", title="TV", type="show", locations=["/plex/tv", "/plex/s"], is_multi_root=True)])], roots=(str(mp_root),))
+    )
+
+    real_rmdir = os.rmdir
+    real_mkdir = os.mkdir
+    rmdir_before_show = threading.Event()
+    mkdir_scanned_missing = threading.Event()
+    show_removed = threading.Event()
+    injected_race = {"done": False}
+
+    def synced_rmdir(path: str) -> None:
+        if path == str(show_dir) and not injected_race["done"]:
+            # 1. 后台刚删完 Season 1，正准备删剧目录时先让前台进场计算 missing=[Season 2]
+            rmdir_before_show.set()
+            assert mkdir_scanned_missing.wait(timeout=3.0)
+            real_rmdir(path)
+            injected_race["done"] = True
+            show_removed.set()
+            return
+        real_rmdir(path)
+
+    def synced_mkdir(path: str) -> None:
+        if path == str(s2_dir) and not show_removed.is_set():
+            # 2. 前台已经确认剧目录存在、正要 mkdir(Season 2) 时，放行后台先删剧目录 -> 必触发 FileNotFoundError
+            mkdir_scanned_missing.set()
+            assert show_removed.wait(timeout=3.0)
+        real_mkdir(path)
+
+    monkeypatch.setattr(os, "rmdir", synced_rmdir)
+    monkeypatch.setattr(os, "mkdir", synced_mkdir)
+    try:
+        plan1 = mgr.plan_event({"dest": str(s1_dir / "S01E01.mp4"), "dest_storage": "local", "destination_status": "deleted"})
+        assert plan1 is not None and mgr.execute_plan_on_fs_thread(plan1) is True
+
+        bg = threading.Thread(target=lambda: mgr.process_pending_once({"LabPlex": ep}))
+        bg.start()
+        assert rmdir_before_show.wait(timeout=3.0)
+
+        plan2 = mgr.plan_event({"dest": str(s2_dir / "S02E01.mp4"), "dest_storage": "local", "destination_status": "deleted"})
+        assert plan2 is not None
+        ok = mgr.execute_plan_on_fs_thread(plan2)
+        bg.join(timeout=3.0)
+
+        assert injected_race["done"] is True
+        assert ok is True
+        assert s2_dir.is_dir(), "并发删剧目录后，Season 2 必须重试重算缺失层并真实补回！"
+        assert str(s2_dir) in mgr.pending_dirs()
+    finally:
+        mkdir_scanned_missing.set()
+        show_removed.set()
+        mgr.stop()
+
+
+def test_rmdir_rechecks_generation_before_removing_parent_dir(tmp_path: Path, monkeypatch) -> None:
+    """后台删完内层季目录后若同条目被重新补回（generation 递增），删外层剧目录前必须中止。"""
+    clock = _FakeClock()
+    mp_root = tmp_path / "mp-tv"
+    mp_root.mkdir()
+    show_dir = mp_root / "Severance (2022)"
+    s1_dir = show_dir / "Season 1"
+
+    client = _ScriptedPlexClient()
+    p1 = ActivePlexPart("21", "/plex/tv/Severance (2022)/Season 1/S01E01.mp4", "/plex/tv/Severance (2022)/Season 1")
+    client.section_parts[("LabPlex", "6")] = [p1]
+    client.item_parts[("LabPlex", "6", "21")] = []
+
+    ep = PlexServerEndpoint("LabPlex", "http://127.0.0.1:32400", "tok")
+    mgr = DeleteSyncManager(client=client, save_pending=lambda _: None, wake_worker=lambda: None, clock=clock)  # type: ignore[arg-type]
+    mgr.start(active=True)
+    mgr.update_context(
+        _ctx([_srv("LabPlex", [PlexLibraryInfo(id="6", title="TV", type="show", locations=["/plex/tv", "/plex/s"], is_multi_root=True)])], roots=(str(mp_root),))
+    )
+
+    s1_removed = threading.Event()
+    allow_continue = threading.Event()
+    real_rmdir = os.rmdir
+    removed_paths: list[str] = []
+
+    def hooked_rmdir(path: str) -> None:
+        removed_paths.append(path)
+        real_rmdir(path)
+        if path == str(s1_dir):
+            s1_removed.set()
+            assert allow_continue.wait(timeout=3.0)
+
+    monkeypatch.setattr(os, "rmdir", hooked_rmdir)
+    try:
+        plan1 = mgr.plan_event({"dest": str(s1_dir / "S01E01.mp4"), "dest_storage": "local", "destination_status": "deleted"})
+        assert plan1 is not None and mgr.execute_plan_on_fs_thread(plan1) is True
+
+        bg = threading.Thread(target=lambda: mgr.process_pending_once({"LabPlex": ep}))
+        bg.start()
+        assert s1_removed.wait(timeout=3.0)
+
+        # 前台重新补回 Season 1 -> generation 递增
+        assert mgr.execute_plan_on_fs_thread(plan1) is True
+        allow_continue.set()
+        bg.join(timeout=3.0)
+
+        assert str(show_dir) not in removed_paths, "generation 已递增，后台不得再对剧目录调用 os.rmdir！"
+        assert s1_dir.is_dir()
+        assert str(s1_dir) in mgr.pending_dirs()
+    finally:
+        allow_continue.set()
+        mgr.stop()
+
+
+def test_host_change_deleted_library_pruning_windows_index_and_second_batch_debounce(tmp_path: Path) -> None:
+    """覆盖同名换台重定位、删多目录库裁剪跟踪、Windows 盘符索引命中以及第二批删除重新获得 2 秒防抖。"""
+    clock = _FakeClock(start=1000.0)
+    mp_root = tmp_path / "mp-movies"
+    mp_root.mkdir()
+    mv1 = mp_root / "Matrix (1999)"
+    mv2 = mp_root / "Tenet (2020)"
+
+    client = _ScriptedPlexClient()
+    p_win = ActivePlexPart("1", "D:/Media/Local/Matrix (1999)/Matrix (1999).mp4", "D:/Media/Local/Matrix (1999)")
+    p_sec8 = ActivePlexPart("2", "D:/Media/Other/Matrix (1999)/Matrix (1999).mp4", "D:/Media/Other/Matrix (1999)")
+    client.section_parts[("LabPlex", "5")] = [p_win]
+    client.section_parts[("LabPlex", "8")] = [p_sec8]
+    client.item_parts[("LabPlex", "5", "1")] = [p_win]
+    client.item_parts[("LabPlex", "8", "2")] = [p_sec8]
+
+    ep1 = PlexServerEndpoint("LabPlex", "http://127.0.0.1:32400", "tok")
+    ep2 = PlexServerEndpoint("LabPlex", "http://10.0.0.2:32400", "tok")
+    lib5 = PlexLibraryInfo(id="5", title="M1", type="movie", locations=["D:/Media/Local", "D:/Media/STRM"], is_multi_root=True)
+    lib8 = PlexLibraryInfo(id="8", title="M2", type="movie", locations=["D:/Media/Other", "D:/Media/STRM2"], is_multi_root=True)
+
+    mgr = DeleteSyncManager(client=client, save_pending=lambda _: None, wake_worker=lambda: None, clock=clock)  # type: ignore[arg-type]
+    mgr.start(active=True)
+    mgr.update_context(_ctx([_srv("LabPlex", [lib5, lib8], host=ep1.host)], roots=(str(mp_root),)))
+    try:
+        # 1. Windows 盘符路径经索引定位命中，触发局部扫描且不加错前导斜杠
+        p1 = mgr.plan_event({"dest": str(mv1 / "Matrix (1999).mp4"), "dest_storage": "local", "destination_status": "deleted"})
+        assert p1 is not None and mgr.execute_plan_on_fs_thread(p1) is True
+        clock.advance(2.0)
+        mgr.process_pending_once({"LabPlex": ep1})
+        assert ("LabPlex", "5", "D:/Media/Local/Matrix (1999)") in client.refresh_calls
+        assert ("LabPlex", "8", "D:/Media/Other/Matrix (1999)") in client.refresh_calls
+
+        # 2. 第一批定位取走后，第二批新事件必须重新获得完整的 2 秒防抖合并窗口
+        p2 = mgr.plan_event({"dest": str(mv2 / "Tenet (2020).mp4"), "dest_storage": "local", "destination_status": "deleted"})
+        assert p2 is not None and mgr.execute_plan_on_fs_thread(p2) is True
+        assert mgr.unlocated_debounce_remaining(2.0) == 2.0
+
+        # 3. 待办期间 Plex 删除了库 8，且库 5 已确认消失 -> 自动裁掉库 8 跟踪并收尾 mv1
+        client.item_parts[("LabPlex", "5", "1")] = []
+        mgr.update_context(_ctx([_srv("LabPlex", [lib5], host=ep1.host)], roots=(str(mp_root),)))
+        mgr.process_pending_once({"LabPlex": ep1})
+        assert not mv1.exists()
+
+        # 4. 同名服务器换了新地址 host -> 清掉旧定位结果，下轮重新扫新服务器
+        client.section_calls.clear()
+        p_new = ActivePlexPart("9", "/new-plex/Tenet (2020)/Tenet (2020).mp4", "/new-plex/Tenet (2020)")
+        client.section_parts[("LabPlex", "5")] = [p_new]
+        client.item_parts[("LabPlex", "5", "9")] = []
+        lib5_new = PlexLibraryInfo(id="5", title="M1", type="movie", locations=["/new-plex", "/new-strm"], is_multi_root=True)
+        mgr.update_context(_ctx([_srv("LabPlex", [lib5_new], host=ep2.host)], roots=(str(mp_root),)))
+        mgr.process_pending_once({"LabPlex": ep2})
+        assert ("LabPlex", "5") in client.section_calls
+        assert ("LabPlex", "5", "/new-plex/Tenet (2020)") in client.refresh_calls
+        assert not mv2.exists()
+    finally:
+        mgr.stop()
 
 
 def test_hung_mount_during_cleanup_does_not_block_healthy_disk_recreation(tmp_path: Path, monkeypatch) -> None:
@@ -629,11 +1023,10 @@ def test_offline_disk_untouched_slow_db_nonblocking_debounce_and_stop_flag(tmp_p
         mgr.process_pending_once({"LabPlex": ep}, should_stop=lambda: True)
         assert del_b1.is_dir()
 
-        # 4. 正常运行且超过 2 分钟后，无新事件时不再高频轮询
-        clock.advance(RETENTION_SECONDS / 2)
-        summary = mgr.process_pending_once({"LabPlex": ep}, include_slow=True)
+        # 4. 正常运行清理已消失的 del_b1，剩余未找到项按剩余等待时间安排下轮唤醒
+        summary = mgr.process_pending_once({"LabPlex": ep})
         assert not del_b1.exists()
-        assert summary.has_fast_watch is False
+        assert summary.next_poll_seconds is not None and summary.next_poll_seconds > 0.0
     finally:
         db_release.set()
         mgr.stop()

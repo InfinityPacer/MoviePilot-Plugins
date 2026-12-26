@@ -193,3 +193,34 @@ def test_boot_id_change_resets_to_zero_and_double_restart_does_not_fall_through(
     got3 = poller.poll_server(ep, server_id="srv-1")
     assert [ev.cursor for ev in got3] == [1, 2]
     assert client.events_calls[-1]["after"] == 0
+
+
+def test_poll_server_stops_immediately_when_should_stop_is_set() -> None:
+    client = _FakeClient()
+    saves: list[dict[str, dict]] = []
+    poller = IntegrationEventPoller(client=client, save_cursors=lambda p: saves.append(p))  # type: ignore[arg-type]
+    ep = PlexServerEndpoint("MainCirvel", "http://127.0.0.1:32400", "tok")
+
+    # 停止标志已置位：不发任何请求也不落盘
+    client.info_queue.append(IntegrationInfo(api_version=1, server_id="srv-1", boot_id="b1", latest_cursor=10))
+    assert poller.poll_server(ep, server_id="srv-1", should_stop=lambda: True) == []
+    assert client.info_calls == 0
+    assert saves == []
+
+    # 正常拿初始游标后，翻页中途置位停止标志：立即退出不再拉下一页
+    assert poller.poll_server(ep, server_id="srv-1", should_stop=lambda: False) == []
+    stop_flag = {"v": False}
+
+    def stop_after_first_consumer(_key: str, _events: list[IntegrationEvent]) -> None:
+        stop_flag["v"] = True
+
+    poller.register_consumer(stop_after_first_consumer)
+    client.events_queue.extend(
+        [
+            IntegrationEventsPage(boot_id="b1", latest_cursor=3, truncated=False, events=[_ev(11)]),
+            IntegrationEventsPage(boot_id="b1", latest_cursor=3, truncated=False, events=[_ev(12)]),
+        ]
+    )
+    got = poller.poll_server(ep, server_id="srv-1", limit=1, should_stop=lambda: stop_flag["v"])
+    assert [e.cursor for e in got] == [11]
+    assert len(client.events_calls) == 1

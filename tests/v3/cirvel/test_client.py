@@ -284,3 +284,65 @@ def test_fetch_section_items_active_parts_verifies_pagination_params_and_skips_d
     with pytest.raises(PlexClientError):
         client.fetch_section_items_active_parts(ep, "8", "artist", ["1"])
     assert all(not call.path.startswith("/library/metadata/") for call in adapter.calls)
+
+
+def test_is_server_scanning_combines_all_sections_refreshing_and_activities() -> None:
+    ep = PlexServerEndpoint("Plex", "http://127.0.0.1:32400", "tok")
+
+    # 1. 全部库 refreshing=False 且 /activities 只有非扫描活动 -> False
+    client_idle, ad_idle = _make_client(
+        lambda req: (
+            (200, {"MediaContainer": {"Directory": [{"key": "1", "refreshing": False}, {"key": "5", "refreshing": 0}]}})
+            if req.path == "/library/sections"
+            else (
+                200,
+                {
+                    "MediaContainer": {
+                        "size": 1,
+                        "Activity": [{"uuid": "a1", "type": "library.update.item.metadata"}],
+                    }
+                },
+            )
+        )
+    )
+    assert client_idle.is_server_scanning(ep) is False
+    assert [c.path for c in ad_idle.calls] == ["/library/sections", "/activities"]
+    assert all(not c.path.startswith("/library/metadata/") for c in ad_idle.calls)
+
+    # 2. 任意库（哪怕不是目标库）refreshing=True -> 立即返回 True 且短路不请求 /activities
+    client_sec_busy, ad_sec_busy = _make_client(
+        lambda req: (200, {"MediaContainer": {"Directory": [{"key": "1", "refreshing": True}, {"key": "5", "refreshing": False}]}})
+    )
+    assert client_sec_busy.is_server_scanning(ep) is True
+    assert [c.path for c in ad_sec_busy.calls] == ["/library/sections"]
+
+    # 3. /library/sections 均 False，但 /activities 含 library.update.section -> True
+    client_act_busy, _ = _make_client(
+        lambda req: (
+            (200, {"MediaContainer": {"Directory": [{"key": "5", "refreshing": False}]}})
+            if req.path == "/library/sections"
+            else (
+                200,
+                {
+                    "MediaContainer": {
+                        "size": 1,
+                        "Activity": [{"uuid": "u1", "type": "library.update.section", "Context": {"librarySectionID": "5"}}],
+                    }
+                },
+            )
+        )
+    )
+    assert client_act_busy.is_server_scanning(ep) is True
+
+    # 4. 任一接口返回 500 或结构异常均抛 PlexClientError
+    client_err1, _ = _make_client(lambda _req: (500, {}))
+    with pytest.raises(PlexClientError):
+        client_err1.is_server_scanning(ep)
+
+    client_err2, _ = _make_client(
+        lambda req: (200, {"MediaContainer": {"Directory": []}})
+        if req.path == "/library/sections"
+        else (503, {})
+    )
+    with pytest.raises(PlexClientError):
+        client_err2.is_server_scanning(ep)
