@@ -33,6 +33,13 @@
   line-height: 1.4;
 }
 
+.cv-sub-title {
+  color: rgba(var(--v-theme-on-surface), var(--v-high-emphasis-opacity, 0.92));
+  font-size: var(--mp-text-subbody, 0.8125rem);
+  font-weight: 600;
+  line-height: 1.4;
+}
+
 .cv-desc {
   color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity, 0.68));
   font-size: var(--mp-text-subbody, 0.8125rem);

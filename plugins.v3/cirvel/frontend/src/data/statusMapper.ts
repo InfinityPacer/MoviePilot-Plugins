@@ -1,4 +1,5 @@
 import {
+  ensureSentencePeriod,
   formatBytes,
   formatClockTime,
   formatDayGroup,
@@ -181,7 +182,7 @@ function mapAttentionItem(
     group: resolvePendingGroup(effectiveSource, item),
     title,
     subtitle: year ? String(year) : undefined,
-    reason: normalizeInlineBytePrecision(item.reason),
+    reason: ensureSentencePeriod(normalizeInlineBytePrecision(item.reason)),
     meta,
     metaIsPath,
     timeLabel: formatRelativeTime(item.created_at, nowMs),
@@ -400,7 +401,8 @@ function buildServerNotices(status: CirvelStatusData): PlexServerNotice[] {
       {
         id: 'plex-not-configured',
         tone: 'warning',
-        message: 'MoviePilot 尚未配置 Plex 媒体服务器，请先到系统设置添加 Plex，再配合 Cirvel 同步与清理',
+        title: '还没有配置 Plex',
+        message: '请先到 MoviePilot 系统设置添加 Plex 媒体服务器，再配合 Cirvel 同步与清理。',
       },
     ]
   }
@@ -409,14 +411,18 @@ function buildServerNotices(status: CirvelStatusData): PlexServerNotice[] {
     if (srv.error) {
       notices.push({
         id: `plex-err:${srv.name}`,
-        tone: 'warning',
-        message: `Plex 服务器「${srv.name}」无法连接或令牌无效，${srv.error}`,
+        tone: 'error',
+        title: `无法连接「${srv.name}」`,
+        message: `${ensureSentencePeriod(srv.error)}请在 MoviePilot 系统设置检查 Plex 地址与令牌。`,
+        canRetry: true,
       })
     } else if (srv.libraries_error) {
       notices.push({
         id: `plex-lib:${srv.name}`,
-        tone: 'warning',
-        message: `Plex 服务器「${srv.name}」媒体库读取失败，${srv.libraries_error}`,
+        tone: 'error',
+        title: `读不到「${srv.name}」的媒体库`,
+        message: `${ensureSentencePeriod(srv.libraries_error)}请确认 Plex 在线并有权限访问媒体库。`,
+        canRetry: true,
       })
     }
   }
@@ -467,7 +473,7 @@ export function mapCirvelStatusToViewModel(
     enabled: status.enabled,
     hostCompatWarning:
       !status.host_compat.history_deleted_supported && status.host_compat.message
-        ? status.host_compat.message
+        ? ensureSentencePeriod(status.host_compat.message)
         : undefined,
     serverNotices: buildServerNotices(status),
     connection: {

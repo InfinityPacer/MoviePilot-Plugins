@@ -8,6 +8,7 @@ import type {
   CloudMappingPreviewRequest,
   CloudMappingsData,
   CloudPathMappingInput,
+  DownloaderStatusItem,
   HostPluginApi,
   PlexMatchBackfillSummary,
   ReleaseLocalStatus,
@@ -174,6 +175,8 @@ export function createCirvelApi(getApi: () => HostPluginApi | null, getPluginId:
 
     savePluginConfig: (payload: CirvelPluginConfig) =>
       callPut<unknown>(`plugin/${getPluginId()}`, payload, '保存设置失败，请稍后重试'),
+
+    getDownloaders: () => callGet<DownloaderStatusItem[]>(`${basePath()}/downloaders`, '暂时读不到下载器状态'),
   }
 }
 

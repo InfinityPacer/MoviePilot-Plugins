@@ -1,9 +1,9 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
-import { a as formatBytes, h as formatLastMessageText, C as CirvelMark, g as CirvelWordmark, _ as _export_sfc } from './layout-CsNon5Zh.js';
+import { a as formatBytes, i as formatLastMessageText, C as CirvelMark, h as CirvelWordmark, _ as _export_sfc } from './layout-N7zMtpuK.js';
 
 const {defineComponent:_defineComponent} = await importShared('vue');
 
-const {openBlock:_openBlock,createElementBlock:_createElementBlock,createCommentVNode:_createCommentVNode,createElementVNode:_createElementVNode,createVNode:_createVNode,normalizeClass:_normalizeClass,toDisplayString:_toDisplayString,Fragment:_Fragment,resolveComponent:_resolveComponent,createTextVNode:_createTextVNode,withModifiers:_withModifiers,withKeys:_withKeys} = await importShared('vue');
+const {openBlock:_openBlock,createElementBlock:_createElementBlock,createCommentVNode:_createCommentVNode,createElementVNode:_createElementVNode,createVNode:_createVNode,normalizeClass:_normalizeClass,toDisplayString:_toDisplayString,withModifiers:_withModifiers,Fragment:_Fragment,resolveComponent:_resolveComponent,createTextVNode:_createTextVNode,withKeys:_withKeys} = await importShared('vue');
 
 const _hoisted_1 = {
   class: "cv-mini-stage__bg",
@@ -85,9 +85,10 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
     allowRefresh: { type: Boolean, default: true },
     showBrand: { type: Boolean, default: true },
     openLabel: { default: "进入" },
-    hidePendingPill: { type: Boolean, default: false }
+    hidePendingPill: { type: Boolean, default: false },
+    showSettingsEntry: { type: Boolean, default: false }
   },
-  emits: ["open", "refresh"],
+  emits: ["open", "refresh", "openSettings"],
   setup(__props, { emit: __emit }) {
     const props = __props;
     const emit = __emit;
@@ -177,7 +178,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
             alt: "",
             class: "cv-mini-stage__backdrop",
             onError: handleBackdropError
-          }, null, 40, _hoisted_3)) : (_openBlock(), _createElementBlock("svg", _hoisted_4, [..._cache[6] || (_cache[6] = [
+          }, null, 40, _hoisted_3)) : (_openBlock(), _createElementBlock("svg", _hoisted_4, [..._cache[7] || (_cache[7] = [
             _createElementVNode("path", {
               d: "M44 22a14 14 0 1 0 0 20",
               fill: "none",
@@ -192,7 +193,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
               fill: "#7fd6c8"
             }, null, -1)
           ])])),
-          _cache[7] || (_cache[7] = _createElementVNode("div", { class: "cv-mini-stage__scrim" }, null, -1))
+          _cache[8] || (_cache[8] = _createElementVNode("div", { class: "cv-mini-stage__scrim" }, null, -1))
         ]),
         _createElementVNode("div", _hoisted_5, [
           _createElementVNode("header", _hoisted_6, [
@@ -204,12 +205,25 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
               })
             ])) : !__props.loading && !__props.error ? (_openBlock(), _createElementBlock("div", _hoisted_8, [
               _createElementVNode("span", {
-                class: _normalizeClass(["cv-mini-stage__dot", { "cv-mini-stage__dot--idle": !__props.snapshot.connection.connected }]),
+                class: _normalizeClass(["cv-mini-stage__dot", {
+                  "cv-mini-stage__dot--disabled": !__props.snapshot.enabled,
+                  "cv-mini-stage__dot--idle": __props.snapshot.enabled && !__props.snapshot.connection.connected
+                }]),
                 "aria-hidden": "true"
               }, null, 2),
-              _createElementVNode("span", _hoisted_9, _toDisplayString(__props.snapshot.connection.connected ? "已连接" : "未连接"), 1),
-              __props.snapshot.connection.connected && __props.snapshot.connection.serverName ? (_openBlock(), _createElementBlock(_Fragment, { key: 0 }, [
-                _cache[8] || (_cache[8] = _createElementVNode("span", {
+              _createElementVNode("span", _hoisted_9, _toDisplayString(!__props.snapshot.enabled ? "插件未启用" : __props.snapshot.connection.connected ? "已连接" : "未连接"), 1),
+              !__props.snapshot.enabled && __props.showSettingsEntry ? (_openBlock(), _createElementBlock(_Fragment, { key: 0 }, [
+                _cache[9] || (_cache[9] = _createElementVNode("span", {
+                  class: "cv-mini-stage__sep",
+                  "aria-hidden": "true"
+                }, "·", -1)),
+                _createElementVNode("button", {
+                  type: "button",
+                  class: "cv-mini-stage__conn-action",
+                  onClick: _cache[0] || (_cache[0] = _withModifiers(($event) => emit("openSettings"), ["stop"]))
+                }, "去设置")
+              ], 64)) : __props.snapshot.enabled && __props.snapshot.connection.connected && __props.snapshot.connection.serverName ? (_openBlock(), _createElementBlock(_Fragment, { key: 1 }, [
+                _cache[10] || (_cache[10] = _createElementVNode("span", {
                   class: "cv-mini-stage__sep",
                   "aria-hidden": "true"
                 }, "·", -1)),
@@ -218,8 +232,8 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                   title: __props.snapshot.connection.serverName
                 }, _toDisplayString(__props.snapshot.connection.serverName), 9, _hoisted_10)
               ], 64)) : _createCommentVNode("", true),
-              __props.snapshot.connection.connected && lastMsgText.value ? (_openBlock(), _createElementBlock(_Fragment, { key: 1 }, [
-                _cache[9] || (_cache[9] = _createElementVNode("span", {
+              __props.snapshot.enabled && __props.snapshot.connection.connected && lastMsgText.value ? (_openBlock(), _createElementBlock(_Fragment, { key: 2 }, [
+                _cache[11] || (_cache[11] = _createElementVNode("span", {
                   class: "cv-mini-stage__sep cv-hide-xs",
                   "aria-hidden": "true"
                 }, "·", -1)),
@@ -229,16 +243,19 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
             _createElementVNode("div", _hoisted_12, [
               __props.showBrand && !__props.loading && !__props.error ? (_openBlock(), _createElementBlock("span", _hoisted_13, [
                 _createElementVNode("span", {
-                  class: _normalizeClass(["cv-mini-stage__dot", { "cv-mini-stage__dot--idle": !__props.snapshot.connection.connected }]),
+                  class: _normalizeClass(["cv-mini-stage__dot", {
+                    "cv-mini-stage__dot--disabled": !__props.snapshot.enabled,
+                    "cv-mini-stage__dot--idle": __props.snapshot.enabled && !__props.snapshot.connection.connected
+                  }]),
                   "aria-hidden": "true"
                 }, null, 2),
-                _createElementVNode("span", null, _toDisplayString(__props.snapshot.connection.connected ? "已连接" : "未连接"), 1)
+                _createElementVNode("span", null, _toDisplayString(!__props.snapshot.enabled ? "插件未启用" : __props.snapshot.connection.connected ? "已连接" : "未连接"), 1)
               ])) : _createCommentVNode("", true),
               _createElementVNode("button", {
                 type: "button",
                 class: "cv-mini-stage__open",
                 "aria-label": "打开 Cirvel 整页",
-                onClick: _cache[0] || (_cache[0] = ($event) => emit("open"))
+                onClick: _cache[1] || (_cache[1] = ($event) => emit("open"))
               }, [
                 _createElementVNode("span", null, _toDisplayString(__props.openLabel), 1),
                 _createVNode(_component_VIcon, {
@@ -248,29 +265,29 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
               ])
             ])
           ]),
-          __props.loading ? (_openBlock(), _createElementBlock("div", _hoisted_14, [..._cache[10] || (_cache[10] = [
+          __props.loading ? (_openBlock(), _createElementBlock("div", _hoisted_14, [..._cache[12] || (_cache[12] = [
             _createElementVNode("div", { class: "cv-mini-skel cv-mini-skel--h1" }, null, -1),
             _createElementVNode("div", { class: "cv-mini-skel cv-mini-skel--h2" }, null, -1),
             _createElementVNode("div", { class: "cv-mini-skel cv-mini-skel--sub" }, null, -1)
           ])])) : __props.error ? (_openBlock(), _createElementBlock("div", _hoisted_15, [
-            _cache[12] || (_cache[12] = _createElementVNode("div", { class: "cv-mini-stage__headline" }, [
+            _cache[14] || (_cache[14] = _createElementVNode("div", { class: "cv-mini-stage__headline" }, [
               _createElementVNode("span", { class: "cv-mini-stage__line-1" }, "暂时连不上插件")
             ], -1)),
-            _cache[13] || (_cache[13] = _createElementVNode("div", { class: "cv-mini-stage__sub" }, "刷新后再试一次", -1)),
+            _cache[15] || (_cache[15] = _createElementVNode("div", { class: "cv-mini-stage__sub" }, "刷新后再试一次", -1)),
             _createElementVNode("div", _hoisted_16, [
               __props.allowRefresh ? (_openBlock(), _createElementBlock("button", {
                 key: 0,
                 type: "button",
                 class: "cv-mini-stage__pill",
                 disabled: __props.refreshing,
-                onClick: _cache[1] || (_cache[1] = ($event) => emit("refresh"))
+                onClick: _cache[2] || (_cache[2] = ($event) => emit("refresh"))
               }, [
                 _createVNode(_component_VIcon, {
                   icon: "mdi-refresh",
                   size: "15",
                   class: _normalizeClass({ "cv-spin": __props.refreshing })
                 }, null, 8, ["class"]),
-                _cache[11] || (_cache[11] = _createElementVNode("span", null, "重试", -1))
+                _cache[13] || (_cache[13] = _createElementVNode("span", null, "重试", -1))
               ], 8, _hoisted_17)) : _createCommentVNode("", true)
             ])
           ])) : (_openBlock(), _createElementBlock("div", {
@@ -278,8 +295,8 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
             class: "cv-mini-stage__body",
             role: "button",
             tabindex: "0",
-            onClick: _cache[4] || (_cache[4] = ($event) => emit("open")),
-            onKeydown: _cache[5] || (_cache[5] = _withKeys(($event) => emit("open"), ["enter"]))
+            onClick: _cache[5] || (_cache[5] = ($event) => emit("open")),
+            onKeydown: _cache[6] || (_cache[6] = _withKeys(($event) => emit("open"), ["enter"]))
           }, [
             _createElementVNode("div", _hoisted_18, [
               _createElementVNode("span", _hoisted_19, [
@@ -291,7 +308,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                   _createTextVNode(_toDisplayString(widgetHeadline.value.line1.suffix), 1)
                 ], 64)) : _createCommentVNode("", true)
               ]),
-              _cache[14] || (_cache[14] = _createElementVNode("br", null, null, -1)),
+              _cache[16] || (_cache[16] = _createElementVNode("br", null, null, -1)),
               _createElementVNode("span", _hoisted_21, [
                 widgetHeadline.value.line2.prefix ? (_openBlock(), _createElementBlock(_Fragment, { key: 0 }, [
                   _createTextVNode(_toDisplayString(widgetHeadline.value.line2.prefix), 1)
@@ -308,9 +325,9 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                 key: 0,
                 type: "button",
                 class: "cv-mini-stage__pill",
-                onClick: _cache[2] || (_cache[2] = _withModifiers(($event) => emit("open"), ["stop"]))
+                onClick: _cache[3] || (_cache[3] = _withModifiers(($event) => emit("open"), ["stop"]))
               }, [
-                _cache[15] || (_cache[15] = _createElementVNode("span", {
+                _cache[17] || (_cache[17] = _createElementVNode("span", {
                   class: "cv-mini-stage__pill-dot",
                   "aria-hidden": "true"
                 }, null, -1)),
@@ -323,9 +340,9 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                 key: 1,
                 type: "button",
                 class: "cv-mini-stage__pill cv-mini-stage__pill--tide",
-                onClick: _cache[3] || (_cache[3] = _withModifiers(($event) => emit("open"), ["stop"]))
+                onClick: _cache[4] || (_cache[4] = _withModifiers(($event) => emit("open"), ["stop"]))
               }, [
-                _cache[16] || (_cache[16] = _createElementVNode("span", null, "查看连接步骤", -1)),
+                _cache[18] || (_cache[18] = _createElementVNode("span", null, "查看连接步骤", -1)),
                 _createVNode(_component_VIcon, {
                   icon: "mdi-chevron-right",
                   size: "15"
@@ -345,6 +362,6 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
   }
 });
 
-const CirvelMiniStage = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-dbdf8495"]]);
+const CirvelMiniStage = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-ea650993"]]);
 
 export { CirvelMiniStage as C };

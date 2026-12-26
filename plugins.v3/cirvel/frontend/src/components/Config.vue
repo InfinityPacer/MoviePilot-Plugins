@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { ref } from 'vue'
 
+import CirvelSaveBar from '@/components/CirvelSaveBar.vue'
 import SettingsPanel from '@/components/SettingsPanel.vue'
 import CirvelMark from '@/components/brand/CirvelMark.vue'
 import CirvelWordmark from '@/components/brand/CirvelWordmark.vue'
-import type { CirvelPluginConfig, HostPluginApi, HostPluginSdk } from '@/types/cirvel'
+import type { HostPluginApi, HostPluginSdk, SettingsSaveBarState } from '@/types/cirvel'
 
 const props = withDefaults(
   defineProps<{
@@ -26,7 +27,6 @@ const props = withDefaults(
 )
 
 const emit = defineEmits<{
-  save: [CirvelPluginConfig]
   switch: []
   close: []
   layout: [{ maxWidth: string }]
@@ -36,7 +36,12 @@ const emit = defineEmits<{
 emit('layout', { maxWidth: '58rem' })
 
 const panelRef = ref<InstanceType<typeof SettingsPanel> | null>(null)
-const isDirty = ref(false)
+const saveBarState = ref<SettingsSaveBarState>({
+  dirtyCount: 0,
+  saving: false,
+  blockedReason: null,
+  saveError: null,
+})
 
 async function handleLeave(action: 'switch' | 'close') {
   const canLeave = (await panelRef.value?.confirmLeaveIfDirty()) ?? true
@@ -46,7 +51,7 @@ async function handleLeave(action: 'switch' | 'close') {
 }
 
 async function handleSubmit() {
-  if (!isDirty.value) return
+  if (saveBarState.value.dirtyCount === 0 || saveBarState.value.saving || saveBarState.value.blockedReason) return
   await panelRef.value?.commitSave()
 }
 </script>
@@ -96,19 +101,6 @@ async function handleSubmit() {
               状态
             </VBtn>
 
-            <VChip v-if="isDirty" color="primary" size="x-small" variant="tonal" class="cv-hide-xs">未保存</VChip>
-
-            <VBtn
-              :color="isDirty ? 'primary' : 'default'"
-              :disabled="!isDirty"
-              size="small"
-              type="submit"
-              :variant="isDirty ? 'flat' : 'tonal'"
-              class="cv-compact-btn"
-            >
-              保存
-            </VBtn>
-
             <VBtn aria-label="关闭" color="default" icon size="small" variant="text" @click="handleLeave('close')">
               <VIcon icon="mdi-close" size="19" />
             </VBtn>
@@ -124,10 +116,19 @@ async function handleSubmit() {
           :host-sdk="props.hostSdk"
           :plugin-id="props.pluginId"
           nested-in-dialog
-          @save="emit('save', $event)"
-          @update:dirty="isDirty = $event"
+          @update:save-state="saveBarState = $event"
         />
       </div>
+
+      <CirvelSaveBar
+        mode="dialog"
+        :dirty-count="saveBarState.dirtyCount"
+        :saving="saveBarState.saving"
+        :blocked="saveBarState.blockedReason"
+        :error="saveBarState.saveError"
+        @save="panelRef?.commitSave()"
+        @discard="panelRef?.discardChanges()"
+      />
     </form>
   </section>
 </template>

@@ -72,6 +72,14 @@ class PlexServerStatus(BaseModel):
     libraries_error: Optional[str] = Field(default=None, description="最近一次读取媒体库失败说明")
 
 
+class DownloaderStatusItem(BaseModel):
+    """单个已启用下载器的在线状态，供设置页只读展示。"""
+
+    name: str = Field(description="下载器名称")
+    type: str = Field(default="", description="下载器类型，如 qbittorrent、transmission")
+    online: bool = Field(default=False, description="当前是否在线")
+
+
 class CirvelConnectionStatus(BaseModel):
     """插件与 Cirvel 的推送连接概况，供管理页展示。"""
 

@@ -206,6 +206,12 @@ function formatProxiedMediaUrl(rawUrl, variant, useGlobalImageCache = false) {
     fallback: hostCached
   };
 }
+function ensureSentencePeriod(text) {
+  const trimmed = text.trim();
+  if (!trimmed) return "";
+  if (/[。！？.!?]$/.test(trimmed)) return trimmed;
+  return `${trimmed}。`;
+}
 function extractErrorMessage(error, fallback) {
   if (error && typeof error === "object") {
     const record = error;
@@ -404,7 +410,8 @@ function createCirvelApi(getApi, getPluginId) {
         return { ok: false, data: null, message: extractErrorMessage(error, "读取插件配置失败，请稍后重试") };
       }
     },
-    savePluginConfig: (payload) => callPut(`plugin/${getPluginId()}`, payload, "保存设置失败，请稍后重试")
+    savePluginConfig: (payload) => callPut(`plugin/${getPluginId()}`, payload, "保存设置失败，请稍后重试"),
+    getDownloaders: () => callGet(`${basePath()}/downloaders`, "暂时读不到下载器状态")
   };
 }
 let cachedGlobalImageCache = null;
@@ -438,4 +445,4 @@ function subscribeCirvelStatusChanged(listener) {
   return () => window.removeEventListener(STATUS_SYNC_EVENT, listener);
 }
 
-export { CirvelMark as C, _export_sfc as _, formatBytes as a, formatProxiedMediaUrl as b, formatClockTime as c, formatDayGroup as d, createCirvelApi as e, formatRelativeTime as f, CirvelWordmark as g, formatLastMessageText as h, copyToClipboard as i, formatTrimmedNumber as j, splitBytesValue as k, notifyCirvelStatusChanged as n, resolveHostGlobalImageCache as r, subscribeCirvelStatusChanged as s, useHostBridge as u };
+export { CirvelMark as C, _export_sfc as _, formatBytes as a, formatProxiedMediaUrl as b, formatClockTime as c, formatDayGroup as d, ensureSentencePeriod as e, formatRelativeTime as f, createCirvelApi as g, CirvelWordmark as h, formatLastMessageText as i, copyToClipboard as j, formatTrimmedNumber as k, splitBytesValue as l, notifyCirvelStatusChanged as n, resolveHostGlobalImageCache as r, subscribeCirvelStatusChanged as s, useHostBridge as u };

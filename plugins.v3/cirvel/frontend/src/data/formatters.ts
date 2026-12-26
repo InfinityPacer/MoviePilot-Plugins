@@ -144,6 +144,14 @@ export function formatProxiedMediaUrl(
   }
 }
 
+/** 补齐完整中文句子的结尾句号，已有终止标点时保持原样。 */
+export function ensureSentencePeriod(text: string): string {
+  const trimmed = text.trim()
+  if (!trimmed) return ''
+  if (/[。！？.!?]$/.test(trimmed)) return trimmed
+  return `${trimmed}。`
+}
+
 /** 从异常对象中提取面向用户的可读错误原因，优先使用后端返回的 message/detail。 */
 export function extractErrorMessage(error: unknown, fallback: string): string {
   if (error && typeof error === 'object') {

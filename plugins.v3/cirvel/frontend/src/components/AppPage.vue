@@ -2,15 +2,16 @@
 import { computed, onMounted, ref } from 'vue'
 
 import CirvelHeroStage from '@/components/CirvelHeroStage.vue'
+import CirvelSaveBar from '@/components/CirvelSaveBar.vue'
 import SettingsPanel from '@/components/SettingsPanel.vue'
 import StatusPanel from '@/components/StatusPanel.vue'
 import CirvelMark from '@/components/brand/CirvelMark.vue'
 import CirvelWordmark from '@/components/brand/CirvelWordmark.vue'
-import { createCirvelApi, notifyCirvelStatusChanged } from '@/data/cirvelApi'
+import { createCirvelApi } from '@/data/cirvelApi'
 import { useHostDynamicHeaderTab } from '@/data/dynamicHeaderTab'
 import { useHostBridge } from '@/data/hostBridge'
 import { createEmptyStatusViewModel } from '@/data/statusMapper'
-import type { CirvelPluginConfig, HostPluginApi, HostPluginSdk } from '@/types/cirvel'
+import type { CirvelPluginConfig, HostPluginApi, HostPluginSdk, SettingsSaveBarState } from '@/types/cirvel'
 
 type AppTab = 'status' | 'settings'
 
@@ -45,8 +46,12 @@ const statusRef = ref<InstanceType<typeof StatusPanel> | null>(null)
 const settingsRef = ref<InstanceType<typeof SettingsPanel> | null>(null)
 const loadedConfig = ref<Record<string, unknown> | null>(null)
 const loadingConfig = ref(false)
-const savingConfig = ref(false)
-const settingsDirty = ref(false)
+const saveBarState = ref<SettingsSaveBarState>({
+  dirtyCount: 0,
+  saving: false,
+  blockedReason: null,
+  saveError: null,
+})
 
 const heroSnapshot = computed(() => statusRef.value?.snapshot ?? createEmptyStatusViewModel())
 const heroPendingCount = computed(() => statusRef.value?.activeDecisionCount ?? 0)
@@ -60,7 +65,7 @@ function openDocs() {
   }
 }
 
-/** 将「状态、设置」页签与刷新、保存、教程动作并入宿主单条顶栏，避免双顶栏与滚动露缝。 */
+/** 将「状态、设置」页签与刷新、教程动作并入宿主单条顶栏，避免双顶栏与滚动露缝。 */
 const { hasHostHeaderTab, syncHeaderTab } = useHostDynamicHeaderTab({
   items: [
     { title: '状态', tab: 'status', icon: 'mdi-pulse' },
@@ -76,18 +81,6 @@ const { hasHostHeaderTab, syncHeaderTab } = useHostDynamicHeaderTab({
       loading: computed(() => Boolean(statusRef.value?.refreshing)),
       action: () => {
         statusRef.value?.refresh()
-      },
-    },
-    {
-      title: '保存设置',
-      icon: 'mdi-content-save-outline',
-      variant: 'tonal',
-      color: computed(() => (settingsDirty.value ? 'primary' : 'default')),
-      show: computed(() => activeTab.value === 'settings'),
-      disabled: computed(() => !settingsDirty.value),
-      loading: computed(() => savingConfig.value),
-      action: () => {
-        void handleSaveClick()
       },
     },
     {
@@ -115,7 +108,7 @@ async function loadPluginConfig() {
 
 async function switchTab(next: AppTab) {
   if (next === activeTab.value) return
-  if (activeTab.value === 'settings' && settingsDirty.value) {
+  if (activeTab.value === 'settings' && saveBarState.value.dirtyCount > 0) {
     const canLeave = (await settingsRef.value?.confirmLeaveIfDirty()) ?? true
     if (!canLeave) {
       syncHeaderTab()
@@ -125,34 +118,14 @@ async function switchTab(next: AppTab) {
   activeTab.value = next
   if (next === 'settings') {
     void loadPluginConfig()
+  } else {
+    saveBarState.value = { dirtyCount: 0, saving: false, blockedReason: null, saveError: null }
   }
 }
 
-async function handleSaveConfig(payload: CirvelPluginConfig) {
-  savingConfig.value = true
-  try {
-    const res = await cirvelApi.savePluginConfig(payload)
-    if (!res.ok) {
-      bridge.getToast()?.error?.(res.message)
-      return
-    }
-    loadedConfig.value = { ...payload }
-    bridge.getToast()?.success?.('Cirvel 设置已保存')
-    notifyCirvelStatusChanged()
-    emit('action')
-  } finally {
-    savingConfig.value = false
-  }
-}
-
-async function handleSaveClick() {
-  if (!settingsDirty.value || savingConfig.value) return
-  savingConfig.value = true
-  try {
-    await settingsRef.value?.commitSave()
-  } finally {
-    savingConfig.value = false
-  }
+function handleConfigSaved(payload: CirvelPluginConfig) {
+  loadedConfig.value = { ...payload }
+  emit('action')
 }
 
 function handleCopyFailed() {
@@ -179,6 +152,7 @@ onMounted(() => {
     <div v-if="activeTab === 'status'" class="cv-app-page__full">
       <CirvelHeroStage
         :active-tab="activeTab"
+        :enabled="heroSnapshot.enabled"
         :connected="heroSnapshot.connection.connected"
         :last-message-relative="heroSnapshot.connection.lastMessageRelative"
         :server-name="heroSnapshot.connection.serverName"
@@ -216,7 +190,7 @@ onMounted(() => {
       </div>
     </div>
 
-    <!-- 设置视图：页签与保存已并入宿主顶栏，无第二条吸顶栏；仅当宿主不支持动态页签时显示轻量回退条 -->
+    <!-- 设置视图：页签已并入宿主顶栏，保存由底部浮出的 CirvelSaveBar 承接；仅无宿主动态顶栏时显示轻量回退条 -->
     <div v-else class="cv-app-page__settings">
       <header v-if="!hasHostHeaderTab" class="cv-settings-fallback">
         <div class="cv-settings-head">
@@ -261,17 +235,6 @@ onMounted(() => {
               <VIcon icon="mdi-book-open-page-variant-outline" size="16" start />
               教程
             </VBtn>
-
-            <VBtn
-              :color="settingsDirty ? 'primary' : 'default'"
-              :disabled="!settingsDirty"
-              :loading="savingConfig"
-              size="small"
-              :variant="settingsDirty ? 'flat' : 'tonal'"
-              @click="handleSaveClick"
-            >
-              保存
-            </VBtn>
           </div>
         </div>
       </header>
@@ -284,10 +247,20 @@ onMounted(() => {
           :host-sdk="props.hostSdk"
           :plugin-id="props.pluginId"
           :loading="loadingConfig"
-          @save="handleSaveConfig"
-          @update:dirty="settingsDirty = $event"
+          @saved="handleConfigSaved"
+          @update:save-state="saveBarState = $event"
         />
       </div>
+
+      <CirvelSaveBar
+        mode="page"
+        :dirty-count="saveBarState.dirtyCount"
+        :saving="saveBarState.saving"
+        :blocked="saveBarState.blockedReason"
+        :error="saveBarState.saveError"
+        @save="settingsRef?.commitSave()"
+        @discard="settingsRef?.discardChanges()"
+      />
     </div>
   </section>
 </template>

@@ -1,9 +1,9 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
-import { a as formatBytes, h as formatLastMessageText, C as CirvelMark, g as CirvelWordmark, j as formatTrimmedNumber, i as copyToClipboard, k as splitBytesValue, _ as _export_sfc, u as useHostBridge, n as notifyCirvelStatusChanged, e as createCirvelApi } from './layout-CsNon5Zh.js';
-import { f as formatMaskedKey } from './pendingMeta-BjFljZLA.js';
-import { S as SettingsPanel } from './SettingsPanel-cBoGjkf_.js';
-import { S as StatusPanel } from './StatusPanel-DVIWfD3X.js';
-import { c as createEmptyStatusViewModel } from './useCirvelState-SvpiZITU.js';
+import { e as ensureSentencePeriod, a as formatBytes, i as formatLastMessageText, C as CirvelMark, h as CirvelWordmark, k as formatTrimmedNumber, j as copyToClipboard, l as splitBytesValue, _ as _export_sfc, u as useHostBridge, g as createCirvelApi } from './layout-N7zMtpuK.js';
+import { f as formatMaskedKey } from './pendingMeta-AGFKJC4v.js';
+import { S as SettingsPanel, C as CirvelSaveBar } from './SettingsPanel-C4IN8TJ9.js';
+import { S as StatusPanel } from './StatusPanel-BRoantyd.js';
+import { c as createEmptyStatusViewModel } from './useCirvelState-CbBODD4E.js';
 
 const {defineComponent:_defineComponent$1} = await importShared('vue');
 
@@ -153,6 +153,7 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
   __name: "CirvelHeroStage",
   props: {
     activeTab: {},
+    enabled: { type: Boolean, default: true },
     connected: { type: Boolean },
     lastMessageRelative: { default: void 0 },
     serverName: { default: void 0 },
@@ -396,10 +397,10 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
     });
     const statsSubline = computed$1(() => {
       if (props.error) {
-        return props.errorMessage || "插件服务可能正在重启，或者网络连接暂时中断";
+        return ensureSentencePeriod(props.errorMessage || "插件服务可能正在重启，或者网络连接暂时中断");
       }
       if (!props.connected) {
-        return "完成下面三步，Plex 里的入库与删片就会自动同步到这里";
+        return "完成下面三步，Plex 里的入库与删片就会自动同步到这里。";
       }
       if (props.stats.totalFreedBytes > 0) {
         return `近 7 天 · 累计已腾出 ${formatBytes(props.stats.totalFreedBytes)}`;
@@ -495,7 +496,7 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
               ]),
               _: 1
             }),
-            !hasStageBackdrop.value ? (_openBlock$1(), _createElementBlock$1("svg", _hoisted_4$1, [..._cache[10] || (_cache[10] = [
+            !hasStageBackdrop.value ? (_openBlock$1(), _createElementBlock$1("svg", _hoisted_4$1, [..._cache[11] || (_cache[11] = [
               _createElementVNode$1("path", {
                 d: "M44 22a14 14 0 1 0 0 20",
                 fill: "none",
@@ -510,7 +511,7 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
                 fill: "#7fd6c8"
               }, null, -1)
             ])])) : _createCommentVNode$1("", true),
-            _cache[11] || (_cache[11] = _createElementVNode$1("div", { class: "cv-stage__scrim" }, null, -1))
+            _cache[12] || (_cache[12] = _createElementVNode$1("div", { class: "cv-stage__scrim" }, null, -1))
           ]),
           _createElementVNode$1("header", {
             class: _normalizeClass$1(["cv-stage__bar", { "cv-stage__bar--minimal": __props.hideHeaderControls }])
@@ -529,17 +530,30 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
               !__props.loading && !__props.error ? (_openBlock$1(), _createElementBlock$1("div", {
                 key: 0,
                 class: "cv-stage__conn",
-                "aria-label": __props.connected ? "已连接 Cirvel" : "等待连接"
+                "aria-label": !__props.enabled ? "插件未启用" : __props.connected ? "已连接 Cirvel" : "等待连接"
               }, [
                 _createElementVNode$1("span", _hoisted_8$1, [
                   _createElementVNode$1("span", {
-                    class: _normalizeClass$1(["cv-stage__conn-dot", { "cv-stage__conn-dot--idle": !__props.connected }]),
+                    class: _normalizeClass$1(["cv-stage__conn-dot", {
+                      "cv-stage__conn-dot--disabled": !__props.enabled,
+                      "cv-stage__conn-dot--idle": __props.enabled && !__props.connected
+                    }]),
                     "aria-hidden": "true"
                   }, null, 2),
-                  _createElementVNode$1("span", _hoisted_9$1, _toDisplayString(__props.connected ? "已连接" : "未连接"), 1)
+                  _createElementVNode$1("span", _hoisted_9$1, _toDisplayString(!__props.enabled ? "插件未启用" : __props.connected ? "已连接" : "未连接"), 1)
                 ]),
-                __props.connected && __props.serverName ? (_openBlock$1(), _createElementBlock$1(_Fragment, { key: 0 }, [
-                  _cache[12] || (_cache[12] = _createElementVNode$1("span", {
+                !__props.enabled && __props.showSettingsEntry ? (_openBlock$1(), _createElementBlock$1(_Fragment, { key: 0 }, [
+                  _cache[13] || (_cache[13] = _createElementVNode$1("span", {
+                    class: "cv-stage__conn-sep",
+                    "aria-hidden": "true"
+                  }, "·", -1)),
+                  _createElementVNode$1("button", {
+                    type: "button",
+                    class: "cv-stage__conn-action",
+                    onClick: _cache[1] || (_cache[1] = ($event) => emit("openSettings"))
+                  }, "去设置")
+                ], 64)) : __props.enabled && __props.connected && __props.serverName ? (_openBlock$1(), _createElementBlock$1(_Fragment, { key: 1 }, [
+                  _cache[14] || (_cache[14] = _createElementVNode$1("span", {
                     class: "cv-stage__conn-sep",
                     "aria-hidden": "true"
                   }, "·", -1)),
@@ -548,8 +562,8 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
                     title: __props.serverName
                   }, _toDisplayString(__props.serverName), 9, _hoisted_10$1)
                 ], 64)) : _createCommentVNode$1("", true),
-                __props.connected && connectionHintText.value ? (_openBlock$1(), _createElementBlock$1(_Fragment, { key: 1 }, [
-                  _cache[13] || (_cache[13] = _createElementVNode$1("span", {
+                __props.enabled && __props.connected && connectionHintText.value ? (_openBlock$1(), _createElementBlock$1(_Fragment, { key: 2 }, [
+                  _cache[15] || (_cache[15] = _createElementVNode$1("span", {
                     class: "cv-stage__conn-sep cv-hide-sm",
                     "aria-hidden": "true"
                   }, "·", -1)),
@@ -563,14 +577,14 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
                     role: "tab",
                     class: _normalizeClass$1(["cv-stage__seg-btn", { "cv-stage__seg-btn--active": __props.activeTab === "status" }]),
                     "aria-selected": __props.activeTab === "status",
-                    onClick: _cache[1] || (_cache[1] = ($event) => emit("update:activeTab", "status"))
+                    onClick: _cache[2] || (_cache[2] = ($event) => emit("update:activeTab", "status"))
                   }, " 状态 ", 10, _hoisted_14),
                   _createElementVNode$1("button", {
                     type: "button",
                     role: "tab",
                     class: _normalizeClass$1(["cv-stage__seg-btn", { "cv-stage__seg-btn--active": __props.activeTab === "settings" }]),
                     "aria-selected": __props.activeTab === "settings",
-                    onClick: _cache[2] || (_cache[2] = ($event) => emit("update:activeTab", "settings"))
+                    onClick: _cache[3] || (_cache[3] = ($event) => emit("update:activeTab", "settings"))
                   }, " 设置 ", 10, _hoisted_15)
                 ]),
                 _createElementVNode$1("a", _hoisted_16, [
@@ -578,14 +592,14 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
                     icon: "mdi-book-open-page-variant-outline",
                     size: "16"
                   }),
-                  _cache[14] || (_cache[14] = _createElementVNode$1("span", { class: "cv-hide-xs" }, "教程", -1))
+                  _cache[16] || (_cache[16] = _createElementVNode$1("span", { class: "cv-hide-xs" }, "教程", -1))
                 ]),
                 _createElementVNode$1("button", {
                   type: "button",
                   class: "cv-stage__icon-btn",
                   "aria-label": "刷新状态",
                   disabled: __props.refreshing,
-                  onClick: _cache[3] || (_cache[3] = ($event) => emit("refresh"))
+                  onClick: _cache[4] || (_cache[4] = ($event) => emit("refresh"))
                 }, [
                   _createVNode$1(_component_VIcon, {
                     icon: "mdi-refresh",
@@ -597,7 +611,7 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
             ])
           ], 2),
           _createElementVNode$1("div", _hoisted_18, [
-            __props.loading ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_19, [..._cache[15] || (_cache[15] = [
+            __props.loading ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_19, [..._cache[17] || (_cache[17] = [
               _createElementVNode$1("div", { class: "cv-skel-bar cv-skel-bar--h1" }, null, -1),
               _createElementVNode$1("div", { class: "cv-skel-bar cv-skel-bar--h2" }, null, -1),
               _createElementVNode$1("div", { class: "cv-skel-bar cv-skel-bar--sub" }, null, -1)
@@ -613,7 +627,7 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
                     _createTextVNode$1(_toDisplayString(headline.value.line1.suffix), 1)
                   ], 64)) : _createCommentVNode$1("", true)
                 ]),
-                _cache[16] || (_cache[16] = _createElementVNode$1("br", null, null, -1)),
+                _cache[18] || (_cache[18] = _createElementVNode$1("br", null, null, -1)),
                 _createElementVNode$1("span", _hoisted_25, [
                   headline.value.line2.prefix ? (_openBlock$1(), _createElementBlock$1(_Fragment, { key: 0 }, [
                     _createTextVNode$1(_toDisplayString(headline.value.line2.prefix), 1)
@@ -630,22 +644,22 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
                   type: "button",
                   class: "cv-stage__retry-pill",
                   disabled: __props.refreshing,
-                  onClick: _cache[4] || (_cache[4] = ($event) => emit("refresh"))
+                  onClick: _cache[5] || (_cache[5] = ($event) => emit("refresh"))
                 }, [
                   _createVNode$1(_component_VIcon, {
                     icon: "mdi-refresh",
                     size: "16",
                     class: _normalizeClass$1({ "cv-spin": __props.refreshing })
                   }, null, 8, ["class"]),
-                  _cache[17] || (_cache[17] = _createElementVNode$1("span", null, "重新加载", -1))
+                  _cache[19] || (_cache[19] = _createElementVNode$1("span", null, "重新加载", -1))
                 ], 8, _hoisted_29)
               ])) : __props.connected && __props.pendingDecisionCount > 0 ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_30, [
                 _createElementVNode$1("button", {
                   type: "button",
                   class: "cv-stage__pending-pill",
-                  onClick: _cache[5] || (_cache[5] = ($event) => emit("jumpToPending"))
+                  onClick: _cache[6] || (_cache[6] = ($event) => emit("jumpToPending"))
                 }, [
-                  _cache[18] || (_cache[18] = _createElementVNode$1("span", {
+                  _cache[20] || (_cache[20] = _createElementVNode$1("span", {
                     class: "cv-stage__pending-dot",
                     "aria-hidden": "true"
                   }, null, -1)),
@@ -661,8 +675,8 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
           showArrivalsStrip.value ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_32, [
             isSoloArrival.value ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_33, [
               _createElementVNode$1("div", _hoisted_34, [
-                _cache[19] || (_cache[19] = _createElementVNode$1("span", { class: "cv-solo-bar__kicker" }, "最近入库", -1)),
-                _cache[20] || (_cache[20] = _createElementVNode$1("span", {
+                _cache[21] || (_cache[21] = _createElementVNode$1("span", { class: "cv-solo-bar__kicker" }, "最近入库", -1)),
+                _cache[22] || (_cache[22] = _createElementVNode$1("span", {
                   class: "cv-solo-bar__sep",
                   "aria-hidden": "true"
                 }, "·", -1)),
@@ -672,7 +686,7 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
               ]),
               _createElementVNode$1("div", _hoisted_38, [
                 _createElementVNode$1("span", _hoisted_39, _toDisplayString(visibleArrivals.value[0].specLabel), 1),
-                _cache[21] || (_cache[21] = _createElementVNode$1("span", {
+                _cache[23] || (_cache[23] = _createElementVNode$1("span", {
                   class: "cv-solo-bar__sep",
                   "aria-hidden": "true"
                 }, "·", -1)),
@@ -680,14 +694,14 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
               ])
             ])) : (_openBlock$1(), _createElementBlock$1(_Fragment, { key: 1 }, [
               _createElementVNode$1("div", _hoisted_41, [
-                _cache[22] || (_cache[22] = _createElementVNode$1("span", { class: "cv-stage__strip-label" }, "最近入库", -1)),
+                _cache[24] || (_cache[24] = _createElementVNode$1("span", { class: "cv-stage__strip-label" }, "最近入库", -1)),
                 canScrollLeft.value || canScrollRight.value ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_42, [
                   _createElementVNode$1("button", {
                     type: "button",
                     class: "cv-stage__nav-btn",
                     "aria-label": "向左浏览新片",
                     disabled: !canScrollLeft.value,
-                    onClick: _cache[6] || (_cache[6] = ($event) => scrollArrivals(-1))
+                    onClick: _cache[7] || (_cache[7] = ($event) => scrollArrivals(-1))
                   }, [
                     _createVNode$1(_component_VIcon, {
                       icon: "mdi-chevron-left",
@@ -699,7 +713,7 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
                     class: "cv-stage__nav-btn",
                     "aria-label": "向右浏览新片",
                     disabled: !canScrollRight.value,
-                    onClick: _cache[7] || (_cache[7] = ($event) => scrollArrivals(1))
+                    onClick: _cache[8] || (_cache[8] = ($event) => scrollArrivals(1))
                   }, [
                     _createVNode$1(_component_VIcon, {
                       icon: "mdi-chevron-right",
@@ -745,7 +759,7 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
                           }, null, 8, ["icon"])
                         ])),
                         arrivalBadgeText(item) ? (_openBlock$1(), _createElementBlock$1("span", _hoisted_49, _toDisplayString(arrivalBadgeText(item)), 1)) : _createCommentVNode$1("", true),
-                        _cache[23] || (_cache[23] = _createElementVNode$1("div", {
+                        _cache[25] || (_cache[25] = _createElementVNode$1("div", {
                           class: "cv-arrival-card__scrim",
                           "aria-hidden": "true"
                         }, null, -1)),
@@ -766,16 +780,16 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
               ], 2)
             ], 64))
           ])) : showOnboardingStrip.value ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_54, [
-            _cache[30] || (_cache[30] = _createElementVNode$1("div", { class: "cv-stage__strip-head" }, [
+            _cache[32] || (_cache[32] = _createElementVNode$1("div", { class: "cv-stage__strip-head" }, [
               _createElementVNode$1("span", { class: "cv-stage__strip-label" }, "三步完成连接")
             ], -1)),
             _createElementVNode$1("div", _hoisted_55, [
               _createElementVNode$1("div", _hoisted_56, [
-                _cache[24] || (_cache[24] = _createElementVNode$1("div", { class: "cv-onboard-card__head" }, [
+                _cache[26] || (_cache[26] = _createElementVNode$1("div", { class: "cv-onboard-card__head" }, [
                   _createElementVNode$1("span", { class: "cv-onboard-num cv-num" }, "1"),
                   _createElementVNode$1("span", { class: "cv-onboard-title" }, "复制插件密钥")
                 ], -1)),
-                _cache[25] || (_cache[25] = _createElementVNode$1("p", { class: "cv-onboard-desc" }, "启用插件时已自动生成密钥，复制后填进 Cirvel", -1)),
+                _cache[27] || (_cache[27] = _createElementVNode$1("p", { class: "cv-onboard-desc" }, "启用插件时已自动生成密钥，复制后填进 Cirvel。", -1)),
                 _createElementVNode$1("div", _hoisted_57, [
                   _createElementVNode$1("code", _hoisted_58, _toDisplayString(displayPluginKey.value), 1),
                   _createElementVNode$1("div", _hoisted_59, [
@@ -783,7 +797,7 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
                       key: 0,
                       type: "button",
                       class: "cv-onboard-btn cv-onboard-btn--ghost",
-                      onClick: _cache[8] || (_cache[8] = ($event) => revealKey.value = !revealKey.value)
+                      onClick: _cache[9] || (_cache[9] = ($event) => revealKey.value = !revealKey.value)
                     }, [
                       _createVNode$1(_component_VIcon, {
                         icon: revealKey.value ? "mdi-eye-off-outline" : "mdi-eye-outline",
@@ -806,20 +820,20 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
                   ])
                 ])
               ]),
-              _cache[29] || (_cache[29] = _createStaticVNode('<div class="cv-onboard-card" data-v-1fed09df><div class="cv-onboard-card__head" data-v-1fed09df><span class="cv-onboard-num cv-num" data-v-1fed09df>2</span><span class="cv-onboard-title" data-v-1fed09df>在 Cirvel 填写地址与密钥</span></div><p class="cv-onboard-desc" data-v-1fed09df> 打开 Cirvel 侧栏的集成，进入 MoviePilot 页面，填入 MoviePilot 的访问地址和上面的密钥 </p></div>', 1)),
+              _cache[31] || (_cache[31] = _createStaticVNode('<div class="cv-onboard-card" data-v-2819c058><div class="cv-onboard-card__head" data-v-2819c058><span class="cv-onboard-num cv-num" data-v-2819c058>2</span><span class="cv-onboard-title" data-v-2819c058>在 Cirvel 填写地址与密钥</span></div><p class="cv-onboard-desc" data-v-2819c058> 打开 Cirvel 侧栏的集成，进入 MoviePilot 页面，填入 MoviePilot 的访问地址和上面的密钥。 </p></div>', 1)),
               _createElementVNode$1("div", _hoisted_61, [
-                _cache[27] || (_cache[27] = _createElementVNode$1("div", { class: "cv-onboard-card__head" }, [
+                _cache[29] || (_cache[29] = _createElementVNode$1("div", { class: "cv-onboard-card__head" }, [
                   _createElementVNode$1("span", { class: "cv-onboard-num cv-num" }, "3"),
                   _createElementVNode$1("span", { class: "cv-onboard-title" }, "测试连接并按需开启功能")
                 ], -1)),
-                _cache[28] || (_cache[28] = _createElementVNode$1("p", { class: "cv-onboard-desc" }, " 测试连通后这里会自动更新状态，联动清理、删网盘与释放本地默认关闭，没打开前不会删文件 ", -1)),
+                _cache[30] || (_cache[30] = _createElementVNode$1("p", { class: "cv-onboard-desc" }, " 测试连通后这里会自动更新状态，联动清理、删网盘与释放本地默认关闭，没打开前不会删文件。 ", -1)),
                 __props.showSettingsEntry ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_62, [
                   _createElementVNode$1("button", {
                     type: "button",
                     class: "cv-onboard-btn cv-onboard-btn--ghost",
-                    onClick: _cache[9] || (_cache[9] = ($event) => emit("openSettings"))
+                    onClick: _cache[10] || (_cache[10] = ($event) => emit("openSettings"))
                   }, [
-                    _cache[26] || (_cache[26] = _createElementVNode$1("span", null, "前往设置", -1)),
+                    _cache[28] || (_cache[28] = _createElementVNode$1("span", null, "前往设置", -1)),
                     _createVNode$1(_component_VIcon, {
                       icon: "mdi-chevron-right",
                       size: "16"
@@ -835,7 +849,7 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
   }
 });
 
-const CirvelHeroStage = /* @__PURE__ */ _export_sfc(_sfc_main$1, [["__scopeId", "data-v-1fed09df"]]);
+const CirvelHeroStage = /* @__PURE__ */ _export_sfc(_sfc_main$1, [["__scopeId", "data-v-2819c058"]]);
 
 const {inject,onActivated,onBeforeMount,onDeactivated,onUnmounted,watch} = await importShared('vue');
 
@@ -942,8 +956,12 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
     const settingsRef = ref(null);
     const loadedConfig = ref(null);
     const loadingConfig = ref(false);
-    const savingConfig = ref(false);
-    const settingsDirty = ref(false);
+    const saveBarState = ref({
+      dirtyCount: 0,
+      saving: false,
+      blockedReason: null,
+      saveError: null
+    });
     const heroSnapshot = computed(() => statusRef.value?.snapshot ?? createEmptyStatusViewModel());
     const heroPendingCount = computed(() => statusRef.value?.activeDecisionCount ?? 0);
     const heroLoading = computed(() => statusRef.value?.isLoading ?? true);
@@ -972,18 +990,6 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
           }
         },
         {
-          title: "保存设置",
-          icon: "mdi-content-save-outline",
-          variant: "tonal",
-          color: computed(() => settingsDirty.value ? "primary" : "default"),
-          show: computed(() => activeTab.value === "settings"),
-          disabled: computed(() => !settingsDirty.value),
-          loading: computed(() => savingConfig.value),
-          action: () => {
-            void handleSaveClick();
-          }
-        },
-        {
           title: "Cirvel 教程",
           icon: "mdi-book-open-page-variant-outline",
           variant: "text",
@@ -1005,7 +1011,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
     }
     async function switchTab(next) {
       if (next === activeTab.value) return;
-      if (activeTab.value === "settings" && settingsDirty.value) {
+      if (activeTab.value === "settings" && saveBarState.value.dirtyCount > 0) {
         const canLeave = await settingsRef.value?.confirmLeaveIfDirty() ?? true;
         if (!canLeave) {
           syncHeaderTab();
@@ -1015,32 +1021,13 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
       activeTab.value = next;
       if (next === "settings") {
         void loadPluginConfig();
+      } else {
+        saveBarState.value = { dirtyCount: 0, saving: false, blockedReason: null, saveError: null };
       }
     }
-    async function handleSaveConfig(payload) {
-      savingConfig.value = true;
-      try {
-        const res = await cirvelApi.savePluginConfig(payload);
-        if (!res.ok) {
-          bridge.getToast()?.error?.(res.message);
-          return;
-        }
-        loadedConfig.value = { ...payload };
-        bridge.getToast()?.success?.("Cirvel 设置已保存");
-        notifyCirvelStatusChanged();
-        emit("action");
-      } finally {
-        savingConfig.value = false;
-      }
-    }
-    async function handleSaveClick() {
-      if (!settingsDirty.value || savingConfig.value) return;
-      savingConfig.value = true;
-      try {
-        await settingsRef.value?.commitSave();
-      } finally {
-        savingConfig.value = false;
-      }
+    function handleConfigSaved(payload) {
+      loadedConfig.value = { ...payload };
+      emit("action");
     }
     function handleCopyFailed() {
       bridge.getToast()?.error?.("未能访问剪贴板，请显示后手动复制");
@@ -1063,6 +1050,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
         activeTab.value === "status" ? (_openBlock(), _createElementBlock("div", _hoisted_2, [
           _createVNode(CirvelHeroStage, {
             "active-tab": activeTab.value,
+            enabled: heroSnapshot.value.enabled,
             connected: heroSnapshot.value.connection.connected,
             "last-message-relative": heroSnapshot.value.connection.lastMessageRelative,
             "server-name": heroSnapshot.value.connection.serverName,
@@ -1081,7 +1069,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
             onJumpToPending: scrollToPendingSection,
             onOpenSettings: _cache[1] || (_cache[1] = ($event) => switchTab("settings")),
             onCopyFailed: handleCopyFailed
-          }, null, 8, ["active-tab", "connected", "last-message-relative", "server-name", "plugin-key", "stats", "new-arrivals", "pending-decision-count", "hide-header-controls", "loading", "error", "error-message", "refreshing"]),
+          }, null, 8, ["active-tab", "enabled", "connected", "last-message-relative", "server-name", "plugin-key", "stats", "new-arrivals", "pending-decision-count", "hide-header-controls", "loading", "error", "error-message", "refreshing"]),
           _createElementVNode("div", _hoisted_3, [
             _createVNode(StatusPanel, {
               ref_key: "statusRef",
@@ -1139,23 +1127,10 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                       size: "16",
                       start: ""
                     }),
-                    _cache[7] || (_cache[7] = _createTextVNode(" 教程 ", -1))
+                    _cache[9] || (_cache[9] = _createTextVNode(" 教程 ", -1))
                   ]),
                   _: 1
-                }),
-                _createVNode(_component_VBtn, {
-                  color: settingsDirty.value ? "primary" : "default",
-                  disabled: !settingsDirty.value,
-                  loading: savingConfig.value,
-                  size: "small",
-                  variant: settingsDirty.value ? "flat" : "tonal",
-                  onClick: handleSaveClick
-                }, {
-                  default: _withCtx(() => [..._cache[8] || (_cache[8] = [
-                    _createTextVNode(" 保存 ", -1)
-                  ])]),
-                  _: 1
-                }, 8, ["color", "disabled", "loading", "variant"])
+                })
               ])
             ])
           ])) : _createCommentVNode("", true),
@@ -1170,16 +1145,25 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
               "host-sdk": props.hostSdk,
               "plugin-id": props.pluginId,
               loading: loadingConfig.value,
-              onSave: handleSaveConfig,
-              "onUpdate:dirty": _cache[6] || (_cache[6] = ($event) => settingsDirty.value = $event)
+              onSaved: handleConfigSaved,
+              "onUpdate:saveState": _cache[6] || (_cache[6] = ($event) => saveBarState.value = $event)
             }, null, 8, ["initial-config", "api", "host-sdk", "plugin-id", "loading"])
-          ], 2)
+          ], 2),
+          _createVNode(CirvelSaveBar, {
+            mode: "page",
+            "dirty-count": saveBarState.value.dirtyCount,
+            saving: saveBarState.value.saving,
+            blocked: saveBarState.value.blockedReason,
+            error: saveBarState.value.saveError,
+            onSave: _cache[7] || (_cache[7] = ($event) => settingsRef.value?.commitSave()),
+            onDiscard: _cache[8] || (_cache[8] = ($event) => settingsRef.value?.discardChanges())
+          }, null, 8, ["dirty-count", "saving", "blocked", "error"])
         ]))
       ]);
     };
   }
 });
 
-const AppPage = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-cc943f43"]]);
+const AppPage = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-8a6fb5cb"]]);
 
 export { AppPage as default };

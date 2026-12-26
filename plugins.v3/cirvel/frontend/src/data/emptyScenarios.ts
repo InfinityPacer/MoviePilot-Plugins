@@ -5,6 +5,7 @@ import type {
   CloudMappingPreviewData,
   CloudMappingPreviewRequest,
   CloudMappingsData,
+  DownloaderStatusItem,
   ReleaseConfirmRequest,
   ReleasePreviewData,
 } from '@/types/cirvel'
@@ -59,6 +60,10 @@ export function buildMockReleasePreview(): ReleasePreviewData {
     groups: [],
     skipped_notes: [],
   }
+}
+
+export function buildMockDownloaders(): DownloaderStatusItem[] {
+  return []
 }
 
 export function submitMockReleaseLocalConfirm(_payload: ReleaseConfirmRequest): void {

@@ -127,10 +127,12 @@ function handleOpenFullPage() {
           :error="miniError"
           :refreshing="Boolean(panelRef?.refreshing)"
           :show-brand="false"
+          :show-settings-entry="props.show_switch"
           open-label="打开整页"
           hide-pending-pill
           @open="handleOpenFullPage"
           @refresh="handleRefresh"
+          @open-settings="emit('switch')"
         />
       </div>
 

@@ -1,10 +1,10 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
-import { S as SettingsPanel } from './SettingsPanel-cBoGjkf_.js';
-import { C as CirvelMark, g as CirvelWordmark, _ as _export_sfc } from './layout-CsNon5Zh.js';
+import { S as SettingsPanel, C as CirvelSaveBar } from './SettingsPanel-C4IN8TJ9.js';
+import { C as CirvelMark, h as CirvelWordmark, _ as _export_sfc } from './layout-N7zMtpuK.js';
 
 const {defineComponent:_defineComponent} = await importShared('vue');
 
-const {createVNode:_createVNode,createElementVNode:_createElementVNode,resolveComponent:_resolveComponent,createTextVNode:_createTextVNode,withCtx:_withCtx,openBlock:_openBlock,createBlock:_createBlock,createCommentVNode:_createCommentVNode,withModifiers:_withModifiers,createElementBlock:_createElementBlock} = await importShared('vue');
+const {createVNode:_createVNode,createElementVNode:_createElementVNode,resolveComponent:_resolveComponent,createTextVNode:_createTextVNode,withCtx:_withCtx,withModifiers:_withModifiers,openBlock:_openBlock,createElementBlock:_createElementBlock} = await importShared('vue');
 
 const _hoisted_1 = { class: "cv-dialog-config" };
 const _hoisted_2 = { class: "cv-dialog-head" };
@@ -23,13 +23,18 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
     sourcePluginId: { default: "" },
     nativeSubscribe: { type: [Function, null], default: null }
   },
-  emits: ["save", "switch", "close", "layout"],
+  emits: ["switch", "close", "layout"],
   setup(__props, { emit: __emit }) {
     const props = __props;
     const emit = __emit;
     emit("layout", { maxWidth: "58rem" });
     const panelRef = ref(null);
-    const isDirty = ref(false);
+    const saveBarState = ref({
+      dirtyCount: 0,
+      saving: false,
+      blockedReason: null,
+      saveError: null
+    });
     async function handleLeave(action) {
       const canLeave = await panelRef.value?.confirmLeaveIfDirty() ?? true;
       if (!canLeave) return;
@@ -37,13 +42,12 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
       else emit("close");
     }
     async function handleSubmit() {
-      if (!isDirty.value) return;
+      if (saveBarState.value.dirtyCount === 0 || saveBarState.value.saving || saveBarState.value.blockedReason) return;
       await panelRef.value?.commitSave();
     }
     return (_ctx, _cache) => {
       const _component_VIcon = _resolveComponent("VIcon");
       const _component_VBtn = _resolveComponent("VBtn");
-      const _component_VChip = _resolveComponent("VChip");
       return _openBlock(), _createElementBlock("section", _hoisted_1, [
         _createElementVNode("form", {
           onSubmit: _withModifiers(handleSubmit, ["prevent"])
@@ -53,8 +57,8 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
               _createElementVNode("div", _hoisted_4, [
                 _createVNode(CirvelMark, { size: 28 }),
                 _createVNode(CirvelWordmark, { height: 15 }),
-                _cache[4] || (_cache[4] = _createElementVNode("span", { class: "text-medium-emphasis cv-hide-xs" }, "·", -1)),
-                _cache[5] || (_cache[5] = _createElementVNode("span", { class: "text-body-2 text-medium-emphasis cv-hide-xs" }, "设置", -1))
+                _cache[5] || (_cache[5] = _createElementVNode("span", { class: "text-medium-emphasis cv-hide-xs" }, "·", -1)),
+                _cache[6] || (_cache[6] = _createElementVNode("span", { class: "text-body-2 text-medium-emphasis cv-hide-xs" }, "设置", -1))
               ]),
               _createElementVNode("div", _hoisted_5, [
                 _createVNode(_component_VBtn, {
@@ -72,7 +76,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                       size: "16",
                       start: ""
                     }),
-                    _cache[6] || (_cache[6] = _createTextVNode(" 教程 ", -1))
+                    _cache[7] || (_cache[7] = _createTextVNode(" 教程 ", -1))
                   ]),
                   _: 1
                 }),
@@ -109,35 +113,10 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                       start: "",
                       class: "cv-hide-xs"
                     }),
-                    _cache[7] || (_cache[7] = _createTextVNode(" 状态 ", -1))
+                    _cache[8] || (_cache[8] = _createTextVNode(" 状态 ", -1))
                   ]),
                   _: 1
                 }),
-                isDirty.value ? (_openBlock(), _createBlock(_component_VChip, {
-                  key: 0,
-                  color: "primary",
-                  size: "x-small",
-                  variant: "tonal",
-                  class: "cv-hide-xs"
-                }, {
-                  default: _withCtx(() => [..._cache[8] || (_cache[8] = [
-                    _createTextVNode("未保存", -1)
-                  ])]),
-                  _: 1
-                })) : _createCommentVNode("", true),
-                _createVNode(_component_VBtn, {
-                  color: isDirty.value ? "primary" : "default",
-                  disabled: !isDirty.value,
-                  size: "small",
-                  type: "submit",
-                  variant: isDirty.value ? "flat" : "tonal",
-                  class: "cv-compact-btn"
-                }, {
-                  default: _withCtx(() => [..._cache[9] || (_cache[9] = [
-                    _createTextVNode(" 保存 ", -1)
-                  ])]),
-                  _: 1
-                }, 8, ["color", "disabled", "variant"]),
                 _createVNode(_component_VBtn, {
                   "aria-label": "关闭",
                   color: "default",
@@ -166,16 +145,24 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
               "host-sdk": props.hostSdk,
               "plugin-id": props.pluginId,
               "nested-in-dialog": "",
-              onSave: _cache[2] || (_cache[2] = ($event) => emit("save", $event)),
-              "onUpdate:dirty": _cache[3] || (_cache[3] = ($event) => isDirty.value = $event)
+              "onUpdate:saveState": _cache[2] || (_cache[2] = ($event) => saveBarState.value = $event)
             }, null, 8, ["initial-config", "api", "host-sdk", "plugin-id"])
-          ])
+          ]),
+          _createVNode(CirvelSaveBar, {
+            mode: "dialog",
+            "dirty-count": saveBarState.value.dirtyCount,
+            saving: saveBarState.value.saving,
+            blocked: saveBarState.value.blockedReason,
+            error: saveBarState.value.saveError,
+            onSave: _cache[3] || (_cache[3] = ($event) => panelRef.value?.commitSave()),
+            onDiscard: _cache[4] || (_cache[4] = ($event) => panelRef.value?.discardChanges())
+          }, null, 8, ["dirty-count", "saving", "blocked", "error"])
         ], 32)
       ]);
     };
   }
 });
 
-const Config = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-e6683188"]]);
+const Config = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-00d21162"]]);
 
 export { Config as default };

@@ -370,6 +370,7 @@ export interface CirvelPluginConfig {
   enabled: boolean
   linked_cleanup_enabled: boolean
   cloud_delete_enabled: boolean
+  cloud_strm_remove_enabled: boolean
   release_local_enabled: boolean
   release_local_min_days: number
   transfer_refresh_enabled: boolean
@@ -476,8 +477,25 @@ export interface CirvelHeroStats {
 /** Plex 媒体服务器未配置或令牌异常提示。 */
 export interface PlexServerNotice {
   id: string
-  tone: 'info' | 'warning'
+  tone: 'info' | 'warning' | 'error'
+  title: string
   message: string
+  canRetry?: boolean
+}
+
+/** 单个已启用下载器的在线状态（对应 GET /downloaders）。 */
+export interface DownloaderStatusItem {
+  name: string
+  type: string
+  online: boolean
+}
+
+/** 设置页底部保存条所需的状态快照，供整页与配置弹窗共用。 */
+export interface SettingsSaveBarState {
+  dirtyCount: number
+  saving: boolean
+  blockedReason: string | null
+  saveError: string | null
 }
 
 /** 状态页与首页小组件消费的完整视图模型。 */

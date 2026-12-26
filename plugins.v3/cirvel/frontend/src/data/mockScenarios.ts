@@ -11,6 +11,7 @@ import type {
   CloudMappingPreviewData,
   CloudMappingPreviewRequest,
   CloudMappingsData,
+  DownloaderStatusItem,
   RecentCleanupActivity,
   ReleaseConfirmRequest,
   ReleasePreviewData,
@@ -453,6 +454,13 @@ export function buildMockReleasePreview(): ReleasePreviewData {
     groups,
     skipped_notes: [],
   }
+}
+
+export function buildMockDownloaders(): DownloaderStatusItem[] {
+  return [
+    { name: 'qBittorrent', type: 'qbittorrent', online: true },
+    { name: 'Transmission', type: 'transmission', online: false },
+  ]
 }
 
 export function submitMockReleaseLocalConfirm(payload: ReleaseConfirmRequest): void {
