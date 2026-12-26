@@ -227,7 +227,6 @@
     "max_checked_age_secs": 7200,
     "statuses": ["ok", "unavailable", "unsafe", "unknown"],
     "size_only_when_ok": true,
-    "stop_day_on_cloud_statuses": [403, 429],
     "stop_group_on_non_ok": true,
     "list": {
       "method": "POST",

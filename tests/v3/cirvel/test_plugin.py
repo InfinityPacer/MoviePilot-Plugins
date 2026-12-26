@@ -15,14 +15,9 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 from unittest.mock import MagicMock, patch
-from urllib.parse import parse_qs, urlsplit
-
-import requests
-from requests.adapters import BaseAdapter
 
 import app.plugins.cirvel as cirvel_mod
 from app.plugins.cirvel import Cirvel
-from app.plugins.cirvel.client import CirvelHttpClient
 from app.plugins.cirvel.schemas import CleanupTaskActionRequest, IntegrationEvent, IntegrationEventItem, IntegrationEventPart
 from app.runtime.event.binding import EventHandlerBinding
 from app.runtime.loop import main_loop_registry
@@ -30,27 +25,7 @@ from app.schemas.event import HistoryDeletedEventData
 from app.schemas.system import MediaServerConf, TransferDirectoryConf
 from app.schemas.types import EventType, SystemConfigKey
 from app.sdk.events import eventmanager
-
-
-class _FakeAdapter(BaseAdapter):
-    def __init__(self, handler: Callable[[str, str, dict[str, str], dict[str, Any]], tuple[int, Any]]) -> None:
-        super().__init__()
-        self._handler = handler
-        self.calls: list[tuple[str, str, dict[str, Any]]] = []
-
-    def send(self, request, stream=False, timeout=None, verify=True, cert=None, proxies=None):
-        parts = urlsplit(request.url or "")
-        query = {k: v[0] if len(v) == 1 else v for k, v in parse_qs(parts.query).items()}
-        self.calls.append((parts.hostname or "", parts.path, query))
-        status, body = self._handler(parts.hostname or "", parts.path, dict(request.headers), query)
-        resp = requests.Response()
-        resp.status_code = status
-        resp.url = request.url or ""
-        resp._content = json.dumps(body, ensure_ascii=False).encode("utf-8") if isinstance(body, (dict, list)) else str(body).encode("utf-8")
-        return resp
-
-    def close(self) -> None:
-        pass
+from tests.v3.cirvel._helpers import FakePlexAdapter, make_test_client
 
 
 def _make_plugin(
@@ -58,17 +33,11 @@ def _make_plugin(
     *,
     store: dict[str, Any] | None = None,
     clock: Any = time.time,
-) -> tuple[Cirvel, _FakeAdapter, dict[str, Any]]:
-    adapter = _FakeAdapter(handler)
-
-    def factory() -> requests.Session:
-        session = requests.Session()
-        session.mount("http://", adapter)
-        session.mount("https://", adapter)
-        return session
+) -> tuple[Cirvel, FakePlexAdapter, dict[str, Any]]:
+    client, adapter = make_test_client(handler, include_headers=True)
 
     data_store = store if store is not None else {}
-    plugin = Cirvel(http_client=CirvelHttpClient(session_factory=factory), clock=clock)
+    plugin = Cirvel(http_client=client, clock=clock)
     plugin.save_data = lambda key, val, plugin_id=None: data_store.__setitem__(key, val)
     async def _async_save(key: str, val: Any, plugin_id: Any = None) -> None:
         data_store[key] = val

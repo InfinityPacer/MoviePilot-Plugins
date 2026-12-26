@@ -19,6 +19,8 @@ from datetime import datetime
 from pathlib import PurePosixPath
 from typing import Any, Literal, Optional
 
+from pydantic import BaseModel
+
 from app.db.oper.downloadhistory import DownloadHistoryOper
 from app.db.oper.transferhistory import TransferHistoryOper
 from app.schemas.file import FileURI
@@ -148,6 +150,13 @@ def is_local_storage(storage: Optional[str]) -> bool:
     return not (s := str(storage or "").strip()) or s == "local"
 
 
+def as_mapping(value: Any) -> Mapping[str, Any]:
+    """统一解包 Pydantic 模型或映射对象，其余类型返回空字典。"""
+    if isinstance(value, BaseModel):
+        return value.model_dump(mode="python")
+    return value if isinstance(value, Mapping) else {}
+
+
 def parse_optional_int(value: Any) -> Optional[int]:
     """用宿主 StringUtils.str_int 解析非负整数文本，非法或空值返回 None。"""
     if value is None or isinstance(value, bool):
@@ -157,6 +166,11 @@ def parse_optional_int(value: Any) -> Optional[int]:
         return None
     head = text.split(".", 1)[0]
     return StringUtils.str_int(head) if head.isdigit() else None
+
+
+def parse_positive_int(value: Any) -> Optional[int]:
+    parsed = parse_optional_int(value)
+    return parsed if parsed is not None and parsed > 0 else None
 
 
 def extract_fileitem_meta(fileitem: Any) -> tuple[Optional[int], Optional[int], Optional[int]]:
@@ -177,6 +191,99 @@ def host_video_extensions() -> frozenset[str]:
 
 def is_video_path(path: str, video_exts: frozenset[str]) -> bool:
     return bool((suf := PurePosixPath(normalize_posix_path(path)).suffix.lower()) and suf in video_exts)
+
+
+def is_strm_or_video(filename: str, video_exts: frozenset[str]) -> bool:
+    low = filename.lower()
+    return low.endswith(".strm") or PurePosixPath(low).suffix in video_exts
+
+
+def dir_tree_has_media(root_dir: str, video_exts: frozenset[str], *, on_error: bool = True) -> bool:
+    """检查整棵目录树是否仍有视频或 .strm 文件；读取失败时按 on_error 返回。"""
+    try:
+        for _cur, _dirs, files in os.walk(root_dir):
+            if any(is_strm_or_video(fname, video_exts) for fname in files):
+                return True
+    except OSError:
+        return on_error
+    return False
+
+
+class AttentionStore:
+    """线程安全的「需要处理」条目存储，供 CleanupExecutor、整理刷新与 .plexmatch 共用。"""
+
+    def __init__(
+        self,
+        *,
+        save_log: Optional[Callable[[dict[str, Any]], None]] = None,
+        log_label: str = "提示",
+        max_items: int = _MAX_LOG_ITEMS,
+    ) -> None:
+        self._save_log = save_log
+        self._log_label = log_label
+        self._max_items = max(1, int(max_items))
+        self._lock = threading.RLock()
+        self._items: dict[str, AttentionItem] = {}
+
+    def load(self, raw: Any) -> list[AttentionItem]:
+        items_src = raw.get("attention_items") if isinstance(raw, dict) else (raw if isinstance(raw, list) else ())
+        loaded: dict[str, AttentionItem] = {}
+        for entry in items_src or ():
+            if isinstance(entry, dict):
+                try:
+                    att = AttentionItem.model_validate(entry)
+                    loaded[att.item_id] = att
+                except Exception:  # noqa: BLE001
+                    continue
+        with self._lock:
+            self._items = loaded
+            return list(loaded.values())
+
+    def dump_items(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [a.model_dump(mode="json") for a in self._items.values()]
+
+    def _persist(self) -> None:
+        if self._save_log is None:
+            return
+        payload = {"attention_items": self.dump_items()}
+        try:
+            self._save_log(payload)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"Cirvel 保存{self._log_label}记录失败：{exc}")
+
+    def add(self, item: AttentionItem) -> None:
+        with self._lock:
+            self._items[item.item_id] = item
+            if len(self._items) > self._max_items:
+                for stale in sorted(self._items.values(), key=lambda x: x.created_at)[: len(self._items) - self._max_items]:
+                    self._items.pop(stale.item_id, None)
+        self._persist()
+
+    def clear(self, *item_ids: str) -> bool:
+        removed = False
+        with self._lock:
+            for item_id in item_ids:
+                if self._items.pop(item_id, None) is not None:
+                    removed = True
+        if removed:
+            self._persist()
+        return removed
+
+    def ignore(self, item_id: str) -> bool:
+        return bool((raw := item_id.strip()) and self.clear(raw))
+
+    def get(self, item_id: str) -> Optional[AttentionItem]:
+        with self._lock:
+            return att.model_copy(deep=True) if (att := self._items.get(item_id.strip())) is not None else None
+
+    def snapshot_map(self) -> dict[str, AttentionItem]:
+        with self._lock:
+            return {k: v.model_copy(deep=True) for k, v in self._items.items()}
+
+    def list_items(self) -> list[AttentionItem]:
+        with self._lock:
+            return sorted((a.model_copy(deep=True) for a in self._items.values()), key=lambda x: x.created_at, reverse=True)
 
 
 def has_valid_size(size: Optional[int]) -> bool:
@@ -522,7 +629,7 @@ class CleanupExecutor:
         self._tasks: dict[str, CleanupTask] = {}
         self._processed_order: deque[str] = deque(maxlen=_MAX_PROCESSED_EVENTS)
         self._processed_set: set[str] = set()
-        self._notices: dict[str, AttentionItem] = {}
+        self._attention = AttentionStore(save_log=None, max_items=_MAX_LOG_ITEMS)
         self._recent: deque[RecentCleanupActivity] = deque(maxlen=_MAX_LOG_ITEMS)
 
     @property
@@ -561,7 +668,7 @@ class CleanupExecutor:
         with self._task_commit_lock, self._lock:
             self._tasks = {t.task_id: t for t in _valid(CleanupTask, raw_tasks)}
             self._processed_order, self._processed_set = order, pset
-            self._notices = {a.item_id: a for a in _valid(AttentionItem, log.get("attention_items"))}
+            self._attention.load(log)
             self._recent = deque(_valid(RecentCleanupActivity, log.get("recent_activities"))[-_MAX_LOG_ITEMS:], maxlen=_MAX_LOG_ITEMS)
 
     def is_task_active(self, task_id: str) -> bool:
@@ -600,7 +707,7 @@ class CleanupExecutor:
     def snapshot_state(self) -> tuple[list[CleanupTask], list[AttentionItem], list[RecentCleanupActivity]]:
         with self._lock:
             tasks = sorted((t.model_copy(deep=True) for t in self._tasks.values()), key=lambda t: t.created_at)
-            merged = {k: v.model_copy(deep=True) for k, v in self._notices.items()}
+            merged = self._attention.snapshot_map()
             grouped: dict[Any, list[CleanupTask]] = {}
             for t in tasks:
                 if t.last_reason:
@@ -618,31 +725,33 @@ class CleanupExecutor:
 
     def _persist_log(self) -> None:
         with self._lock:
-            payload = {"attention_items": [a.model_dump(mode="json") for a in self._notices.values()], "recent_activities": [a.model_dump(mode="json") for a in self._recent]}
+            payload = {"attention_items": self._attention.dump_items(), "recent_activities": [a.model_dump(mode="json") for a in self._recent]}
         try:
             self._save_state_log(payload)
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"Cirvel 保存联动清理提示记录失败：{exc}")
 
     def add_attention(self, *, item_id: str, title: str, reason: str, category: AttentionCategory = "manual_check", location: Optional[str] = None, size: Optional[int] = None, retryable: bool = False) -> None:
-        with self._lock:
-            self._notices[item_id] = AttentionItem(item_id=item_id, title=title, category=category, reason=reason, location=location, size=size, retryable=retryable, created_at=self._clock())
-            if len(self._notices) > _MAX_LOG_ITEMS:
-                for stale in sorted(self._notices.values(), key=lambda x: x.created_at)[: len(self._notices) - _MAX_LOG_ITEMS]:
-                    self._notices.pop(stale.item_id, None)
+        self._attention.add(
+            AttentionItem(
+                item_id=item_id, title=title, category=category, reason=reason,
+                location=location, size=size, retryable=retryable, created_at=self._clock(),
+            )
+        )
         self._persist_log()
 
-    def clear_attention(self, item_id: str) -> None:
-        with self._lock:
-            removed = self._notices.pop(item_id, None)
-        if removed is not None:
+    def clear_attention(self, *item_ids: str) -> None:
+        if self._attention.clear(*item_ids):
             self._persist_log()
 
     def add_recent(self, activity: RecentCleanupActivity) -> None:
-        """按同一次删除合并写入最近动态（Plex 按 request_id，历史页按短时间内的同主种哈希）。"""
+        """按同一次删除合并写入最近动态（Plex 按 request_id，历史页按短时间内的同主种哈希，入库按 event_id 去重）。"""
         mergeable_req = activity.activity_id.startswith("req:")
         mergeable_hash = activity.activity_id.startswith("hash:")
+        dedup_ingest = activity.activity_id.startswith("ingest:")
         with self._lock:
+            if dedup_ingest and any(item.activity_id == activity.activity_id for item in self._recent):
+                return
             existing: Optional[RecentCleanupActivity] = None
             kept: list[RecentCleanupActivity] = []
             for item in self._recent:
@@ -780,10 +889,8 @@ class CleanupExecutor:
         tid = raw.removeprefix("task:")
         if self._remove_tasks(lambda d: [t for t in d.values() if _same_attention_group(t, target)] if (target := d.get(tid)) is not None else []):
             return True
-        with self._lock:
-            has_notice = raw in self._notices
-        if has_notice:
-            self.clear_attention(raw)
+        if self._attention.ignore(raw):
+            self._persist_log()
             return True
         return False
 

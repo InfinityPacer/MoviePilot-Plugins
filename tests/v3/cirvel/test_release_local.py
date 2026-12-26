@@ -24,12 +24,12 @@ import pytest
 from app.db.oper.downloadhistory import DownloadHistoryOper
 from app.db.oper.transferhistory import TransferHistoryOper
 from app.plugins.cirvel import Cirvel
-from app.plugins.cirvel.client import CirvelHttpClient
 from app.plugins.cirvel.downloader_bridge import DownloaderBridge
 from app.plugins.cirvel.schemas import IntegrationEvent, IntegrationEventItem, IntegrationEventPart
 from app.schemas.system import MediaServerConf
 
-from tests.v3.cirvel.test_hook_receiver import _FIXTURE, _StubAdapter, _mount_plugin
+from tests.v3.cirvel._helpers import make_test_client
+from tests.v3.cirvel.test_hook_receiver import _FIXTURE, _mount_plugin
 from tests.v3.cirvel.test_linked_cleanup import (
     _FakeDownloaderHelper,
     _FakeQbClient,
@@ -112,37 +112,16 @@ def _make_release_plugin(
     store: Optional[dict[str, Any]] = None,
     clock_box: Optional[list[float]] = None,
 ) -> tuple[Cirvel, dict[str, Any], list[tuple[str, str, dict[str, Any]]]]:
-    from urllib.parse import parse_qs, urlsplit
-    import requests
-    from requests.adapters import BaseAdapter
+    def _checked_handler(host: str, path: str, query: dict[str, Any]) -> tuple[int, Any]:
+        assert not path.startswith("/library/metadata/"), f"禁止调用 Plex 条目详情接口：{path}"
+        return plex_handler(host, path, query)
 
-    calls: list[tuple[str, str, dict[str, Any]]] = []
-
-    class _RecordingAdapter(BaseAdapter):
-        def send(self, request, **kwargs):
-            parts = urlsplit(request.url or "")
-            q = {k: v[0] if len(v) == 1 else v for k, v in parse_qs(parts.query).items()}
-            calls.append((parts.hostname or "", parts.path, q))
-            assert not parts.path.startswith("/library/metadata/"), f"禁止调用 Plex 条目详情接口：{parts.path}"
-            code, body = plex_handler(parts.hostname or "", parts.path, q)
-            resp = requests.Response()
-            resp.status_code = code
-            resp.url = request.url or ""
-            resp._content = json.dumps(body, ensure_ascii=False).encode("utf-8")
-            return resp
-
-        def close(self) -> None:
-            pass
-
-    def sess_factory() -> requests.Session:
-        s = requests.Session()
-        s.mount("http://", _RecordingAdapter())
-        return s
+    http_client, adapter = make_test_client(_checked_handler)
 
     data_store = store if store is not None else {}
     now_box = clock_box if clock_box is not None else [1_766_700_000.0]
     plugin = Cirvel(
-        http_client=CirvelHttpClient(session_factory=sess_factory),
+        http_client=http_client,
         downloader_bridge=DownloaderBridge(helper_factory=lambda: helper),  # type: ignore[arg-type]
         clock=lambda: now_box[0],
     )
@@ -152,7 +131,7 @@ def _make_release_plugin(
     plugin.async_save_data = _asave  # type: ignore[method-assign]
     plugin.get_data = lambda k=None, plugin_id=None: data_store.get(k) if k else dict(data_store)
     plugin.update_config = lambda _cfg, plugin_id=None: True
-    return plugin, data_store, calls
+    return plugin, data_store, adapter.calls
 
 
 @pytest.fixture(autouse=True)

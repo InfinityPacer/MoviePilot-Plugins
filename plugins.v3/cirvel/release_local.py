@@ -31,10 +31,12 @@ from .cleanup_executor import (
     RetryableStepError,
     build_history_snapshot,
     check_torrent_guard,
+    dir_tree_has_media,
     extract_fileitem_meta,
     format_size,
     host_video_extensions,
     is_local_storage,
+    is_strm_or_video,
     is_video_path,
     parse_optional_int,
     parse_transfer_date,
@@ -97,27 +99,11 @@ _COMPANION_EXTS = frozenset({
 _COMPANION_EXACT_NAMES = frozenset({".plexmatch", ".ds_store", "thumbs.db", "desktop.ini"})
 
 
-def _is_strm_or_video(filename: str, video_exts: frozenset[str]) -> bool:
-    low = filename.lower()
-    return low.endswith(".strm") or PurePosixPath(low).suffix in video_exts
-
-
 def _is_removable_companion_file(filename: str, video_exts: frozenset[str]) -> bool:
-    if _is_strm_or_video(filename, video_exts):
+    if is_strm_or_video(filename, video_exts):
         return False
     low = filename.lower()
     return low in _COMPANION_EXACT_NAMES or PurePosixPath(low).suffix in _COMPANION_EXTS
-
-
-def _dir_tree_has_media(root_dir: str, video_exts: frozenset[str]) -> bool:
-    """检查整棵目录树是否仍有视频或 .strm，防止含子季目录时误清整剧海报与 .plexmatch。"""
-    try:
-        for _cur, _dirs, files in os.walk(root_dir):
-            if any(_is_strm_or_video(fname, video_exts) for fname in files):
-                return True
-    except OSError:
-        return True
-    return False
 
 
 def _unlink_companion_files(target_dir: str, *, video_exts: frozenset[str], only_matching_stem: Optional[str] = None) -> tuple[list[str], int]:
@@ -176,7 +162,7 @@ def cleanup_media_library_folder(
     stop_root = max(matched_roots, key=lambda r: len(path_parts(r)))
     video_exts = host_video_extensions()
 
-    if _dir_tree_has_media(folder, video_exts):
+    if dir_tree_has_media(folder, video_exts):
         rem_files, freed = _unlink_companion_files(folder, video_exts=video_exts, only_matching_stem=PurePosixPath(norm_file).stem)
         return rem_files, [], freed
 
@@ -185,7 +171,7 @@ def cleanup_media_library_folder(
     if media_kind == "show":
         show_dir = normalize_posix_path(PurePosixPath(folder).parent.as_posix())
         if show_dir and show_dir != stop_root and is_relative_to(show_dir, stop_root, strict=True) and os.path.isdir(show_dir):
-            if not _dir_tree_has_media(show_dir, video_exts):
+            if not dir_tree_has_media(show_dir, video_exts):
                 sf, s_freed = _unlink_companion_files(show_dir, video_exts=video_exts)
                 removed_files.extend(sf)
                 freed += s_freed
