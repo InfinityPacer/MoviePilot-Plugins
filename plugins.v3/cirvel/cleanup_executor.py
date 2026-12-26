@@ -373,7 +373,7 @@ def _merge_activities(existing: RecentCleanupActivity, incoming: RecentCleanupAc
 
     merged = RecentCleanupActivity(
         activity_id=existing.activity_id,
-        kind=existing.kind,
+        kind="release_local" if (existing.kind == "release_local" or incoming.kind == "release_local") else existing.kind,
         title=existing.title or incoming.title,
         year=existing.year if existing.year is not None else incoming.year,
         media_type=existing.media_type or incoming.media_type,

@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "description": "Cirvel 与 MoviePilot 插件（Cirvel）之间的状态查询与 Plex 格式 Webhook 推送共享样例，双仓测试共用。",
+  "description": "Cirvel 与 MoviePilot 插件（Cirvel）之间的状态查询、Plex 格式 Webhook 推送与释放本地共享样例，双仓测试共用。",
   "header": "X-Cirvel-Key",
   "auth": {
     "missing_or_empty_key_status": 401,
@@ -218,6 +218,146 @@
             }
           ],
           "remaining_parts": []
+        }
+      }
+    }
+  },
+  "release": {
+    "poll_interval_secs": 3600,
+    "max_checked_age_secs": 7200,
+    "statuses": ["ok", "unavailable", "unsafe", "unknown"],
+    "size_only_when_ok": true,
+    "stop_day_on_cloud_statuses": [403, 429],
+    "stop_group_on_non_ok": true,
+    "list": {
+      "method": "POST",
+      "path": "/api/v1/plugin/Cirvel/release/list",
+      "content_type": "application/json",
+      "request": {
+        "server_uuid": "a1b2c3d4e5f60708090a0b0c0d0e0f10"
+      },
+      "responses": {
+        "ok": {
+          "status": 200,
+          "body": {
+            "groups": [
+              {
+                "group_id": "torrent:0123456789abcdef0123456789abcdef01234567",
+                "files": [
+                  {
+                    "strm_part_id": 123,
+                    "local_path": "/media/shows/The Office/Season 01/S01E01.mkv",
+                    "local_size": 4831838208
+                  },
+                  {
+                    "strm_part_id": 124,
+                    "local_path": "/media/shows/The Office/Season 01/S01E02.mkv",
+                    "local_size": 4912046080
+                  }
+                ]
+              },
+              {
+                "group_id": "file:history-42",
+                "files": [
+                  {
+                    "strm_part_id": 205,
+                    "local_path": "/media/movies/Interstellar (2014)/Interstellar.mkv",
+                    "local_size": 9876543210
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        "empty": {
+          "status": 200,
+          "body": {
+            "groups": []
+          }
+        },
+        "plugin_outdated": {
+          "status": 404,
+          "behavior": "treat_as_empty"
+        },
+        "unauthorized": {
+          "status": 401
+        },
+        "temporary_unavailable": {
+          "status": 503
+        }
+      }
+    },
+    "result": {
+      "method": "POST",
+      "path": "/api/v1/plugin/Cirvel/release/result",
+      "content_type": "application/json",
+      "responses": {
+        "ok": 200,
+        "unauthorized": 401,
+        "plugin_disabled_or_uninstalled": 404,
+        "temporary_unavailable": 503
+      },
+      "plugin_behavior": {
+        "duplicate_group_id": 200,
+        "empty_or_wrong_key": 401,
+        "plugin_disabled_or_uninstalled": 404,
+        "temporary_unavailable": 503
+      },
+      "samples": {
+        "all_ok": {
+          "server_uuid": "a1b2c3d4e5f60708090a0b0c0d0e0f10",
+          "group_id": "torrent:0123456789abcdef0123456789abcdef01234567",
+          "checked_at": 1766700000,
+          "files": [
+            {
+              "strm_part_id": 123,
+              "status": "ok",
+              "size": 4831838208
+            },
+            {
+              "strm_part_id": 124,
+              "status": "ok",
+              "size": 4912046080
+            }
+          ]
+        },
+        "stopped_on_unavailable": {
+          "server_uuid": "a1b2c3d4e5f60708090a0b0c0d0e0f10",
+          "group_id": "torrent:0123456789abcdef0123456789abcdef01234567",
+          "checked_at": 1766700010,
+          "files": [
+            {
+              "strm_part_id": 123,
+              "status": "ok",
+              "size": 4831838208
+            },
+            {
+              "strm_part_id": 124,
+              "status": "unavailable"
+            }
+          ]
+        },
+        "unsafe": {
+          "server_uuid": "a1b2c3d4e5f60708090a0b0c0d0e0f10",
+          "group_id": "file:history-42",
+          "checked_at": 1766700020,
+          "files": [
+            {
+              "strm_part_id": 205,
+              "status": "unsafe"
+            }
+          ]
+        },
+        "unknown": {
+          "server_uuid": "a1b2c3d4e5f60708090a0b0c0d0e0f10",
+          "group_id": "file:history-42",
+          "checked_at": 1766700030,
+          "files": [
+            {
+              "strm_part_id": 205,
+              "status": "unknown"
+            }
+          ]
         }
       }
     }

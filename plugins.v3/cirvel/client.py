@@ -29,6 +29,10 @@ _PLEX_EXCLUDE_ELEMENTS = (
     "Genre,Country,Rating,Collection,Director,Writer,Role,Producer,"
     "Similar,Style,Mood,Format,Guid,Image,OriginalImage"
 )
+_PLEX_EXCLUDE_ELEMENTS_KEEP_GUID = (
+    "Genre,Country,Rating,Collection,Director,Writer,Role,Producer,"
+    "Similar,Style,Mood,Format,Image,OriginalImage"
+)
 _PLEX_EXCLUDE_FIELDS = (
     "summary,tagline,originalTitle,art,thumb,parentArt,parentThumb,"
     "grandparentArt,grandparentThumb,banner,viewOffset,viewCount,lastViewedAt"
@@ -108,6 +112,30 @@ class ActivePlexPart:
     rating_key: str
     part_file: str
     plex_dir: str
+
+
+@dataclass(frozen=True, slots=True)
+class PlexPartInfo:
+    part_id: Optional[int]
+    part_file: str
+    plex_dir: str
+    size: Optional[int]
+    is_strm: bool
+
+
+@dataclass(frozen=True, slots=True)
+class PlexMediaItemInfo:
+    rating_key: str
+    section_id: str
+    section_type: str
+    title: str
+    show_title: Optional[str]
+    year: Optional[int]
+    season: Optional[int]
+    episode: Optional[int]
+    guids: tuple[str, ...]
+    show_guids: tuple[str, ...]
+    parts: tuple[PlexPartInfo, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -461,6 +489,201 @@ class CirvelHttpClient:
                 child = "/" + "/".join(segs[: parent_len + 1])
                 subdirs.add(child)
         return sorted(subdirs)
+
+    @staticmethod
+    def _extract_guids(raw_item: dict[str, Any]) -> tuple[str, ...]:
+        out: list[str] = []
+        raw_guids = raw_item.get("Guid")
+        if isinstance(raw_guids, list):
+            for entry in raw_guids:
+                if isinstance(entry, dict) and isinstance(gid := entry.get("id"), str):
+                    cleaned = gid.strip().lower()
+                    if cleaned and not cleaned.startswith("local://") and cleaned not in out:
+                        out.append(cleaned)
+        return tuple(out)
+
+    @classmethod
+    def _extract_media_items(
+        cls,
+        metadata_list: list[Any],
+        *,
+        section_id: str,
+        section_type: str,
+        show_guids_by_key: Optional[dict[str, tuple[str, ...]]] = None,
+        seen_keys: Optional[set[str]] = None,
+    ) -> list[PlexMediaItemInfo]:
+        items: list[PlexMediaItemInfo] = []
+        for raw in metadata_list:
+            if not isinstance(raw, dict):
+                raise PlexClientError("Plex 返回的条目格式异常")
+            rk = str(raw.get("ratingKey") or "").strip()
+            if not rk:
+                raise PlexClientError("Plex 返回的条目缺少编号，稍后重新确认")
+            if seen_keys is not None:
+                if rk in seen_keys:
+                    continue
+                seen_keys.add(rk)
+            parts: list[PlexPartInfo] = []
+            media_list = raw.get("Media")
+            if isinstance(media_list, list):
+                for media in media_list:
+                    if not isinstance(media, dict) or media.get("deletedAt"):
+                        continue
+                    part_list = media.get("Part")
+                    if not isinstance(part_list, list):
+                        continue
+                    for part in part_list:
+                        if not isinstance(part, dict):
+                            continue
+                        pfile = normalize_posix_path(str(part.get("file") or ""))
+                        if not pfile:
+                            continue
+                        raw_pid = part.get("id")
+                        pid = int(raw_pid) if (_is_int(raw_pid) and raw_pid > 0) or (isinstance(raw_pid, str) and raw_pid.isdigit() and int(raw_pid) > 0) else None
+                        raw_sz = part.get("size")
+                        psz = int(raw_sz) if _is_int(raw_sz) and raw_sz >= 0 else None
+                        parts.append(PlexPartInfo(
+                            part_id=pid,
+                            part_file=pfile,
+                            plex_dir=normalize_posix_path(PurePosixPath(pfile).parent.as_posix()),
+                            size=psz,
+                            is_strm=pfile.lower().endswith(".strm"),
+                        ))
+            if not parts:
+                continue
+            gp_key = str(raw.get("grandparentRatingKey") or "").strip()
+            show_guids = (show_guids_by_key or {}).get(gp_key, ()) if gp_key else ()
+            year = raw.get("year") if _is_int(raw.get("year")) else None
+            season = raw.get("parentIndex") if _is_int(raw.get("parentIndex")) else None
+            episode = raw.get("index") if _is_int(raw.get("index")) else None
+            items.append(PlexMediaItemInfo(
+                rating_key=rk,
+                section_id=section_id,
+                section_type=section_type,
+                title=str(raw.get("title") or "").strip(),
+                show_title=str(raw.get("grandparentTitle") or "").strip() or None,
+                year=year,
+                season=season,
+                episode=episode,
+                guids=cls._extract_guids(raw),
+                show_guids=show_guids,
+                parts=tuple(parts),
+            ))
+        return items
+
+    def fetch_section_media_index(
+        self,
+        endpoint: PlexServerEndpoint,
+        section_id: str,
+        section_type: str,
+        *,
+        page_size: int = 500,
+    ) -> list[PlexMediaItemInfo]:
+        """用列表接口读取库内全部电影/剧集的外部编号与 Part 明细（含 Part.id），绝不调用条目详情接口。"""
+        media_type = SUPPORTED_SECTION_TYPES.get(section_type)
+        if media_type is None:
+            return []
+        show_guids_by_key: dict[str, tuple[str, ...]] = {}
+        with self._http_scope(use_session=True) as http:
+            if section_type == "show":
+                start = 0
+                seen_shows: set[str] = set()
+                while True:
+                    resp = self._get(
+                        endpoint,
+                        f"/library/sections/{section_id}/all",
+                        params={
+                            "type": 2,
+                            "includeGuids": 1,
+                            "X-Plex-Container-Start": start,
+                            "X-Plex-Container-Size": page_size,
+                            "excludeElements": _PLEX_EXCLUDE_ELEMENTS_KEEP_GUID,
+                            "excludeFields": _PLEX_EXCLUDE_FIELDS,
+                        },
+                        http=http,
+                    )
+                    total, raw_shows = self._parse_media_container(resp, "剧集列表", start=start)
+                    if total == 0 or not raw_shows:
+                        break
+                    for sh in raw_shows:
+                        if isinstance(sh, dict) and (sk := str(sh.get("ratingKey") or "").strip()) and sk not in seen_shows:
+                            seen_shows.add(sk)
+                            show_guids_by_key[sk] = self._extract_guids(sh)
+                    start += len(raw_shows)
+                    if start >= total:
+                        break
+
+            items: list[PlexMediaItemInfo] = []
+            seen_keys: set[str] = set()
+            start = 0
+            while True:
+                resp = self._get(
+                    endpoint,
+                    f"/library/sections/{section_id}/all",
+                    params={
+                        "type": media_type,
+                        "includeGuids": 1,
+                        "X-Plex-Container-Start": start,
+                        "X-Plex-Container-Size": page_size,
+                        "excludeElements": _PLEX_EXCLUDE_ELEMENTS_KEEP_GUID,
+                        "excludeFields": _PLEX_EXCLUDE_FIELDS,
+                    },
+                    http=http,
+                )
+                total, raw_meta = self._parse_media_container(resp, "媒体库内容", start=start)
+                if total == 0 or not raw_meta:
+                    break
+                items.extend(self._extract_media_items(
+                    raw_meta, section_id=section_id, section_type=section_type,
+                    show_guids_by_key=show_guids_by_key, seen_keys=seen_keys,
+                ))
+                start += len(raw_meta)
+                if start >= total:
+                    break
+        return items
+
+    def fetch_section_items_media_info(
+        self,
+        endpoint: PlexServerEndpoint,
+        section_id: str,
+        section_type: str,
+        rating_keys: Sequence[str],
+        *,
+        batch_size: int = 50,
+    ) -> dict[str, PlexMediaItemInfo]:
+        """经 `/library/sections/{id}/all?id=...` 批量查询指定条目的 Part.id/size 与文件状态，绝不访问条目详情。"""
+        media_type = SUPPORTED_SECTION_TYPES.get(section_type)
+        if media_type is None:
+            raise PlexClientError(f"媒体库类型 {section_type} 不在查询范围内")
+        unique_keys = list(dict.fromkeys(str(k).strip() for k in rating_keys if str(k).strip()))
+        if not unique_keys:
+            return {}
+        result: dict[str, PlexMediaItemInfo] = {}
+        step = max(1, int(batch_size))
+        with self._http_scope(use_session=True) as http:
+            for idx in range(0, len(unique_keys), step):
+                chunk = unique_keys[idx : idx + step]
+                resp = self._get(
+                    endpoint,
+                    f"/library/sections/{section_id}/all",
+                    params={
+                        "type": media_type,
+                        "id": ",".join(chunk),
+                        "X-Plex-Container-Start": 0,
+                        "X-Plex-Container-Size": len(chunk),
+                        "excludeElements": _PLEX_EXCLUDE_ELEMENTS,
+                        "excludeFields": _PLEX_EXCLUDE_FIELDS,
+                    },
+                    http=http,
+                )
+                total, raw_meta = self._parse_media_container(resp, "条目查询")
+                if total == 0:
+                    continue
+                if len(raw_meta) != total:
+                    raise PlexClientError("Plex 返回的条目查询结果不完整")
+                for info in self._extract_media_items(raw_meta, section_id=section_id, section_type=section_type):
+                    result[info.rating_key] = info
+        return result
 
     def fetch_section_items_active_parts(
         self,

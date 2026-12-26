@@ -252,6 +252,8 @@ class LinkedCleanupManager:
         servers_provider: Callable[[], Sequence[PlexServerStatus]] = lambda: (),
         endpoints_provider: Callable[[], dict[str, PlexServerEndpoint]] = lambda: {},
         roots_provider: Callable[[], Sequence[str]] = lambda: (),
+        media_roots_provider: Optional[Callable[[], Sequence[str]]] = None,
+        delete_sync: Optional[Any] = None,
         exclude_words_provider: Callable[[], Sequence[str]] = lambda: (),
         save_tasks: Callable[[list[dict[str, Any]]], None] = lambda _: None,
         save_processed_events: Callable[[list[str]], None] = lambda _: None,
@@ -265,6 +267,8 @@ class LinkedCleanupManager:
         self._downloaders = downloader_bridge or DownloaderBridge()
         self._list_history_fn, self._get_history_fn = list_history_fn, get_history_fn
         self._servers_provider, self._roots_provider, self._exclude_words_provider = servers_provider, roots_provider, exclude_words_provider
+        self._media_roots_provider = media_roots_provider or roots_provider
+        self._delete_sync = delete_sync
         self._save_download_deleted, self._wake_worker, self._clock = save_download_deleted, wake_worker, clock
         self._retry_interval = max(1.0, float(retry_interval_seconds))
         self._executor = CleanupExecutor(
@@ -599,7 +603,8 @@ class LinkedCleanupManager:
             if not any(f.done for f in task.files) and not any(t.torrent_done or t.rmdir_done for t in task.torrents) and not any(h.done for h in task.histories):
                 task = task.model_copy(update={"phase": "waiting", "files": [], "torrents": [], "histories": [], "offline_downloaders": [], "post_exec_defer": None})
             else:
-                self._executor.execute_task(task, batch_inventory=peek_inv(), should_stop=should_stop)
+                if self._executor.execute_task(task, batch_inventory=peek_inv(), should_stop=should_stop):
+                    self._cleanup_plex_deleted_media_companions(task)
                 return
         try:
             (self._advance_plex_task if task.kind == "plex_delete" else self._advance_history_task)(task, get_inv=get_inv, should_stop=should_stop)
@@ -777,6 +782,113 @@ class LinkedCleanupManager:
             return False
         return not (f.mapped_path and self._list_history_fn(TransferHistoryFilter(status=True, src=f.mapped_path), QueryPageRequest(page=1, count=1, sort=_SORT_DESC)).items)
 
+    def is_non_main_feature(self, f: TorrentFileEntry, torrent_name: str, ref_sz: int, exclude_words: Sequence[str]) -> bool:
+        return self._is_non_main_feature(f, torrent_name=torrent_name, ref_sz=ref_sz, exclude_words=exclude_words)
+
+    def has_peer_in_folder(
+        self,
+        torrent: TorrentSnapshot,
+        all_files: Sequence[TorrentFileEntry],
+        inventory: DownloaderInventory,
+        removing_keys: set[tuple[str, str]],
+    ) -> bool:
+        return self._has_peer_in_folder(torrent, all_files, inventory=inventory, removing_keys=removing_keys, extra_staying=())
+
+    def find_related_torrents(
+        self,
+        inventory: DownloaderInventory,
+        src_path: str,
+        rec_dl: Optional[str],
+        rec_hash: Optional[str],
+        src_exp_sz: Optional[int],
+    ) -> tuple[dict[tuple[str, str], TorrentSnapshot], dict[tuple[str, str], set[int]], dict[tuple[str, str], int], dict[str, int]]:
+        """复用第六节四种认种规则（同路径、硬链接、换位主种、同名同总大小另存辅种）。"""
+        rec_dl_active = bool(rec_dl and rec_dl in inventory.enabled_configs)
+        primary_path: Optional[str] = None
+        primary_stat: Optional[os.stat_result] = None
+        video_files: dict[str, int] = {}
+        matched: dict[tuple[str, str], TorrentSnapshot] = {}
+        matched_file: dict[tuple[str, str], TorrentFileEntry] = {}
+        file_ids: dict[tuple[str, str], set[int]] = {}
+        del_sizes: dict[tuple[str, str], int] = {}
+
+        def hit(t: TorrentSnapshot, f: TorrentFileEntry) -> None:
+            k = (t.downloader, t.hash)
+            matched[k] = t
+            matched_file.setdefault(k, f)
+            del_sizes[k] = max(del_sizes.get(k, 0), f.size or (src_exp_sz or 0))
+            if f.file_id is not None:
+                file_ids.setdefault(k, set()).add(f.file_id)
+
+        if src_path:
+            try:
+                src_st: Optional[os.stat_result] = os.lstat(src_path)
+            except OSError:
+                src_st = None
+            if src_st is not None and stat.S_ISREG(src_st.st_mode):
+                primary_path, primary_stat, video_files[src_path] = src_path, src_st, src_st.st_size
+            elif rec_dl_active and rec_hash and (cand := inventory.find_torrent(rec_dl, rec_hash)) is not None:
+                r3 = [f for f in inventory.get_files(cand) if sizes_match(f.size, src_exp_sz) and _ends_with_segments(src_path, f.canonical_rel_path)]
+                if len(r3) == 1:
+                    hit(cand, r3[0])
+                    if cand.mapped_save_path and r3[0].mapped_path:
+                        try:
+                            hst = os.lstat(r3[0].mapped_path)
+                        except OSError:
+                            hst = None
+                        if hst is not None and stat.S_ISREG(hst.st_mode):
+                            primary_path, primary_stat, video_files[r3[0].mapped_path] = r3[0].mapped_path, hst, hst.st_size
+
+        base_paths = {p for p in (src_path, primary_path) if p}
+        for t in inventory.candidates_for_paths(list(base_paths)):
+            for f in inventory.get_files(t):
+                if f.mapped_path in base_paths and (f.wanted or t.hash == rec_hash):
+                    hit(t, f)
+
+        if primary_stat is not None and primary_stat.st_nlink >= 2:
+            _match_hardlink_torrents(
+                inventory, file_size=primary_stat.st_size, file_dev=primary_stat.st_dev, file_ino=primary_stat.st_ino,
+                matched=matched, hit=hit, video_files=video_files,
+            )
+
+        anchor: Optional[tuple[str, int, str, Optional[int]]] = None
+        actual_sz = primary_stat.st_size if primary_stat is not None else src_exp_sz
+        if rec_hash:
+            for k, t in matched.items():
+                if t.hash == rec_hash and (not rec_dl_active or t.downloader == rec_dl):
+                    anchor = (t.name, t.total_size, matched_file[k].canonical_rel_path, matched_file[k].size)
+                    break
+            if anchor is None:
+                with self._lock:
+                    snap = self._download_deleted.get(rec_hash)
+                if snap is not None and (not rec_dl or not snap.downloader or snap.downloader == rec_dl) and (rel := self._derive_rel(snap, src_path)):
+                    anchor = (snap.title, snap.total_size, rel, actual_sz)
+        if anchor is None and matched:
+            fk = next(iter(matched))
+            anchor = (matched[fk].name, matched[fk].total_size, matched_file[fk].canonical_rel_path, matched_file[fk].size)
+
+        _expand_rule4_and_peers(inventory, anchor=anchor, rec_hash=rec_hash, matched=matched, hit=hit, video_files=video_files)
+        return matched, file_ids, del_sizes, video_files
+
+    def _cleanup_plex_deleted_media_companions(self, task: CleanupTask) -> None:
+        """第八节末尾：Plex 删掉本地视频后，共用释放本地的收拾逻辑清媒体库残余附属文件并交 delete_sync 清理空目录。"""
+        if task.kind != "plex_delete" or task.part_kind != "local" or task.bound_history is None:
+            return
+        if task.histories and not all(h.done for h in task.histories):
+            return
+        bound = task.bound_history
+        if not is_local_storage(bound.dest_storage) or not bound.dest or os.path.lexists(bound.dest):
+            return
+        from .release_local import cleanup_media_library_folder
+        mkind = "show" if (task.item_type == "episode" or bound.media_type == "tv") else "movie"
+        cleanup_media_library_folder(
+            bound.dest,
+            media_kind=mkind,  # type: ignore[arg-type]
+            roots=tuple(self._media_roots_provider()),
+            delete_sync=self._delete_sync,
+            direct_rmdir=False,
+        )
+
     def _finalize_and_run(
         self, task: CleanupTask, *, matched: dict[tuple[str, str], TorrentSnapshot], file_ids: dict[tuple[str, str], set[int]],
         del_sizes: dict[tuple[str, str], int], staying: Sequence[TorrentSnapshot], inventory: DownloaderInventory,
@@ -830,7 +942,8 @@ class LinkedCleanupManager:
             "offline_downloaders": list(offline_downloaders), "source_cleanup_stop_dir": source_cleanup_stop_dir, "post_exec_defer": post_exec_defer,
         })
         if self._executor.save_task(exec_task):
-            self._executor.execute_task(exec_task, batch_inventory=inventory, should_stop=should_stop)
+            if self._executor.execute_task(exec_task, batch_inventory=inventory, should_stop=should_stop):
+                self._cleanup_plex_deleted_media_companions(exec_task)
 
     def _advance_plex_task(self, task: CleanupTask, *, get_inv: Callable[[], DownloaderInventory], should_stop: Callable[[], bool]) -> None:
         bound = self._resolve_or_verify_history(task)

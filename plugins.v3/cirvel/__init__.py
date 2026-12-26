@@ -40,6 +40,7 @@ from .cloud_delete import CloudStorageAdapter
 from .delete_sync import CachedLibraryContext, DeleteSyncManager, supports_history_deleted_dest
 from .downloader_bridge import DownloaderBridge
 from .linked_cleanup import DEFAULT_PROTECTED_TAGS, LinkedCleanupManager, format_size, parse_protected_tags
+from .release_local import DEFAULT_RELEASE_MIN_DAYS, ReleaseLocalManager
 from .schemas import (
     CirvelConnectionStatus,
     CirvelStatusData,
@@ -52,6 +53,9 @@ from .schemas import (
     HostCompatStatus,
     IntegrationEvent,
     PlexServerStatus,
+    ReleaseLocalStatus,
+    ReleasePreviewData,
+    ReleaseSmallDecisionRequest,
     SaveCloudMappingsRequest,
 )
 
@@ -63,6 +67,7 @@ _DATA_KEY_DOWNLOAD_DELETED = "download_deleted_snapshots"
 _DATA_KEY_CLEANUP_LOG = "cleanup_state_log"
 _DATA_KEY_CONNECTION = "cirvel_connection"
 _DATA_KEY_CLOUD_MAPPINGS = "cloud_mappings"
+_DATA_KEY_RELEASE_STATE = "release_local_state"
 
 _LOCATE_DEBOUNCE_SECONDS = 2.0
 _CONFIG_CHECK_SECONDS = 60.0
@@ -147,6 +152,8 @@ class Cirvel(_PluginBase):
         self._initial_sync_done = False
         self._linked_cleanup_enabled = False
         self._cloud_delete_enabled = False
+        self._release_local_enabled = False
+        self._release_local_min_days = DEFAULT_RELEASE_MIN_DAYS
         self._protected_tags: list[str] = list(DEFAULT_PROTECTED_TAGS)
         self._plugin_key = ""
         self._raw_config: dict[str, Any] = {}
@@ -181,12 +188,31 @@ class Cirvel(_PluginBase):
             servers_provider=self._get_servers_snapshot,
             endpoints_provider=self._get_endpoints_snapshot,
             roots_provider=self._get_cleanup_roots,
+            media_roots_provider=self._get_media_roots,
+            delete_sync=self._delete_sync,
             exclude_words_provider=self._get_transfer_exclude_words,
             save_tasks=lambda payload: self.save_data(_DATA_KEY_CLEANUP_TASKS, payload),
             save_processed_events=lambda payload: self.save_data(_DATA_KEY_PROCESSED_EVENT_IDS, payload),
             save_download_deleted=lambda payload: self.save_data(_DATA_KEY_DOWNLOAD_DELETED, payload),
             save_state_log=lambda payload: self.save_data(_DATA_KEY_CLEANUP_LOG, payload),
             save_cloud_mappings=lambda payload: self.save_data(_DATA_KEY_CLOUD_MAPPINGS, payload),
+            wake_worker=self._wake_worker,
+            clock=self._clock,
+        )
+        self._release_local = ReleaseLocalManager(
+            http_client=self._client,
+            downloader_bridge=self._linked_cleanup._downloaders,
+            executor=self._linked_cleanup.executor,
+            delete_sync=self._delete_sync,
+            servers_provider=self._get_servers_snapshot,
+            endpoints_provider=self._get_endpoints_snapshot,
+            roots_provider=self._get_media_roots,
+            download_roots_provider=self._get_cleanup_roots,
+            exclude_words_provider=self._get_transfer_exclude_words,
+            is_non_main_feature_fn=self._linked_cleanup.is_non_main_feature,
+            find_related_torrents_fn=self._linked_cleanup.find_related_torrents,
+            has_peer_in_folder_fn=self._linked_cleanup.has_peer_in_folder,
+            save_state=lambda payload: self.save_data(_DATA_KEY_RELEASE_STATE, payload),
             wake_worker=self._wake_worker,
             clock=self._clock,
         )
@@ -207,8 +233,10 @@ class Cirvel(_PluginBase):
             self._enabled = False
             self._linked_cleanup_enabled = False
             self._cloud_delete_enabled = False
+            self._release_local_enabled = False
             self._plugin_key = ""
             self._linked_cleanup.configure(enabled=False, protected_tags=DEFAULT_PROTECTED_TAGS, cloud_delete_enabled=False)
+            self._release_local.configure(enabled=False, min_seeding_days=DEFAULT_RELEASE_MIN_DAYS)
             logger.warning("Cirvel 插件不支持分身，已停止当前分身实例，请在主插件中使用")
             return
 
@@ -216,6 +244,12 @@ class Cirvel(_PluginBase):
         self._enabled = True if not cfg else bool(cfg.get("enabled", True))
         self._linked_cleanup_enabled = bool(cfg.get("linked_cleanup_enabled", False))
         self._cloud_delete_enabled = bool(cfg.get("cloud_delete_enabled", cfg.get("delete_cloud_files", False)))
+        self._release_local_enabled = bool(cfg.get("release_local_enabled", cfg.get("release_local", False)))
+        raw_days = cfg.get("release_local_min_days", DEFAULT_RELEASE_MIN_DAYS)
+        try:
+            self._release_local_min_days = max(0, int(raw_days))
+        except (TypeError, ValueError):
+            self._release_local_min_days = DEFAULT_RELEASE_MIN_DAYS
         raw_tags = cfg["protected_tags"] if "protected_tags" in cfg else None
         self._protected_tags = parse_protected_tags(raw_tags)
 
@@ -227,6 +261,8 @@ class Cirvel(_PluginBase):
             "enabled": self._enabled,
             "linked_cleanup_enabled": self._linked_cleanup_enabled,
             "cloud_delete_enabled": self._cloud_delete_enabled,
+            "release_local_enabled": self._release_local_enabled,
+            "release_local_min_days": self._release_local_min_days,
             "protected_tags": cfg.get("protected_tags", "H&R"),
             "plugin_key": candidate_key,
             "regenerate_key": False,
@@ -260,10 +296,17 @@ class Cirvel(_PluginBase):
             raw_state_log=self.get_data(_DATA_KEY_CLEANUP_LOG),
             raw_cloud_mappings=self.get_data(_DATA_KEY_CLOUD_MAPPINGS),
         )
+        self._release_local.load_persisted(self.get_data(_DATA_KEY_RELEASE_STATE))
 
         linked_active = self._enabled and self._linked_cleanup_enabled
         cloud_active = self._enabled and self._cloud_delete_enabled
+        release_active = self._enabled and self._release_local_enabled
         self._linked_cleanup.configure(enabled=linked_active, protected_tags=self._protected_tags, cloud_delete_enabled=cloud_active)
+        self._release_local.configure(
+            enabled=release_active,
+            min_seeding_days=self._release_local_min_days,
+            confirmed_from_config=bool(cfg.get("release_local_confirmed", False)) or None,
+        )
         self._sync_configured_servers()
         self._publish_context()
 
@@ -393,6 +436,47 @@ class Cirvel(_PluginBase):
                 "summary": "保存网盘目录对应并使旧对应待办作废",
                 "response_model": host_schemas.Response[CloudMappingsData],
             },
+            {
+                "path": "/release/list",
+                "endpoint": self.api_cirvel_release_list,
+                "methods": ["POST"],
+                "allow_anonymous": True,
+                "summary": "供 Cirvel 拉取待校验的释放本地清单",
+            },
+            {
+                "path": "/release/result",
+                "endpoint": self.api_cirvel_release_result,
+                "methods": ["POST"],
+                "allow_anonymous": True,
+                "summary": "接收 Cirvel 返回的释放本地 STRM 检查结果",
+            },
+            {
+                "path": "/release/preview",
+                "endpoint": self.api_release_preview,
+                "methods": ["GET"],
+                "auth": "bear",
+                "dependencies": list(admin),
+                "summary": "获取释放本地首次清单与预计腾出空间（不访问网盘）",
+                "response_model": host_schemas.Response[ReleasePreviewData],
+            },
+            {
+                "path": "/release/confirm",
+                "endpoint": self.api_release_confirm,
+                "methods": ["POST"],
+                "auth": "bear",
+                "dependencies": list(admin),
+                "summary": "确认首次释放本地清单并开启自动执行",
+                "response_model": host_schemas.Response[ReleaseLocalStatus],
+            },
+            {
+                "path": "/release/confirm-small",
+                "endpoint": self.api_release_confirm_small,
+                "methods": ["POST"],
+                "auth": "bear",
+                "dependencies": list(admin),
+                "summary": "对网盘较小的释放条目选择仍然释放或保留本地",
+                "response_model": host_schemas.Response[ReleaseLocalStatus],
+            },
         ]
 
     def get_service(self) -> List[Dict[str, Any]]:
@@ -520,12 +604,50 @@ class Cirvel(_PluginBase):
                             },
                         ],
                     },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
+                                "content": [
+                                    {
+                                        "component": "VSwitch",
+                                        "props": {
+                                            "model": "release_local_enabled",
+                                            "label": "释放本地（只留 STRM）",
+                                            "hint": "本地视频做种满设定天数且网盘 STRM 可用时自动释放本地腾出空间，首次开启需先确认清单",
+                                            "persistent-hint": True,
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {
+                                            "model": "release_local_min_days",
+                                            "label": "释放本地做种天数",
+                                            "type": "number",
+                                            "hint": "种子做种满或无种子整理满多少天后纳入释放清单，默认 7 天",
+                                            "persistent-hint": True,
+                                        },
+                                    }
+                                ],
+                            },
+                        ],
+                    },
                 ],
             }
         ], {
             "enabled": True,
             "linked_cleanup_enabled": False,
             "cloud_delete_enabled": False,
+            "release_local_enabled": False,
+            "release_local_min_days": DEFAULT_RELEASE_MIN_DAYS,
             "plugin_key": self._plugin_key,
             "regenerate_key": False,
             "protected_tags": "H&R",
@@ -634,6 +756,10 @@ class Cirvel(_PluginBase):
     def _get_endpoints_snapshot(self) -> dict[str, PlexServerEndpoint]:
         with self._state_lock:
             return dict(self._endpoints)
+
+    def _get_media_roots(self) -> tuple[str, ...]:
+        with self._state_lock:
+            return tuple(self._configured_roots)
 
     def _get_cleanup_roots(self) -> tuple[str, ...]:
         with self._state_lock:
@@ -750,7 +876,7 @@ class Cirvel(_PluginBase):
                 "features": {
                     "linked_cleanup": bool(self._enabled and self._linked_cleanup_enabled),
                     "cloud_delete": bool(self._enabled and self._cloud_delete_enabled),
-                    "release_local": False,
+                    "release_local": bool(self._enabled and self._release_local_enabled),
                     "ingest_notify": False,
                 },
             },
@@ -813,6 +939,90 @@ class Cirvel(_PluginBase):
             return JSONResponse(status_code=503, content={"error": "storage_unavailable"})
         return JSONResponse(status_code=200, content={"status": "accepted"})
 
+    async def api_cirvel_release_list(self, request: Request) -> JSONResponse:
+        """POST /release/list：向 Cirvel 返回符合条件且已确认首次清单的待校验释放组。"""
+        if err_resp := self._check_cirvel_request_auth(request):
+            return err_resp
+        try:
+            raw_body = await request.body()
+            payload = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+        except Exception:  # noqa: BLE001
+            return JSONResponse(status_code=400, content={"error": "invalid_payload"})
+        if not isinstance(payload, dict) or not isinstance(raw_uuid := payload.get("server_uuid"), str):
+            return JSONResponse(status_code=400, content={"error": "invalid_payload"})
+        server_uuid = raw_uuid.strip()
+
+        with self._state_lock:
+            ready = self._ready
+        if not ready:
+            return JSONResponse(status_code=503, content={"error": "plugin_not_ready"})
+
+        servers = self._get_servers_snapshot()
+        matched = next((s for s in servers if server_uuid and s.server_id == server_uuid), None)
+        await self._record_cirvel_contact(server_uuid or None, matched.name if matched is not None else None)
+        if not server_uuid or matched is None:
+            return JSONResponse(status_code=200, content={"groups": []})
+        body = await asyncio.to_thread(self._release_local.build_release_list, server_uuid)
+        return JSONResponse(status_code=200, content=body)
+
+    async def api_cirvel_release_result(self, request: Request) -> JSONResponse:
+        """POST /release/result：接收 Cirvel 的 STRM 检查结果，校验并落盘后返回 200。"""
+        if err_resp := self._check_cirvel_request_auth(request):
+            return err_resp
+        try:
+            raw_body = await request.body()
+            payload = json.loads(raw_body.decode("utf-8")) if raw_body else None
+            if not isinstance(payload, dict):
+                raise ValueError("not dict")
+            server_uuid = payload.get("server_uuid")
+            group_id = payload.get("group_id")
+            checked_at = payload.get("checked_at")
+            files = payload.get("files")
+            if (
+                not isinstance(server_uuid, str) or not (server_uuid := server_uuid.strip())
+                or not isinstance(group_id, str) or not (group_id := group_id.strip())
+                or not isinstance(checked_at, int) or isinstance(checked_at, bool)
+                or not isinstance(files, list)
+            ):
+                raise ValueError("invalid fields")
+            validated_files: list[dict[str, Any]] = []
+            for entry in files:
+                if not isinstance(entry, dict):
+                    raise ValueError("invalid file item")
+                pid = entry.get("strm_part_id")
+                st = entry.get("status")
+                sz = entry.get("size")
+                if (
+                    not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0
+                    or st not in {"ok", "unavailable", "unsafe", "unknown"}
+                    or (sz is not None and (not isinstance(sz, int) or isinstance(sz, bool) or sz < 0))
+                ):
+                    raise ValueError("invalid file item fields")
+                validated_files.append({"strm_part_id": pid, "status": st, "size": sz})
+        except Exception:  # noqa: BLE001
+            return JSONResponse(status_code=400, content={"error": "invalid_payload"})
+
+        with self._state_lock:
+            ready = self._ready
+        if not ready:
+            return JSONResponse(status_code=503, content={"error": "plugin_not_ready"})
+
+        servers = self._get_servers_snapshot()
+        matched = next((s for s in servers if s.server_id == server_uuid), None)
+        await self._record_cirvel_contact(server_uuid, matched.name if matched is not None else None)
+        try:
+            code, content = await asyncio.to_thread(
+                self._release_local.handle_release_result,
+                server_uuid=server_uuid,
+                group_id=group_id,
+                checked_at=checked_at,
+                files_result=validated_files,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"Cirvel 落盘释放本地任务失败：{type(exc).__name__}")
+            return JSONResponse(status_code=503, content={"error": "storage_unavailable"})
+        return JSONResponse(status_code=code, content=content)
+
     def get_status(self) -> CirvelStatusData:
         with self._state_lock:
             servers = sorted((s.model_copy(deep=True) for s in self._servers.values()), key=lambda s: s.name)
@@ -824,6 +1034,12 @@ class Cirvel(_PluginBase):
                 last_server_name=self._last_server_name,
                 plugin_key=self._plugin_key,
             )
+        lc_status = self._linked_cleanup.get_status()
+        rel_att = self._release_local.attention_items()
+        if rel_att:
+            lc_status = lc_status.model_copy(
+                update={"attention_items": sorted([*lc_status.attention_items, *rel_att], key=lambda a: a.created_at, reverse=True)}
+            )
         return CirvelStatusData(
             plugin_version=self.plugin_version,
             enabled=enabled,
@@ -831,12 +1047,13 @@ class Cirvel(_PluginBase):
             connection=conn,
             servers=servers,
             delete_sync=self._delete_sync.get_status(),
-            linked_cleanup=self._linked_cleanup.get_status(),
+            linked_cleanup=lc_status,
             cloud_delete=CloudDeleteStatus(
                 enabled=self._linked_cleanup.cloud_delete_enabled,
                 revision=self._linked_cleanup.cloud_delete.revision,
                 mappings=self._linked_cleanup.cloud_delete.mappings,
             ),
+            release_local=self._release_local.get_status(),
         )
 
     def api_get_status(self) -> host_schemas.Response[CirvelStatusData]:
@@ -873,12 +1090,38 @@ class Cirvel(_PluginBase):
     def api_ignore_task(self, request: CleanupTaskActionRequest) -> host_schemas.Response[CirvelStatusData]:
         if self.is_clone:
             return host_schemas.Response(success=False, message="不支持分身操作", data=self.get_status())
-        ok = self._linked_cleanup.ignore_task(request.task_id)
+        ok = self._linked_cleanup.ignore_task(request.task_id) or self._release_local.ignore_item(request.task_id)
         return host_schemas.Response(
             success=ok,
             message="已忽略该项" if ok else "未找到对应的待处理项",
             data=self.get_status(),
         )
+
+    async def api_release_preview(self) -> host_schemas.Response[ReleasePreviewData]:
+        if self.is_clone:
+            return host_schemas.Response(success=False, message="不支持分身操作")
+        data = await asyncio.to_thread(self._release_local.preview_candidates)
+        return host_schemas.Response(success=True, message="", data=data)
+
+    async def api_release_confirm(self) -> host_schemas.Response[ReleaseLocalStatus]:
+        if self.is_clone:
+            return host_schemas.Response(success=False, message="不支持分身操作")
+        status = await asyncio.to_thread(self._release_local.confirm_initial_list)
+        return host_schemas.Response(success=True, message="已确认释放本地清单", data=status)
+
+    async def api_release_confirm_small(
+        self,
+        request: ReleaseSmallDecisionRequest,
+    ) -> host_schemas.Response[ReleaseLocalStatus]:
+        if self.is_clone:
+            return host_schemas.Response(success=False, message="不支持分身操作")
+        ok = await asyncio.to_thread(self._release_local.decide_small_group, request.group_id, request.action)
+        msg = (
+            ("已确认释放，等待下轮校验后执行" if request.action == "force_release" else "已保留本地，不再自动释放")
+            if ok
+            else "未找到对应的待确认项"
+        )
+        return host_schemas.Response(success=ok, message=msg, data=self._release_local.get_status())
 
     def _cloud_mappings_data(self) -> CloudMappingsData:
         cd = self._linked_cleanup.cloud_delete
@@ -1223,6 +1466,14 @@ class Cirvel(_PluginBase):
                     )
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(f"Cirvel 执行联动清理待办出错：{exc}")
+            if stop_event.is_set():
+                break
+
+            if self._release_local.has_pending_jobs():
+                try:
+                    self._release_local.process_active_jobs(should_stop=stop_event.is_set)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(f"Cirvel 执行释放本地待办出错：{exc}")
 
             wait_s = max(0.5, _CONFIG_CHECK_SECONDS - (self._clock() - last_cfg_at))
             if debounce_wait > 0.0:
@@ -1233,4 +1484,6 @@ class Cirvel(_PluginBase):
                 lc_wait = self._linked_cleanup.next_retry_wait_seconds()
                 if lc_wait is not None:
                     wait_s = min(wait_s, max(0.5, lc_wait))
+            if (rel_wait := self._release_local.next_wait_seconds()) is not None:
+                wait_s = min(wait_s, max(0.5, rel_wait))
             wake_event.wait(timeout=wait_s)
