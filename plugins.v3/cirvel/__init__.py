@@ -1180,7 +1180,7 @@ class Cirvel(_PluginBase):
         messages = {
             "started": "已开始释放本地文件",
             "expired_wait_next": "上次检查已超过 24 小时，将在下轮检查后释放",
-            "changed_wait_next": "当前条件已变化，已确认释放，将在下轮检查后执行",
+            "changed_wait_next": "条件已变化，这次没有释放，下轮检查后再处理",
             "kept_local": "已保留本地，不再自动释放",
             "not_found": "未找到对应的待确认项",
         }
