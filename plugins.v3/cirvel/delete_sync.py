@@ -1,8 +1,9 @@
 """
-MoviePilot 整理历史删除后联动 Plex 更新并保护混合库 STRM 条目的核心逻辑。
+MoviePilot 整理历史删除后保护混合库 STRM 的核心逻辑。
 
-所有本地磁盘检查、补建与 rmdir 收尾由独立单线程串行执行，避免阻塞宿主事件循环，
-并防止多季连续删除与后台收尾之间的竞态。
+不推算两边目录对应，仅在确认所有启用的 Plex 均无多目录媒体库时才跳过补文件夹。
+补目录与 rmdir 在插件独立单线程串行执行，事件入口无锁且不等待数据库写入。
+后台按路径末尾「文件夹名加文件名」每库每轮只读一次定位被删文件，找到后仅跟踪对应条目。
 """
 
 from __future__ import annotations
@@ -10,204 +11,259 @@ from __future__ import annotations
 import os
 import threading
 import time
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import PurePosixPath
 from typing import Any, Callable, Optional
+
+from pydantic import BaseModel
 
 from app.sdk.logging import logger
 
-from .client import CirvelHttpClient, PlexClientError, PlexServerEndpoint, normalize_posix_path
-from .path_mapping import is_subpath, match_mp_path_to_libraries, path_parts, replace_prefix
-from .schemas import (
-    CleanupRecordStatus,
-    CleanupTargetInfo,
-    DeleteSyncStatus,
-    PendingCleanupStatus,
-    PlexLibraryInfo,
-    PlexServerStatus,
-    ResolvedPathMapping,
-    UnresolvedPathMapping,
+from .client import (
+    SUPPORTED_SECTION_TYPES,
+    ActivePlexPart,
+    CirvelHttpClient,
+    PlexClientError,
+    PlexServerEndpoint,
+    normalize_posix_path,
 )
+from .schemas import DeleteSyncStatus, PendingCleanupStatus, PlexLibraryInfo, PlexServerStatus
 
-# 仅在删除已执行或部分失败时补回缺失目录；not_requested 与 already_missing 绝不补回。
+# 仅在删除已执行或部分失败时补回缺失文件夹；not_requested 与 already_missing 绝不补回。
 _ELIGIBLE_DEST_STATUSES = frozenset({"deleted", "failed"})
-_RECENT_RESULTS_LIMIT = 50
 _MAX_FALLBACK_CREATE_DEPTH = 4
 
 
 def supports_history_deleted_dest() -> bool:
-    """
-    检查当前 MoviePilot 宿主的 HistoryDeletedEventData 是否包含 dest 等扩展字段。
-    """
+    """检查当前 MoviePilot 宿主的 HistoryDeletedEventData 是否包含目标路径字段。"""
     try:
         from app.schemas.event import HistoryDeletedEventData
     except ImportError:
         return False
-    model_fields = getattr(HistoryDeletedEventData, "model_fields", None)
-    return isinstance(model_fields, dict) and "dest" in model_fields
+    fields = getattr(HistoryDeletedEventData, "model_fields", None)
+    return isinstance(fields, dict) and "dest" in fields
 
 
-def _parent_posix(path: str) -> str:
-    normalized = normalize_posix_path(path)
-    if not normalized or normalized == "/":
-        return ""
-    parent = Path(normalized).parent.as_posix()
-    return normalize_posix_path(parent)
+def _parts(path: str) -> tuple[str, ...]:
+    norm = normalize_posix_path(path)
+    return tuple(p for p in PurePosixPath(norm).parts if p and p != "/") if norm else ()
+
+
+def _parent(path: str) -> str:
+    norm = normalize_posix_path(path)
+    return "" if not norm or norm == "/" else normalize_posix_path(PurePosixPath(norm).parent.as_posix())
+
+
+def _is_descendant(path: str, ancestor: str, *, strict: bool = True) -> bool:
+    p, a = normalize_posix_path(path), normalize_posix_path(ancestor)
+    if not p or not a or (strict and p == a):
+        return False
+    return PurePosixPath(p).is_relative_to(PurePosixPath(a))
 
 
 def _sort_inner_to_outer(paths: list[str]) -> list[str]:
-    unique = {normalize_posix_path(item) for item in paths if normalize_posix_path(item)}
-    return sorted(unique, key=lambda item: (-len(path_parts(item)), item))
+    unique = {normalize_posix_path(x) for x in paths if normalize_posix_path(x)}
+    return sorted(unique, key=lambda x: (-len(_parts(x)), x))
 
 
 def mkdir_recording_created(target_dir: str, stop_at: Optional[str] = None) -> list[str]:
-    """
-    补回 target_dir 及其缺失的祖先层（严格止于 stop_at 之下），返回本次新建的目录列表（由内向外）。
-
-    若 stop_at 已指定但该根目录自身已不存在（例如媒体盘掉线），则不创建任何目录。
-    若 stop_at 未指定且缺失层级超过安全阈值或直达根路径 /，同样放弃创建。
-    """
+    """补回 target_dir 及其缺失祖先层（严格止于 stop_at 之下），返回本次新建目录（由内向外）。"""
     target = normalize_posix_path(target_dir)
     if not target or target == "/":
         return []
     boundary = normalize_posix_path(stop_at) if stop_at else None
-    if boundary:
-        if not is_subpath(target, boundary):
-            return []
-        if not os.path.isdir(boundary):
-            return []
-
-    missing_outer_to_inner: list[str] = []
-    current = target
-    while current and current != "/":
-        if boundary and current == boundary:
-            break
-        if os.path.lexists(current):
-            break
-        missing_outer_to_inner.append(current)
-        parent = _parent_posix(current)
-        if not parent or parent == current:
-            break
-        current = parent
-
-    if not missing_outer_to_inner:
+    if boundary and (not _is_descendant(target, boundary) or not os.path.isdir(boundary)):
         return []
 
-    if boundary is None:
-        # 尚无媒体库根目录边界时，要求上方存在有效祖先且连续缺失层级受控，防止在掉盘挂载点下造目录。
-        if not current or current == "/" or not os.path.isdir(current):
-            return []
-        if len(missing_outer_to_inner) > _MAX_FALLBACK_CREATE_DEPTH:
-            return []
+    missing: list[str] = []
+    cur = target
+    while cur and cur != "/" and cur != boundary and not os.path.lexists(cur):
+        missing.append(cur)
+        parent = _parent(cur)
+        if not parent or parent == cur:
+            break
+        cur = parent
+    if not missing:
+        return []
+    if boundary is None and (not cur or cur == "/" or not os.path.isdir(cur) or len(missing) > _MAX_FALLBACK_CREATE_DEPTH):
+        return []
 
-    missing_outer_to_inner.reverse()
     created: list[str] = []
-    for directory in missing_outer_to_inner:
+    for directory in reversed(missing):
         try:
             os.mkdir(directory)
             created.append(directory)
         except FileExistsError:
             continue
         except OSError as exc:
-            logger.warning(f"Cirvel 补回空目录失败（{directory}）：{exc}")
+            logger.warning(f"Cirvel 补回空文件夹失败（{directory}）：{exc}")
             break
     return _sort_inner_to_outer(created)
 
 
+@dataclass(frozen=True, slots=True)
+class DeletedTarget:
+    mp_path: str
+    is_dir: bool = False
+
+
+@dataclass(slots=True)
+class TrackedPlexFolder:
+    server_name: str
+    section_id: str
+    plex_dir: str
+    watched_rating_keys: tuple[str, ...]
+    watched_parts: frozenset[str]
+    scan_sent: bool = False
+    confirmed_gone: bool = False
+    last_error: Optional[str] = None
+
+
+def match_part_to_deleted_target(
+    part_file: str,
+    *,
+    section_type: str,
+    locations: list[str],
+    target: DeletedTarget,
+) -> Optional[str]:
+    """按路径末尾的文件夹名加文件名（剧集按剧、季、文件三级）匹配 Plex 路径并返回所在文件夹。"""
+    p_parts, mp_parts = _parts(part_file), _parts(target.mp_path)
+    if not p_parts or not mp_parts:
+        return None
+
+    rel_depths = [len(p_parts) - len(_parts(loc)) for loc in locations if _is_descendant(part_file, loc)]
+    rel_depth = min(rel_depths) if rel_depths else len(p_parts)
+
+    if not target.is_dir:
+        if p_parts[-1] != mp_parts[-1]:
+            return None
+        desired = 3 if (section_type in {"show", "artist", "music"} and rel_depth >= 3 and len(mp_parts) >= 3) else 2
+        count = min(desired, len(p_parts), len(mp_parts))
+        return _parent(part_file) if p_parts[-count:] == mp_parts[-count:] else None
+
+    # 原盘目录目标跳过 .strm 文件，只匹配库根目录之下的实体媒体父目录段。
+    if part_file.lower().endswith(".strm") or len(p_parts) < 2:
+        return None
+    dir_parts = p_parts[:-1]
+    needle = mp_parts[-(2 if section_type in {"show", "artist", "music"} and len(mp_parts) >= 2 else 1) :]
+    min_start = max((len(_parts(loc)) for loc in locations if _is_descendant(part_file, loc)), default=0)
+    for idx in range(len(dir_parts) - len(needle), min_start - 1, -1):
+        if dir_parts[idx : idx + len(needle)] == needle:
+            return ("/" if part_file.startswith("/") else "") + "/".join(dir_parts[: idx + len(needle)])
+    return None
+
+
 @dataclass(slots=True)
 class _PendingEntry:
-    """
-    内存中的待收尾空目录状态，含代际号防止并发收尾误删刚重补的目录。
-    """
-
     mp_dir: str
     mp_root: Optional[str]
     created_dirs: list[str]
+    deleted_files: list[DeletedTarget]
     state: str
     created_at: float
-    updated_at: float
-    attempts: int = 0
+    wait_since: float
     last_error: Optional[str] = None
-    targets: list[CleanupTargetInfo] = field(default_factory=list)
-    needs_target_refresh: bool = False
+    located_servers: set[str] = field(default_factory=set)
+    tracked_folders: list[TrackedPlexFolder] = field(default_factory=list)
     generation: int = 1
+
+    def is_fully_located(self, server_names: set[str]) -> bool:
+        return bool(server_names) and server_names.issubset(self.located_servers)
 
     def to_schema(self) -> PendingCleanupStatus:
         return PendingCleanupStatus(
             mp_dir=self.mp_dir,
-            mp_root=self.mp_root,
             created_dirs=list(self.created_dirs),
             state="stuck" if self.state == "stuck" else "pending",
             created_at=self.created_at,
-            updated_at=self.updated_at,
-            attempts=self.attempts,
             last_error=self.last_error,
-            targets=[target.model_copy(deep=True) for target in self.targets],
         )
 
     def to_persisted(self) -> dict[str, Any]:
-        data = self.to_schema().model_dump(mode="json")
-        data["needs_target_refresh"] = self.needs_target_refresh
-        return data
+        return {
+            "mp_dir": self.mp_dir,
+            "mp_root": self.mp_root,
+            "created_dirs": list(self.created_dirs),
+            "deleted_files": [{"mp_path": t.mp_path, "is_dir": t.is_dir} for t in self.deleted_files],
+            "state": "stuck" if self.state == "stuck" else "pending",
+            "created_at": self.created_at,
+            "last_error": self.last_error,
+        }
 
     @classmethod
-    def from_persisted(cls, raw: dict[str, Any]) -> Optional["_PendingEntry"]:
-        try:
-            schema = PendingCleanupStatus.model_validate(raw)
-        except Exception:  # noqa: BLE001
-            return None
-        mp_dir = normalize_posix_path(schema.mp_dir)
+    def from_persisted(cls, raw: dict[str, Any], *, now: float) -> Optional["_PendingEntry"]:
+        mp_dir = normalize_posix_path(str(raw.get("mp_dir") or ""))
         if not mp_dir:
             return None
+        raw_created = raw.get("created_dirs")
+        created = _sort_inner_to_outer([x for x in raw_created if isinstance(x, str)]) if isinstance(raw_created, list) else []
+        targets = [
+            DeletedTarget(normalize_posix_path(str(item["mp_path"])), bool(item.get("is_dir")))
+            for item in (raw.get("deleted_files") if isinstance(raw.get("deleted_files"), list) else [])
+            if isinstance(item, dict) and normalize_posix_path(str(item.get("mp_path") or ""))
+        ]
+        raw_root = raw.get("mp_root")
         return cls(
             mp_dir=mp_dir,
-            mp_root=normalize_posix_path(schema.mp_root) if schema.mp_root else None,
-            created_dirs=_sort_inner_to_outer(schema.created_dirs or [mp_dir]),
-            state=schema.state,
-            created_at=schema.created_at,
-            updated_at=schema.updated_at,
-            attempts=schema.attempts,
-            last_error=schema.last_error,
-            targets=[target.model_copy(deep=True) for target in schema.targets],
-            needs_target_refresh=bool(raw.get("needs_target_refresh", not schema.targets)),
-            generation=1,
+            mp_root=normalize_posix_path(raw_root) if isinstance(raw_root, str) and raw_root else None,
+            created_dirs=created or [mp_dir],
+            deleted_files=targets or [DeletedTarget(mp_dir, is_dir=True)],
+            state="pending",
+            created_at=float(raw.get("created_at") or now),
+            wait_since=now,
+            last_error=raw["last_error"] if isinstance(raw.get("last_error"), str) else None,
         )
 
 
 @dataclass(frozen=True, slots=True)
 class RecreationPlan:
-    """
-    事件热路径在纯内存中生成的补目录执行计划（不含任何磁盘或网络 I/O）。
-    """
-
     target_path: str
     is_dir_target: bool
     mp_dir: str
     mp_root: Optional[str]
-    targets: tuple[CleanupTargetInfo, ...]
-    needs_target_refresh: bool
-    should_recreate_self: bool
 
 
 @dataclass(frozen=True, slots=True)
 class CachedLibraryContext:
-    """
-    后台刷新写入的不可变媒体库与目录映射快照，供事件热路径无锁读取。
-    """
+    """不可变媒体库概况快照，供事件入口无锁读取。"""
 
     servers: tuple[PlexServerStatus, ...] = ()
-    libraries_by_server: dict[str, list[PlexLibraryInfo]] = field(default_factory=dict)
-    resolved_mappings: tuple[ResolvedPathMapping, ...] = ()
-    unresolved_mappings: tuple[UnresolvedPathMapping, ...] = ()
     configured_local_roots: tuple[str, ...] = ()
     local_storage_ids: frozenset[str] = field(default_factory=lambda: frozenset({"local"}))
 
+    @property
+    def should_protect(self) -> bool:
+        """只有确认全部启用的 Plex 均无多目录媒体库时才不补文件夹。"""
+        if not self.servers:
+            return False
+        return any(
+            s.libraries_synced_at is None
+            or s.libraries_error is not None
+            or any(lib.is_multi_root and lib.type in SUPPORTED_SECTION_TYPES for lib in s.libraries)
+            for s in self.servers
+        )
+
+    def multi_root_libraries(self) -> list[tuple[str, PlexLibraryInfo]]:
+        return [
+            (s.name, lib)
+            for s in self.servers
+            if s.libraries_synced_at is not None and s.libraries_error is None
+            for lib in s.libraries
+            if lib.is_multi_root and lib.type in SUPPORTED_SECTION_TYPES
+        ]
+
+
+@dataclass(frozen=True, slots=True)
+class ProcessRoundSummary:
+    has_located_pending: bool
+    has_unlocated_pending: bool
+    needs_library_refresh: bool
+
 
 class DeleteSyncManager:
-    """
-    负责 HistoryDeleted 保护补目录、持久化恢复、Plex 局部扫描、脱钩等待与安全 rmdir 收尾。
-    """
+    """管理 HistoryDeleted 补文件夹、持久化恢复、批量定位、单条目跟踪与安全 rmdir 收尾。"""
 
     def __init__(
         self,
@@ -215,53 +271,39 @@ class DeleteSyncManager:
         client: CirvelHttpClient,
         save_pending: Callable[[list[dict[str, Any]]], None],
         wake_worker: Callable[[], None],
-        rescan_interval_seconds: float = 15.0,
-        max_scan_attempts: int = 4,
         stuck_after_seconds: float = 120.0,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self._client = client
         self._save_pending = save_pending
         self._wake_worker = wake_worker
-        self._rescan_interval_seconds = max(1.0, float(rescan_interval_seconds))
-        self._max_scan_attempts = max(1, int(max_scan_attempts))
         self._stuck_after_seconds = max(5.0, float(stuck_after_seconds))
         self._clock = clock
 
+        # _lock 仅保护内存状态，严禁在持锁期间做磁盘、网络或数据库 I/O。
         self._lock = threading.RLock()
+        self._persist_lock = threading.Lock()
         self._context = CachedLibraryContext()
-        self._pending: dict[str, _PendingEntry] = {}
-        self._recent: list[CleanupRecordStatus] = []
         self._active = False
+        self._pending: dict[str, _PendingEntry] = {}
+        self._pending_dirty = False
+        self._persist_seq = 0
         self._fs_executor: Optional[ThreadPoolExecutor] = None
 
     def start(self, *, active: bool) -> None:
-        """
-        启动专用单线程磁盘执行器并设置生效状态。
-        """
         with self._lock:
             self._active = active
             if self._fs_executor is None:
-                self._fs_executor = ThreadPoolExecutor(
-                    max_workers=1,
-                    thread_name_prefix="cirvel-fs",
-                )
+                self._fs_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="cirvel-fs")
 
     def stop(self) -> None:
-        """
-        停用事件处理并等待磁盘单线程安全退出。
-        """
         with self._lock:
             self._active = False
             executor = self._fs_executor
             self._fs_executor = None
         if executor is not None:
             executor.shutdown(wait=True, cancel_futures=False)
-
-    @property
-    def active(self) -> bool:
-        with self._lock:
-            return self._active
+        self.flush_pending()
 
     @property
     def fs_executor(self) -> Optional[ThreadPoolExecutor]:
@@ -269,721 +311,485 @@ class DeleteSyncManager:
             return self._fs_executor
 
     def update_context(self, context: CachedLibraryContext) -> None:
-        """
-        原子替换内存中的媒体库与目录映射缓存快照。
-        """
-        with self._lock:
-            self._context = context
+        self._context = context
 
     def load_pending(self, raw: object) -> None:
-        """
-        从插件数据加载重启前未收尾的空目录清单。
-        """
+        now = self._clock()
         restored: dict[str, _PendingEntry] = {}
         if isinstance(raw, list):
             for item in raw:
-                if not isinstance(item, dict):
-                    continue
-                entry = _PendingEntry.from_persisted(item)
-                if entry is not None:
-                    # 重启后重新发起一次局部扫描，确保关掉文件监控时也能接着收尾。
-                    for target in entry.targets:
-                        if not target.confirmed_gone:
-                            target.scan_sent = False
-                    restored[entry.mp_dir] = entry
+                if isinstance(item, dict):
+                    entry = _PendingEntry.from_persisted(item, now=now)
+                    if entry is not None:
+                        restored[entry.mp_dir] = entry
         with self._lock:
             self._pending = restored
+            self._pending_dirty = False
 
     def has_pending(self) -> bool:
         with self._lock:
             return bool(self._pending)
 
-    def has_active_pending(self) -> bool:
+    def pending_dirs(self) -> list[str]:
         with self._lock:
-            return any(entry.state == "pending" for entry in self._pending.values())
+            return sorted(self._pending.keys())
 
     def get_status(self) -> DeleteSyncStatus:
         with self._lock:
-            pending_list: list[PendingCleanupStatus] = []
-            stuck_list: list[PendingCleanupStatus] = []
-            for entry in sorted(self._pending.values(), key=lambda item: item.created_at):
-                schema = entry.to_schema()
-                if entry.state == "stuck":
-                    stuck_list.append(schema)
-                else:
-                    pending_list.append(schema)
+            entries = sorted(self._pending.values(), key=lambda item: item.created_at)
             return DeleteSyncStatus(
                 active=self._active,
-                pending_cleanups=pending_list,
-                stuck_cleanups=stuck_list,
-                recent_results=list(self._recent),
+                pending_cleanups=[e.to_schema() for e in entries if e.state != "stuck"],
+                stuck_cleanups=[e.to_schema() for e in entries if e.state == "stuck"],
             )
 
-    def _persist_pending_locked(self) -> None:
-        payload = [
-            entry.to_persisted()
-            for entry in sorted(self._pending.values(), key=lambda item: item.created_at)
-        ]
-        try:
-            self._save_pending(payload)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(f"Cirvel 保存待收尾空目录失败：{exc}")
+    def _mark_dirty_locked(self) -> None:
+        self._persist_seq += 1
+        self._pending_dirty = True
 
-    def _append_recent_locked(self, record: CleanupRecordStatus) -> None:
-        self._recent.insert(0, record)
-        if len(self._recent) > _RECENT_RESULTS_LIMIT:
-            del self._recent[_RECENT_RESULTS_LIMIT:]
-
-    def _is_local_storage(self, data: dict[str, Any], ctx: CachedLibraryContext) -> bool:
-        storage = data.get("dest_storage")
-        if not storage:
-            dest_fileitem = data.get("dest_fileitem")
-            if isinstance(dest_fileitem, dict):
-                storage = dest_fileitem.get("storage")
-        if not isinstance(storage, str) or not storage.strip():
-            return False
-        return storage.strip() in ctx.local_storage_ids
-
-    @staticmethod
-    def _deepest_configured_root(mp_dir: str, configured_roots: tuple[str, ...]) -> Optional[str]:
-        best: Optional[str] = None
-        best_depth = -1
-        for root in configured_roots:
-            norm = normalize_posix_path(root)
-            if norm and is_subpath(mp_dir, norm):
-                depth = len(path_parts(norm))
-                if depth > best_depth:
-                    best_depth = depth
-                    best = norm
-        return best
-
-    @staticmethod
-    def _matches_unresolved_multi_root(
-        mp_dir: str,
-        ctx: CachedLibraryContext,
-    ) -> tuple[bool, Optional[str]]:
-        """
-        判断 mp_dir 是否落在某个多根目录库的未确定映射候选或同路径根目录之下。
-        """
-        multi_root_keys: set[tuple[str, str]] = set()
-        for server_name, libraries in ctx.libraries_by_server.items():
-            for lib in libraries:
-                if not lib.is_multi_root:
-                    continue
-                for loc in lib.locations:
-                    multi_root_keys.add((server_name, normalize_posix_path(loc)))
-
-        best_root: Optional[str] = None
-        best_depth = -1
-        matched = False
-        for unresolved in ctx.unresolved_mappings:
-            key = (unresolved.server_name, normalize_posix_path(unresolved.plex_root))
-            if key not in multi_root_keys:
-                continue
-            for candidate in unresolved.candidates:
-                norm_cand = normalize_posix_path(candidate)
-                if norm_cand and is_subpath(mp_dir, norm_cand):
-                    matched = True
-                    depth = len(path_parts(norm_cand))
-                    if depth > best_depth:
-                        best_depth = depth
-                        best_root = norm_cand
-            plex_root = normalize_posix_path(unresolved.plex_root)
-            if plex_root and is_subpath(mp_dir, plex_root):
-                matched = True
-                depth = len(path_parts(plex_root))
-                if depth > best_depth:
-                    best_depth = depth
-                    best_root = plex_root
-        return matched, best_root
-
-    def _resolve_targets_from_context(
-        self,
-        mp_dir: str,
-        ctx: CachedLibraryContext,
-    ) -> tuple[bool, Optional[str], list[CleanupTargetInfo], bool]:
-        """
-        按缓存快照评估 mp_dir 是否需要补回及其目标 Plex 媒体库列表。
-
-        返回 `(should_recreate, mp_root, targets, needs_target_refresh)`。
-        """
-        if not ctx.servers:
-            return False, None, [], False
-
-        any_unsynced = any(server.libraries_synced_at is None for server in ctx.servers)
-        matches = match_mp_path_to_libraries(
-            mp_dir,
-            libraries_by_server=ctx.libraries_by_server,
-            resolved_mappings=list(ctx.resolved_mappings),
-        )
-
-        # 去重聚合全部命中的 Plex 媒体库目标。
-        targets: list[CleanupTargetInfo] = []
-        seen_target_keys: set[tuple[str, str, str]] = set()
-        best_mp_root: Optional[str] = None
-        best_root_depth = -1
-        has_multi_root_match = False
-
-        for match in matches:
-            if match.is_multi_root:
-                has_multi_root_match = True
-            depth = len(path_parts(match.mp_root))
-            if depth > best_root_depth:
-                best_root_depth = depth
-                best_mp_root = match.mp_root
-            tkey = (match.server_name, match.section_id, match.plex_path)
-            if tkey not in seen_target_keys:
-                seen_target_keys.add(tkey)
-                targets.append(
-                    CleanupTargetInfo(
-                        server_name=match.server_name,
-                        section_id=match.section_id,
-                        section_type=match.section_type,
-                        plex_dir=match.plex_path,
-                    )
-                )
-
-        unresolved_multi_hit, unresolved_root = self._matches_unresolved_multi_root(mp_dir, ctx)
-
-        if has_multi_root_match:
-            return True, best_mp_root, targets, any_unsynced or unresolved_multi_hit
-
-        if any_unsynced:
-            # 尚有 Plex 服务器的目录未拉取过：保守照补，待同步完成后再核对收尾。
-            fallback_root = best_mp_root or self._deepest_configured_root(mp_dir, ctx.configured_local_roots)
-            return True, fallback_root, targets, True
-
-        if unresolved_multi_hit:
-            fallback_root = unresolved_root or best_mp_root or self._deepest_configured_root(
-                mp_dir, ctx.configured_local_roots
-            )
-            return True, fallback_root, targets, True
-
-        # 全部服务器均已同步且该目录明确属于单根目录库或不在任何多根目录库内：不补。
-        return False, None, [], False
+    def flush_pending(self) -> None:
+        """在内存锁之外写插件数据，避免慢数据库阻塞事件入口或磁盘补目录。"""
+        with self._persist_lock:
+            with self._lock:
+                if not self._pending_dirty:
+                    return
+                seq = self._persist_seq
+                payload = [e.to_persisted() for e in sorted(self._pending.values(), key=lambda x: x.created_at)]
+            try:
+                self._save_pending(payload)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"Cirvel 保存待清理空文件夹记录失败：{exc}")
+                return
+            with self._lock:
+                if self._persist_seq == seq:
+                    self._pending_dirty = False
 
     def plan_event(self, event_data: Any) -> Optional[RecreationPlan]:
-        """
-        纯内存判断 HistoryDeleted 事件是否需要进入磁盘补回流程（零磁盘与网络 I/O）。
-        """
-        if not isinstance(event_data, dict):
+        """主事件循环内无锁、零 I/O 判断是否需要补目录，兼容 dict 与 HistoryDeletedEventData。"""
+        if not self._active:
             return None
-        with self._lock:
-            if not self._active:
-                return None
-            ctx = self._context
-            has_pending = bool(self._pending)
-
-        status = event_data.get("destination_status")
-        if status not in _ELIGIBLE_DEST_STATUSES:
+        ctx = self._context
+        if not ctx.should_protect:
             return None
 
-        raw_dest = event_data.get("dest")
+        if isinstance(event_data, BaseModel):
+            data = event_data.model_dump(mode="python")
+        elif isinstance(event_data, Mapping):
+            data = dict(event_data)
+        else:
+            return None
+
+        if data.get("destination_status") not in _ELIGIBLE_DEST_STATUSES:
+            return None
+        raw_dest = data.get("dest")
         if not isinstance(raw_dest, str) or not raw_dest.strip():
             return None
 
-        if not self._is_local_storage(event_data, ctx):
+        dest_item = data.get("dest_fileitem")
+        storage = data.get("dest_storage")
+        if not storage:
+            storage = dest_item.get("storage") if isinstance(dest_item, Mapping) else getattr(dest_item, "storage", None)
+        if not isinstance(storage, str) or storage.strip() not in ctx.local_storage_ids:
             return None
 
-        dest_fileitem = event_data.get("dest_fileitem")
-        is_dir_target = (
-            (isinstance(dest_fileitem, dict) and dest_fileitem.get("type") == "dir")
-            or raw_dest.strip().endswith("/")
-        )
+        item_type = dest_item.get("type") if isinstance(dest_item, Mapping) else getattr(dest_item, "type", None)
+        is_dir = item_type == "dir" or raw_dest.strip().endswith("/")
         target_path = normalize_posix_path(raw_dest)
-        if not target_path or target_path == "/":
+        mp_dir = target_path if is_dir else _parent(target_path)
+        if not target_path or not mp_dir or mp_dir == "/":
             return None
 
-        mp_dir = target_path if is_dir_target else _parent_posix(target_path)
-        if not mp_dir or mp_dir == "/":
-            return None
+        roots = [r for r in ctx.configured_local_roots if _is_descendant(mp_dir, r)]
+        mp_root = max(roots, key=lambda r: len(_parts(r))) if roots else None
+        return RecreationPlan(target_path=target_path, is_dir_target=is_dir, mp_dir=mp_dir, mp_root=mp_root)
 
-        should_recreate, mp_root, targets, needs_refresh = self._resolve_targets_from_context(mp_dir, ctx)
-        if not should_recreate and not has_pending:
-            return None
-
-        return RecreationPlan(
-            target_path=target_path,
-            is_dir_target=is_dir_target,
-            mp_dir=mp_dir,
-            mp_root=mp_root,
-            targets=tuple(targets),
-            needs_target_refresh=needs_refresh,
-            should_recreate_self=should_recreate,
-        )
-
-    def _propagate_created_ancestors_locked(self, newly_created: list[str]) -> None:
-        """
-        将本次新建的祖先层同步登记到所有位于该祖先之下的未收尾记录中，
-        确保多季同时删除后无论哪一季后收尾都能把剧集根目录清理干净。
-        """
-        if not newly_created:
-            return
+    def _propagate_ancestors_locked(self, newly_created: list[str]) -> None:
         for entry in self._pending.values():
-            added = False
-            for directory in newly_created:
-                if not is_subpath(entry.mp_dir, directory):
-                    continue
-                if entry.mp_root and not is_subpath(directory, entry.mp_root):
-                    continue
-                if directory not in entry.created_dirs:
-                    entry.created_dirs.append(directory)
-                    added = True
-            if added:
-                entry.created_dirs = _sort_inner_to_outer(entry.created_dirs)
+            extra = [
+                d for d in newly_created
+                if _is_descendant(entry.mp_dir, d, strict=False)
+                and (not entry.mp_root or _is_descendant(d, entry.mp_root))
+                and d not in entry.created_dirs
+            ]
+            if extra:
+                entry.created_dirs = _sort_inner_to_outer(entry.created_dirs + extra)
 
     def execute_plan_on_fs_thread(self, plan: RecreationPlan) -> bool:
-        """
-        在插件专属单线程中执行磁盘检查、补建缺失目录、重补已消失的未收尾目录并落盘。
+        """在专用单线程补回消失的文件夹，并一并补回同一部剧被连带删掉的未收尾季文件夹。"""
+        target_missing = not os.path.lexists(plan.target_path)
+        if not (target_missing if plan.is_dir_target else (target_missing and not os.path.lexists(plan.mp_dir))):
+            return False
 
-        返回 True 表示有新建或重补的待收尾目录需要立刻唤醒后台收尾循环。
-        """
+        created = mkdir_recording_created(plan.mp_dir, stop_at=plan.mp_root)
+        if not created:
+            return False
+
         now = self._clock()
-        changed = False
-        all_newly_created: list[str] = []
+        target_ref = DeletedTarget(plan.target_path, plan.is_dir_target)
+        all_created = list(created)
 
-        if plan.should_recreate_self:
-            target_missing = not os.path.lexists(plan.target_path)
-            dir_missing = target_missing if plan.is_dir_target else (target_missing and not os.path.lexists(plan.mp_dir))
-            if dir_missing:
-                created = mkdir_recording_created(plan.mp_dir, stop_at=plan.mp_root)
-                if created:
-                    all_newly_created.extend(created)
-                    with self._lock:
-                        existing = self._pending.get(plan.mp_dir)
-                        if existing is None:
-                            self._pending[plan.mp_dir] = _PendingEntry(
-                                mp_dir=plan.mp_dir,
-                                mp_root=plan.mp_root,
-                                created_dirs=created,
-                                state="pending",
-                                created_at=now,
-                                updated_at=now,
-                                targets=[t.model_copy(deep=True) for t in plan.targets],
-                                needs_target_refresh=plan.needs_target_refresh,
-                                generation=1,
-                            )
-                        else:
-                            existing.created_dirs = _sort_inner_to_outer(existing.created_dirs + created)
-                            existing.mp_root = existing.mp_root or plan.mp_root
-                            existing.state = "pending"
-                            existing.updated_at = now
-                            existing.last_error = None
-                            existing.generation += 1
-                            existing.needs_target_refresh = existing.needs_target_refresh or plan.needs_target_refresh
-                            if plan.targets:
-                                existing.targets = [t.model_copy(deep=True) for t in plan.targets]
-                            else:
-                                for target in existing.targets:
-                                    target.scan_sent = False
-                                    target.confirmed_gone = False
-                                    target.last_error = None
-                        self._propagate_created_ancestors_locked(created)
-                        changed = True
-                    logger.info(
-                        f"Cirvel 已补回被删目录以保护混合库 STRM：{plan.mp_dir}（新建 {len(created)} 层）"
-                    )
-
-        # 连同之前补过、还没收尾、现在又不见了的文件夹一并补回（如连删多季时后一季删掉整个剧目录）。
         with self._lock:
-            pending_snapshot = list(self._pending.values())
+            entry = self._pending.get(plan.mp_dir)
+            if entry is None:
+                self._pending[plan.mp_dir] = _PendingEntry(
+                    mp_dir=plan.mp_dir,
+                    mp_root=plan.mp_root,
+                    created_dirs=created,
+                    deleted_files=[target_ref],
+                    state="pending",
+                    created_at=now,
+                    wait_since=now,
+                )
+            else:
+                entry.created_dirs = _sort_inner_to_outer(entry.created_dirs + created)
+                entry.mp_root = entry.mp_root or plan.mp_root
+                if all(t.mp_path != target_ref.mp_path for t in entry.deleted_files):
+                    entry.deleted_files.append(target_ref)
+                entry.state, entry.wait_since, entry.last_error = "pending", now, None
+                entry.located_servers.clear()
+                entry.tracked_folders = []
+                entry.generation += 1
 
-        for entry in pending_snapshot:
-            if entry.mp_dir == plan.mp_dir and changed:
+            self._propagate_ancestors_locked(created)
+            # 仅一并补回位于本次新建祖先（同一部剧目录）之下的未收尾季文件夹，别的剧与别的盘不动。
+            siblings = [
+                (e.mp_dir, e.mp_root)
+                for e in self._pending.values()
+                if e.mp_dir != plan.mp_dir and any(_is_descendant(e.mp_dir, anc) for anc in created)
+            ]
+            self._mark_dirty_locked()
+
+        logger.info(f"Cirvel 已补回空文件夹以保护混合库 STRM：{plan.mp_dir}（新建 {len(created)} 层）")
+
+        for sibling_dir, sibling_root in siblings:
+            if os.path.lexists(sibling_dir):
                 continue
-            if os.path.lexists(entry.mp_dir):
-                continue
-            recreated = mkdir_recording_created(entry.mp_dir, stop_at=entry.mp_root)
+            recreated = mkdir_recording_created(sibling_dir, stop_at=sibling_root)
             if not recreated:
                 continue
-            all_newly_created.extend(recreated)
+            all_created.extend(recreated)
             with self._lock:
-                current = self._pending.get(entry.mp_dir)
-                if current is not None:
-                    current.created_dirs = _sort_inner_to_outer(current.created_dirs + recreated)
-                    current.state = "pending"
-                    current.updated_at = now
-                    current.last_error = None
-                    current.generation += 1
-                    for target in current.targets:
-                        target.scan_sent = False
-                        target.confirmed_gone = False
-                        target.last_error = None
-                    self._propagate_created_ancestors_locked(recreated)
-                    changed = True
-            logger.info(f"Cirvel 同步重补未收尾空目录：{entry.mp_dir}")
+                sib = self._pending.get(sibling_dir)
+                if sib is not None:
+                    sib.created_dirs = _sort_inner_to_outer(sib.created_dirs + recreated)
+                    sib.state, sib.wait_since, sib.last_error = "pending", now, None
+                    sib.located_servers.clear()
+                    sib.tracked_folders = []
+                    sib.generation += 1
+                    self._propagate_ancestors_locked(recreated)
+                    self._mark_dirty_locked()
+            logger.info(f"Cirvel 已一并补回同一部剧被连带删除的空季文件夹：{sibling_dir}")
 
-        if all_newly_created:
+        if len(all_created) > len(created):
             with self._lock:
-                self._propagate_created_ancestors_locked(all_newly_created)
-                self._persist_pending_locked()
+                self._propagate_ancestors_locked(all_created)
+                self._mark_dirty_locked()
 
-        if changed:
-            self._wake_worker()
-        return changed
+        self._wake_worker()
+        return True
 
-    def _rmdir_on_fs_thread(
-        self,
-        mp_dir: str,
-        expected_generation: int,
-        outcome: str,
-        detail: Optional[str] = None,
-    ) -> bool:
-        """
-        在专用单线程上由内向外仅删除由插件创建的空目录；目录内有其他文件时 rmdir 失败即保留。
-        """
+    def _run_on_fs(self, fn: Callable[[], Any]) -> Any:
+        executor = self.fs_executor
+        return executor.submit(fn).result() if executor is not None else fn()
+
+    def _rmdir_on_fs_thread(self, mp_dir: str, expected_gen: int) -> bool:
         with self._lock:
             entry = self._pending.get(mp_dir)
-            if entry is None or entry.generation != expected_generation:
+            if entry is None or entry.generation != expected_gen:
                 return False
-            created_dirs = _sort_inner_to_outer(entry.created_dirs)
-            mp_root = entry.mp_root
+            dirs, mp_root = _sort_inner_to_outer(entry.created_dirs), entry.mp_root
 
-        removed: list[str] = []
-        kept_reason: Optional[str] = detail
-        for directory in created_dirs:
-            if not directory or directory == "/":
-                continue
-            if mp_root and not is_subpath(directory, mp_root):
+        removed = 0
+        for directory in dirs:
+            if not directory or directory == "/" or (mp_root and not _is_descendant(directory, mp_root)):
                 continue
             if not os.path.lexists(directory):
                 continue
             try:
                 os.rmdir(directory)
-                removed.append(directory)
-            except OSError as exc:
-                # 目录非空（例如其他季仍在或用户放了新文件）时停止向上删除并保留。
-                kept_reason = f"保留非空目录 {directory}（{exc.strerror or exc}）"
+                removed += 1
+            except OSError:
                 break
 
-        now = self._clock()
         with self._lock:
-            current = self._pending.get(mp_dir)
-            if current is None or current.generation != expected_generation:
+            live = self._pending.get(mp_dir)
+            if live is None or live.generation != expected_gen:
                 return False
             del self._pending[mp_dir]
-            self._append_recent_locked(
-                CleanupRecordStatus(
-                    mp_dir=mp_dir,
-                    outcome=outcome,
-                    removed_dirs=removed,
-                    finished_at=now,
-                    detail=kept_reason,
-                )
-            )
-            self._persist_pending_locked()
-        logger.info(f"Cirvel 空目录收尾完成：{mp_dir}，已删 {len(removed)} 层（{outcome}）")
+            self._mark_dirty_locked()
+        logger.info(f"Cirvel 空文件夹已清理：{mp_dir}（移除 {removed} 层）")
         return True
 
-    def _run_on_fs_thread(self, fn: Callable[[], Any]) -> Any:
-        executor = self.fs_executor
-        if executor is not None:
-            return executor.submit(fn).result()
-        return fn()
+    def _live_entries_locked(self, active: list[tuple[str, int, list[DeletedTarget], frozenset[str]]]) -> list[_PendingEntry]:
+        out: list[_PendingEntry] = []
+        for mp_dir, gen, _, _ in active:
+            live = self._pending.get(mp_dir)
+            if live is not None and live.generation == gen:
+                out.append(live)
+        return out
 
-    def _check_disk_state_on_fs_thread(self, mp_dir: str, created_dirs: list[str]) -> tuple[bool, bool]:
-        """
-        返回 `(any_created_exists, mp_dir_has_real_files)`。
-        """
-        any_exists = any(os.path.lexists(d) for d in created_dirs)
-        if not os.path.isdir(mp_dir):
-            return any_exists, False
-        has_files = False
-        try:
-            with os.scandir(mp_dir) as it:
-                for entry in it:
-                    # 只要最内层补回目录本身出现了任何文件或非待收尾子项，即视为已有新内容。
-                    entry_path = normalize_posix_path(entry.path)
-                    with self._lock:
-                        is_pending_child = entry_path in self._pending
-                    if not is_pending_child:
-                        has_files = True
-                        break
-        except OSError:
-            pass
-        return any_exists, has_files
+    def _locate_batch(
+        self,
+        unlocated: list[tuple[str, int, list[DeletedTarget], frozenset[str]]],
+        ctx: CachedLibraryContext,
+        endpoints: dict[str, PlexServerEndpoint],
+    ) -> bool:
+        """对未定位记录，每个尚待检查的多目录库只读一次，再对命中条目批量 checkFiles=1 排除完好副本。"""
+        if not ctx.servers:
+            with self._lock:
+                for mp_dir, gen, _, _ in unlocated:
+                    live = self._pending.get(mp_dir)
+                    if live is not None and live.generation == gen:
+                        live.last_error = "当前没有启用的 Plex 服务器，无法确认是否可以清理空文件夹"
+            return True
+
+        server_names = {s.name for s in ctx.servers}
+        unsynced = {s.name for s in ctx.servers if s.libraries_synced_at is None or s.libraries_error is not None}
+        missing_ep = {s.name for s in ctx.servers if s.name not in unsynced and s.name not in endpoints}
+        needed_servers = {
+            name for _d, _g, _t, done in unlocated for name in (server_names - done)
+        }
+        server_errors: dict[str, str] = {}
+        raw_matches: dict[tuple[str, str, str], list[tuple[ActivePlexPart, str, bool]]] = {}
+        section_cache: dict[tuple[str, str], list[ActivePlexPart]] = {}
+
+        for srv_name, lib in ctx.multi_root_libraries():
+            if srv_name not in needed_servers:
+                continue
+            ep = endpoints.get(srv_name)
+            if ep is None:
+                missing_ep.add(srv_name)
+                continue
+            try:
+                parts = self._client.fetch_section_active_parts(ep, lib.id, lib.type)
+            except PlexClientError as exc:
+                server_errors.setdefault(srv_name, f"读取 Plex「{srv_name}」媒体库「{lib.title}」失败：{exc}")
+                continue
+
+            section_cache[(srv_name, lib.id)] = parts
+            by_name: dict[str, list[ActivePlexPart]] = {}
+            non_strm: list[ActivePlexPart] = []
+            for p in parts:
+                by_name.setdefault(PurePosixPath(p.part_file).name, []).append(p)
+                if not p.part_file.lower().endswith(".strm"):
+                    non_strm.append(p)
+
+            for mp_dir, _gen, targets, done in unlocated:
+                if srv_name in done:
+                    continue
+                hits = [
+                    (p, matched, t.is_dir)
+                    for t in targets
+                    for p in (non_strm if t.is_dir else by_name.get(PurePosixPath(t.mp_path).name, ()))
+                    if (matched := match_part_to_deleted_target(p.part_file, section_type=lib.type, locations=lib.locations, target=t))
+                ]
+                if hits:
+                    raw_matches[(mp_dir, srv_name, lib.id)] = hits
+
+        keys_by_srv: dict[str, set[str]] = {}
+        for (_dir, srv_name, _sec), hits in raw_matches.items():
+            keys_by_srv.setdefault(srv_name, set()).update(p.rating_key for p, _, _ in hits)
+
+        checked_by_srv: dict[str, dict[str, list[ActivePlexPart]]] = {}
+        for srv_name, rkeys in keys_by_srv.items():
+            ep = endpoints.get(srv_name)
+            if ep is None:
+                missing_ep.add(srv_name)
+                continue
+            try:
+                checked_by_srv[srv_name] = self._client.fetch_metadata_active_parts(ep, sorted(rkeys), check_files=True)
+            except PlexClientError as exc:
+                server_errors.setdefault(srv_name, f"核对 Plex「{srv_name}」文件状态失败：{exc}")
+
+        clean_servers = (needed_servers - unsynced - missing_ep - set(server_errors))
+        reason = (
+            f"尚未获取到 Plex（{'、'.join(sorted(unsynced))}）的媒体库列表，恢复后会自动继续"
+            if unsynced
+            else f"Plex（{'、'.join(sorted(missing_ep))}）当前不可用，恢复后会自动继续"
+            if missing_ep
+            else next(iter(server_errors.values()), None)
+        )
+
+        discovered: dict[str, list[TrackedPlexFolder]] = {mp_dir: [] for mp_dir, _, _, _ in unlocated}
+        for (mp_dir, srv_name, sec_id), hits in raw_matches.items():
+            if srv_name not in checked_by_srv:
+                continue
+            checked_map = checked_by_srv[srv_name]
+            sec_parts = section_cache.get((srv_name, sec_id), ())
+            confirmed_dirs: dict[str, bool] = {}
+            for part, matched_dir, is_dir_target in hits:
+                cur = [cp for cp in checked_map.get(part.rating_key, ()) if cp.part_file == part.part_file]
+                # 刚已被 Plex 摘除、或 Plex 确认磁盘上仍存在（另一目录里的同名副本）均跳过。
+                if not cur or all(cp.exists is True for cp in cur):
+                    continue
+                confirmed_dirs[matched_dir] = confirmed_dirs.get(matched_dir, False) or is_dir_target
+
+            for plex_dir, is_dir_target in confirmed_dirs.items():
+                matched_parts = [
+                    p for p in sec_parts
+                    if not p.part_file.lower().endswith(".strm")
+                    and (_is_descendant(p.part_file, plex_dir, strict=False) if is_dir_target else p.plex_dir == plex_dir)
+                ]
+                if matched_parts:
+                    discovered[mp_dir].append(
+                        TrackedPlexFolder(
+                            server_name=srv_name,
+                            section_id=sec_id,
+                            plex_dir=plex_dir,
+                            watched_rating_keys=tuple(sorted({p.rating_key for p in matched_parts})),
+                            watched_parts=frozenset(p.part_file for p in matched_parts),
+                        )
+                    )
+
+        with self._lock:
+            for mp_dir, gen, _targets, _done in unlocated:
+                live = self._pending.get(mp_dir)
+                if live is None or live.generation != gen:
+                    continue
+                existing = {(tf.server_name, tf.section_id, tf.plex_dir) for tf in live.tracked_folders}
+                for tf in discovered.get(mp_dir, ()):
+                    if (tf.server_name, tf.section_id, tf.plex_dir) not in existing:
+                        live.tracked_folders.append(tf)
+                        existing.add((tf.server_name, tf.section_id, tf.plex_dir))
+                live.located_servers.update(clean_servers)
+                live.last_error = None if live.is_fully_located(server_names) else reason
+
+        return bool(unsynced)
 
     def process_pending_once(
         self,
         endpoints_by_name: dict[str, PlexServerEndpoint],
         *,
         include_stuck: bool = False,
-    ) -> bool:
-        """
-        在后台工作线程中推进所有待收尾空目录一次：刷新目标、发局部扫描、轮询 Plex 并执行收尾 rmdir。
+    ) -> ProcessRoundSummary:
+        """推进待清理空文件夹一轮：落盘、批量定位、局部扫描、按条目编号确认，再安全 rmdir。"""
+        self.flush_pending()
 
-        返回 True 表示仍有活跃的 pending 条目需要较快继续轮询。
-        """
+        ctx = self._context
+        server_names = {s.name for s in ctx.servers}
         with self._lock:
-            ctx = self._context
-            entries = [
-                entry
-                for entry in self._pending.values()
-                if include_stuck or entry.state == "pending"
+            snapshot = [
+                (e.mp_dir, e.generation, list(e.deleted_files), frozenset(e.located_servers))
+                for e in self._pending.values()
+                if include_stuck or e.state == "pending"
             ]
+        if not snapshot:
+            return ProcessRoundSummary(False, False, False)
 
-        if not entries:
-            return False
-
-        now = self._clock()
-        for entry in entries:
-            with self._lock:
-                live = self._pending.get(entry.mp_dir)
-                if live is None:
-                    continue
-                generation = live.generation
-                created_dirs = list(live.created_dirs)
-
-            # 先在磁盘单线程核对目录是否还在。
-            any_exists, has_real_files = self._run_on_fs_thread(
-                lambda d=entry.mp_dir, dirs=created_dirs: self._check_disk_state_on_fs_thread(d, dirs)
+        # 仅当被删文件本身重新出现（如重新整理回原位）才退出等待；空文件夹中途消失不算处理完。
+        active: list[tuple[str, int, list[DeletedTarget], frozenset[str]]] = []
+        for mp_dir, gen, targets, done_srvs in snapshot:
+            reappeared = self._run_on_fs(
+                lambda ts=targets: any(not t.is_dir and os.path.lexists(t.mp_path) for t in ts)
             )
-            if not any_exists:
+            if reappeared:
                 with self._lock:
-                    live = self._pending.get(entry.mp_dir)
-                    if live is not None and live.generation == generation:
-                        del self._pending[entry.mp_dir]
-                        self._append_recent_locked(
-                            CleanupRecordStatus(
-                                mp_dir=entry.mp_dir,
-                                outcome="already_gone",
-                                removed_dirs=[],
-                                finished_at=now,
-                                detail="补回的目录已不存在",
-                            )
-                        )
-                        self._persist_pending_locked()
-                continue
+                    live = self._pending.get(mp_dir)
+                    if live is not None and live.generation == gen:
+                        del self._pending[mp_dir]
+                        self._mark_dirty_locked()
+                logger.info(f"Cirvel 检测到原位置已有新文件，保留文件夹并结束等待：{mp_dir}")
+            else:
+                active.append((mp_dir, gen, targets, done_srvs))
 
-            # 若补回时部分服务器尚未拉取过目录或未完成映射，这里按最新快照重新解析目标。
-            with self._lock:
-                live = self._pending.get(entry.mp_dir)
-                if live is None or live.generation != generation:
-                    continue
-                need_refresh = live.needs_target_refresh or not live.targets
+        unlocated = [(d, g, t, done) for d, g, t, done in active if not server_names or not server_names.issubset(done)]
+        needs_lib_refresh = self._locate_batch(unlocated, ctx, endpoints_by_name) if unlocated else False
 
-            if need_refresh:
-                self._refresh_entry_targets(entry.mp_dir, generation, ctx)
-
-            with self._lock:
-                live = self._pending.get(entry.mp_dir)
-                if live is None or live.generation != generation:
-                    continue
-                targets = [t.model_copy(deep=True) for t in live.targets]
-                needs_target_refresh = live.needs_target_refresh
-                created_at = live.created_at
-
-            # 若全部服务器均已同步且无歧义，确认该目录根本不属于任何 Plex 媒体库（启动前保守补回的非库目录），可安全清理自建空目录。
-            if not targets:
-                if not needs_target_refresh and ctx.servers and all(s.libraries_synced_at is not None for s in ctx.servers):
-                    self._run_on_fs_thread(
-                        lambda d=entry.mp_dir, g=generation: self._rmdir_on_fs_thread(
-                            d, g, "outside_plex", "同步完成后确认不属于任何 Plex 媒体库"
-                        )
-                    )
-                    continue
-                reason = self._unresolved_reason(entry.mp_dir, ctx)
-                self._update_entry_progress(
-                    entry.mp_dir,
-                    generation,
-                    targets=[],
-                    last_error=reason,
-                    now=self._clock(),
-                    force_stuck=(self._clock() - created_at >= self._stuck_after_seconds),
+        # 统一发送本批全部尚未扫描的局部刷新，不阻塞后续条目。
+        with self._lock:
+            scan_tasks = list(
+                dict.fromkeys(
+                    (tf.server_name, tf.section_id, tf.plex_dir)
+                    for live in self._live_entries_locked(active)
+                    for tf in live.tracked_folders
+                    if not tf.confirmed_gone and not tf.scan_sent
                 )
+            )
+        scan_err: dict[tuple[str, str, str], Optional[str]] = {}
+        for srv_name, sec_id, plex_dir in scan_tasks:
+            ep = endpoints_by_name.get(srv_name)
+            if ep is None:
+                scan_err[(srv_name, sec_id, plex_dir)] = f"Plex「{srv_name}」当前不可用"
                 continue
+            try:
+                self._client.refresh_section_path(ep, sec_id, plex_dir)
+                scan_err[(srv_name, sec_id, plex_dir)] = None
+            except PlexClientError as exc:
+                scan_err[(srv_name, sec_id, plex_dir)] = f"通知 Plex「{srv_name}」局部扫描失败：{exc}"
 
-            # 逐个目标执行局部扫描并检查是否仍有未标记 deletedAt 的本地版本。
-            all_confirmed = not needs_target_refresh
-            last_error: Optional[str] = None
-            updated_targets: list[CleanupTargetInfo] = []
-
-            for target in targets:
-                endpoint = endpoints_by_name.get(target.server_name)
-                if endpoint is None:
-                    target.last_error = f"Plex 服务器「{target.server_name}」当前未启用或配置缺失"
-                    last_error = target.last_error
-                    all_confirmed = False
-                    updated_targets.append(target)
-                    continue
-
-                if not target.confirmed_gone:
-                    should_scan = (
-                        not target.scan_sent
-                        or (
-                            target.scan_attempts < self._max_scan_attempts
-                            and target.last_scan_at is not None
-                            and (self._clock() - target.last_scan_at) >= self._rescan_interval_seconds
-                        )
-                    )
-                    if should_scan:
-                        try:
-                            self._client.refresh_section_path(endpoint, target.section_id, target.plex_dir)
-                            target.scan_sent = True
-                            target.last_scan_at = self._clock()
-                            target.scan_attempts += 1
-                            target.last_error = None
-                        except PlexClientError as exc:
-                            target.last_error = str(exc)
-                            last_error = target.last_error
-                            all_confirmed = False
-                            updated_targets.append(target)
-                            continue
-
-                    try:
-                        still_present = self._client.has_active_local_media(
-                            endpoint,
-                            target.section_id,
-                            target.section_type,
-                            target.plex_dir,
-                        )
-                    except PlexClientError as exc:
-                        # 查询 Plex 失败绝不当作本地版本已消失。
-                        target.last_error = str(exc)
-                        last_error = target.last_error
-                        all_confirmed = False
-                    else:
-                        target.last_error = None
-                        if not still_present:
-                            target.confirmed_gone = True
+        scan_now = self._clock()
+        with self._lock:
+            watch_keys: dict[str, set[str]] = {}
+            for live in self._live_entries_locked(active):
+                for tf in live.tracked_folders:
+                    skey = (tf.server_name, tf.section_id, tf.plex_dir)
+                    if skey in scan_err:
+                        if scan_err[skey] is None:
+                            tf.scan_sent, tf.last_error = True, None
+                            # 刚发出局部扫描后给予新的等待窗口，服务恢复后 2 秒内即可确认收尾。
+                            live.wait_since = scan_now
+                            if live.state == "stuck":
+                                live.state = "pending"
+                                self._mark_dirty_locked()
                         else:
-                            all_confirmed = False
-                updated_targets.append(target)
+                            tf.last_error = scan_err[skey]
+                    if not tf.confirmed_gone and tf.scan_sent:
+                        watch_keys.setdefault(tf.server_name, set()).update(tf.watched_rating_keys)
 
-            if all_confirmed:
-                self._run_on_fs_thread(
-                    lambda d=entry.mp_dir, g=generation: self._rmdir_on_fs_thread(
-                        d, g, "cleaned", None
-                    )
-                )
+        watch_data: dict[str, dict[str, list[ActivePlexPart]]] = {}
+        watch_err: dict[str, str] = {}
+        for srv_name, rkeys in watch_keys.items():
+            ep = endpoints_by_name.get(srv_name)
+            if ep is None:
+                watch_err[srv_name] = f"Plex「{srv_name}」当前不可用"
                 continue
+            try:
+                watch_data[srv_name] = self._client.fetch_metadata_active_parts(ep, sorted(rkeys), check_files=False)
+            except PlexClientError as exc:
+                watch_err[srv_name] = f"查询 Plex「{srv_name}」条目失败：{exc}"
 
-            # 若补回目录内已出现新文件（例如用户重新整理了影片进来），无需继续等待，直接退出队列并保留目录。
-            if has_real_files and (self._clock() - created_at) >= 5.0:
-                with self._lock:
-                    live = self._pending.get(entry.mp_dir)
-                    if live is not None and live.generation == generation:
-                        del self._pending[entry.mp_dir]
-                        self._append_recent_locked(
-                            CleanupRecordStatus(
-                                mp_dir=entry.mp_dir,
-                                outcome="retained_non_empty",
-                                removed_dirs=[],
-                                finished_at=self._clock(),
-                                detail="目录内已有其他文件，停止等待并保留目录",
-                            )
-                        )
-                        self._persist_pending_locked()
-                continue
-
-            now_ts = self._clock()
-            stuck = (now_ts - created_at) >= self._stuck_after_seconds
-            if not last_error:
-                if needs_target_refresh:
-                    last_error = self._unresolved_reason(entry.mp_dir, ctx)
-                elif stuck:
-                    last_error = "等待超时，Plex 中仍存在该目录的本地版本或尚未完成扫描，已保留空文件夹"
-            self._update_entry_progress(
-                entry.mp_dir,
-                generation,
-                targets=updated_targets,
-                last_error=last_error,
-                now=now_ts,
-                force_stuck=stuck,
-            )
-
-        return self.has_active_pending()
-
-    def _refresh_entry_targets(
-        self,
-        mp_dir: str,
-        expected_generation: int,
-        ctx: CachedLibraryContext,
-    ) -> None:
-        if not ctx.servers:
-            return
-        any_unsynced = any(server.libraries_synced_at is None for server in ctx.servers)
-        matches = match_mp_path_to_libraries(
-            mp_dir,
-            libraries_by_server=ctx.libraries_by_server,
-            resolved_mappings=list(ctx.resolved_mappings),
-        )
-        unresolved_hit, _ = self._matches_unresolved_multi_root(mp_dir, ctx)
-
+        ready_to_clean: list[tuple[str, int]] = []
+        now = self._clock()
         with self._lock:
-            live = self._pending.get(mp_dir)
-            if live is None or live.generation != expected_generation:
-                return
-            existing_by_key = {
-                (t.server_name, t.section_id, t.plex_dir): t
-                for t in live.targets
-            }
-            merged: list[CleanupTargetInfo] = []
-            seen: set[tuple[str, str, str]] = set()
-            best_root = live.mp_root
-            best_depth = len(path_parts(best_root)) if best_root else -1
+            for live in self._live_entries_locked(active):
+                err = live.last_error
+                for tf in live.tracked_folders:
+                    if tf.confirmed_gone:
+                        continue
+                    if not tf.scan_sent:
+                        err = tf.last_error or err
+                        continue
+                    if tf.server_name in watch_err:
+                        tf.last_error = watch_err[tf.server_name]
+                        err = tf.last_error
+                        continue
+                    active_map = watch_data.get(tf.server_name, {})
+                    still = any(
+                        p.part_file in tf.watched_parts
+                        for rk in tf.watched_rating_keys
+                        for p in active_map.get(rk, ())
+                    )
+                    tf.confirmed_gone = not still
+                    tf.last_error = None
 
-            for match in matches:
-                depth = len(path_parts(match.mp_root))
-                if depth > best_depth:
-                    best_depth = depth
-                    best_root = match.mp_root
-                tkey = (match.server_name, match.section_id, match.plex_path)
-                if tkey in seen:
+                if live.is_fully_located(server_names) and all(tf.confirmed_gone for tf in live.tracked_folders):
+                    ready_to_clean.append((live.mp_dir, live.generation))
                     continue
-                seen.add(tkey)
-                if tkey in existing_by_key:
-                    merged.append(existing_by_key[tkey])
-                else:
-                    merged.append(
-                        CleanupTargetInfo(
-                            server_name=match.server_name,
-                            section_id=match.section_id,
-                            section_type=match.section_type,
-                            plex_dir=match.plex_path,
-                        )
-                    )
+                if now - live.wait_since >= self._stuck_after_seconds:
+                    if live.state != "stuck":
+                        live.state = "stuck"
+                        self._mark_dirty_locked()
+                    err = err or "等待较久仍未确认 Plex 已移除本地版本，已安全保留空文件夹"
+                if live.last_error != err:
+                    live.last_error = err
+                    self._mark_dirty_locked()
 
-            live.targets = merged
-            live.mp_root = best_root
-            live.needs_target_refresh = any_unsynced or unresolved_hit
-            live.updated_at = self._clock()
-            self._persist_pending_locked()
+        for mp_dir, gen in ready_to_clean:
+            self._run_on_fs(lambda d=mp_dir, g=gen: self._rmdir_on_fs_thread(d, g))
 
-    @staticmethod
-    def _unresolved_reason(mp_dir: str, ctx: CachedLibraryContext) -> str:
-        if not ctx.servers:
-            return "未发现启用的 Plex 媒体服务器，保留空文件夹"
-        unsynced = [s.name for s in ctx.servers if s.libraries_synced_at is None]
-        if unsynced:
-            return f"Plex 服务器（{'、'.join(unsynced)}）尚未完成媒体库目录同步，保留空文件夹等待重试"
-        for item in ctx.unresolved_mappings:
-            if item.candidates and any(is_subpath(mp_dir, c) for c in item.candidates):
-                if item.reason == "multiple_candidates":
-                    return f"目录映射存在多个候选（{item.server_name}: {item.plex_root}），无法自动确认，已保留空文件夹"
-                return f"目录映射尚未自动确认（{item.server_name}: {item.plex_root}，{item.reason}），已保留空文件夹"
-            if is_subpath(mp_dir, item.plex_root):
-                return f"目录映射尚未确认（{item.server_name}: {item.plex_root}），已保留空文件夹"
-        return "目录与 Plex 媒体库路径尚未对上，已保留空文件夹"
+        self.flush_pending()
 
-    def _update_entry_progress(
-        self,
-        mp_dir: str,
-        expected_generation: int,
-        *,
-        targets: list[CleanupTargetInfo],
-        last_error: Optional[str],
-        now: float,
-        force_stuck: bool,
-    ) -> None:
         with self._lock:
-            live = self._pending.get(mp_dir)
-            if live is None or live.generation != expected_generation:
-                return
-            live.targets = targets
-            live.attempts += 1
-            live.updated_at = now
-            live.last_error = last_error
-            if force_stuck:
-                live.state = "stuck"
-            self._persist_pending_locked()
+            has_located = any(e.state == "pending" and e.is_fully_located(server_names) for e in self._pending.values())
+            has_unlocated = any(e.state == "pending" and not e.is_fully_located(server_names) for e in self._pending.values())
+        return ProcessRoundSummary(has_located, has_unlocated, needs_lib_refresh)
