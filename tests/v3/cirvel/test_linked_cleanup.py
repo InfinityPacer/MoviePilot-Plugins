@@ -311,6 +311,7 @@ def _seed_history(
     downloader: Optional[str] = "qb",
     download_hash: Optional[str] = "hash-primary",
     status: bool = True,
+    image: Optional[str] = None,
     add_download_file: bool = True,
 ) -> int:
     h_oper = TransferHistoryOper()
@@ -327,6 +328,7 @@ def _seed_history(
         year=year,
         seasons=seasons,
         episodes=episodes,
+        image=image,
         downloader=downloader,
         download_hash=download_hash,
         status=status,
@@ -362,14 +364,13 @@ def _make_event(
     episode: Optional[int] = None,
     kind: str = "local",
     remaining_parts: Optional[list[IntegrationEventPart]] = None,
-    cursor: int = 1,
+    request_id: Optional[str] = None,
 ) -> IntegrationEvent:
     return IntegrationEvent(
-        cursor=cursor,
         event_id=event_id,
         type="media.deleted",
         time=1766700000,
-        request_id=f"req-{event_id}",
+        request_id=request_id or f"req-{event_id}",
         item=IntegrationEventItem(
             type=item_type, title=title, show_title=show_title, year=1999, season=season, episode=episode, library_id="1"
         ),
@@ -658,7 +659,7 @@ def test_season_pack_episode_by_episode_keeps_torrents_until_last_episode(tmp_pa
 
     for idx, (ep, data) in enumerate(ep_data[:2], start=1):
         dests[ep].unlink()
-        _dispatch(mgr, "id:srv1", [_make_event(event_id=f"ev-s-{ep}", cursor=idx, plex_path=f"/plex/tv/Show (2024)/Season 01/Show - S01{ep}.mp4", size=len(data), item_type="episode", title=ep, show_title="Show", season=1, episode=idx)])
+        _dispatch(mgr, "id:srv1", [_make_event(event_id=f"ev-s-{ep}", plex_path=f"/plex/tv/Show (2024)/Season 01/Show - S01{ep}.mp4", size=len(data), item_type="episode", title=ep, show_title="Show", season=1, episode=idx)])
         assert not srcs_main[ep].exists() and not srcs_copy[ep].exists() and TransferHistoryOper().get(hids[ep]) is None
         assert "h-main" in qb.torrents and "h-same-dir" in tr.torrents and "h-sep-copy" in tr.torrents
         assert mgr.get_status().attention_items == []
@@ -666,7 +667,7 @@ def test_season_pack_episode_by_episode_keeps_torrents_until_last_episode(tmp_pa
 
     ep, data = ep_data[2]
     dests[ep].unlink()
-    _dispatch(mgr, "id:srv1", [_make_event(event_id="ev-s-E03", cursor=3, plex_path="/plex/tv/Show (2024)/Season 01/Show - S01E03.mp4", size=len(data), item_type="episode", title="E03", show_title="Show", season=1, episode=3)])
+    _dispatch(mgr, "id:srv1", [_make_event(event_id="ev-s-E03", plex_path="/plex/tv/Show (2024)/Season 01/Show - S01E03.mp4", size=len(data), item_type="episode", title="E03", show_title="Show", season=1, episode=3)])
     assert qb.torrents == {} and tr.torrents == {}
     assert qb.deleted_calls == [(False, "h-main")] and sorted(tr.deleted_calls) == [(False, "h-same-dir"), (False, "h-sep-copy")]
 
@@ -1074,7 +1075,7 @@ def test_kept_torrent_unwants_after_unlink_retries_and_no_repeat_on_restart(tmp_
     mgr, store = _make_manager(helper, clock_box=clock_box)
 
     d1.unlink()
-    _dispatch(mgr, "id:srv1", [_make_event(event_id="ev-uw-1", cursor=1, plex_path="/plex/UnwantShow (2025)/Season 01/UnwantShow - S01E01.mp4", size=e1.stat().st_size, item_type="episode", show_title="UnwantShow", season=1, episode=1)])
+    _dispatch(mgr, "id:srv1", [_make_event(event_id="ev-uw-1", plex_path="/plex/UnwantShow (2025)/Season 01/UnwantShow - S01E01.mp4", size=e1.stat().st_size, item_type="episode", show_title="UnwantShow", season=1, episode=1)])
     assert not e1.exists() and seen_exists and all(v is False for v in seen_exists)
     assert qb.set_files_calls == [("h-uw-qb", [0], 0)] and tr.unwanted_calls == [("h-uw-tr", [0])]
     assert TransferHistoryOper().get(h1) is not None
@@ -1087,7 +1088,7 @@ def test_kept_torrent_unwants_after_unlink_retries_and_no_repeat_on_restart(tmp_
     assert TransferHistoryOper().get(h1) is None
 
     d2.unlink()
-    _dispatch(mgr2, "id:srv1", [_make_event(event_id="ev-uw-2", cursor=2, plex_path="/plex/UnwantShow (2025)/Season 01/UnwantShow - S01E02.mp4", size=e2.stat().st_size, item_type="episode", show_title="UnwantShow", season=1, episode=2)])
+    _dispatch(mgr2, "id:srv1", [_make_event(event_id="ev-uw-2", plex_path="/plex/UnwantShow (2025)/Season 01/UnwantShow - S01E02.mp4", size=e2.stat().st_size, item_type="episode", show_title="UnwantShow", season=1, episode=2)])
     assert not e2.exists() and not pack.exists() and qb.torrents == {} and tr.torrents == {} and TransferHistoryOper().get(h2) is None
     assert qb.set_files_calls == [("h-uw-qb", [0], 0)] and len(tr.unwanted_calls) == 2
 
@@ -1163,11 +1164,11 @@ def test_completion_guard_qb_tr_rtorrent(tmp_path: Path) -> None:
     mgr, _ = _make_manager(helper)
 
     _dispatch(mgr, "id:srv1", [
-        _make_event(event_id="ev-ok2", cursor=1, plex_path="/plex/RecheckShow (2025)/Season 01/RecheckShow - S01E02.mp4", size=ok_e2.stat().st_size, item_type="episode", show_title="RecheckShow", season=1, episode=2),
-        _make_event(event_id="ev-exist", cursor=2, plex_path="/plex/ExistingCross (2025)/ExistingCross (2025).mp4", size=exist_src.stat().st_size),
-        _make_event(event_id="ev-nv1", cursor=3, plex_path="/plex/NeverShow (2025)/Season 01/NeverShow - S01E01.mp4", size=nv_e1.stat().st_size, item_type="episode", show_title="NeverShow", season=1, episode=1),
-        _make_event(event_id="ev-tr-nv", cursor=4, plex_path="/plex/TrNever (2025)/TrNever (2025).mp4", size=tr_nv.stat().st_size),
-        _make_event(event_id="ev-rt1", cursor=5, plex_path="/plex/RtInc (2025)/Season 01/RtInc - S01E01.mp4", size=rt_e1.stat().st_size, item_type="episode", show_title="RtInc", season=1, episode=1),
+        _make_event(event_id="ev-ok2", plex_path="/plex/RecheckShow (2025)/Season 01/RecheckShow - S01E02.mp4", size=ok_e2.stat().st_size, item_type="episode", show_title="RecheckShow", season=1, episode=2),
+        _make_event(event_id="ev-exist", plex_path="/plex/ExistingCross (2025)/ExistingCross (2025).mp4", size=exist_src.stat().st_size),
+        _make_event(event_id="ev-nv1", plex_path="/plex/NeverShow (2025)/Season 01/NeverShow - S01E01.mp4", size=nv_e1.stat().st_size, item_type="episode", show_title="NeverShow", season=1, episode=1),
+        _make_event(event_id="ev-tr-nv", plex_path="/plex/TrNever (2025)/TrNever (2025).mp4", size=tr_nv.stat().st_size),
+        _make_event(event_id="ev-rt1", plex_path="/plex/RtInc (2025)/Season 01/RtInc - S01E01.mp4", size=rt_e1.stat().st_size, item_type="episode", show_title="RtInc", season=1, episode=1),
     ])
     assert not ok_e2.exists() and ok_e3.exists() and TransferHistoryOper().get(hid_ok2) is None
     assert qb.set_files_calls == [("h-ok-qb", [1], 0)] and tr.unwanted_calls == [("h-ok-tr", [1])]
@@ -1223,9 +1224,9 @@ def test_missing_size_matches_by_path_on_dest_and_source(tmp_path: Path) -> None
     mgr, _ = _make_manager(helper, roots=[dl_root.as_posix(), lib_root.as_posix()])
 
     _dispatch(mgr, "id:srv1", [
-        _make_event(event_id="ev-ns1", cursor=1, plex_path="/plex/NoEventSize (2020)/NoEventSize (2020).mp4", size=None),
-        _make_event(event_id="ev-ns2", cursor=2, plex_path="/plex/NoRecSize (2018)/NoRecSize (2018).mp4", size=s2.stat().st_size),
-        _make_event(event_id="ev-ns3", cursor=3, plex_path="/plex/BothSizeDiff (2021)/BothSizeDiff (2021).mp4", size=9999),
+        _make_event(event_id="ev-ns1", plex_path="/plex/NoEventSize (2020)/NoEventSize (2020).mp4", size=None),
+        _make_event(event_id="ev-ns2", plex_path="/plex/NoRecSize (2018)/NoRecSize (2018).mp4", size=s2.stat().st_size),
+        _make_event(event_id="ev-ns3", plex_path="/plex/BothSizeDiff (2021)/BothSizeDiff (2021).mp4", size=9999),
     ])
     assert not s1.exists() and "h-ns1" not in qb.torrents and TransferHistoryOper().get(hid1) is None
     assert not s2.exists() and "h-ns2" not in qb.torrents and TransferHistoryOper().get(hid2) is None
@@ -1268,8 +1269,8 @@ def test_drop_mount_checks_root_only_and_allows_empty_intermediate_dirs(tmp_path
     helper = _FakeDownloaderHelper()
     mgr, _ = _make_manager(helper, roots=[dl_root.as_posix(), lib_root.as_posix(), unreadable_lib.as_posix()])
     _dispatch(mgr, "id:srv1", [
-        _make_event(event_id="ev-mid-empty", cursor=1, plex_path="/plex/Mid (2024)/Mid (2024).mp4", size=len(b"mid-bytes")),
-        _make_event(event_id="ev-drop-lib", cursor=2, plex_path="/plex/DropLib (2024)/DropLib (2024).mp4", size=src_drop.stat().st_size),
+        _make_event(event_id="ev-mid-empty", plex_path="/plex/Mid (2024)/Mid (2024).mp4", size=len(b"mid-bytes")),
+        _make_event(event_id="ev-drop-lib", plex_path="/plex/DropLib (2024)/DropLib (2024).mp4", size=src_drop.stat().st_size),
     ])
     assert TransferHistoryOper().get(hid) is None
     assert src_drop.exists() and TransferHistoryOper().get(hid_drop) is not None
@@ -1355,12 +1356,12 @@ def test_empty_media_root_allowed_and_empty_download_root_checks_dev(tmp_path: P
     )
 
     _dispatch(mgr, "id:srv1", [
-        _make_event(event_id="ev-only-a", cursor=1, plex_path="/plex/OnlyFilm (2024)/OnlyFilm (2024).mp4", size=len(payload)),
-        _make_event(event_id="ev-se-ok", cursor=2, plex_path="/plex/strm/StrmDevOk (2024)/StrmDevOk (2024).strm", size=None, kind="strm"),
-        _make_event(event_id="ev-se-bad", cursor=3, plex_path="/plex/strm/StrmDevBad (2024)/StrmDevBad (2024).strm", size=None, kind="strm"),
-        _make_event(event_id="ev-only-b", cursor=4, plex_path="/plex/SameDev (2024)/SameDev (2024).mp4", size=len(payload)),
-        _make_event(event_id="ev-only-c", cursor=5, plex_path="/plex/DiffDev (2024)/DiffDev (2024).mp4", size=len(payload)),
-        _make_event(event_id="ev-only-d", cursor=6, plex_path="/plex/NoDev (2024)/NoDev (2024).mp4", size=len(payload)),
+        _make_event(event_id="ev-only-a", plex_path="/plex/OnlyFilm (2024)/OnlyFilm (2024).mp4", size=len(payload)),
+        _make_event(event_id="ev-se-ok", plex_path="/plex/strm/StrmDevOk (2024)/StrmDevOk (2024).strm", size=None, kind="strm"),
+        _make_event(event_id="ev-se-bad", plex_path="/plex/strm/StrmDevBad (2024)/StrmDevBad (2024).strm", size=None, kind="strm"),
+        _make_event(event_id="ev-only-b", plex_path="/plex/SameDev (2024)/SameDev (2024).mp4", size=len(payload)),
+        _make_event(event_id="ev-only-c", plex_path="/plex/DiffDev (2024)/DiffDev (2024).mp4", size=len(payload)),
+        _make_event(event_id="ev-only-d", plex_path="/plex/NoDev (2024)/NoDev (2024).mp4", size=len(payload)),
     ])
     assert not src_a.exists() and "h-only-a" not in qb.torrents and TransferHistoryOper().get(hid_a) is None
     assert not src_se_ok.exists() and TransferHistoryOper().get(hid_se_ok) is None
@@ -1410,8 +1411,8 @@ def test_strm_delete_in_separate_library_skips_silently_when_local_record_presen
 
     # 分库删 STRM 时 Cirvel 的 remaining_parts 为空
     _dispatch(mgr, "id:srv1", [
-        _make_event(event_id="ev-sep-a", cursor=1, plex_path="/plex/strm/OnlyLocalRec (2024)/OnlyLocalRec (2024).strm", size=None, kind="strm", remaining_parts=[]),
-        _make_event(event_id="ev-sep-b", cursor=2, plex_path="/plex/strm/BothRecs (2024)/BothRecs (2024).strm", size=len(payload), kind="strm", remaining_parts=[]),
+        _make_event(event_id="ev-sep-a", plex_path="/plex/strm/OnlyLocalRec (2024)/OnlyLocalRec (2024).strm", size=None, kind="strm", remaining_parts=[]),
+        _make_event(event_id="ev-sep-b", plex_path="/plex/strm/BothRecs (2024)/BothRecs (2024).strm", size=len(payload), kind="strm", remaining_parts=[]),
     ])
     assert s_a.exists() and d_a.exists() and "h-sep-a" in qb.torrents and TransferHistoryOper().get(hid_a) is not None
     assert s_b_loc.exists() and s_b_cloud.exists() and d_b_loc.exists()
@@ -1565,9 +1566,9 @@ def test_strm_delete_without_local_remaining_matches_by_folder_and_stem_without_
     mgr, _ = _make_manager(helper, roots=[dl_root.as_posix()])
 
     _dispatch(mgr, "id:srv1", [
-        _make_event(event_id="ev-strm-mv", cursor=1, plex_path="/plex/strm/CloudFilm (2024)/CloudFilm (2024).strm", size=None, kind="strm", remaining_parts=[]),
-        _make_event(event_id="ev-strm-ep", cursor=2, plex_path="/plex/strm/CloudShow (2024)/Season 01/CloudShow - S01E01.mkv.strm", size=len(payload), kind="strm", item_type="episode", show_title="CloudShow", season=1, episode=1, remaining_parts=[]),
-        _make_event(event_id="ev-strm-csrc", cursor=3, plex_path="/plex/strm/PureCloud (2024)/PureCloud (2024).strm", size=None, kind="strm", remaining_parts=[]),
+        _make_event(event_id="ev-strm-mv", plex_path="/plex/strm/CloudFilm (2024)/CloudFilm (2024).strm", size=None, kind="strm", remaining_parts=[]),
+        _make_event(event_id="ev-strm-ep", plex_path="/plex/strm/CloudShow (2024)/Season 01/CloudShow - S01E01.mkv.strm", size=len(payload), kind="strm", item_type="episode", show_title="CloudShow", season=1, episode=1, remaining_parts=[]),
+        _make_event(event_id="ev-strm-csrc", plex_path="/plex/strm/PureCloud (2024)/PureCloud (2024).strm", size=None, kind="strm", remaining_parts=[]),
     ])
     assert not s_mv.exists() and "h-strm-mv" not in qb.torrents and TransferHistoryOper().get(hid_mv) is None
     assert not s_ep.exists() and "h-strm-ep" not in qb.torrents and TransferHistoryOper().get(hid_ep) is None
@@ -1646,9 +1647,9 @@ def test_present_media_file_retries_later_and_upgraded_same_dest_uses_latest_rec
 
     # 旧 1080p 大小不回退命中旧记录；无大小或新 4K 大小唯一命中最新记录
     _dispatch(mgr, "id:srv1", [
-        _make_event(event_id="ev-wp", cursor=1, plex_path="/plex/WaitPresent (2024)/WaitPresent (2024).mp4", size=s_wait.stat().st_size),
-        _make_event(event_id="ev-up-stale", cursor=2, plex_path="/plex/UpgradeFilm (2024)/UpgradeFilm (2024).mp4", size=1000),
-        _make_event(event_id="ev-up-latest", cursor=3, plex_path="/plex/UpgradeFilm (2024)/UpgradeFilm (2024).mp4", size=None),
+        _make_event(event_id="ev-wp", plex_path="/plex/WaitPresent (2024)/WaitPresent (2024).mp4", size=s_wait.stat().st_size),
+        _make_event(event_id="ev-up-stale", plex_path="/plex/UpgradeFilm (2024)/UpgradeFilm (2024).mp4", size=1000),
+        _make_event(event_id="ev-up-latest", plex_path="/plex/UpgradeFilm (2024)/UpgradeFilm (2024).mp4", size=None),
     ])
     assert s_wait.exists() and len(mgr.get_status().tasks) == 1
     assert s_old.exists() and TransferHistoryOper().get(hid_old) is not None
@@ -1707,8 +1708,8 @@ def test_companion_cleanup_skips_unplanned_main_video_and_no_torrent_cleans_sour
     mgr, _ = _make_manager(helper, roots=[dl_root.as_posix(), lib_root.as_posix()])
 
     _dispatch(mgr, "id:srv1", [
-        _make_event(event_id="ev-km", cursor=1, plex_path="/plex/KeepMain (2025)/Season 01/KeepMain - S01E01.mp4", size=2000, item_type="episode", show_title="KeepMain", season=1, episode=1),
-        _make_event(event_id="ev-lone", cursor=2, plex_path="/plex/LoneMovie (2025)/LoneMovie (2025).mp4", size=len(b"lone-movie-bytes")),
+        _make_event(event_id="ev-km", plex_path="/plex/KeepMain (2025)/Season 01/KeepMain - S01E01.mp4", size=2000, item_type="episode", show_title="KeepMain", season=1, episode=1),
+        _make_event(event_id="ev-lone", plex_path="/plex/LoneMovie (2025)/LoneMovie (2025).mp4", size=len(b"lone-movie-bytes")),
     ])
     assert not e1.exists() and not sample.exists() and not jpg.exists() and "h-km" not in qb.torrents and TransferHistoryOper().get(hid1) is None
     assert e2.exists() and TransferHistoryOper().get(hid2) is not None
@@ -1854,8 +1855,8 @@ def test_unwant_or_remove_failure_completes_when_torrent_already_gone(tmp_path: 
     mgr, _ = _make_manager(helper, roots=[dl_root.as_posix(), lib_root.as_posix()])
 
     _dispatch(mgr, "id:srv1", [
-        _make_event(event_id="ev-gone-seed", cursor=1, plex_path="/plex/GoneSeed (2025)/GoneSeed (2025).mp4", size=len(payload)),
-        _make_event(event_id="ev-still-seed", cursor=2, plex_path="/plex/StillSeed (2025)/StillSeed (2025).mp4", size=len(payload)),
+        _make_event(event_id="ev-gone-seed", plex_path="/plex/GoneSeed (2025)/GoneSeed (2025).mp4", size=len(payload)),
+        _make_event(event_id="ev-still-seed", plex_path="/plex/StillSeed (2025)/StillSeed (2025).mp4", size=len(payload)),
     ])
     assert not s1.exists() and TransferHistoryOper().get(hid1) is None
     assert not s2.exists() and TransferHistoryOper().get(hid2) is not None and len(mgr.get_status().tasks) == 1

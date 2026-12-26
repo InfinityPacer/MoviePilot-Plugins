@@ -1,5 +1,5 @@
 """
-Cirvel 插件状态接口、删除保护、联动清理与 integration/v1 事件的数据模型。
+Cirvel 插件状态接口、Hook 接收、删除保护与联动清理的数据模型。
 """
 
 from __future__ import annotations
@@ -8,18 +8,14 @@ from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
-ServerKind = Literal["cirvel_legacy", "cirvel_integration", "not_cirvel", "unknown"]
-
-
-class IntegrationInfo(BaseModel):
-    model_config = ConfigDict(extra="ignore")
-
-    api_version: int = Field(description="集成协议主版本")
-    server_id: Optional[str] = Field(default=None, description="Plex 服务器标识")
-    version: Optional[str] = Field(default=None, description="Cirvel 版本号")
-    boot_id: str = Field(description="当前运行实例启动标识")
-    latest_cursor: int = Field(default=0, ge=0, description="当前最新事件游标")
-    features: list[str] = Field(default_factory=list, description="支持的能力清单")
+AttentionCategory = Literal[
+    "downloader_offline",
+    "disk_offline",
+    "torrent_active",
+    "protected_tag",
+    "manual_check",
+]
+MediaTypeKind = Literal["movie", "tv"]
 
 
 class IntegrationEventPart(BaseModel):
@@ -46,7 +42,6 @@ class IntegrationEventItem(BaseModel):
 class IntegrationEvent(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    cursor: int = Field(description="单调递增游标")
     event_id: str = Field(description="事件唯一标识")
     type: str = Field(description="事件类型")
     time: Optional[int] = Field(default=None, description="事件 Unix 秒级时间戳")
@@ -54,15 +49,6 @@ class IntegrationEvent(BaseModel):
     item: Optional[IntegrationEventItem] = Field(default=None, description="关联媒体条目")
     deleted_parts: list[IntegrationEventPart] = Field(default_factory=list, description="已删除文件列表")
     remaining_parts: list[IntegrationEventPart] = Field(default_factory=list, description="仍留存文件列表")
-
-
-class IntegrationEventsPage(BaseModel):
-    model_config = ConfigDict(extra="ignore")
-
-    boot_id: str = Field(description="当前运行实例启动标识")
-    latest_cursor: int = Field(default=0, ge=0, description="缓冲中最新事件游标")
-    truncated: bool = Field(default=False, description="请求游标是否发生遗漏")
-    events: list[IntegrationEvent] = Field(default_factory=list, description="本次返回的事件列表")
 
 
 class PlexLibraryInfo(BaseModel):
@@ -76,31 +62,21 @@ class PlexLibraryInfo(BaseModel):
 class PlexServerStatus(BaseModel):
     name: str = Field(description="媒体服务器名称")
     host: str = Field(description="仅含协议、主机与端口的服务根地址")
-    kind: ServerKind = Field(default="unknown", description="识别到的服务器形态")
-    server_id: Optional[str] = Field(default=None, description="Plex 服务器标识")
-    cirvel_version: Optional[str] = Field(default=None, description="Cirvel 版本号")
-    error: Optional[str] = Field(default=None, description="最近一次识别失败说明")
+    server_id: Optional[str] = Field(default=None, description="Plex 服务器标识（machineIdentifier）")
+    error: Optional[str] = Field(default=None, description="最近一次读取身份失败说明")
     libraries: list[PlexLibraryInfo] = Field(default_factory=list, description="已记住的媒体库信息")
     libraries_synced_at: Optional[float] = Field(default=None, description="最近一次成功读取媒体库时间戳")
     libraries_error: Optional[str] = Field(default=None, description="最近一次读取媒体库失败说明")
 
 
-class EventCursorStatus(BaseModel):
-    server_key: str = Field(description="游标持久化键")
-    server_name: str = Field(description="所属媒体服务器名称")
-    server_id: Optional[str] = Field(default=None, description="Plex 服务器标识")
-    boot_id: Optional[str] = Field(default=None, description="当前记录的启动标识")
-    cursor: int = Field(default=0, ge=0, description="已确认消费的事件游标")
-    truncated: bool = Field(default=False, description="最近是否发生过缓冲遗漏")
-    notice: Optional[str] = Field(default=None, description="面向用户的提示说明")
-    last_error: Optional[str] = Field(default=None, description="最近一次拉取失败说明")
+class CirvelConnectionStatus(BaseModel):
+    """插件与 Cirvel 的推送连接概况，供管理页展示。"""
 
-
-class EventPollingStatus(BaseModel):
-    enabled: bool = Field(default=False, description="事件拉取是否已启动")
-    interval_seconds: int = Field(default=10, description="拉取间隔秒数")
-    cursors: list[EventCursorStatus] = Field(default_factory=list, description="各服务器游标状态")
-    pending_errors: dict[str, str] = Field(default_factory=dict, description="尚未取到初始游标的临时错误")
+    connected: bool = Field(default=False, description="是否已收到过来自 Cirvel 的消息")
+    last_message_at: Optional[float] = Field(default=None, description="最近一次收到 Cirvel 消息的 Unix 秒级时间戳")
+    last_server_uuid: Optional[str] = Field(default=None, description="最近一次通信的 Plex 服务器标识")
+    last_server_name: Optional[str] = Field(default=None, description="最近一次通信的媒体服务器名称")
+    plugin_key: str = Field(default="", description="当前插件密钥，供管理页展示与复制")
 
 
 class PendingCleanupStatus(BaseModel):
@@ -120,7 +96,7 @@ class TaskFileItem(BaseModel):
 
     path: str = Field(description="本地文件绝对路径")
     role: Literal["source", "companion"] = Field(default="source", description="文件角色：source 源文件，companion 种子其余文件")
-    size: Optional[int] = Field(default=None, ge=0, description="源文件核对大小，其余文件可为空")
+    size: Optional[int] = Field(default=None, ge=0, description="文件字节大小")
     done: bool = Field(default=False, description="是否已删除")
 
 
@@ -156,6 +132,10 @@ class TaskHistoryItem(BaseModel):
     src_dev: Optional[int] = Field(default=None, description="整理时登记的源文件设备号")
     dest_size: Optional[int] = Field(default=None, description="整理时登记的目标文件大小")
     dest_dev: Optional[int] = Field(default=None, description="整理时登记的目标文件设备号")
+    title: Optional[str] = Field(default=None, description="整理记录里的片名")
+    year: Optional[int] = Field(default=None, description="整理记录里的年份")
+    media_type: Optional[MediaTypeKind] = Field(default=None, description="电影或剧集")
+    image: Optional[str] = Field(default=None, description="整理记录里已有的海报地址")
     done: bool = Field(default=False, description="记录与下载文件状态是否已核销")
 
 
@@ -166,10 +146,14 @@ class CleanupTask(BaseModel):
     kind: Literal["plex_delete", "history_source_cleanup"] = Field(default="plex_delete", description="任务来源")
     phase: Literal["waiting", "executing"] = Field(default="waiting", description="当前阶段：waiting 等待规划，executing 执行中")
     title: str = Field(description="展示用片名或文件名")
+    media_title: Optional[str] = Field(default=None, description="作品片名或剧名")
+    year: Optional[int] = Field(default=None, description="发行年份")
+    media_type: Optional[MediaTypeKind] = Field(default=None, description="电影或剧集")
+    poster: Optional[str] = Field(default=None, description="来自整理记录的已有海报地址")
     created_at: float = Field(description="创建时间戳")
     event_key: Optional[str] = Field(default=None, description="来源事件去重键")
     request_id: Optional[str] = Field(default=None, description="同一次删除请求的关联标识")
-    server_key: Optional[str] = Field(default=None, description="来源 Cirvel 服务器键")
+    server_key: Optional[str] = Field(default=None, description="来源 Plex 服务器键")
     part_path: Optional[str] = Field(default=None, description="Plex 被删文件路径")
     part_kind: Literal["local", "strm"] = Field(default="local", description="Plex 被删文件种类")
     part_size: Optional[int] = Field(default=None, description="Plex 被删文件大小")
@@ -191,6 +175,7 @@ class CleanupTask(BaseModel):
     files: list[TaskFileItem] = Field(default_factory=list, description="待删本地文件清单")
     torrents: list[TaskTorrentItem] = Field(default_factory=list, description="待收尾关联种子清单")
     histories: list[TaskHistoryItem] = Field(default_factory=list, description="待清理整理记录清单")
+    last_category: AttentionCategory = Field(default="manual_check", description="最近一次暂停或等待的原因分类")
     last_reason: Optional[str] = Field(default=None, description="最近一次暂停或等待的中文原因与建议")
     last_location: Optional[str] = Field(default=None, description="相关路径")
     last_size: Optional[int] = Field(default=None, description="相关字节大小")
@@ -215,6 +200,7 @@ class AttentionItem(BaseModel):
 
     item_id: str = Field(description="条目去重标识")
     title: str = Field(description="片名或种子名称")
+    category: AttentionCategory = Field(default="manual_check", description="原因分类")
     reason: str = Field(description="原因与处理建议")
     location: Optional[str] = Field(default=None, description="相关文件或目录位置")
     size: Optional[int] = Field(default=None, description="相关文件或种子大小（字节）")
@@ -222,19 +208,41 @@ class AttentionItem(BaseModel):
     created_at: float = Field(description="记录时间戳")
 
 
+class CleanupFileRecord(BaseModel):
+    """最近动态中的单个已删文件记录。"""
+
+    name: str = Field(description="文件名")
+    path: str = Field(description="本地文件路径")
+    size: Optional[int] = Field(default=None, ge=0, description="文件字节大小")
+
+
+class CleanupTorrentRecord(BaseModel):
+    """最近动态中的单个种子处理记录。"""
+
+    name: str = Field(description="种子名称")
+    downloader: str = Field(description="所属下载器名称")
+    reason: Optional[str] = Field(default=None, description="保留原因（已移除时为空）")
+
+
 class RecentCleanupActivity(BaseModel):
-    """面向用户的「最近做了什么」条目。"""
+    """面向用户的「最近做了什么」条目，同一次删除合成一条。"""
 
     activity_id: str = Field(description="动态唯一标识")
     kind: Literal["plex_delete", "history_source_cleanup"] = Field(description="动作来源")
     title: str = Field(description="片名或文件摘要")
+    year: Optional[int] = Field(default=None, description="发行年份")
+    media_type: Optional[MediaTypeKind] = Field(default=None, description="电影或剧集")
+    poster: Optional[str] = Field(default=None, description="整理记录里已有的海报地址")
+    item_count: int = Field(default=1, ge=1, description="同一次删除合并的条目数")
     summary: str = Field(description="简明中文结果说明")
-    deleted_files: list[str] = Field(default_factory=list, description="已删除的本地文件路径")
-    removed_torrents: list[str] = Field(default_factory=list, description="已移除的种子标识")
-    kept_torrents: list[str] = Field(default_factory=list, description="因仍有其余视频而保留的种子标识")
-    removed_dirs: list[str] = Field(default_factory=list, description="移除种子后已清理的空文件夹")
+    deleted_files: list[CleanupFileRecord] = Field(default_factory=list, description="已删除的本地文件列表")
+    removed_torrents: list[CleanupTorrentRecord] = Field(default_factory=list, description="已移除的种子列表")
+    kept_torrents: list[CleanupTorrentRecord] = Field(default_factory=list, description="留下的种子及原因列表")
+    kept_notes: list[str] = Field(default_factory=list, description="其余未处理或保留的说明")
+    removed_dirs: list[str] = Field(default_factory=list, description="已清理的空文件夹")
+    deleted_history_count: int = Field(default=0, ge=0, description="已删除的整理记录条数")
     deleted_history_ids: list[int] = Field(default_factory=list, description="已删除的整理记录编号")
-    item_count: int = Field(default=1, ge=1, description="同一次删除合并展示的条目数")
+    freed_bytes: int = Field(default=0, ge=0, description="本次合计释放字节数")
     completed_at: float = Field(description="完成时间戳")
 
 
@@ -263,7 +271,7 @@ class CirvelStatusData(BaseModel):
     plugin_version: str = Field(description="插件版本")
     enabled: bool = Field(description="插件是否启用")
     host_compat: HostCompatStatus = Field(description="宿主兼容性状态")
+    connection: CirvelConnectionStatus = Field(default_factory=CirvelConnectionStatus, description="与 Cirvel 的连接概况")
     servers: list[PlexServerStatus] = Field(default_factory=list, description="已配置的 Plex 服务器状态")
-    event_polling: EventPollingStatus = Field(default_factory=EventPollingStatus, description="Cirvel 事件拉取状态")
     delete_sync: DeleteSyncStatus = Field(default_factory=DeleteSyncStatus, description="整理历史删除保护状态")
     linked_cleanup: LinkedCleanupStatus = Field(default_factory=LinkedCleanupStatus, description="联动清理状态")

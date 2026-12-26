@@ -1,17 +1,23 @@
 """
 Cirvel MoviePilot V3 插件主入口。
 
-配合 Cirvel 使用，复用 MoviePilot 中已启用的全部 Plex 配置，
-在整理历史删除后保护混合库中的 STRM 版本、观看进度、手选海报与自定义信息并触发局部扫描，
-并在用户启用「联动清理」后同步清理整理记录、本地源文件与主辅种。
+配合 Cirvel 使用，复用 MoviePilot 中已启用的全部 Plex 配置：
+- 整理历史删除本地文件后保护混合库 STRM 并按需触发 Plex 局部扫描；
+- 暴露匿名插件密钥鉴权接口（POST /status 与 POST /hook）接收 Cirvel 主动推送的删除事件，
+  并在用户启用「联动清理」后同步清理整理记录、本地源文件与主辅种。
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
+import secrets
 import threading
 import time
 from typing import Any, Dict, List, Literal, Optional, Tuple
+
+from fastapi import Request
+from fastapi.responses import JSONResponse
 
 from app import schemas as host_schemas
 from app.schemas.system import MediaServerConf, TransferDirectoryConf
@@ -31,37 +37,131 @@ from .client import (
 )
 from .delete_sync import CachedLibraryContext, DeleteSyncManager, supports_history_deleted_dest
 from .downloader_bridge import DownloaderBridge
-from .event_poller import IntegrationEventPoller
 from .linked_cleanup import DEFAULT_PROTECTED_TAGS, LinkedCleanupManager, format_size, parse_protected_tags
-from .schemas import CirvelStatusData, CleanupTaskActionRequest, HostCompatStatus, IntegrationEvent, PlexServerStatus
+from .schemas import (
+    CirvelConnectionStatus,
+    CirvelStatusData,
+    CleanupTaskActionRequest,
+    HostCompatStatus,
+    IntegrationEvent,
+    IntegrationEventItem,
+    IntegrationEventPart,
+    PlexServerStatus,
+)
 
 _DATA_KEY_LIBRARY_CACHE = "library_cache"
 _DATA_KEY_PENDING_CLEANUPS = "pending_cleanups"
-_DATA_KEY_EVENT_CURSORS = "event_cursors"
-_DATA_KEY_LINKED_CLEANUP_ACTIVE = "linked_cleanup_active"
 _DATA_KEY_CLEANUP_TASKS = "cleanup_tasks"
 _DATA_KEY_PROCESSED_EVENT_IDS = "processed_event_ids"
 _DATA_KEY_DOWNLOAD_DELETED = "download_deleted_snapshots"
 _DATA_KEY_CLEANUP_LOG = "cleanup_state_log"
+_DATA_KEY_CONNECTION = "cirvel_connection"
 
 _LOCATE_DEBOUNCE_SECONDS = 2.0
 _CONFIG_CHECK_SECONDS = 60.0
 _PENDING_LIB_REFRESH_COOLDOWN_SECONDS = 15.0
+_CONN_PERSIST_MIN_INTERVAL = 5.0
 _PAGE_MAX_ITEMS = 10
 
-_SERVER_KIND_LABELS: dict[str, str] = {
-    "cirvel_legacy": "旧版 Cirvel",
-    "cirvel_integration": "Cirvel",
-    "not_cirvel": "非 Cirvel 服务",
-    "unknown": "暂时无法识别",
-}
+
+def _generate_plugin_key() -> str:
+    """生成 48 位十六进制随机插件密钥（192 位熵，便于在只读框中双击全选复制）。"""
+    return secrets.token_hex(24)
+
+
+def _parse_hook_payload(payload: dict[str, Any]) -> tuple[str, str, Optional[str], Optional[IntegrationEvent]]:
+    """
+    校验并解析 Cirvel 推送的 Plex Webhook 兼容 JSON 载荷。
+
+    结构缺失或类型错误一律抛出 ValueError，由接口层映射为 HTTP 400（绝不返回 500）。
+    """
+    event_type = payload.get("event")
+    if not isinstance(event_type, str) or not event_type.strip():
+        raise ValueError("missing event")
+    event_type = event_type.strip()
+
+    server_obj = payload.get("Server")
+    if not isinstance(server_obj, dict):
+        raise ValueError("missing Server")
+    server_uuid = server_obj.get("uuid")
+    if not isinstance(server_uuid, str) or not server_uuid.strip():
+        raise ValueError("missing Server.uuid")
+    server_uuid = server_uuid.strip()
+    raw_srv_title = server_obj.get("title")
+    server_title = raw_srv_title.strip() if isinstance(raw_srv_title, str) and raw_srv_title.strip() else None
+
+    extra_obj = payload.get("Extra")
+    if not isinstance(extra_obj, dict):
+        raise ValueError("missing Extra")
+    event_id = extra_obj.get("event_id")
+    if not isinstance(event_id, str) or not event_id.strip():
+        raise ValueError("missing Extra.event_id")
+    event_id = event_id.strip()
+
+    if event_type != "media.deleted":
+        return event_type, server_uuid, server_title, None
+
+    raw_req_id = extra_obj.get("request_id")
+    if raw_req_id is not None and not isinstance(raw_req_id, str):
+        raise ValueError("invalid Extra.request_id")
+    request_id = raw_req_id.strip() if isinstance(raw_req_id, str) and raw_req_id.strip() else None
+
+    raw_time = extra_obj.get("time")
+    if raw_time is not None and (isinstance(raw_time, bool) or not isinstance(raw_time, int)):
+        raise ValueError("invalid Extra.time")
+
+    raw_deleted = extra_obj.get("deleted_parts")
+    raw_remaining = extra_obj.get("remaining_parts")
+    if raw_deleted is not None and not isinstance(raw_deleted, list):
+        raise ValueError("invalid Extra.deleted_parts")
+    if raw_remaining is not None and not isinstance(raw_remaining, list):
+        raise ValueError("invalid Extra.remaining_parts")
+
+    try:
+        deleted_parts = [IntegrationEventPart.model_validate(p) for p in (raw_deleted or ())]
+        remaining_parts = [IntegrationEventPart.model_validate(p) for p in (raw_remaining or ())]
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError("invalid parts") from exc
+
+    item: Optional[IntegrationEventItem] = None
+    raw_item = extra_obj.get("item")
+    if raw_item is not None:
+        if not isinstance(raw_item, dict):
+            raise ValueError("invalid Extra.item")
+        try:
+            item = IntegrationEventItem.model_validate(raw_item)
+        except Exception as exc:  # noqa: BLE001
+            raise ValueError("invalid Extra.item") from exc
+    elif isinstance(meta := payload.get("Metadata"), dict) and isinstance(meta.get("type"), str):
+        raw_guids = [g["id"] for g in (meta.get("Guid") or ()) if isinstance(g, dict) and isinstance(g.get("id"), str)]
+        lib_id = str(meta["librarySectionID"]) if meta.get("librarySectionID") is not None else None
+        item = IntegrationEventItem(
+            type=str(meta["type"]),
+            title=str(meta["title"]) if isinstance(meta.get("title"), str) else None,
+            show_title=str(meta["grandparentTitle"]) if isinstance(meta.get("grandparentTitle"), str) else None,
+            year=meta["year"] if isinstance(meta.get("year"), int) and not isinstance(meta.get("year"), bool) else None,
+            season=meta["parentIndex"] if isinstance(meta.get("parentIndex"), int) and not isinstance(meta.get("parentIndex"), bool) else None,
+            episode=meta["index"] if isinstance(meta.get("index"), int) and not isinstance(meta.get("index"), bool) else None,
+            guids=raw_guids,
+            library_id=lib_id,
+        )
+
+    return event_type, server_uuid, server_title, IntegrationEvent(
+        event_id=event_id,
+        type=event_type,
+        time=raw_time,
+        request_id=request_id,
+        item=item,
+        deleted_parts=deleted_parts,
+        remaining_parts=remaining_parts,
+    )
 
 
 class Cirvel(_PluginBase):
     """Cirvel 联动插件：配合 Cirvel 使用，复用现有 Plex 配置，无需填写任何目录。"""
 
     plugin_name = "Cirvel"
-    plugin_desc = "配合 Cirvel 使用，复用现有 Plex 配置，整理历史删除时保住混合库 STRM 并触发局部扫描，支持可选联动清理记录、源文件与主辅种。"
+    plugin_desc = "配合 Cirvel 使用，复用现有 Plex 配置，整理历史删除时保住混合库 STRM 并触发局部扫描，支持接收 Cirvel 推送联动清理记录、源文件与主辅种。"
     plugin_icon = "https://raw.githubusercontent.com/InfinityPacer/MoviePilot-Plugins/main/icons/Plex_A.png"
     plugin_version = "0.1.0"
     plugin_author = "InfinityPacer"
@@ -84,8 +184,17 @@ class Cirvel(_PluginBase):
         self._state_lock = threading.RLock()
         self._refresh_lock = threading.Lock()
         self._enabled = True
+        self._ready = False
+        self._initial_sync_done = False
         self._linked_cleanup_enabled = False
         self._protected_tags: list[str] = list(DEFAULT_PROTECTED_TAGS)
+        self._plugin_key = ""
+        self._raw_config: dict[str, Any] = {}
+        self._last_message_at: Optional[float] = None
+        self._last_server_uuid: Optional[str] = None
+        self._last_server_name: Optional[str] = None
+        self._last_conn_saved_at: float = 0.0
+
         self._host_compat = HostCompatStatus(history_deleted_supported=False, message=None)
         self._servers: dict[str, PlexServerStatus] = {}
         self._endpoints: dict[str, PlexServerEndpoint] = {}
@@ -99,10 +208,6 @@ class Cirvel(_PluginBase):
         self._worker_wake: Optional[threading.Event] = None
         self._worker_thread: Optional[threading.Thread] = None
 
-        self._poller = IntegrationEventPoller(
-            client=self._client,
-            save_cursors=lambda payload: self.save_data(_DATA_KEY_EVENT_CURSORS, payload),
-        )
         self._delete_sync = DeleteSyncManager(
             client=self._client,
             save_pending=lambda payload: self.save_data(_DATA_KEY_PENDING_CLEANUPS, payload),
@@ -121,22 +226,52 @@ class Cirvel(_PluginBase):
             wake_worker=self._wake_worker,
             clock=self._clock,
         )
-        self._poller.register_consumer(self._accept_cirvel_events)
+
+    def _persist_plugin_config(self, cfg: dict[str, Any]) -> None:
+        try:
+            self.update_config(cfg)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"Cirvel 保存插件配置失败：{exc}")
 
     def init_plugin(self, config: Optional[Dict[str, Any]] = None) -> None:
         self._stop_background()
+        with self._state_lock:
+            self._ready = False
+            self._initial_sync_done = False
         if self.is_clone:
             self._enabled = False
             self._linked_cleanup_enabled = False
+            self._plugin_key = ""
             self._linked_cleanup.configure(enabled=False, protected_tags=DEFAULT_PROTECTED_TAGS)
             logger.warning("Cirvel 插件不支持分身，已停止当前分身实例，请在主插件中使用")
             return
 
-        cfg = config if isinstance(config, dict) else {}
+        cfg = dict(config) if isinstance(config, dict) else {}
         self._enabled = True if not cfg else bool(cfg.get("enabled", True))
         self._linked_cleanup_enabled = bool(cfg.get("linked_cleanup_enabled", False))
         raw_tags = cfg["protected_tags"] if "protected_tags" in cfg else None
         self._protected_tags = parse_protected_tags(raw_tags)
+
+        raw_key = str(cfg.get("plugin_key") or "").strip()
+        want_regen = bool(cfg.get("regenerate_key", False))
+        need_save_cfg = False
+        if self._enabled and (not raw_key or want_regen):
+            raw_key = _generate_plugin_key()
+            need_save_cfg = True
+        elif want_regen:
+            need_save_cfg = True
+        with self._state_lock:
+            self._plugin_key = raw_key
+            self._raw_config = {
+                **cfg,
+                "enabled": self._enabled,
+                "linked_cleanup_enabled": self._linked_cleanup_enabled,
+                "protected_tags": cfg.get("protected_tags", "H&R"),
+                "plugin_key": raw_key,
+                "regenerate_key": False,
+            }
+        if need_save_cfg:
+            self._persist_plugin_config(dict(self._raw_config))
 
         supported = supports_history_deleted_dest()
         compat_msg = (
@@ -149,8 +284,8 @@ class Cirvel(_PluginBase):
             logger.warning(f"Cirvel: {compat_msg}")
 
         self._load_library_cache()
+        self._load_connection_state()
         self._delete_sync.load_pending(self.get_data(_DATA_KEY_PENDING_CLEANUPS))
-        self._poller.load_cursors(self.get_data(_DATA_KEY_EVENT_CURSORS))
         self._linked_cleanup.load_persisted(
             raw_tasks=self.get_data(_DATA_KEY_CLEANUP_TASKS),
             raw_processed_events=self.get_data(_DATA_KEY_PROCESSED_EVENT_IDS),
@@ -158,20 +293,8 @@ class Cirvel(_PluginBase):
             raw_state_log=self.get_data(_DATA_KEY_CLEANUP_LOG),
         )
 
-        was_linked_active = bool(self.get_data(_DATA_KEY_LINKED_CLEANUP_ACTIVE))
         linked_active = self._enabled and self._linked_cleanup_enabled
         self._linked_cleanup.configure(enabled=linked_active, protected_tags=self._protected_tags)
-        if linked_active:
-            if not was_linked_active:
-                self.save_data(_DATA_KEY_LINKED_CLEANUP_ACTIVE, True)
-            self._poller.start()
-        elif not self._linked_cleanup_enabled and was_linked_active:
-            # 用户主动关闭「联动清理」，清空已存游标，下次重新开启时从最新位置开始。
-            self._poller.disable()
-            self.save_data(_DATA_KEY_LINKED_CLEANUP_ACTIVE, False)
-        else:
-            self._poller.stop()
-
         self._sync_configured_servers()
         self._publish_context()
 
@@ -184,6 +307,7 @@ class Cirvel(_PluginBase):
         stop_event, wake_event = threading.Event(), threading.Event()
         with self._state_lock:
             self._worker_stop, self._worker_wake = stop_event, wake_event
+            self._ready = True
 
         self._delete_sync.start(active=supported)
         worker = threading.Thread(
@@ -213,11 +337,33 @@ class Cirvel(_PluginBase):
                 "response_model": host_schemas.Response[CirvelStatusData],
             },
             {
+                "path": "/status",
+                "endpoint": self.api_cirvel_status,
+                "methods": ["POST"],
+                "allow_anonymous": True,
+                "summary": "供 Cirvel 测试连接与查询插件开关状态",
+            },
+            {
+                "path": "/hook",
+                "endpoint": self.api_cirvel_hook,
+                "methods": ["POST"],
+                "allow_anonymous": True,
+                "summary": "接收 Cirvel 主动推送的 Plex 兼容 Webhook 事件",
+            },
+            {
                 "path": "/refresh",
                 "endpoint": self.api_refresh,
                 "methods": ["POST"],
                 "auth": "bear",
-                "summary": "立即刷新服务器识别与媒体库目录信息",
+                "summary": "立即刷新 Plex 身份与媒体库目录信息",
+                "response_model": host_schemas.Response[CirvelStatusData],
+            },
+            {
+                "path": "/key/regenerate",
+                "endpoint": self.api_regenerate_key,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "重新生成插件密钥，旧密钥立即失效",
                 "response_model": host_schemas.Response[CirvelStatusData],
             },
             {
@@ -296,6 +442,42 @@ class Cirvel(_PluginBase):
                         "content": [
                             {
                                 "component": "VCol",
+                                "props": {"cols": 12, "md": 8},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {
+                                            "model": "plugin_key",
+                                            "label": "插件密钥",
+                                            "readonly": True,
+                                            "hint": "首次启用时自动生成，请双击全选复制后填到 Cirvel 侧边栏「集成」下的 MoviePilot 页",
+                                            "persistent-hint": True,
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
+                                "content": [
+                                    {
+                                        "component": "VSwitch",
+                                        "props": {
+                                            "model": "regenerate_key",
+                                            "label": "重新生成密钥",
+                                            "hint": "开启并保存后立即更换新密钥，旧密钥会立刻失效",
+                                            "persistent-hint": True,
+                                        },
+                                    }
+                                ],
+                            },
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
                                 "props": {"cols": 12, "md": 6},
                                 "content": [
                                     {
@@ -317,6 +499,8 @@ class Cirvel(_PluginBase):
         ], {
             "enabled": True,
             "linked_cleanup_enabled": False,
+            "plugin_key": self._plugin_key,
+            "regenerate_key": False,
             "protected_tags": "H&R",
         }
 
@@ -342,6 +526,14 @@ class Cirvel(_PluginBase):
                 add("info", "插件当前已停用，需要时可在配置页重新开启。")
             return alerts
 
+        conn = status.connection
+        if conn.last_message_at is not None:
+            ts_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(conn.last_message_at))
+            srv_hint = f"（{conn.last_server_name}）" if conn.last_server_name else ""
+            add("success", f"已收到 Cirvel 消息{srv_hint}，最近一次时间：{ts_str}。")
+        else:
+            add("info", "尚未收到 Cirvel 消息。请复制插件配置页里的「插件密钥」，打开 Cirvel 侧边栏「集成」下的 MoviePilot 页填写地址和密钥并测试连接。")
+
         if not status.servers:
             if self._config_read_error:
                 add("warning", "暂时未能读取 MoviePilot 的媒体服务器配置，稍后会自动重试，期间删除本地文件会先保留空文件夹以保护 STRM。")
@@ -349,20 +541,15 @@ class Cirvel(_PluginBase):
                 add("info", "尚未检测到启用的 Plex 服务器。请先在 MoviePilot 的「媒体服务器」设置里添加并启用 Plex，插件会自动识别。")
         else:
             for srv in status.servers:
-                if srv.kind == "not_cirvel":
-                    add("warning", f"{srv.name}：当前连接的不是 Cirvel，本插件需要配合 Cirvel 使用。")
-                    continue
-                label = _SERVER_KIND_LABELS.get(srv.kind, "暂时无法识别")
-                ver = f" {srv.cirvel_version}" if srv.cirvel_version else ""
                 multi = sum(1 for lib in srv.libraries if lib.is_multi_root and lib.type in SUPPORTED_SECTION_TYPES)
                 lib_text = (
                     f"共 {len(srv.libraries)} 个媒体库，其中 {multi} 个包含多个目录"
                     if srv.libraries_synced_at is not None and not srv.libraries_error
                     else "媒体库列表暂未获取成功"
                 )
-                add("info", f"{srv.name}：{label}{ver}，{lib_text}。")
+                add("info", f"{srv.name}：{lib_text}。")
                 if srv.error:
-                    add("warning", f"服务器「{srv.name}」识别未完成：{srv.error}。请确认服务正常运行且配置无误，插件会自动重试。")
+                    add("warning", f"读取服务器「{srv.name}」的身份标识失败：{srv.error}。请确认服务正常运行且配置无误，插件会自动重试。")
                 if srv.libraries_error:
                     add("warning", f"读取服务器「{srv.name}」的媒体库失败：{srv.libraries_error}。恢复连接前删除本地文件时会保留空文件夹以防误删 STRM。")
 
@@ -373,16 +560,6 @@ class Cirvel(_PluginBase):
             else:
                 add("info", f"有 {len(pending)} 个临时空文件夹正在等待 Plex 扫描确认，扫描结束后会自动清理。")
 
-        if status.event_polling.enabled:
-            for name, err in status.event_polling.pending_errors.items():
-                add("warning", f"暂时无法获取「{name}」的最新事件位置：{err}。稍后会自动重试。")
-            for cur in status.event_polling.cursors:
-                if cur.notice:
-                    add("info", f"{cur.server_name}：{cur.notice}。")
-                if cur.last_error:
-                    add("warning", f"读取「{cur.server_name}」的事件失败：{cur.last_error}。稍后会自动重试。")
-
-        # 联动清理状态：只展示「需要处理的事」与「最近做了什么」两类内容
         lc = status.linked_cleanup
         for att in lc.attention_items[:_PAGE_MAX_ITEMS]:
             extra: list[str] = []
@@ -395,7 +572,8 @@ class Cirvel(_PluginBase):
         if len(lc.attention_items) > _PAGE_MAX_ITEMS:
             add("warning", f"还有 {len(lc.attention_items) - _PAGE_MAX_ITEMS} 条需要处理的事项未在此页显示，可在状态接口查看全部。")
         for act in lc.recent_activities[:_PAGE_MAX_ITEMS]:
-            add("success", f"最近清理：{act.title}，{act.summary}。")
+            count_text = f"（共 {act.item_count} 项）" if act.item_count > 1 else ""
+            add("success", f"最近清理：{act.title}{count_text}，{act.summary}。")
         if len(lc.recent_activities) > _PAGE_MAX_ITEMS:
             add("info", f"还有 {len(lc.recent_activities) - _PAGE_MAX_ITEMS} 条较早的清理记录未在此页显示。")
         return alerts
@@ -405,13 +583,13 @@ class Cirvel(_PluginBase):
 
     def _stop_background(self) -> None:
         with self._state_lock:
+            self._ready = False
             stop_ev, wake_ev, worker = self._worker_stop, self._worker_wake, self._worker_thread
             self._worker_stop = self._worker_wake = self._worker_thread = None
         if stop_ev is not None:
             stop_ev.set()
         if wake_ev is not None:
             wake_ev.set()
-        self._poller.stop()
         self._delete_sync.stop()
         if worker is not None and worker.is_alive() and worker is not threading.current_thread():
             worker.join(timeout=5.0)
@@ -445,23 +623,183 @@ class Cirvel(_PluginBase):
             raw = self.systemconfig.get(SystemConfigKey.TransferExcludeWords)
         except Exception:  # noqa: BLE001
             return []
-        if isinstance(raw, list):
-            return [str(w).strip() for w in raw if str(w or "").strip()]
-        return []
+        return [str(w).strip() for w in raw if str(w or "").strip()] if isinstance(raw, list) else []
 
-    def _accept_cirvel_events(self, server_key: str, events: list[IntegrationEvent]) -> None:
-        self._linked_cleanup.accept_events(server_key, events)
+    def _load_connection_state(self) -> None:
+        raw = self.get_data(_DATA_KEY_CONNECTION)
+        if not isinstance(raw, dict):
+            return
+        ts = raw.get("last_message_at")
+        with self._state_lock:
+            self._last_message_at = float(ts) if isinstance(ts, (int, float)) and not isinstance(ts, bool) else None
+            self._last_server_uuid = raw["last_server_uuid"] if isinstance(raw.get("last_server_uuid"), str) else None
+            self._last_server_name = raw["last_server_name"] if isinstance(raw.get("last_server_name"), str) else None
+
+    def _record_cirvel_contact(
+        self,
+        server_uuid: Optional[str],
+        server_name: Optional[str],
+        *,
+        force_persist: bool = False,
+    ) -> None:
+        now = float(self._clock())
+        with self._state_lock:
+            changed_srv = (server_uuid and server_uuid != self._last_server_uuid) or (server_name and server_name != self._last_server_name)
+            first_msg = self._last_message_at is None
+            self._last_message_at = now
+            if server_uuid:
+                self._last_server_uuid = server_uuid
+            if server_name:
+                self._last_server_name = server_name
+            should_save = force_persist or first_msg or changed_srv or (now - self._last_conn_saved_at) >= _CONN_PERSIST_MIN_INTERVAL
+            if should_save:
+                self._last_conn_saved_at = now
+                payload = {
+                    "last_message_at": self._last_message_at,
+                    "last_server_uuid": self._last_server_uuid,
+                    "last_server_name": self._last_server_name,
+                }
+            else:
+                payload = None
+        if payload is not None:
+            try:
+                self.save_data(_DATA_KEY_CONNECTION, payload)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"Cirvel 保存最近连接时间失败：{exc}")
+
+    def _check_cirvel_request_auth(self, request: Request) -> Optional[JSONResponse]:
+        """先判停用返回 404，再用固定时间比对 X-Cirvel-Key，空或错误返回 401。"""
+        if self.is_clone or not self._enabled:
+            return JSONResponse(status_code=404, content={"error": "plugin_disabled"})
+        with self._state_lock:
+            expected = self._plugin_key
+        provided = (request.headers.get("X-Cirvel-Key") or "").strip()
+        if not expected or not provided or not secrets.compare_digest(provided, expected):
+            return JSONResponse(status_code=401, content={"error": "unauthorized"})
+        return None
+
+    async def api_cirvel_status(self, request: Request) -> JSONResponse:
+        """POST /status：供 Cirvel 测试连接并返回插件版本、服务器匹配结果与四项功能开关。"""
+        if err_resp := self._check_cirvel_request_auth(request):
+            return err_resp
+        try:
+            raw_body = await request.body()
+            payload = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+        except Exception:  # noqa: BLE001
+            return JSONResponse(status_code=400, content={"error": "invalid_payload"})
+        if not isinstance(payload, dict):
+            return JSONResponse(status_code=400, content={"error": "invalid_payload"})
+        raw_uuid = payload.get("server_uuid")
+        if raw_uuid is not None and not isinstance(raw_uuid, str):
+            return JSONResponse(status_code=400, content={"error": "invalid_payload"})
+        server_uuid = (raw_uuid or "").strip()
+
+        ok_cfg, *_, sig = await asyncio.to_thread(self._snapshot_host_config)
+        with self._state_lock:
+            cfg_changed = (not ok_cfg) or (sig != self._last_config_sig)
+        servers = self._get_servers_snapshot()
+        matched = next((s for s in servers if server_uuid and s.server_id == server_uuid), None)
+        if cfg_changed or (server_uuid and matched is None):
+            # 配置变动或未命中时立即刷新 Plex 身份，保证刚增删 Plex 后测试连接结果准确。
+            await asyncio.to_thread(self.refresh_servers_and_libraries)
+            servers = self._get_servers_snapshot()
+            matched = next((s for s in servers if server_uuid and s.server_id == server_uuid), None)
+
+        self._record_cirvel_contact(server_uuid or None, matched.name if matched is not None else None, force_persist=True)
+        return JSONResponse(
+            status_code=200,
+            content={
+                "version": self.plugin_version,
+                "server_known": matched is not None,
+                "features": {
+                    "linked_cleanup": bool(self._enabled and self._linked_cleanup_enabled),
+                    "cloud_delete": False,
+                    "release_local": False,
+                    "ingest_notify": False,
+                },
+            },
+        )
+
+    async def api_cirvel_hook(self, request: Request) -> JSONResponse:
+        """POST /hook：接收 Cirvel 推送的 multipart/form-data 事件，存好任务才回 200。"""
+        if err_resp := self._check_cirvel_request_auth(request):
+            return err_resp
+
+        try:
+            form = await request.form()
+            raw_payload = form.get("payload")
+            if raw_payload is None:
+                return JSONResponse(status_code=400, content={"error": "missing_payload"})
+            if isinstance(raw_payload, str):
+                payload_text = raw_payload
+            elif isinstance(raw_payload, (bytes, bytearray)):
+                payload_text = bytes(raw_payload).decode("utf-8")
+            else:
+                payload_text = (await raw_payload.read()).decode("utf-8")
+            payload = json.loads(payload_text)
+            if not isinstance(payload, dict):
+                return JSONResponse(status_code=400, content={"error": "invalid_payload"})
+            event_type, server_uuid, server_title, parsed_event = _parse_hook_payload(payload)
+        except Exception:  # noqa: BLE001
+            return JSONResponse(status_code=400, content={"error": "invalid_payload"})
+
+        with self._state_lock:
+            ready = self._ready
+            initial_done = self._initial_sync_done
+            cfg_err = self._config_read_error
+        if not ready:
+            return JSONResponse(status_code=503, content={"error": "plugin_not_ready"})
+
+        servers = self._get_servers_snapshot()
+        matched = next((s for s in servers if s.server_id == server_uuid), None)
+        if matched is None:
+            ok_cfg, *_, sig = await asyncio.to_thread(self._snapshot_host_config)
+            with self._state_lock:
+                cfg_changed = (not ok_cfg) or (sig != self._last_config_sig)
+            if cfg_changed:
+                await asyncio.to_thread(self.refresh_servers_and_libraries)
+                servers = self._get_servers_snapshot()
+                matched = next((s for s in servers if s.server_id == server_uuid), None)
+        if matched is None:
+            with self._state_lock:
+                initial_done = self._initial_sync_done
+                cfg_err = self._config_read_error
+            if not initial_done or cfg_err or any(s.server_id is None for s in servers):
+                self._wake_worker()
+                return JSONResponse(status_code=503, content={"error": "server_identity_pending"})
+            self._record_cirvel_contact(server_uuid, server_title)
+            return JSONResponse(status_code=200, content={"status": "ignored", "reason": "server_unknown"})
+
+        self._record_cirvel_contact(server_uuid, matched.name or server_title)
+        if event_type != "media.deleted" or parsed_event is None:
+            return JSONResponse(status_code=200, content={"status": "ignored", "reason": "unsupported_event"})
+        if not self._linked_cleanup.enabled:
+            return JSONResponse(status_code=200, content={"status": "ignored", "reason": "linked_cleanup_disabled"})
+
+        try:
+            await asyncio.to_thread(self._linked_cleanup.accept_events, f"id:{server_uuid}", [parsed_event])
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"Cirvel 落盘删除事件任务失败：{exc}")
+            return JSONResponse(status_code=503, content={"error": "storage_unavailable"})
+        return JSONResponse(status_code=200, content={"status": "accepted"})
 
     def get_status(self) -> CirvelStatusData:
         with self._state_lock:
             servers = sorted((s.model_copy(deep=True) for s in self._servers.values()), key=lambda s: s.name)
             compat, enabled = self._host_compat.model_copy(deep=True), self._enabled
+            conn = CirvelConnectionStatus(
+                connected=self._last_message_at is not None,
+                last_message_at=self._last_message_at,
+                last_server_uuid=self._last_server_uuid,
+                last_server_name=self._last_server_name,
+                plugin_key=self._plugin_key,
+            )
         return CirvelStatusData(
             plugin_version=self.plugin_version,
             enabled=enabled,
             host_compat=compat,
+            connection=conn,
             servers=servers,
-            event_polling=self._poller.get_status(),
             delete_sync=self._delete_sync.get_status(),
             linked_cleanup=self._linked_cleanup.get_status(),
         )
@@ -473,6 +811,17 @@ class Cirvel(_PluginBase):
         if not self.is_clone:
             self.refresh_servers_and_libraries()
         return host_schemas.Response(success=True, message="已刷新", data=self.get_status())
+
+    def api_regenerate_key(self) -> host_schemas.Response[CirvelStatusData]:
+        if self.is_clone or not self._enabled:
+            return host_schemas.Response(success=False, message="插件未启用，无法更换密钥", data=self.get_status())
+        new_key = _generate_plugin_key()
+        with self._state_lock:
+            self._plugin_key = new_key
+            self._raw_config = {**self._raw_config, "plugin_key": new_key, "regenerate_key": False}
+            cfg_copy = dict(self._raw_config)
+        self._persist_plugin_config(cfg_copy)
+        return host_schemas.Response(success=True, message="已生成新密钥，旧密钥立即失效", data=self.get_status())
 
     def api_retry_task(self, request: CleanupTaskActionRequest) -> host_schemas.Response[CirvelStatusData]:
         if self.is_clone or not self._enabled or not self._linked_cleanup.enabled:
@@ -588,7 +937,6 @@ class Cirvel(_PluginBase):
             for stale in [k for k in self._servers if k not in active]:
                 del self._servers[stale]
                 self._endpoints.pop(stale, None)
-        self._poller.prune_servers(active)
         return True, endpoints
 
     def _load_library_cache(self) -> None:
@@ -623,18 +971,17 @@ class Cirvel(_PluginBase):
         self._delete_sync.update_context(CachedLibraryContext(servers, roots, cfg_err, dir_types))
 
     def refresh_servers_and_libraries(self, *, should_stop: Any = lambda: False) -> CirvelStatusData:
-        """串行刷新全部已启用 Plex 的识别与多目录概况；读完配置立即先发布快照消除空档。"""
+        """串行刷新全部已启用 Plex 的 `/identity` 标识与多目录概况；读完配置立即先发布快照消除空档。"""
         with self._refresh_lock:
             if should_stop():
                 return self.get_status()
             ok, endpoints = self._sync_configured_servers()
-            # 读完配置立刻先发布一次，让新加的 Plex（未同步态）或配置读错立即生效保护。
             self._publish_context()
             if ok:
                 for ep in endpoints:
                     if should_stop():
                         return self.get_status()
-                    probe = self._client.probe_server(ep)
+                    ident = self._client.fetch_server_identity(ep)
                     if should_stop():
                         return self.get_status()
                     with self._state_lock:
@@ -655,10 +1002,8 @@ class Cirvel(_PluginBase):
                     updated = PlexServerStatus(
                         name=ep.name,
                         host=ep.host,
-                        kind=probe.kind,
-                        server_id=probe.server_id or prev.server_id,
-                        cirvel_version=probe.cirvel_version,
-                        error=probe.error,
+                        server_id=ident.server_id or prev.server_id,
+                        error=ident.error,
                         libraries=libraries,
                         libraries_synced_at=synced_at,
                         libraries_error=lib_err,
@@ -667,6 +1012,8 @@ class Cirvel(_PluginBase):
                         self._servers[ep.name] = updated
                 if should_stop():
                     return self.get_status()
+                with self._state_lock:
+                    self._initial_sync_done = True
                 self._save_library_cache()
             if should_stop():
                 return self.get_status()
@@ -680,6 +1027,10 @@ class Cirvel(_PluginBase):
             return not self._config_read_error and all(
                 s.libraries_synced_at is not None and s.libraries_error is None for s in self._servers.values()
             )
+
+    def _has_missing_server_identity(self) -> bool:
+        with self._state_lock:
+            return self._config_read_error or not self._initial_sync_done or any(s.server_id is None for s in self._servers.values())
 
     def _advance_delete_sync_step(self, stop_event: threading.Event) -> None:
         """在联动清理各任务间隙让出执行权，优先推进空文件夹确认与清理。"""
@@ -699,7 +1050,6 @@ class Cirvel(_PluginBase):
         did_startup = False
         last_cfg_at = self._clock()
         last_lib_retry_at = 0.0
-        last_poll_at = 0.0
 
         while not stop_event.is_set():
             wake_event.clear()
@@ -716,10 +1066,16 @@ class Cirvel(_PluginBase):
                     *_, sig = self._snapshot_host_config()
                     with self._state_lock:
                         changed = sig != self._last_config_sig
-                    if changed:
+                    if changed or self._has_missing_server_identity():
                         self.refresh_servers_and_libraries(should_stop=stop_event.is_set)
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(f"Cirvel 检查宿主配置变化失败：{exc}")
+            elif self._has_missing_server_identity() and (self._clock() - last_lib_retry_at) >= _PENDING_LIB_REFRESH_COOLDOWN_SECONDS:
+                last_lib_retry_at = self._clock()
+                try:
+                    self.refresh_servers_and_libraries(should_stop=stop_event.is_set)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(f"Cirvel 补刷 Plex 身份失败：{exc}")
             if stop_event.is_set():
                 break
 
@@ -758,24 +1114,6 @@ class Cirvel(_PluginBase):
             if stop_event.is_set():
                 break
 
-            if self._poller.enabled and (self._clock() - last_poll_at) >= self._poller.interval_seconds:
-                last_poll_at = self._clock()
-                with self._state_lock:
-                    targets = [
-                        (self._endpoints[n], s.server_id)
-                        for n, s in self._servers.items()
-                        if s.kind == "cirvel_integration" and n in self._endpoints
-                    ]
-                for ep, srv_id in targets:
-                    if stop_event.is_set():
-                        break
-                    try:
-                        self._poller.poll_server(ep, server_id=srv_id, should_stop=stop_event.is_set)
-                    except Exception as exc:  # noqa: BLE001
-                        logger.warning(f"Cirvel 拉取事件出错：{exc}")
-            if stop_event.is_set():
-                break
-
             if self._linked_cleanup.enabled and self._linked_cleanup.has_pending_work():
                 try:
                     self._linked_cleanup.process_pending(
@@ -794,6 +1132,4 @@ class Cirvel(_PluginBase):
                 lc_wait = self._linked_cleanup.next_retry_wait_seconds()
                 if lc_wait is not None:
                     wait_s = min(wait_s, max(0.5, lc_wait))
-            if self._poller.enabled:
-                wait_s = min(wait_s, max(0.5, self._poller.interval_seconds - (self._clock() - last_poll_at)))
             wake_event.wait(timeout=wait_s)

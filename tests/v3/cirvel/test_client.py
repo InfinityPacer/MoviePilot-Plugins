@@ -111,10 +111,9 @@ def test_lan_https_uses_host_request_utils_with_verify_false_and_header_only_tok
     assert "SUPER_SECRET" not in repr(ep)
     assert "LEAKED" not in ep.host
 
-    res = client.probe_server(ep)
-    assert res.kind == "not_cirvel"
+    res = client.fetch_server_identity(ep)
     assert res.server_id == "lan-plex-id"
-    assert res.error and "Cirvel" in res.error
+    assert res.error is None
     assert adapter.calls
     for call in adapter.calls:
         assert call.method == "GET"
@@ -124,45 +123,20 @@ def test_lan_https_uses_host_request_utils_with_verify_false_and_header_only_tok
         assert "LEAKED" not in call.url
 
 
-def test_probe_distinguishes_not_cirvel_legacy_integration_and_unknown() -> None:
-    client1, _ = _make_client(
-        lambda req: (
-            200,
-            {
-                "api_version": 1,
-                "server_id": "srv-int",
-                "version": "0.1.55",
-                "boot_id": "boot-1",
-                "latest_cursor": 12,
-                "features": ["media.deleted"],
-                "future_field": "ignored",
-            },
-        )
-        if req.path == "/cirvel/api/runtime/integration/v1/info"
+def test_fetch_server_identity_supports_json_xml_and_sanitizes_errors() -> None:
+    client_xml, _ = _make_client(
+        lambda req: (200, '<MediaContainer machineIdentifier="srv-xml"/>')
+        if req.path == "/identity"
         else (404, {})
     )
-    res1 = client1.probe_server(PlexServerEndpoint("S1", "http://127.0.0.1:32400", "tok"))
-    assert res1.kind == "cirvel_integration"
-    assert res1.server_id == "srv-int"
-    assert res1.cirvel_version == "0.1.55"
+    res_xml = client_xml.fetch_server_identity(PlexServerEndpoint("S1", "http://127.0.0.1:32400", "tok"))
+    assert res_xml.server_id == "srv-xml" and res_xml.error is None
 
-    def legacy_handler(req: _RecordedRequest):
-        if req.path == "/cirvel/health":
-            return 200, {"status": "ok"}
-        if req.path == "/identity":
-            return 200, '<MediaContainer machineIdentifier="srv-legacy"/>'
-        return 404, {}
-
-    client2, _ = _make_client(legacy_handler)
-    res2 = client2.probe_server(PlexServerEndpoint("S2", "http://127.0.0.1:32400", "tok"))
-    assert res2.kind == "cirvel_legacy"
-    assert res2.server_id == "srv-legacy"
-
-    client3, _ = _make_client(lambda _req: (403, {"error": "unclaimed"}))
-    res3 = client3.probe_server(PlexServerEndpoint("S3", "http://127.0.0.1:32400", "SECRET_TOK"))
-    assert res3.kind == "unknown"
-    assert res3.error and "认领" in res3.error
-    assert "SECRET_TOK" not in res3.error
+    client_err, _ = _make_client(lambda _req: (403, {"error": "unclaimed"}))
+    res_err = client_err.fetch_server_identity(PlexServerEndpoint("S2", "http://127.0.0.1:32400", "SECRET_TOK"))
+    assert res_err.server_id is None
+    assert res_err.error and "认领" in res_err.error
+    assert "SECRET_TOK" not in res_err.error
 
 
 def test_fetch_section_active_parts_large_paginated_library_and_skips_missing_media_item() -> None:

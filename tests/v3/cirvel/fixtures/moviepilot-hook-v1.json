@@ -1,0 +1,225 @@
+{
+  "schema": 1,
+  "description": "Cirvel 与 MoviePilot 插件（Cirvel）之间的状态查询与 Plex 格式 Webhook 推送共享样例，双仓测试共用。",
+  "header": "X-Cirvel-Key",
+  "auth": {
+    "missing_or_empty_key_status": 401,
+    "wrong_key_status": 401,
+    "plugin_disabled_or_uninstalled_status": 404
+  },
+  "status": {
+    "method": "POST",
+    "path": "/api/v1/plugin/Cirvel/status",
+    "content_type": "application/json",
+    "request": {
+      "server_uuid": "a1b2c3d4e5f60708090a0b0c0d0e0f10"
+    },
+    "responses": {
+      "ok": {
+        "status": 200,
+        "body": {
+          "version": "0.1.0",
+          "server_known": true,
+          "features": {
+            "linked_cleanup": true,
+            "cloud_delete": false,
+            "release_local": false,
+            "ingest_notify": false
+          }
+        }
+      },
+      "server_unknown": {
+        "status": 200,
+        "body": {
+          "version": "0.1.0",
+          "server_known": false,
+          "features": {
+            "linked_cleanup": false,
+            "cloud_delete": false,
+            "release_local": false,
+            "ingest_notify": false
+          }
+        }
+      },
+      "plugin_outdated": {
+        "status": 200,
+        "body": {
+          "version": "0.0.9",
+          "server_known": true,
+          "features": {}
+        }
+      },
+      "unauthorized": {
+        "status": 401,
+        "cases": ["empty_key", "missing_header", "wrong_key"]
+      },
+      "plugin_not_installed": {
+        "status": 404,
+        "cases": ["not_installed", "disabled"]
+      }
+    }
+  },
+  "hook": {
+    "method": "POST",
+    "path": "/api/v1/plugin/Cirvel/hook",
+    "content_type": "multipart/form-data",
+    "form_field": "payload",
+    "content_disposition": "form-data; name=\"payload\"",
+    "no_filename": true,
+    "no_image": true,
+    "event_id_required": true,
+    "max_queue_per_target": 5000,
+    "max_backoff_secs": 300,
+    "responses": {
+      "ok": 200,
+      "unauthorized": 401,
+      "plugin_disabled_or_uninstalled": 404,
+      "temporary_unavailable": 503
+    },
+    "plugin_behavior": {
+      "duplicate_event_id": 200,
+      "unknown_event": 200,
+      "empty_or_wrong_key": 401,
+      "plugin_disabled_or_uninstalled": 404,
+      "temporary_unavailable": 503
+    },
+    "status_handling": {
+      "delivered": [200, 204],
+      "rotate_item_backoff": [500],
+      "pause_queue_backoff": [301, 302, 401, 403, 404, 405, 429, 502, 503, 504],
+      "drop_item": [400, 422]
+    },
+    "samples": {
+      "media_deleted_movie": {
+        "event": "media.deleted",
+        "Server": {
+          "title": "Home Plex",
+          "uuid": "a1b2c3d4e5f60708090a0b0c0d0e0f10"
+        },
+        "Metadata": {
+          "librarySectionID": 1,
+          "type": "movie",
+          "ratingKey": "700",
+          "key": "/library/metadata/700",
+          "title": "Interstellar",
+          "year": 2014,
+          "Guid": [
+            { "id": "imdb://tt0816692" },
+            { "id": "tmdb://157336" }
+          ]
+        },
+        "Extra": {
+          "event_id": "0123456789abcdef0123456789abcdef",
+          "request_id": "fedcba9876543210fedcba9876543210",
+          "time": 1766700000,
+          "item": {
+            "type": "movie",
+            "title": "Interstellar",
+            "show_title": null,
+            "year": 2014,
+            "season": null,
+            "episode": null,
+            "guids": ["imdb://tt0816692", "tmdb://157336"],
+            "library_id": "1"
+          },
+          "deleted_parts": [
+            {
+              "path": "/media/movies/Interstellar (2014)/Interstellar.mkv",
+              "kind": "local",
+              "size": 9876543210
+            }
+          ],
+          "remaining_parts": [
+            {
+              "path": "/media/strm/Interstellar (2014)/Interstellar.strm",
+              "kind": "strm",
+              "size": 21474836480
+            }
+          ]
+        }
+      },
+      "media_deleted_episode": {
+        "event": "media.deleted",
+        "Server": {
+          "title": "Home Plex",
+          "uuid": "a1b2c3d4e5f60708090a0b0c0d0e0f10"
+        },
+        "Metadata": {
+          "librarySectionID": 2,
+          "type": "episode",
+          "ratingKey": "511",
+          "key": "/library/metadata/501",
+          "title": "Pilot",
+          "grandparentTitle": "The Office",
+          "parentIndex": 1,
+          "index": 1,
+          "year": 2005,
+          "Guid": [
+            { "id": "tmdb://2316" },
+            { "id": "tvdb://73244" }
+          ]
+        },
+        "Extra": {
+          "event_id": "abcdef0123456789abcdef0123456789",
+          "request_id": "00112233445566778899aabbccddeeff",
+          "time": 1766700100,
+          "item": {
+            "type": "episode",
+            "title": "Pilot",
+            "show_title": "The Office",
+            "year": 2005,
+            "season": 1,
+            "episode": 1,
+            "guids": ["tmdb://2316", "tvdb://73244"],
+            "library_id": "2"
+          },
+          "deleted_parts": [
+            {
+              "path": "/media/shows/The Office/Season 01/S01E01.mkv",
+              "kind": "local",
+              "size": 1073741824
+            }
+          ],
+          "remaining_parts": []
+        }
+      },
+      "media_deleted_strm_unmatched": {
+        "event": "media.deleted",
+        "Server": {
+          "title": "Home Plex",
+          "uuid": "a1b2c3d4e5f60708090a0b0c0d0e0f10"
+        },
+        "Metadata": {
+          "librarySectionID": 4,
+          "type": "movie",
+          "ratingKey": "901",
+          "key": "/library/metadata/901",
+          "title": "Unmatched Cut"
+        },
+        "Extra": {
+          "event_id": "11223344556677889900aabbccddeeff",
+          "request_id": "ffeeddccbbaa00998877665544332211",
+          "time": 1766700200,
+          "item": {
+            "type": "movie",
+            "title": "Unmatched Cut",
+            "show_title": null,
+            "year": null,
+            "season": null,
+            "episode": null,
+            "guids": [],
+            "library_id": "4"
+          },
+          "deleted_parts": [
+            {
+              "path": "/media/strm/Unmatched Cut/Unmatched Cut.strm",
+              "kind": "strm",
+              "size": null
+            }
+          ],
+          "remaining_parts": []
+        }
+      }
+    }
+  }
+}

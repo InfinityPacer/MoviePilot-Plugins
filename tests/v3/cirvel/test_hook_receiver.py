@@ -1,0 +1,561 @@
+"""
+Cirvel 插件匿名接收接口（POST /status、POST /hook）与结构化界面数据单测。
+
+直接加载双仓共享契约样本 fixtures/moviepilot-hook-v1.json，并通过宿主真实的
+FastAPIDynamicRouteRegistry 挂载路由与 TestClient 验证鉴权、状态码、去重、落盘重发与界面数据。
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import logging
+import os
+import time
+from pathlib import Path
+from typing import Any, Callable
+from unittest.mock import MagicMock, patch
+
+import pytest
+import requests
+from fastapi import FastAPI, HTTPException
+from fastapi.testclient import TestClient
+from requests.adapters import BaseAdapter
+
+from app.adapters.web.plugin.routes import FastAPIDynamicRouteRegistry
+from app.db.oper.downloadhistory import DownloadHistoryOper
+from app.db.oper.transferhistory import TransferHistoryOper
+from app.plugins.cirvel import Cirvel
+from app.plugins.cirvel.client import CirvelHttpClient
+from app.plugins.cirvel.downloader_bridge import DownloaderBridge
+from app.schemas.system import MediaServerConf
+from app.sdk.logging import logger as host_logger
+
+from tests.v3.cirvel.test_linked_cleanup import (
+    _FakeDownloaderHelper,
+    _FakeQbClient,
+    _FakeTrClient,
+    _FakeTrFile,
+    _seed_history,
+    _write_file,
+)
+
+_FIXTURE_PATH = Path(__file__).parent / "fixtures" / "moviepilot-hook-v1.json"
+_FIXTURE: dict[str, Any] = json.loads(_FIXTURE_PATH.read_text(encoding="utf-8"))
+
+
+class _StubAdapter(BaseAdapter):
+    def __init__(self, handler: Callable[[str, str], tuple[int, Any]]) -> None:
+        super().__init__()
+        self._handler = handler
+
+    def send(self, request, **kwargs):
+        from urllib.parse import urlsplit
+
+        parts = urlsplit(request.url or "")
+        code, body = self._handler(parts.hostname or "", parts.path)
+        resp = requests.Response()
+        resp.status_code = code
+        resp.url = request.url or ""
+        resp._content = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        return resp
+
+    def close(self) -> None:
+        pass
+
+
+def _mount_plugin(plugin: Cirvel) -> TestClient:
+    """用宿主真实动态路由注册器挂载插件全部接口，核对 allow_anonymous 与 bear 鉴权边界。"""
+    app = FastAPI()
+
+    def reject_token() -> None:
+        raise HTTPException(status_code=403, detail="bear_required")
+
+    def reject_apikey() -> None:
+        raise HTTPException(status_code=403, detail="apikey_required")
+
+    registry = FastAPIDynamicRouteRegistry(
+        app=app,
+        plugin_ids=lambda: ["Cirvel"],
+        plugin_apis=lambda _pid: [
+            {**api, "path": f"/Cirvel{api['path']}"}
+            for api in plugin.get_api()
+        ],
+        verify_token=reject_token,
+        verify_apikey=reject_apikey,
+        prefix="/api/v1/plugin",
+        log=logging.getLogger("test.cirvel.routes"),
+    )
+    registry.update("Cirvel", "add")
+    return TestClient(app)
+
+
+def _wait_until(pred: Callable[[], bool], timeout: float = 5.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if pred():
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def _make_runtime_plugin(
+    plex_handler: Callable[[str, str], tuple[int, Any]],
+    *,
+    helper: _FakeDownloaderHelper | None = None,
+    store: dict[str, Any] | None = None,
+    clock: Any = time.time,
+) -> tuple[Cirvel, dict[str, Any], list[dict[str, Any]]]:
+    adapter = _StubAdapter(plex_handler)
+
+    def sess_factory() -> requests.Session:
+        s = requests.Session()
+        s.mount("http://", adapter)
+        return s
+
+    data_store = store if store is not None else {}
+    saved_cfgs: list[dict[str, Any]] = []
+    bridge = DownloaderBridge(helper_factory=lambda: helper) if helper is not None else None  # type: ignore[arg-type]
+    plugin = Cirvel(http_client=CirvelHttpClient(session_factory=sess_factory), downloader_bridge=bridge, clock=clock)
+    plugin.save_data = lambda k, v, plugin_id=None: data_store.__setitem__(k, v)
+    plugin.get_data = lambda k=None, plugin_id=None: data_store.get(k) if k else dict(data_store)
+    plugin.update_config = lambda cfg, plugin_id=None: saved_cfgs.append(dict(cfg)) or True
+    return plugin, data_store, saved_cfgs
+
+
+def _post_hook_multipart(
+    client: TestClient,
+    payload: dict[str, Any] | str,
+    *,
+    headers: dict[str, str] | None = None,
+    field_name: str = "payload",
+) -> Any:
+    """按共享样例约定构造不带 filename 的 multipart/form-data 表单字段。"""
+    text = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
+    return client.post(
+        _FIXTURE["hook"]["path"],
+        files={field_name: (None, text)},
+        headers=headers or {},
+    )
+
+
+@pytest.fixture(autouse=True)
+def _clean_db() -> None:
+    TransferHistoryOper().truncate()
+    DownloadHistoryOper().truncate_files()
+    DownloadHistoryOper().truncate()
+
+
+def test_status_auth_known_unknown_rotate_disabled_and_no_key_in_logs() -> None:
+    """POST /status：正确密钥、错/空/缺密钥 401、换密钥后旧密钥失效、停用 404、增删 Plex 立即反映、日志无密钥。"""
+    known_uuid = _FIXTURE["status"]["request"]["server_uuid"]
+    header_name = _FIXTURE["header"]
+    status_path = _FIXTURE["status"]["path"]
+
+    def plex_handler(_host: str, path: str) -> tuple[int, Any]:
+        if path == "/identity":
+            return 200, {"MediaContainer": {"machineIdentifier": known_uuid}}
+        if path == "/library/sections":
+            return 200, {"MediaContainer": {"Directory": []}}
+        return 404, {}
+
+    ms_holder: dict[str, MediaServerConf] = {
+        "HomePlex": MediaServerConf(name="HomePlex", type="plex", enabled=True, config={"host": "http://plex:32400", "token": "tok"})
+    }
+    plugin, _store, _saved = _make_runtime_plugin(plex_handler)
+    client = _mount_plugin(plugin)
+
+    log_records: list[str] = []
+    with (
+        patch("app.plugins.cirvel.MediaServerHelper") as mock_ms,
+        patch.object(host_logger, "info", side_effect=lambda m, *a, **kw: log_records.append(str(m))),
+        patch.object(host_logger, "warning", side_effect=lambda m, *a, **kw: log_records.append(str(m))),
+        patch.object(host_logger, "error", side_effect=lambda m, *a, **kw: log_records.append(str(m))),
+    ):
+        mock_ms.return_value.get_configs.side_effect = lambda: dict(ms_holder)
+        plugin.systemconfig = MagicMock()
+        plugin.systemconfig.get.return_value = []
+
+        plugin.init_plugin({"enabled": True, "linked_cleanup_enabled": True})
+        try:
+            key1 = plugin.get_status().connection.plugin_key
+            assert len(key1) == 48
+
+            # GET /status 仍受 bear 鉴权保护，POST /status 走匿名路由由插件自验 X-Cirvel-Key
+            assert client.get(status_path).status_code == 403
+
+            # 1. 缺头 / 空头 / 错密钥 -> 401
+            assert client.post(status_path, json={"server_uuid": known_uuid}).status_code == _FIXTURE["auth"]["missing_or_empty_key_status"]
+            assert client.post(status_path, json={"server_uuid": known_uuid}, headers={header_name: ""}).status_code == 401
+            assert client.post(status_path, json={"server_uuid": known_uuid}, headers={header_name: "wrong-key"}).status_code == _FIXTURE["auth"]["wrong_key_status"]
+
+            # 2. 正确密钥 + 已知 Plex -> 200，结构与共享样例完全一致
+            r_ok = client.post(status_path, json={"server_uuid": known_uuid}, headers={header_name: key1})
+            assert r_ok.status_code == _FIXTURE["status"]["responses"]["ok"]["status"]
+            body_ok = r_ok.json()
+            assert body_ok == _FIXTURE["status"]["responses"]["ok"]["body"]
+            assert plugin.get_status().connection.connected is True
+            assert plugin.get_status().connection.last_server_name == "HomePlex"
+
+            # 3. 未知服务器 uuid -> 200 server_known=False
+            r_unk = client.post(status_path, json={"server_uuid": "other-uuid"}, headers={header_name: key1})
+            assert r_unk.status_code == 200
+            assert r_unk.json()["server_known"] is False
+
+            # 4. 从 MoviePilot 移除该 Plex 后再测连接 -> 立即返回 server_known=False（不返回陈旧缓存）
+            ms_holder.clear()
+            r_removed = client.post(status_path, json={"server_uuid": known_uuid}, headers={header_name: key1})
+            assert r_removed.status_code == 200 and r_removed.json()["server_known"] is False
+
+            # 5. 重新加回 Plex 后再测连接 -> 立即返回 server_known=True
+            ms_holder["HomePlex"] = MediaServerConf(name="HomePlex", type="plex", enabled=True, config={"host": "http://plex:32400", "token": "tok"})
+            r_readded = client.post(status_path, json={"server_uuid": known_uuid}, headers={header_name: key1})
+            assert r_readded.status_code == 200 and r_readded.json()["server_known"] is True
+
+            # 6. 非法 JSON -> 400
+            assert client.post(status_path, content=b"{bad", headers={header_name: key1}).status_code == 400
+            assert client.post(status_path, json={"server_uuid": 123}, headers={header_name: key1}).status_code == 400
+
+            # 7. 换密钥后旧密钥立刻 401，新密钥 200
+            regen = plugin.api_regenerate_key()
+            assert regen.success is True and regen.data is not None
+            key2 = regen.data.connection.plugin_key
+            assert key2 != key1
+            assert client.post(status_path, json={"server_uuid": known_uuid}, headers={header_name: key1}).status_code == 401
+            assert client.post(status_path, json={"server_uuid": known_uuid}, headers={header_name: key2}).status_code == 200
+
+            # 8. 插件里密钥为空 -> 一律 401（哪怕对方也传空头）
+            plugin._plugin_key = ""
+            assert client.post(status_path, json={"server_uuid": known_uuid}, headers={header_name: ""}).status_code == 401
+            assert client.post(status_path, json={"server_uuid": known_uuid}, headers={header_name: key2}).status_code == 401
+            plugin._plugin_key = key2
+
+            # 9. 插件停用 -> 优先返回 404（即便没带密钥或密钥错误，也不误报 401）
+            plugin.init_plugin({"enabled": False, "plugin_key": key2})
+            assert client.post(status_path, json={"server_uuid": known_uuid}).status_code == _FIXTURE["auth"]["plugin_disabled_or_uninstalled_status"]
+            assert client.post(status_path, json={"server_uuid": known_uuid}, headers={header_name: "wrong"}).status_code == 404
+            assert client.post(status_path, json={"server_uuid": known_uuid}, headers={header_name: key2}).status_code == 404
+
+            joined_logs = "\n".join(log_records)
+            assert key1 not in joined_logs and key2 not in joined_logs
+        finally:
+            plugin.stop_service()
+
+
+def test_hook_fixture_samples_dedup_ignores_503_persist_retry_400_and_404(tmp_path: Path) -> None:
+    """POST /hook 完整覆盖共享样本、重复事件、三种 200 忽略、两种 503、落盘失败重发补上、400 与停用 404。"""
+    known_uuid = _FIXTURE["status"]["request"]["server_uuid"]
+    header_name = _FIXTURE["header"]
+    samples = _FIXTURE["hook"]["samples"]
+
+    dl_root = tmp_path / "dl"
+    lib_root = tmp_path / "media"
+    (lib_root / "movies").mkdir(parents=True)
+    (lib_root / "shows").mkdir(parents=True)
+
+    # 准备 Interstellar（对应 media_deleted_movie 样本）与 The Office S01E01（对应 media_deleted_episode 样本）
+    mv_bytes = b"interstellar-local-bytes"
+    mv_src = dl_root / "qb" / "Interstellar.2014" / "Interstellar.mkv"
+    mv_dest = lib_root / "movies" / "Interstellar (2014)" / "Interstellar.mkv"
+    _write_file(mv_src, mv_bytes)
+    _write_file(mv_dest, mv_bytes)
+    hid_mv = _seed_history(src=mv_src, dest=mv_dest, title="Interstellar", year="2014", downloader="qb", download_hash="h-interstellar", image="https://img/interstellar.jpg")
+    mv_dest.unlink()
+
+    ep_bytes = b"office-pilot-bytes"
+    ep_src = dl_root / "qb" / "The.Office.S01" / "S01E01.mkv"
+    ep_dest = lib_root / "shows" / "The Office" / "Season 01" / "S01E01.mkv"
+    _write_file(ep_src, ep_bytes)
+    _write_file(ep_dest, ep_bytes)
+    hid_ep = _seed_history(src=ep_src, dest=ep_dest, mtype="电视剧", title="The Office", year="2005", seasons="S01", episodes="E01", downloader="qb", download_hash="h-office", image="https://img/office.jpg")
+    ep_dest.unlink()
+
+    qb = _FakeQbClient()
+    qb.add_torrent(thash="h-interstellar", name="Interstellar.2014", save_path=(dl_root / "qb").as_posix(), files=[{"id": 0, "name": "Interstellar.2014/Interstellar.mkv", "size": len(mv_bytes), "priority": 1}])
+    qb.add_torrent(thash="h-office", name="The.Office.S01", save_path=(dl_root / "qb").as_posix(), files=[{"id": 0, "name": "The.Office.S01/S01E01.mkv", "size": len(ep_bytes), "priority": 1}])
+    helper = _FakeDownloaderHelper()
+    helper.register("qb", "qbittorrent", qb)
+
+    plex_state = {"identity_ok": True}
+
+    def plex_handler(_host: str, path: str) -> tuple[int, Any]:
+        if path == "/identity":
+            if not plex_state["identity_ok"]:
+                return 503, {}
+            return 200, {"MediaContainer": {"machineIdentifier": known_uuid}}
+        if path == "/library/sections":
+            return 200, {"MediaContainer": {"Directory": []}}
+        return 404, {}
+
+    ms_configs = {"HomePlex": MediaServerConf(name="HomePlex", type="plex", enabled=True, config={"host": "http://plex:32400", "token": "tok"})}
+    plugin, store, _ = _make_runtime_plugin(plex_handler, helper=helper)
+    client = _mount_plugin(plugin)
+
+    with patch("app.plugins.cirvel.MediaServerHelper") as mock_ms:
+        mock_ms.return_value.get_configs.return_value = ms_configs
+        plugin.systemconfig = MagicMock()
+        plugin.systemconfig.get.return_value = []
+
+        plugin.init_plugin({"enabled": True, "linked_cleanup_enabled": True})
+        try:
+            key = plugin.get_status().connection.plugin_key
+            auth = {header_name: key}
+            assert _wait_until(lambda: plugin._initial_sync_done and any(s.server_id == known_uuid for s in plugin.get_status().servers))
+
+            # 1. 鉴权失败 -> 401
+            assert _post_hook_multipart(client, samples["media_deleted_movie"]).status_code == 401
+            assert _post_hook_multipart(client, samples["media_deleted_movie"], headers={header_name: "bad"}).status_code == 401
+
+            # 2. 畸形请求 -> 全部 400，绝不 500
+            assert client.post(_FIXTURE["hook"]["path"], content=b"not-multipart", headers={**auth, "Content-Type": "application/json"}).status_code == 400
+            assert _post_hook_multipart(client, samples["media_deleted_movie"], headers=auth, field_name="wrong_field").status_code == 400
+            assert _post_hook_multipart(client, "{bad json", headers=auth).status_code == 400
+            assert _post_hook_multipart(client, "[]", headers=auth).status_code == 400
+            for mutate in (
+                lambda p: p.pop("event"),
+                lambda p: p["Server"].pop("uuid"),
+                lambda p: p["Extra"].pop("event_id"),
+                lambda p: p["Extra"].__setitem__("deleted_parts", "not-a-list"),
+                lambda p: p["Extra"].__setitem__("deleted_parts", [{"bad": 1}]),
+            ):
+                bad = copy.deepcopy(samples["media_deleted_movie"])
+                mutate(bad)
+                assert _post_hook_multipart(client, bad, headers=auth).status_code == 400
+
+            # 3. 两种 503：(a) 插件尚未就绪 (_ready=False)；(b) 已配 Plex 未读到身份 (server_id=None)
+            plugin._ready = False
+            assert _post_hook_multipart(client, samples["media_deleted_movie"], headers=auth).status_code == 503
+            plugin._ready = True
+
+            plugin._servers["HomePlex"] = plugin._servers["HomePlex"].model_copy(update={"server_id": None})
+            assert _post_hook_multipart(client, samples["media_deleted_movie"], headers=auth).status_code == 503
+            plugin._servers["HomePlex"] = plugin._servers["HomePlex"].model_copy(update={"server_id": known_uuid})
+
+            # 4. 三种 200 忽略：未知服务器、不认识的事件类型、联动清理关闭
+            other_srv = copy.deepcopy(samples["media_deleted_movie"])
+            other_srv["Server"]["uuid"] = "confirmed-unknown-uuid"
+            r_ig1 = _post_hook_multipart(client, other_srv, headers=auth)
+            assert r_ig1.status_code == 200 and r_ig1.json()["reason"] == "server_unknown"
+
+            unknown_ev = copy.deepcopy(samples["media_deleted_movie"])
+            unknown_ev["event"] = "library.new"
+            r_ig2 = _post_hook_multipart(client, unknown_ev, headers=auth)
+            assert r_ig2.status_code == 200 and r_ig2.json()["reason"] == "unsupported_event"
+
+            plugin._linked_cleanup.configure(enabled=False, protected_tags=["H&R"])
+            r_ig3 = _post_hook_multipart(client, samples["media_deleted_movie"], headers=auth)
+            assert r_ig3.status_code == 200 and r_ig3.json()["reason"] == "linked_cleanup_disabled"
+            assert mv_src.exists() and TransferHistoryOper().get(hid_mv) is not None
+            plugin._linked_cleanup.configure(enabled=True, protected_tags=["H&R"])
+
+            # 5. 任务落盘失败 -> 503 且不删文件；恢复后重发同一事件 -> 200 并清理完成
+            mv_payload = copy.deepcopy(samples["media_deleted_movie"])
+            mv_payload["Extra"]["deleted_parts"][0]["size"] = len(mv_bytes)
+            orig_save = plugin.save_data
+
+            def fail_tasks(k: str, v: Any, plugin_id: Any = None) -> None:
+                if k == "cleanup_tasks":
+                    raise OSError("disk full")
+                orig_save(k, v, plugin_id)
+
+            plugin.save_data = fail_tasks  # type: ignore[method-assign]
+            assert _post_hook_multipart(client, mv_payload, headers=auth).status_code == 503
+            assert mv_src.exists() and TransferHistoryOper().get(hid_mv) is not None and plugin.get_status().linked_cleanup.tasks == []
+
+            plugin.save_data = orig_save  # type: ignore[method-assign]
+            r_mv = _post_hook_multipart(client, mv_payload, headers=auth)
+            assert r_mv.status_code == 200 and r_mv.json()["status"] == "accepted"
+            assert _wait_until(lambda: not mv_src.exists() and "h-interstellar" not in qb.torrents and TransferHistoryOper().get(hid_mv) is None)
+
+            # 6. 重复推送同一 event_id -> 200 且绝不二次执行（重新放回文件验证）
+            _write_file(mv_src, mv_bytes)
+            _write_file(mv_dest, mv_bytes)
+            hid_mv_again = _seed_history(src=mv_src, dest=mv_dest, title="Interstellar", year="2014", downloader=None, download_hash=None)
+            mv_dest.unlink()
+            assert _post_hook_multipart(client, mv_payload, headers=auth).status_code == 200
+            time.sleep(0.15)
+            assert mv_src.exists() and TransferHistoryOper().get(hid_mv_again) is not None
+
+            # 7. 验证另外两个共享样本：剧集本地删除 + 未匹配 STRM（size=null, year=null）
+            ep_payload = copy.deepcopy(samples["media_deleted_episode"])
+            ep_payload["Extra"]["deleted_parts"][0]["size"] = len(ep_bytes)
+            assert _post_hook_multipart(client, ep_payload, headers=auth).status_code == 200
+            assert _wait_until(lambda: not ep_src.exists() and "h-office" not in qb.torrents and TransferHistoryOper().get(hid_ep) is None)
+
+            strm_res = _post_hook_multipart(client, samples["media_deleted_strm_unmatched"], headers=auth)
+            assert strm_res.status_code == 200
+            assert _wait_until(lambda: any(a.title == "Unmatched Cut" for a in plugin.get_status().linked_cleanup.recent_activities))
+
+            # 8. 插件停用 -> 404
+            plugin.init_plugin({"enabled": False, "plugin_key": key})
+            assert _post_hook_multipart(client, mv_payload, headers=auth).status_code == 404
+            assert _post_hook_multipart(client, mv_payload).status_code == 404
+        finally:
+            plugin.stop_service()
+
+
+def test_structured_ui_data_all_five_attention_categories_and_merged_recent_activity(tmp_path: Path) -> None:
+    """正式页面数据结构：五类待处理精准分类，同次删除合成一条最近动态（海报来自记录无联网、结构化文件与种子）。"""
+    dl_root = tmp_path / "dl"
+    lib_root = tmp_path / "media"
+    (lib_root / "movies").mkdir(parents=True)
+    (lib_root / "tv").mkdir(parents=True)
+    empty_drop = tmp_path / "dropped-disk"
+    empty_drop.mkdir()
+
+    qb = _FakeQbClient()
+    tr = _FakeTrClient()
+    helper = _FakeDownloaderHelper()
+    helper.register("qb", "qbittorrent", qb)
+    helper.register("tr", "transmission", tr)
+
+    known_uuid = _FIXTURE["status"]["request"]["server_uuid"]
+    net_calls: list[str] = []
+
+    def plex_handler(_host: str, path: str) -> tuple[int, Any]:
+        net_calls.append(path)
+        if path == "/identity":
+            return 200, {"MediaContainer": {"machineIdentifier": known_uuid}}
+        if path == "/library/sections":
+            return 200, {"MediaContainer": {"Directory": []}}
+        return 404, {}
+
+    clock_box = [10000.0]
+    plugin, _store, _ = _make_runtime_plugin(plex_handler, helper=helper, clock=lambda: clock_box[0])
+    ms_configs = {"HomePlex": MediaServerConf(name="HomePlex", type="plex", enabled=True, config={"host": "http://plex:32400", "token": "tok"})}
+
+    with patch("app.plugins.cirvel.MediaServerHelper") as mock_ms:
+        mock_ms.return_value.get_configs.return_value = ms_configs
+        plugin.systemconfig = MagicMock()
+        plugin.systemconfig.get.return_value = []
+        plugin._download_roots = (dl_root.as_posix(), empty_drop.as_posix())
+        plugin._configured_roots = ((lib_root / "movies").as_posix(), (lib_root / "tv").as_posix())
+        plugin._linked_cleanup.configure(enabled=True, protected_tags=["H&R"])
+
+        # A. 同一 request_id 删整季 2 集 + 伴随海报 -> 合并为 1 条结构化最近动态，种子从 kept 升级为 removed
+        pack = dl_root / "qb" / "Office.S01"
+        e1, e2, nfo = pack / "E01.mkv", pack / "E02.mkv", pack / "tvshow.nfo"
+        _write_file(e1, b"1" * 1200)
+        _write_file(e2, b"2" * 1800)
+        _write_file(nfo, b"<tvshow/>")
+        d1 = lib_root / "tv" / "The Office (2005)" / "Season 01" / "The Office - S01E01.mkv"
+        d2 = lib_root / "tv" / "The Office (2005)" / "Season 01" / "The Office - S01E02.mkv"
+        _write_file(d1, b"1" * 1200)
+        _write_file(d2, b"2" * 1800)
+        _seed_history(src=e1, dest=d1, mtype="电视剧", title="The Office", year="2005", seasons="S01", episodes="E01", downloader="qb", download_hash="h-pack", image="https://image.tmdb.org/office.jpg")
+        _seed_history(src=e2, dest=d2, mtype="电视剧", title="The Office", year="2005", seasons="S01", episodes="E02", downloader="qb", download_hash="h-pack", image="https://image.tmdb.org/office.jpg")
+        d1.unlink()
+        d2.unlink()
+        qb.add_torrent(
+            thash="h-pack", name="Office.S01", save_path=(dl_root / "qb").as_posix(),
+            files=[
+                {"id": 0, "name": "Office.S01/E01.mkv", "size": 1200, "priority": 1},
+                {"id": 1, "name": "Office.S01/E02.mkv", "size": 1800, "priority": 1},
+                {"id": 2, "name": "Office.S01/tvshow.nfo", "size": nfo.stat().st_size, "priority": 1},
+            ],
+        )
+
+        from app.plugins.cirvel.schemas import IntegrationEvent, IntegrationEventItem, IntegrationEventPart
+
+        req_id = "req-batch-office"
+        ev1 = IntegrationEvent(
+            event_id="ev-ui-1", type="media.deleted", time=1766700000, request_id=req_id,
+            item=IntegrationEventItem(type="episode", title="Pilot", show_title="The Office", year=2005, season=1, episode=1),
+            deleted_parts=[IntegrationEventPart(path="/plex/The Office (2005)/Season 01/The Office - S01E01.mkv", kind="local", size=1200)],
+        )
+        ev2 = IntegrationEvent(
+            event_id="ev-ui-2", type="media.deleted", time=1766700001, request_id=req_id,
+            item=IntegrationEventItem(type="episode", title="Diversity Day", show_title="The Office", year=2005, season=1, episode=2),
+            deleted_parts=[IntegrationEventPart(path="/plex/The Office (2005)/Season 01/The Office - S01E02.mkv", kind="local", size=1800)],
+        )
+
+        # 第 1 集删完：种子暂留在 kept_torrents，带下载器名与原因
+        plugin._linked_cleanup.accept_events(f"id:{known_uuid}", [ev1])
+        plugin._linked_cleanup.process_pending()
+        acts1 = plugin.get_status().linked_cleanup.recent_activities
+        assert len(acts1) == 1
+        a1 = acts1[0]
+        assert a1.title == "The Office" and a1.year == 2005 and a1.media_type == "tv"
+        assert a1.poster == "https://image.tmdb.org/office.jpg" and net_calls == []
+        assert a1.item_count == 1 and a1.freed_bytes == 1200
+        assert [(f.name, f.size) for f in a1.deleted_files] == [("E01.mkv", 1200)]
+        assert len(a1.kept_torrents) == 1 and a1.kept_torrents[0].name == "Office.S01" and a1.kept_torrents[0].downloader == "qb"
+        assert a1.kept_torrents[0].reason and "E02.mkv" in a1.kept_torrents[0].reason
+
+        # 第 2 集删完：同 request_id 合并为同一条动态，种子从 kept_torrents 移入 removed_torrents，含伴随文件大小
+        plugin._linked_cleanup.accept_events(f"id:{known_uuid}", [ev2])
+        plugin._linked_cleanup.process_pending()
+        acts2 = plugin.get_status().linked_cleanup.recent_activities
+        assert len(acts2) == 1
+        a2 = acts2[0]
+        assert a2.item_count == 2 and a2.deleted_history_count == 2 and len(a2.deleted_history_ids) == 2
+        assert a2.freed_bytes == 1200 + 1800 + len(b"<tvshow/>")
+        assert {f.name: f.size for f in a2.deleted_files} == {"E01.mkv": 1200, "E02.mkv": 1800, "tvshow.nfo": len(b"<tvshow/>")}
+        assert [(t.name, t.downloader) for t in a2.removed_torrents] == [("Office.S01", "qb")]
+        assert a2.kept_torrents == []
+        assert "h-pack" not in a2.model_dump_json()  # 不再把种子存成编号
+
+        # B. 触发全部 5 种待处理类别：protected_tag, torrent_active, disk_offline, manual_check, downloader_offline
+        def _ev(eid: str, title: str, sz: int) -> IntegrationEvent:
+            return IntegrationEvent(
+                event_id=eid, type="media.deleted", time=1766700010, request_id=f"r-{eid}",
+                item=IntegrationEventItem(type="movie", title=title, year=2024),
+                deleted_parts=[IntegrationEventPart(path=f"/plex/{title} (2024)/{title} (2024).mkv", kind="local", size=sz)],
+            )
+
+        # 1. protected_tag
+        s_tag, d_tag = dl_root / "t1" / "TagM.mkv", lib_root / "movies" / "TagM (2024)" / "TagM (2024).mkv"
+        _write_file(s_tag, b"tag-data")
+        _write_file(d_tag, b"tag-data")
+        _seed_history(src=s_tag, dest=d_tag, title="TagM", year="2024", downloader="qb", download_hash="h-tag")
+        d_tag.unlink()
+        qb.add_torrent(thash="h-tag", name="TagM.mkv", save_path=(dl_root / "t1").as_posix(), files=[{"id": 0, "name": "TagM.mkv", "size": s_tag.stat().st_size, "priority": 1}], tags="H&R")
+
+        # 2. torrent_active
+        s_act, d_act = dl_root / "t2" / "ActM.mkv", lib_root / "movies" / "ActM (2024)" / "ActM (2024).mkv"
+        _write_file(s_act, b"act-data")
+        _write_file(d_act, b"act-data")
+        _seed_history(src=s_act, dest=d_act, title="ActM", year="2024", downloader="qb", download_hash="h-act")
+        d_act.unlink()
+        qb.add_torrent(thash="h-act", name="ActM.mkv", save_path=(dl_root / "t2").as_posix(), files=[{"id": 0, "name": "ActM.mkv", "size": s_act.stat().st_size, "priority": 1}], state="downloading", progress=0.4, amount_left=10, completion_on=-1)
+
+        # 3. disk_offline
+        s_disk, d_disk = empty_drop / "DiskM.mkv", lib_root / "movies" / "DiskM (2024)" / "DiskM (2024).mkv"
+        _write_file(d_disk, b"disk-data")
+        _seed_history(src=s_disk, dest=d_disk, src_fileitem={"storage": "local", "path": s_disk.as_posix(), "size": 9}, title="DiskM", year="2024", downloader=None, download_hash=None, add_download_file=False)
+        d_disk.unlink()
+
+        # 4. manual_check（源文件大小变化）
+        s_man, d_man = dl_root / "t4" / "ManM.mkv", lib_root / "movies" / "ManM (2024)" / "ManM (2024).mkv"
+        _write_file(s_man, b"man-data")
+        _write_file(d_man, b"man-data")
+        _seed_history(src=s_man, dest=d_man, title="ManM", year="2024", downloader=None, download_hash=None)
+        d_man.unlink()
+        _write_file(s_man, b"man-data-changed")
+
+        # 5. downloader_offline（主下载器 tr 离线）
+        s_dl, d_dl = dl_root / "t5" / "DlOffM.mkv", lib_root / "movies" / "DlOffM (2024)" / "DlOffM (2024).mkv"
+        _write_file(s_dl, b"dloff-data")
+        _write_file(d_dl, b"dloff-data")
+        _seed_history(src=s_dl, dest=d_dl, title="DlOffM", year="2024", downloader="tr", download_hash="h-dloff")
+        d_dl.unlink()
+        tr.error_flag = True
+
+        plugin._linked_cleanup.accept_events(
+            f"id:{known_uuid}",
+            [
+                _ev("ev-cat-1", "TagM", s_tag.stat().st_size),
+                _ev("ev-cat-2", "ActM", s_act.stat().st_size),
+                _ev("ev-cat-3", "DiskM", 9),
+                _ev("ev-cat-4", "ManM", len(b"man-data")),
+                _ev("ev-cat-5", "DlOffM", s_dl.stat().st_size),
+            ],
+        )
+        plugin._linked_cleanup.process_pending()
+
+        by_title = {item.title: item.category for item in plugin.get_status().linked_cleanup.attention_items}
+        assert by_title["TagM (2024)"] == "protected_tag"
+        assert by_title["ActM (2024)"] == "torrent_active"
+        assert by_title["DiskM (2024)"] == "disk_offline"
+        assert by_title["ManM (2024)"] == "manual_check"
+        assert by_title["DlOffM (2024)"] == "downloader_offline"
