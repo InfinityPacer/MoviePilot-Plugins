@@ -380,8 +380,6 @@ export interface CirvelPluginConfig {
   alert_notify_enabled: boolean
   protected_tags: string
   plugin_key?: string
-  regenerate_key?: boolean
-  send_test_notify?: boolean
 }
 
 /** 待处理项在前端合并后的来源标识，用于决定文案、图标与动作路由。 */

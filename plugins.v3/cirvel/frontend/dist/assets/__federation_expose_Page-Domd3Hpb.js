@@ -1,6 +1,6 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
 import { C as CirvelMiniStage } from './CirvelMiniStage-BuasJak1.js';
-import { S as StatusPanel } from './StatusPanel-BhrbNqYg.js';
+import { S as StatusPanel } from './StatusPanel-DVIWfD3X.js';
 import { u as useHostBridge, C as CirvelMark, g as CirvelWordmark, _ as _export_sfc } from './layout-CsNon5Zh.js';
 import { c as createEmptyStatusViewModel } from './useCirvelState-SvpiZITU.js';
 

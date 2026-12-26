@@ -101,8 +101,6 @@ export function serializeConfigPayload(draft: CirvelConfigDraft): CirvelPluginCo
     play_notify_enabled: draft.playNotifyEnabled,
     alert_notify_enabled: draft.alertNotifyEnabled,
     protected_tags: draft.protectedTags.join(','),
-    regenerate_key: false,
-    send_test_notify: false,
   }
   if (draft.pluginKey) {
     payload.plugin_key = draft.pluginKey

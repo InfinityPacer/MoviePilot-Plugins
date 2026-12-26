@@ -1,8 +1,8 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
 import { a as formatBytes, h as formatLastMessageText, C as CirvelMark, g as CirvelWordmark, j as formatTrimmedNumber, i as copyToClipboard, k as splitBytesValue, _ as _export_sfc, u as useHostBridge, n as notifyCirvelStatusChanged, e as createCirvelApi } from './layout-CsNon5Zh.js';
-import { f as formatMaskedKey } from './pendingMeta-VOTWkCBC.js';
-import { S as SettingsPanel } from './SettingsPanel-6bn924gF.js';
-import { S as StatusPanel } from './StatusPanel-BhrbNqYg.js';
+import { f as formatMaskedKey } from './pendingMeta-BjFljZLA.js';
+import { S as SettingsPanel } from './SettingsPanel-DcdDJu_-.js';
+import { S as StatusPanel } from './StatusPanel-DVIWfD3X.js';
 import { c as createEmptyStatusViewModel } from './useCirvelState-SvpiZITU.js';
 
 const {defineComponent:_defineComponent$1} = await importShared('vue');

@@ -58,9 +58,7 @@ function serializeConfigPayload(draft) {
     ingest_notify_enabled: draft.ingestNotifyEnabled,
     play_notify_enabled: draft.playNotifyEnabled,
     alert_notify_enabled: draft.alertNotifyEnabled,
-    protected_tags: draft.protectedTags.join(","),
-    regenerate_key: false,
-    send_test_notify: false
+    protected_tags: draft.protectedTags.join(",")
   };
   if (draft.pluginKey) {
     payload.plugin_key = draft.pluginKey;
