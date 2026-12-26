@@ -147,7 +147,7 @@ class CleanupTask(BaseModel):
     """联动清理统一任务：一个待清理文件一张任务，覆盖等待、重试、续做与作废全过程。"""
 
     task_id: str = Field(description="任务唯一标识")
-    kind: Literal["plex_delete", "history_source_cleanup", "cloud_delete"] = Field(default="plex_delete", description="任务来源")
+    kind: Literal["plex_delete", "history_source_cleanup", "cloud_delete", "release_source"] = Field(default="plex_delete", description="任务来源")
     phase: Literal["waiting", "executing"] = Field(default="waiting", description="当前阶段：waiting 等待规划，executing 执行中")
     title: str = Field(description="展示用片名或文件名")
     media_title: Optional[str] = Field(default=None, description="作品片名或剧名")
@@ -408,7 +408,6 @@ class ReleaseGroupFileSpec(BaseModel):
     strm_rating_key: str = Field(description="STRM 版本条目编号")
     strm_part_id: int = Field(gt=0, description="Plex 中 STRM 文件的 Part 编号")
     strm_path: str = Field(description="Plex 中 STRM 路径")
-    strm_plex_size: Optional[int] = Field(default=None, description="Plex 已知的 STRM 内容大小")
     cloud_checked_size: Optional[int] = Field(default=None, description="Cirvel 检查确认的网盘文件大小")
     media_deleted: bool = Field(default=False, description="第 1 步本地媒体库视频是否已删除")
     plex_local_gone: bool = Field(default=False, description="第 2 步是否已确认 Plex 移除本地版本且 STRM 仍在")
@@ -479,6 +478,12 @@ class ReleasePreviewData(BaseModel):
     total_estimated_freed_bytes: int = Field(default=0, ge=0, description="合计预计可腾出字节数")
     groups: list[ReleasePreviewGroup] = Field(default_factory=list, description="符合条件的待释放组清单")
     skipped_notes: list[str] = Field(default_factory=list, description="部分条目未满足条件时的简要说明")
+
+
+class ReleaseConfirmRequest(BaseModel):
+    """确认首次释放本地清单的可选请求体，可附带需保留本地的释放组编号。"""
+
+    keep_local_group_ids: list[str] = Field(default_factory=list, description="本次不自动释放、记为保留本地的组标识列表")
 
 
 class ReleaseSmallDecisionRequest(BaseModel):

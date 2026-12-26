@@ -1,13 +1,10 @@
 """
-释放本地（只留 STRM）与媒体库附属文件共用清理模块（1G + 第八节末尾）。
+释放本地（只留 STRM）与媒体库附属文件共用清理模块。
 
-职责边界：
-- 共用媒体库文件夹收拾：与联动清理（Plex 删完后留下的海报/.nfo/.plexmatch）和释放本地第 3 步共用，
-  还有别的集时只删与被删文件同名的附属文件，没有视频也没有 .strm 时清附属文件并经 delete_sync 或
-  在已确认 Plex 移除后安全清理空文件夹。
-- 释放本地：以种子为单位（无种子按单文件）检查第八节条件 1~3，复用 1E 的认种/待办/执行器与
-  delete_sync 的 Plex 扫描机制，通过 /release/list 与 /release/result 与 Cirvel 协作完成 STRM 校验；
-  插件绝不访问网盘，也不调用 Plex 条目详情接口（只用列表接口）。
+边界约定（仅在本模块头声明一次）：
+- 插件侧不访问网盘，不读取 STRM 内容，网盘文件可用性由 Cirvel 校验；
+- 查询 Plex 全程只使用列表接口，不调用触发媒体分析的条目详情接口；
+- 释放本地以种子为单位（无种子按单文件），每步落盘、重启续做，STRM 未确认存在绝不删源文件。
 """
 
 from __future__ import annotations
@@ -16,9 +13,9 @@ import hashlib
 import os
 import stat
 import threading
-import time
 import unicodedata
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import PurePosixPath
 from typing import Any, Literal, Optional
@@ -28,13 +25,14 @@ from app.sdk.logging import logger
 from app.sdk.queries import get_transfer_history, list_transfer_history
 
 from .cleanup_executor import (
+    RETRY_INTERVAL_SECONDS,
     CleanupExecutor,
+    PermanentBlockError,
+    RetryableStepError,
     build_history_snapshot,
     check_torrent_guard,
     extract_fileitem_meta,
     format_size,
-    has_valid_size,
-    history_matches,
     host_video_extensions,
     is_local_storage,
     is_video_path,
@@ -47,7 +45,6 @@ from .client import (
     CirvelHttpClient,
     PlexClientError,
     PlexMediaItemInfo,
-    PlexPartInfo,
     PlexServerEndpoint,
     fold_parts,
     is_relative_to,
@@ -63,7 +60,6 @@ from .downloader_bridge import (
     TorrentFileEntry,
     TorrentSnapshot,
     effective_seeding_seconds,
-    torrent_rmdir_stop_dir,
 )
 from .schemas import (
     AttentionItem,
@@ -80,7 +76,6 @@ from .schemas import (
     ReleaseSmallConfirmItem,
     TaskFileItem,
     TaskHistoryItem,
-    TaskTorrentItem,
 )
 
 DEFAULT_RELEASE_MIN_DAYS = 7
@@ -89,8 +84,9 @@ _WAIT_PLEX_POLL_SECONDS = 5.0
 _WAIT_PLEX_RESCAN_SECONDS = 30.0
 _SORT_DESC = QuerySort(field=QuerySortField.ID, direction=QuerySortDirection.DESC)
 _MOVE_MODES = frozenset({"move", "rclone_move"})
+_NOTICE_PREFIXES = ("release_unsafe:", "release_unavail:", "release_nosize:")
 
-# 媒体库文件夹内允许收拾的刮削/字幕/匹配附属文件（清空剧集文件夹时包含 .plexmatch）。
+# 媒体库文件夹内允许收拾的刮削、字幕与匹配附属文件（清空剧集目录时含 .plexmatch）。
 _COMPANION_EXTS = frozenset({
     ".nfo", ".jpg", ".jpeg", ".png", ".webp", ".tbn", ".gif", ".bmp",
     ".srt", ".ass", ".ssa", ".sub", ".idx", ".vtt", ".sup", ".lrc", ".txt", ".xml", ".bif",
@@ -100,50 +96,28 @@ _COMPANION_EXACT_NAMES = frozenset({".plexmatch", ".ds_store", "thumbs.db", "des
 
 def _is_strm_or_video(filename: str, video_exts: frozenset[str]) -> bool:
     low = filename.lower()
-    if low.endswith(".strm"):
-        return True
-    return PurePosixPath(low).suffix in video_exts
+    return low.endswith(".strm") or PurePosixPath(low).suffix in video_exts
 
 
 def _is_removable_companion_file(filename: str, video_exts: frozenset[str]) -> bool:
     if _is_strm_or_video(filename, video_exts):
         return False
     low = filename.lower()
-    if low in _COMPANION_EXACT_NAMES:
-        return True
-    return PurePosixPath(low).suffix in _COMPANION_EXTS
+    return low in _COMPANION_EXACT_NAMES or PurePosixPath(low).suffix in _COMPANION_EXTS
 
 
 def _dir_tree_has_media(root_dir: str, video_exts: frozenset[str]) -> bool:
-    """检查目录下（含直接子目录）是否仍存在任何视频或 .strm 文件。"""
+    """检查整棵目录树是否仍有视频或 .strm，防止含子季目录时误清整剧海报与 .plexmatch。"""
     try:
         for _cur, _dirs, files in os.walk(root_dir):
-            for fname in files:
-                if _is_strm_or_video(fname, video_exts):
-                    return True
+            if any(_is_strm_or_video(fname, video_exts) for fname in files):
+                return True
     except OSError:
         return True
     return False
 
 
-def _dir_has_media_direct(target_dir: str, video_exts: frozenset[str]) -> bool:
-    try:
-        with os.scandir(target_dir) as it:
-            for entry in it:
-                if entry.is_file(follow_symlinks=False) and _is_strm_or_video(entry.name, video_exts):
-                    return True
-    except OSError:
-        return True
-    return False
-
-
-def _unlink_companion_files(
-    target_dir: str,
-    *,
-    video_exts: frozenset[str],
-    only_matching_stem: Optional[str] = None,
-) -> tuple[list[str], int]:
-    """删除目标目录内允许清理的附属文件；给定 only_matching_stem 时仅删同名附属文件。"""
+def _unlink_companion_files(target_dir: str, *, video_exts: frozenset[str], only_matching_stem: Optional[str] = None) -> tuple[list[str], int]:
     removed: list[str] = []
     freed = 0
     stem_folded = unicodedata.normalize("NFC", only_matching_stem).casefold() if only_matching_stem else None
@@ -153,13 +127,11 @@ def _unlink_companion_files(
         return removed, freed
 
     for entry in entries:
-        if not entry.is_file(follow_symlinks=False):
-            continue
-        if not _is_removable_companion_file(entry.name, video_exts):
+        if not entry.is_file(follow_symlinks=False) or not _is_removable_companion_file(entry.name, video_exts):
             continue
         if stem_folded is not None:
-            fn_folded = unicodedata.normalize("NFC", entry.name).casefold()
-            if not (fn_folded.startswith(f"{stem_folded}.") or fn_folded.startswith(f"{stem_folded}-")):
+            fn = unicodedata.normalize("NFC", entry.name).casefold()
+            if not (fn.startswith(f"{stem_folded}.") or fn.startswith(f"{stem_folded}-")):
                 continue
         try:
             st = os.lstat(entry.path)
@@ -183,13 +155,10 @@ def cleanup_media_library_folder(
     direct_rmdir: bool = False,
 ) -> tuple[list[str], list[str], int]:
     """
-    共用媒体库附属文件与空文件夹收拾（第八节第 3 步与第八节末尾联动清理共用）。
+    共用媒体库附属文件与空文件夹收拾。
 
-    - 目录内还有其他视频或 .strm 时，只删与 media_file_path 同名的附属文件，不动目录；
-    - 目录内没有视频也没有 .strm 时，删全部附属文件（含 .plexmatch）：
-      - direct_rmdir=False 时留着空文件夹交由 delete_sync 等 Plex 扫描确认后再删（避免混合库缺陷）；
-      - direct_rmdir=True 时（释放本地第 2 步已确认 Plex 去掉本地版本且 STRM 仍在）直接安全 rmdir 空文件夹。
-    返回 (已删附属文件路径列表, 已直接删除的空目录列表, 释放字节数)。
+    目录树内仍有其他视频或 .strm 时只删同名附属；整棵目录树已无媒体时删附属文件（含 .plexmatch），
+    按 direct_rmdir 决定直接安全 rmdir 或交 delete_sync 等 Plex 扫完后再删。
     """
     norm_file = normalize_posix_path(media_file_path)
     if not norm_file:
@@ -204,17 +173,12 @@ def cleanup_media_library_folder(
     stop_root = max(matched_roots, key=lambda r: len(path_parts(r)))
     video_exts = host_video_extensions()
 
-    # 1. 同目录还有其他视频或 .strm -> 只删同名附属文件，目录不动。
-    if _dir_has_media_direct(folder, video_exts):
-        stem = PurePosixPath(norm_file).stem
-        rem_files, freed = _unlink_companion_files(folder, video_exts=video_exts, only_matching_stem=stem)
+    if _dir_tree_has_media(folder, video_exts):
+        rem_files, freed = _unlink_companion_files(folder, video_exts=video_exts, only_matching_stem=PurePosixPath(norm_file).stem)
         return rem_files, [], freed
 
-    # 2. 同目录已无视频与 .strm -> 清空本目录附属文件（含 .plexmatch）。
     removed_files, freed = _unlink_companion_files(folder, video_exts=video_exts)
     dirs_for_cleanup = [folder]
-
-    # 剧集：若上级剧目录同样已无任何视频与 .strm，一并清空剧目录附属文件并登记剧目录。
     if media_kind == "show":
         show_dir = normalize_posix_path(PurePosixPath(folder).parent.as_posix())
         if show_dir and show_dir != stop_root and is_relative_to(show_dir, stop_root, strict=True) and os.path.isdir(show_dir):
@@ -225,13 +189,9 @@ def cleanup_media_library_folder(
                 dirs_for_cleanup.append(show_dir)
 
     if direct_rmdir:
-        removed_dirs = rmdir_empty_torrent_dirs([f"{folder}/_placeholder"], stop_root)
-        return removed_files, removed_dirs, freed
-
+        return removed_files, rmdir_empty_torrent_dirs([f"{folder}/_placeholder"], stop_root), freed
     if delete_sync is not None:
-        delete_sync.register_empty_dirs_for_cleanup(
-            folder, dirs_for_cleanup, mp_root=stop_root, media_kind=media_kind
-        )
+        delete_sync.register_empty_dirs_for_cleanup(folder, dirs_for_cleanup, mp_root=stop_root, media_kind=media_kind)
     return removed_files, [], freed
 
 
@@ -256,182 +216,186 @@ def _parse_transfer_date(raw_date: Any) -> Optional[float]:
 
 def _record_media_type(raw_type: Any) -> Optional[MediaTypeKind]:
     low = str(raw_type or "").strip().lower()
-    if low in {"电影", "movie"}:
-        return "movie"
-    if low in {"电视剧", "show", "tv", "episode"}:
-        return "tv"
-    return None
+    return "movie" if low in {"电影", "movie"} else ("tv" if low in {"电视剧", "show", "tv", "episode"} else None)
 
 
-def _is_move_mode(mode: Any) -> bool:
-    return str(mode or "").strip().lower() in _MOVE_MODES
+@dataclass(frozen=True, slots=True)
+class _StrmRef:
+    section_id: str
+    section_type: str
+    rating_key: str
+    part_id: int
+    part_file: str
 
 
-class _PlexReleaseIndex:
-    """单台 Plex 的只读列表索引：支持按本地路径定位条目，并在同库与分库查找对应 STRM。"""
-
-    def __init__(self, server: PlexServerStatus, items: Sequence[PlexMediaItemInfo]) -> None:
-        self.server = server
-        self.items = list(items)
-        self._lib_locations: dict[str, tuple[str, ...]] = {
-            lib.id: tuple(normalize_posix_path(loc) for loc in lib.locations if normalize_posix_path(loc))
-            for lib in server.libraries
-        }
-        self._local_by_tail: dict[tuple[str, tuple[str, ...]], list[tuple[PlexMediaItemInfo, PlexPartInfo]]] = {}
-        self._strm_movies_by_guid: dict[str, list[tuple[PlexMediaItemInfo, PlexPartInfo]]] = {}
-        self._strm_eps_by_show_guid: dict[tuple[str, int, int], list[tuple[PlexMediaItemInfo, PlexPartInfo]]] = {}
-        self._strm_eps_by_ep_guid: dict[str, list[tuple[PlexMediaItemInfo, PlexPartInfo]]] = {}
-
-        for it in self.items:
-            for part in it.parts:
-                if is_vlib_path(part.part_file):
-                    continue
-                if part.is_strm:
-                    if part.part_id is None:
-                        continue
-                    if it.section_type == "movie":
-                        for g in it.guids:
-                            self._strm_movies_by_guid.setdefault(g, []).append((it, part))
-                    elif it.section_type == "show":
-                        for g in it.guids:
-                            self._strm_eps_by_ep_guid.setdefault(g, []).append((it, part))
-                        if it.season is not None and it.episode is not None:
-                            for sg in it.show_guids:
-                                self._strm_eps_by_show_guid.setdefault((sg, it.season, it.episode), []).append((it, part))
-                else:
-                    segs = path_parts(part.part_file)
-                    if len(segs) >= 2:
-                        self._local_by_tail.setdefault((it.section_type, fold_parts(segs[-2:])), []).append((it, part))
-                    if len(segs) >= 3:
-                        self._local_by_tail.setdefault((it.section_type, fold_parts(segs[-3:])), []).append((it, part))
-
-    def _is_flat_show_part(self, item: PlexMediaItemInfo, part: PlexPartInfo) -> bool:
-        segs = path_parts(part.part_file)
-        return any(
-            is_relative_to(part.part_file, loc) and len(segs) - len(path_parts(loc)) == 2
-            for loc in self._lib_locations.get(item.section_id, ())
-        )
-
-    def find_local_and_strm(
-        self,
-        dest_mp_path: str,
-        *,
-        section_type: str,
-        local_size: int,
-    ) -> Optional[tuple[PlexMediaItemInfo, PlexPartInfo, PlexMediaItemInfo, PlexPartInfo]]:
-        """定位本地版本与对应的同库或分库 STRM 版本；缺失或歧义返回 None。"""
-        segs = path_parts(dest_mp_path)
-        if len(segs) < 2:
-            return None
-        candidates: list[tuple[PlexMediaItemInfo, PlexPartInfo]] = []
-        if section_type == "show" and len(segs) >= 3:
-            candidates = list(self._local_by_tail.get(("show", fold_parts(segs[-3:])), ()))
-            if not candidates:
-                candidates = [
-                    (it, pt) for it, pt in self._local_by_tail.get(("show", fold_parts(segs[-2:])), ())
-                    if self._is_flat_show_part(it, pt)
-                ]
-        else:
-            candidates = list(self._local_by_tail.get((section_type, fold_parts(segs[-2:])), ()))
-
-        matched_local = [(it, pt) for it, pt in candidates if sizes_match(pt.size, local_size)]
-        if len(matched_local) != 1:
-            return None
-        local_item, local_part = matched_local[0]
-
-        # 1. 同库优先：同一条目里的有效 STRM 版本
-        same_item_strms = [p for p in local_item.parts if p.is_strm and p.part_id is not None and not is_vlib_path(p.part_file)]
-        if same_item_strms:
-            return local_item, local_part, local_item, same_item_strms[0]
-
-        # 2. 分库匹配：按片或剧的外部编号（剧集同时核对季、集号）
-        cross: list[tuple[PlexMediaItemInfo, PlexPartInfo]] = []
-        seen_keys: set[tuple[str, int]] = set()
-        if section_type == "movie":
-            for g in local_item.guids:
-                for it, pt in self._strm_movies_by_guid.get(g, ()):
-                    if pt.part_id is not None and (it.rating_key, pt.part_id) not in seen_keys:
-                        seen_keys.add((it.rating_key, pt.part_id))
-                        cross.append((it, pt))
-        else:
-            if local_item.season is not None and local_item.episode is not None:
-                for sg in local_item.show_guids:
-                    for it, pt in self._strm_eps_by_show_guid.get((sg, local_item.season, local_item.episode), ()):
-                        if pt.part_id is not None and (it.rating_key, pt.part_id) not in seen_keys:
-                            seen_keys.add((it.rating_key, pt.part_id))
-                            cross.append((it, pt))
-            if not cross:
-                for g in local_item.guids:
-                    for it, pt in self._strm_eps_by_ep_guid.get(g, ()):
-                        if pt.part_id is not None and (it.rating_key, pt.part_id) not in seen_keys:
-                            seen_keys.add((it.rating_key, pt.part_id))
-                            cross.append((it, pt))
-        if not cross:
-            return None
-        strm_item, strm_part = cross[0]
-        return local_item, local_part, strm_item, strm_part
+@dataclass(frozen=True, slots=True)
+class _LocalPartHit:
+    section_id: str
+    section_type: str
+    rating_key: str
+    part_file: str
+    plex_dir: str
+    size: Optional[int]
+    guids: tuple[str, ...]
+    show_guids: tuple[str, ...]
+    season: Optional[int]
+    episode: Optional[int]
+    same_item_strm: Optional[_StrmRef]
 
 
+@dataclass(slots=True)
+class _RecordEntry:
+    rec: Any
+    dest: str
+    dst_st: os.stat_result
+    src: Optional[str]
+    is_move: bool
+    mtype: Optional[MediaTypeKind]
+    section_type: str
+    local_hit: _LocalPartHit
+    strm_ref: _StrmRef
+    srv: PlexServerStatus
+    related: dict[tuple[str, str], TorrentSnapshot] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
 class _CandidateGroup:
-    """内部评估出的完整释放组（含用于预览、给 Cirvel 校验与建单的全部元数据）。"""
-
-    def __init__(
-        self,
-        *,
-        group_id: str,
-        title: str,
-        year: Optional[int],
-        media_type: Optional[MediaTypeKind],
-        poster: Optional[str],
-        server_id: str,
-        server_name: str,
-        seeding_seconds: Optional[float],
-        torrent_names: list[str],
-        estimated_freed_bytes: int,
-        files: list[ReleaseGroupFileSpec],
-    ) -> None:
-        self.group_id = group_id
-        self.title = title
-        self.year = year
-        self.media_type = media_type
-        self.poster = poster
-        self.server_id = server_id
-        self.server_name = server_name
-        self.seeding_seconds = seeding_seconds
-        self.torrent_names = torrent_names
-        self.estimated_freed_bytes = estimated_freed_bytes
-        self.files = files
+    group_id: str
+    title: str
+    year: Optional[int]
+    media_type: Optional[MediaTypeKind]
+    poster: Optional[str]
+    server_id: str
+    server_name: str
+    seeding_seconds: Optional[float]
+    torrent_names: list[str]
+    estimated_freed_bytes: int
+    files: list[ReleaseGroupFileSpec]
 
     def to_preview(self) -> ReleasePreviewGroup:
         return ReleasePreviewGroup(
-            group_id=self.group_id,
-            title=self.title,
-            year=self.year,
-            media_type=self.media_type,
-            poster=self.poster,
-            item_count=len(self.files),
-            estimated_freed_bytes=self.estimated_freed_bytes,
+            group_id=self.group_id, title=self.title, year=self.year, media_type=self.media_type, poster=self.poster,
+            item_count=len(self.files), estimated_freed_bytes=self.estimated_freed_bytes,
             seeding_days=round(self.seeding_seconds / 86400.0, 2) if self.seeding_seconds is not None else None,
-            torrent_names=list(self.torrent_names),
-            files=[f.local_mp_path for f in self.files],
+            torrent_names=list(self.torrent_names), files=[f.local_mp_path for f in self.files],
         )
 
     def to_contract_dict(self) -> dict[str, Any]:
         return {
             "group_id": self.group_id,
-            "files": [
-                {
-                    "strm_part_id": f.strm_part_id,
-                    "local_path": f.local_plex_path,
-                    "local_size": f.local_size,
-                }
-                for f in self.files
-            ],
+            "files": [{"strm_part_id": f.strm_part_id, "local_path": f.local_plex_path, "local_size": f.local_size} for f in self.files],
         }
 
 
+class _PlexReleaseIndex:
+    """流式过滤构建的单台 Plex 轻量索引：只留能对上本地记录的条目与分库 STRM 编号信息。"""
+
+    def __init__(self, server: PlexServerStatus) -> None:
+        self.server = server
+        self._lib_locations: dict[str, tuple[str, ...]] = {
+            lib.id: tuple(normalize_posix_path(loc) for loc in lib.locations if normalize_posix_path(loc))
+            for lib in server.libraries
+        }
+        self._local_by_tail: dict[tuple[str, tuple[str, ...]], list[_LocalPartHit]] = {}
+        self._strm_movies_by_guid: dict[str, _StrmRef] = {}
+        self._strm_eps_by_show_guid: dict[tuple[str, int, int], _StrmRef] = {}
+        self._strm_eps_by_ep_guid: dict[str, _StrmRef] = {}
+
+    def ingest(
+        self,
+        item: PlexMediaItemInfo,
+        *,
+        wanted_movie_2: frozenset[tuple[str, ...]],
+        wanted_show_3: frozenset[tuple[str, ...]],
+        wanted_show_2: frozenset[tuple[str, ...]],
+    ) -> None:
+        same_strm: Optional[_StrmRef] = None
+        for part in item.parts:
+            if is_vlib_path(part.part_file) or not part.is_strm or part.part_id is None:
+                continue
+            ref = _StrmRef(item.section_id, item.section_type, item.rating_key, part.part_id, part.part_file)
+            if same_strm is None:
+                same_strm = ref
+            if item.section_type == "movie":
+                for g in item.guids:
+                    self._strm_movies_by_guid.setdefault(g, ref)
+            elif item.section_type == "show":
+                for g in item.guids:
+                    self._strm_eps_by_ep_guid.setdefault(g, ref)
+                if item.season is not None and item.episode is not None:
+                    for sg in item.show_guids:
+                        self._strm_eps_by_show_guid.setdefault((sg, item.season, item.episode), ref)
+
+        for part in item.parts:
+            if part.is_strm or is_vlib_path(part.part_file):
+                continue
+            segs = path_parts(part.part_file)
+            if len(segs) < 2:
+                continue
+            t2 = fold_parts(segs[-2:])
+            t3 = fold_parts(segs[-3:]) if len(segs) >= 3 else ()
+            matched_keys: list[tuple[str, tuple[str, ...]]] = []
+            if item.section_type == "movie":
+                if t2 in wanted_movie_2:
+                    matched_keys.append(("movie", t2))
+            else:
+                if t3 and t3 in wanted_show_3:
+                    matched_keys.append(("show", t3))
+                if t2 in wanted_show_2:
+                    matched_keys.append(("show", t2))
+            if not matched_keys:
+                continue
+            hit = _LocalPartHit(
+                section_id=item.section_id, section_type=item.section_type, rating_key=item.rating_key,
+                part_file=part.part_file, plex_dir=part.plex_dir, size=part.size,
+                guids=item.guids, show_guids=item.show_guids, season=item.season, episode=item.episode,
+                same_item_strm=same_strm,
+            )
+            for key in matched_keys:
+                self._local_by_tail.setdefault(key, []).append(hit)
+
+    def _is_flat_show_part(self, hit: _LocalPartHit) -> bool:
+        segs = path_parts(hit.part_file)
+        return any(
+            is_relative_to(hit.part_file, loc) and len(segs) - len(path_parts(loc)) == 2
+            for loc in self._lib_locations.get(hit.section_id, ())
+        )
+
+    def find_local_and_strm(self, dest_mp_path: str, *, section_type: str, local_size: int) -> Optional[tuple[_LocalPartHit, _StrmRef]]:
+        segs = path_parts(dest_mp_path)
+        if len(segs) < 2:
+            return None
+        if section_type == "show" and len(segs) >= 3:
+            cands = list(self._local_by_tail.get(("show", fold_parts(segs[-3:])), ()))
+            if not cands:
+                cands = [h for h in self._local_by_tail.get(("show", fold_parts(segs[-2:])), ()) if self._is_flat_show_part(h)]
+        else:
+            cands = list(self._local_by_tail.get((section_type, fold_parts(segs[-2:])), ()))
+
+        matched = [h for h in cands if sizes_match(h.size, local_size)]
+        if len(matched) != 1:
+            return None
+        local_hit = matched[0]
+        if local_hit.same_item_strm is not None:
+            return local_hit, local_hit.same_item_strm
+
+        if section_type == "movie":
+            for g in local_hit.guids:
+                if (ref := self._strm_movies_by_guid.get(g)) is not None:
+                    return local_hit, ref
+        else:
+            if local_hit.season is not None and local_hit.episode is not None:
+                for sg in local_hit.show_guids:
+                    if (ref := self._strm_eps_by_show_guid.get((sg, local_hit.season, local_hit.episode))) is not None:
+                        return local_hit, ref
+            for g in local_hit.guids:
+                if (ref := self._strm_eps_by_ep_guid.get(g)) is not None:
+                    return local_hit, ref
+        return None
+
+
 class ReleaseLocalManager:
-    """释放本地（只留 STRM）核心管理器：评估、接口处理与四步可恢复执行机。"""
+    """释放本地核心管理器：条件评估、接口处理与四步持久化状态机。"""
 
     def __init__(
         self,
@@ -446,13 +410,13 @@ class ReleaseLocalManager:
         download_roots_provider: Callable[[], Sequence[str]],
         exclude_words_provider: Callable[[], Sequence[str]],
         is_non_main_feature_fn: Callable[[TorrentFileEntry, str, int, Sequence[str]], bool],
-        find_related_torrents_fn: Callable[[DownloaderInventory, str, Optional[str], Optional[str], Optional[int]], tuple[dict[tuple[str, str], TorrentSnapshot], dict[tuple[str, str], set[int]], dict[tuple[str, str], int], dict[str, int]]],
-        has_peer_in_folder_fn: Optional[Callable[[TorrentSnapshot, Sequence[TorrentFileEntry], DownloaderInventory, set[tuple[str, str]]], bool]] = None,
+        resolve_source_and_torrents_fn: Callable[..., tuple[dict[tuple[str, str], TorrentSnapshot], dict[tuple[str, str], set[int]], dict[tuple[str, str], int], dict[str, int]]],
+        build_cleanup_plan_parts_fn: Callable[..., tuple[list[TaskFileItem], list[Any], list[TaskHistoryItem]]],
         list_history_fn: Callable[..., Any] = list_transfer_history,
         get_history_fn: Callable[[int], Any] = get_transfer_history,
         save_state: Callable[[dict[str, Any]], None] = lambda _: None,
         wake_worker: Callable[[], None] = lambda: None,
-        clock: Callable[[], float] = time.time,
+        clock: Callable[[], float] = lambda: 0.0,
     ) -> None:
         self._client = http_client
         self._downloaders = downloader_bridge
@@ -464,8 +428,8 @@ class ReleaseLocalManager:
         self._download_roots_provider = download_roots_provider
         self._exclude_words_provider = exclude_words_provider
         self._is_non_main_feature_fn = is_non_main_feature_fn
-        self._find_related_torrents_fn = find_related_torrents_fn
-        self._has_peer_in_folder_fn = has_peer_in_folder_fn
+        self._resolve_source_and_torrents_fn = resolve_source_and_torrents_fn
+        self._build_cleanup_plan_parts_fn = build_cleanup_plan_parts_fn
         self._list_history_fn = list_history_fn
         self._get_history_fn = get_history_fn
         self._save_state = save_state
@@ -477,10 +441,7 @@ class ReleaseLocalManager:
         self._enabled = False
         self._confirmed = False
         self._min_seeding_days = DEFAULT_RELEASE_MIN_DAYS
-        self._min_seeding_seconds_override: Optional[float] = None
-
         self._active_jobs: dict[str, ReleaseJob] = {}
-        self._completed_groups: dict[str, float] = {}
         self._small_confirm_items: dict[str, ReleaseSmallConfirmItem] = {}
         self._confirmed_small_groups: dict[str, dict[str, int]] = {}
         self._kept_local_groups: set[str] = set()
@@ -503,25 +464,12 @@ class ReleaseLocalManager:
 
     def _min_seeding_seconds(self) -> float:
         with self._lock:
-            if self._min_seeding_seconds_override is not None:
-                return max(0.0, self._min_seeding_seconds_override)
             return float(self._min_seeding_days) * 86400.0
 
-    def configure(
-        self,
-        *,
-        enabled: bool,
-        min_seeding_days: int = DEFAULT_RELEASE_MIN_DAYS,
-        confirmed_from_config: Optional[bool] = None,
-        min_seeding_seconds_override: Optional[float] = None,
-    ) -> None:
-        days = max(0, int(min_seeding_days))
+    def configure(self, *, enabled: bool, min_seeding_days: int = DEFAULT_RELEASE_MIN_DAYS) -> None:
         with self._lock:
             self._enabled = bool(enabled)
-            self._min_seeding_days = days
-            self._min_seeding_seconds_override = min_seeding_seconds_override
-            if confirmed_from_config is True:
-                self._confirmed = True
+            self._min_seeding_days = max(0, int(min_seeding_days))
 
     def load_persisted(self, raw: Any) -> None:
         if not isinstance(raw, dict):
@@ -542,67 +490,49 @@ class ReleaseLocalManager:
                     smalls[s.group_id] = s
                 except Exception:  # noqa: BLE001
                     continue
-        raw_conf_small = raw.get("confirmed_small_groups")
         conf_small: dict[str, dict[str, int]] = {}
-        if isinstance(raw_conf_small, dict):
-            for gid, mp in raw_conf_small.items():
+        if isinstance(raw_cs := raw.get("confirmed_small_groups"), dict):
+            for gid, mp in raw_cs.items():
                 if isinstance(gid, str) and isinstance(mp, dict):
                     conf_small[gid] = {str(k): int(v) for k, v in mp.items() if isinstance(v, int)}
-        raw_comp = raw.get("completed_groups")
-        comp: dict[str, float] = {str(k): float(v) for k, v in raw_comp.items() if isinstance(v, (int, float))} if isinstance(raw_comp, dict) else {}
         kept = {str(x) for x in (raw.get("kept_local_groups") or ()) if isinstance(x, str) and x}
         with self._lock:
-            self._confirmed = bool(raw.get("confirmed", False)) or self._confirmed
+            self._confirmed = bool(raw.get("confirmed", False))
             self._active_jobs = jobs
             self._small_confirm_items = smalls
             self._confirmed_small_groups = conf_small
             self._kept_local_groups = kept
-            self._completed_groups = comp
 
     def _persist_locked(self) -> None:
-        payload = {
+        self._save_state({
             "confirmed": self._confirmed,
             "active_jobs": [j.model_dump(mode="json") for j in self._active_jobs.values()],
             "small_confirm_items": [s.model_dump(mode="json") for s in self._small_confirm_items.values()],
             "confirmed_small_groups": dict(self._confirmed_small_groups),
             "kept_local_groups": sorted(self._kept_local_groups),
-            "completed_groups": dict(self._completed_groups),
-        }
-        self._save_state(payload)
+        })
 
     def get_status(self) -> ReleaseLocalStatus:
         with self._lock:
             return ReleaseLocalStatus(
-                enabled=self._enabled,
-                confirmed=self._confirmed,
-                min_seeding_days=self._min_seeding_days,
+                enabled=self._enabled, confirmed=self._confirmed, min_seeding_days=self._min_seeding_days,
                 active_jobs=sorted((j.model_copy(deep=True) for j in self._active_jobs.values()), key=lambda x: x.created_at),
                 small_confirm_items=sorted((s.model_copy(deep=True) for s in self._small_confirm_items.values()), key=lambda x: x.created_at, reverse=True),
             )
 
     def attention_items(self) -> list[AttentionItem]:
-        """将网盘较小待确认事项与进行中释放等待提示合并为标准 AttentionItem。"""
         out: list[AttentionItem] = []
         with self._lock:
             for item in self._small_confirm_items.values():
                 out.append(AttentionItem(
-                    item_id=f"release_small:{item.group_id}",
-                    title=item.title,
-                    category="release_confirm",
-                    reason=item.reason,
-                    size=item.local_size,
-                    retryable=False,
-                    created_at=item.created_at,
+                    item_id=f"release_small:{item.group_id}", title=item.title, category="release_confirm",
+                    reason=item.reason, size=item.local_size, retryable=False, created_at=item.created_at,
                 ))
             for job in self._active_jobs.values():
-                if job.last_error:
+                if job.last_error and (job.phase != "delete_media" or any(f.media_deleted for f in job.files)):
                     out.append(AttentionItem(
-                        item_id=f"release_job:{job.job_id}",
-                        title=job.title,
-                        category="manual_check",
-                        reason=job.last_error,
-                        retryable=True,
-                        created_at=job.created_at,
+                        item_id=f"release_job:{job.job_id}", title=job.title, category="manual_check",
+                        reason=job.last_error, retryable=True, created_at=job.created_at,
                     ))
         return out
 
@@ -617,10 +547,22 @@ class ReleaseLocalManager:
                 return None
             return min(max(0.0, j.retry_after - now) for j in self._active_jobs.values())
 
-    def confirm_initial_list(self) -> ReleaseLocalStatus:
+    def _clear_group_notices(self, group_id: str) -> None:
+        for prefix in _NOTICE_PREFIXES:
+            self._executor.clear_attention(f"{prefix}{group_id}")
+
+    def confirm_initial_list(self, keep_local_group_ids: Sequence[str] = ()) -> ReleaseLocalStatus:
+        cleaned = [gid.strip() for gid in keep_local_group_ids if isinstance(gid, str) and gid.strip()]
         with self._lock:
             self._confirmed = True
+            for gid in cleaned:
+                self._kept_local_groups.add(gid)
+                self._small_confirm_items.pop(gid, None)
+                self._confirmed_small_groups.pop(gid, None)
+                self._cached_groups.pop(gid, None)
             self._persist_locked()
+        for gid in cleaned:
+            self._clear_group_notices(gid)
         return self.get_status()
 
     def decide_small_group(self, group_id: str, action: Literal["force_release", "keep_local"]) -> bool:
@@ -637,21 +579,59 @@ class ReleaseLocalManager:
             else:
                 self._kept_local_groups.add(gid)
                 self._confirmed_small_groups.pop(gid, None)
+                self._cached_groups.pop(gid, None)
             self._persist_locked()
             return True
 
     def ignore_item(self, item_id: str) -> bool:
+        """忽略释放本地的任意「需要处理」项，等同将该组记为保留本地，不再反复提示。"""
         raw = item_id.strip()
         if raw.startswith("release_small:"):
             return self.decide_small_group(raw, "keep_local")
+        for prefix in _NOTICE_PREFIXES:
+            if raw.startswith(prefix):
+                gid = raw.removeprefix(prefix)
+                if not gid:
+                    return False
+                with self._lock:
+                    self._kept_local_groups.add(gid)
+                    self._cached_groups.pop(gid, None)
+                    self._persist_locked()
+                self._executor.clear_attention(raw)
+                return True
         if raw.startswith("release_job:"):
             jid = raw.removeprefix("release_job:")
             with self._lock:
-                if jid in self._active_jobs:
-                    self._active_jobs.pop(jid, None)
-                    self._persist_locked()
-                    return True
+                job = self._active_jobs.pop(jid, None)
+                if job is None:
+                    return False
+                self._kept_local_groups.add(job.group_id)
+                self._cached_groups.pop(job.group_id, None)
+                self._persist_locked()
+            for tid in job.source_cleanup_task_ids:
+                self._executor.ignore_task(tid)
+            return True
         return False
+
+    def retry_item_now(self, item_id: str) -> bool:
+        """立即唤醒卡住的释放任务及其关联清理任务。"""
+        raw = item_id.strip()
+        target_jid = raw.removeprefix("release_job:") if raw.startswith("release_job:") else None
+        task_ids: list[str] = []
+        found = False
+        with self._lock:
+            for jid, job in list(self._active_jobs.items()):
+                if jid == target_jid or raw in job.source_cleanup_task_ids:
+                    self._active_jobs[jid] = job.model_copy(update={"retry_after": 0.0})
+                    task_ids.extend(job.source_cleanup_task_ids)
+                    found = True
+            if found:
+                self._persist_locked()
+        for tid in task_ids:
+            self._executor.retry_task_now(tid)
+        if found:
+            self._wake_worker()
+        return found
 
     def _query_all_success_history(self) -> list[Any]:
         seen, out, page_num = set(), [], 1
@@ -669,65 +649,51 @@ class ReleaseLocalManager:
             page_num += 1
         return out
 
-    def _build_plex_index(self, srv: PlexServerStatus) -> Optional[_PlexReleaseIndex]:
+    def _build_plex_index(
+        self,
+        srv: PlexServerStatus,
+        *,
+        wanted_movie_2: frozenset[tuple[str, ...]],
+        wanted_show_3: frozenset[tuple[str, ...]],
+        wanted_show_2: frozenset[tuple[str, ...]],
+    ) -> Optional[_PlexReleaseIndex]:
         ep = self._endpoints_provider().get(srv.name)
         if ep is None or not srv.server_id:
             return None
-        items: list[PlexMediaItemInfo] = []
+        index = _PlexReleaseIndex(srv)
         for lib in srv.libraries:
             if lib.type not in SUPPORTED_SECTION_TYPES:
                 continue
             try:
-                items.extend(self._client.fetch_section_media_index(ep, lib.id, lib.type))
+                for item in self._client.iter_section_media_items(ep, lib.id, lib.type):
+                    index.ingest(item, wanted_movie_2=wanted_movie_2, wanted_show_3=wanted_show_3, wanted_show_2=wanted_show_2)
             except PlexClientError as exc:
                 logger.warning(f"Cirvel 读取 Plex「{srv.name}」媒体库「{lib.title}」列表失败：{exc}")
                 return None
-        return _PlexReleaseIndex(srv, items)
+        return index
 
-    def _evaluate_for_servers(
-        self,
-        target_server_uuid: Optional[str] = None,
-    ) -> tuple[list[_CandidateGroup], list[str]]:
-        """按第八节条件 1~3 评估可释放组（以种子为单位，绝不访问网盘）。"""
+    def _evaluate_for_servers(self, target_server_uuid: Optional[str] = None) -> tuple[list[_CandidateGroup], list[str]]:
+        """先对整理记录与 Plex 筛出存在 STRM 的条目，再按种子分组核对做种时长与完整性。"""
         now = self._clock()
         min_secs = self._min_seeding_seconds()
         skipped_notes: list[str] = []
 
-        servers = [
-            s for s in self._servers_provider()
-            if s.server_id and (target_server_uuid is None or s.server_id == target_server_uuid)
-        ]
+        servers = [s for s in self._servers_provider() if s.server_id and (target_server_uuid is None or s.server_id == target_server_uuid)]
         if not servers:
             return [], ["尚未检测到可用的 Plex 服务器"]
 
-        plex_indexes: list[_PlexReleaseIndex] = []
-        for srv in servers:
-            idx = self._build_plex_index(srv)
-            if idx is None:
-                skipped_notes.append(f"暂时无法完整读取 Plex「{srv.name}」的媒体库列表")
-            else:
-                plex_indexes.append(idx)
-        if not plex_indexes:
-            return [], skipped_notes
-
-        try:
-            inventory = self._downloaders.inspect_all()
-        except DownloaderQueryError as exc:
-            return [], [str(exc)]
-
-        # 条件 1：成功的本地媒体库整理记录，同一 dest 去重取最新，磁盘文件存在；非移动方式须源文件也在本地。
-        raw_rows = self._query_all_success_history()
+        # 1. 先查本地成功整理记录，提取待查路径尾段以流式过滤 Plex 列表。
         latest_by_dest: dict[str, Any] = {}
-        for rec in raw_rows:
-            if rec.status is not True or not is_local_storage(rec.dest_storage):
-                continue
-            dest_norm = normalize_posix_path(str(rec.dest or ""))
-            if dest_norm and dest_norm not in latest_by_dest:
-                latest_by_dest[dest_norm] = rec
+        for rec in self._query_all_success_history():
+            if rec.status is True and is_local_storage(rec.dest_storage) and (d := normalize_posix_path(str(rec.dest or ""))):
+                latest_by_dest.setdefault(d, rec)
 
-        eligible_records: list[tuple[Any, str, os.stat_result, Optional[str], bool]] = []
+        raw_records: list[tuple[Any, str, os.stat_result, Optional[str], bool, Optional[MediaTypeKind], str]] = []
+        movie_2: set[tuple[str, ...]] = set()
+        show_3: set[tuple[str, ...]] = set()
+        show_2: set[tuple[str, ...]] = set()
         for dest_norm, rec in latest_by_dest.items():
-            is_move = _is_move_mode(rec.mode)
+            is_move = str(rec.mode or "").strip().lower() in _MOVE_MODES
             src_norm = normalize_posix_path(str(rec.src or "")) or None
             if not is_move and (not src_norm or not is_local_storage(rec.src_storage)):
                 continue
@@ -737,70 +703,94 @@ class ReleaseLocalManager:
                 continue
             if not stat.S_ISREG(dst_st.st_mode):
                 continue
-            eligible_records.append((rec, dest_norm, dst_st, src_norm, is_move))
+            segs = path_parts(dest_norm)
+            if len(segs) < 2:
+                continue
+            mtype = _record_media_type(rec.type)
+            sec_type = "show" if mtype == "tv" else "movie"
+            if sec_type == "movie":
+                movie_2.add(fold_parts(segs[-2:]))
+            else:
+                show_2.add(fold_parts(segs[-2:]))
+                if len(segs) >= 3:
+                    show_3.add(fold_parts(segs[-3:]))
+            raw_records.append((rec, dest_norm, dst_st, src_norm, is_move, mtype, sec_type))
 
-        # 为每条记录找全相关种子（按第六节规则），再以种子为单位并查集分组。
-        protected = self._executor.protected_tags_folded
-        video_exts = host_video_extensions()
-        exclude_words = tuple(self._exclude_words_provider())
-        any_dl_unavailable = bool(inventory.unavailable_downloaders)
-        if any_dl_unavailable:
-            skipped_notes.append(f"下载器（{'、'.join(sorted(inventory.unavailable_downloaders))}）离线，带种子的条目暂不评估释放")
+        if not raw_records:
+            self._replace_cached_groups([], target_server_uuid)
+            return [], []
 
-        record_info: dict[int, dict[str, Any]] = {}
+        # 2. 流式扫 Plex，仅保留命中的本地条目与 STRM 编号，无 STRM 的记录直接跳过不找种子。
+        f_m2, f_s3, f_s2 = frozenset(movie_2), frozenset(show_3), frozenset(show_2)
+        plex_indexes: list[_PlexReleaseIndex] = []
+        for srv in servers:
+            if (idx := self._build_plex_index(srv, wanted_movie_2=f_m2, wanted_show_3=f_s3, wanted_show_2=f_s2)) is None:
+                skipped_notes.append(f"暂时无法完整读取 Plex「{srv.name}」的媒体库列表")
+            else:
+                plex_indexes.append(idx)
+        if not plex_indexes:
+            return [], skipped_notes
+
+        strm_entries: dict[int, _RecordEntry] = {}
+        for rec, dest_norm, dst_st, src_norm, is_move, mtype, sec_type in raw_records:
+            for pidx in plex_indexes:
+                if (pm := pidx.find_local_and_strm(dest_norm, section_type=sec_type, local_size=dst_st.st_size)) is not None:
+                    strm_entries[int(rec.id)] = _RecordEntry(
+                        rec=rec, dest=dest_norm, dst_st=dst_st, src=src_norm, is_move=is_move,
+                        mtype=mtype, section_type=sec_type, local_hit=pm[0], strm_ref=pm[1], srv=pidx.server,
+                    )
+                    break
+
+        if not strm_entries:
+            self._replace_cached_groups([], target_server_uuid)
+            return [], skipped_notes
+
+        # 3. 仅对有 STRM 版本的非移动记录巡检下载器与认种。
+        inventory: Optional[DownloaderInventory] = None
+        any_dl_unavailable = False
+        if any(not e.is_move and e.src for e in strm_entries.values()):
+            try:
+                inventory = self._downloaders.inspect_all()
+                if inventory.unavailable_downloaders:
+                    any_dl_unavailable = True
+                    skipped_notes.append(f"下载器（{'、'.join(sorted(inventory.unavailable_downloaders))}）离线，带种子的条目暂不评估释放")
+            except DownloaderQueryError as exc:
+                any_dl_unavailable = True
+                skipped_notes.append(str(exc))
+
+        dl_roots = tuple(self._download_roots_provider())
         torrent_to_hids: dict[tuple[str, str], set[int]] = {}
         torrent_objs: dict[tuple[str, str], TorrentSnapshot] = {}
         single_hids: list[int] = []
 
-        for rec, dest_norm, dst_st, src_norm, is_move in eligible_records:
-            hid = int(rec.id)
-            rec_dl = str(rec.downloader or "").strip() or None
-            rec_hash = str(rec.download_hash or "").strip().lower() or None
-            mtype = _record_media_type(rec.type)
-            section_type = "show" if mtype == "tv" else "movie"
+        for hid, entry in strm_entries.items():
+            if not entry.is_move and entry.src:
+                if any_dl_unavailable or inventory is None:
+                    continue
+                rec = entry.rec
+                src_sz, src_dev, _ = extract_fileitem_meta(rec.src_fileitem)
+                try:
+                    matched_t, _, _, _ = self._resolve_source_and_torrents_fn(
+                        inventory,
+                        src_path=entry.src,
+                        rec_dl=str(rec.downloader or "").strip() or None,
+                        rec_hash=str(rec.download_hash or "").strip().lower() or None,
+                        src_exp_sz=src_sz or entry.dst_st.st_size,
+                        src_dev=src_dev,
+                        roots=dl_roots,
+                    )
+                except (DownloaderQueryError, RetryableStepError, PermanentBlockError):
+                    continue
+                entry.related = matched_t
+                if matched_t:
+                    for tk, tobj in matched_t.items():
+                        torrent_objs[tk] = tobj
+                        torrent_to_hids.setdefault(tk, set()).add(hid)
+                    continue
+            single_hids.append(hid)
 
-            # 匹配 Plex 本地版本与同库/分库 STRM 版本
-            plex_match = None
-            matched_srv: Optional[PlexServerStatus] = None
-            for pidx in plex_indexes:
-                if (res := pidx.find_local_and_strm(dest_norm, section_type=section_type, local_size=dst_st.st_size)) is not None:
-                    plex_match = res
-                    matched_srv = pidx.server
-                    break
-
-            related: dict[tuple[str, str], TorrentSnapshot] = {}
-            dl_blocked = False
-            if not is_move and src_norm:
-                if any_dl_unavailable:
-                    # 存在离线下载器时无法确认全部辅种与保护标签，保守跳过有源文件的记录。
-                    dl_blocked = True
-                else:
-                    src_sz = extract_fileitem_meta(rec.src_fileitem)[0] or dst_st.st_size
-                    try:
-                        matched_t, _fids, _dsz, _vfiles = self._find_related_torrents_fn(
-                            inventory, src_norm, rec_dl, rec_hash, src_sz
-                        )
-                        related = matched_t
-                    except DownloaderQueryError:
-                        dl_blocked = True
-
-            record_info[hid] = {
-                "rec": rec, "dest": dest_norm, "dst_st": dst_st, "src": src_norm,
-                "is_move": is_move, "mtype": mtype, "section_type": section_type,
-                "plex_match": plex_match, "srv": matched_srv, "dl_blocked": dl_blocked,
-                "related": related,
-            }
-            if dl_blocked:
-                continue
-            if related:
-                for tk, tobj in related.items():
-                    torrent_objs[tk] = tobj
-                    torrent_to_hids.setdefault(tk, set()).add(hid)
-            else:
-                single_hids.append(hid)
-
-        # 并查集合并共享种子的全部记录与种子
-        parent_map: dict[tuple[str, str], tuple[str, str]] = {tk: tk for tk in torrent_objs}
+        # 4. 并查集按共享种子分组，整季包要求全部选中正片全有记录与 STRM。
+        parent_map = {tk: tk for tk in torrent_objs}
 
         def find_root(x: tuple[str, str]) -> tuple[str, str]:
             while parent_map[x] != x:
@@ -808,225 +798,181 @@ class ReleaseLocalManager:
                 x = parent_map[x]
             return x
 
-        def union(a: tuple[str, str], b: tuple[str, str]) -> None:
-            ra, rb = find_root(a), find_root(b)
-            if ra != rb:
-                parent_map[rb] = ra
-
-        for info in record_info.values():
-            tkeys = list(info["related"].keys())
+        for entry in strm_entries.values():
+            tkeys = list(entry.related.keys())
             for other in tkeys[1:]:
-                union(tkeys[0], other)
+                ra, rb = find_root(tkeys[0]), find_root(other)
+                if ra != rb:
+                    parent_map[rb] = ra
 
         comp_torrents: dict[tuple[str, str], list[tuple[str, str]]] = {}
         for tk in torrent_objs:
             comp_torrents.setdefault(find_root(tk), []).append(tk)
 
         with self._lock:
-            active_gids = {j.group_id for j in self._active_jobs.values()}
-            kept_gids = set(self._kept_local_groups)
-            pending_small_gids = set(self._small_confirm_items.keys())
+            excluded_gids = {j.group_id for j in self._active_jobs.values()} | self._kept_local_groups | set(self._small_confirm_items)
 
+        protected = self._executor.protected_tags_folded
+        video_exts = host_video_extensions()
+        exclude_words = tuple(self._exclude_words_provider())
         results: list[_CandidateGroup] = []
 
-        # A. 评估每个种子组（整季包所有正片必须全部满足才一起释放！）
-        for root_key, tkeys in sorted(comp_torrents.items()):
+        for tkeys in comp_torrents.values():
             tkeys_sorted = sorted(tkeys)
-            group_hash = hashlib.sha1("|".join(f"{d}:{h}" for d, h in tkeys_sorted).encode("utf-8")).hexdigest()[:12]
-            group_id = f"torrent:{group_hash}"
-            if group_id in active_gids or group_id in kept_gids or group_id in pending_small_gids:
+            group_id = f"torrent:{hashlib.sha1('|'.join(f'{d}:{h}' for d, h in tkeys_sorted).encode()).hexdigest()[:12]}"
+            if group_id in excluded_gids or inventory is None:
                 continue
 
             torrents = [torrent_objs[tk] for tk in tkeys_sorted]
-            group_hids: set[int] = set()
-            for tk in tkeys_sorted:
-                group_hids.update(torrent_to_hids.get(tk, ()))
-
-            # 条件 3：全部关联种子都无保护标签、不在下载中、且做种时长满门槛
-            seed_ok = True
             min_group_seeding: Optional[float] = None
             for t in torrents:
                 try:
                     check_torrent_guard(t, protected_tags_folded=protected)
                 except Exception:  # noqa: BLE001
-                    seed_ok = False
+                    min_group_seeding = None
                     break
-                if t.is_downloading:
-                    seed_ok = False
-                    break
-                s_sec = effective_seeding_seconds(t, now=now)
-                if s_sec is None or s_sec < min_secs:
-                    seed_ok = False
+                if t.is_downloading or (s_sec := effective_seeding_seconds(t, now=now)) is None or s_sec < min_secs:
+                    min_group_seeding = None
                     break
                 min_group_seeding = s_sec if min_group_seeding is None else min(min_group_seeding, s_sec)
-            if not seed_ok:
+            if min_group_seeding is None:
                 continue
 
-            # 整季包原子性：每个种子里全部选中的正片视频文件都必须有合格整理记录 + STRM 版本！
-            group_infos = [record_info[h] for h in sorted(group_hids)]
-            if not group_infos or any(inf["dl_blocked"] or inf["plex_match"] is None for inf in group_infos):
+            group_hids = sorted({h for tk in tkeys_sorted for h in torrent_to_hids.get(tk, ())})
+            group_entries = [strm_entries[h] for h in group_hids]
+            if not group_entries or len({e.srv.server_id for e in group_entries}) != 1:
                 continue
-            srv_ids = {inf["srv"].server_id for inf in group_infos if inf["srv"] is not None}
-            if len(srv_ids) != 1:
-                continue
-
-            # 收集本组全部源文件路径与 inode，核对种子清单里的每个正片是否全覆盖
-            covered_paths: set[str] = set()
-            covered_inodes: set[tuple[int, int]] = set()
-            for inf in group_infos:
-                if inf["src"]:
-                    covered_paths.add(inf["src"])
-                    try:
-                        sst = os.lstat(inf["src"])
-                        if stat.S_ISREG(sst.st_mode):
-                            covered_inodes.add((sst.st_dev, sst.st_ino))
-                    except OSError:
-                        pass
-
-            pack_complete = True
-            for t in torrents:
-                try:
-                    t_files = inventory.get_files(t)
-                except DownloaderQueryError:
-                    pack_complete = False
-                    break
-                ref_sz = max((f.size for f in t_files if f.wanted and is_video_path(f.raw_name, video_exts)), default=0)
-                main_videos = [
-                    f for f in t_files
-                    if f.wanted and is_video_path(f.raw_name, video_exts)
-                    and not self._is_non_main_feature_fn(f, t.name, ref_sz, exclude_words)
-                ]
-                if not main_videos:
-                    pack_complete = False
-                    break
-                for mv in main_videos:
-                    if not mv.mapped_path:
-                        pack_complete = False
-                        break
-                    if mv.mapped_path in covered_paths:
-                        continue
-                    try:
-                        mst = os.lstat(mv.mapped_path)
-                        if stat.S_ISREG(mst.st_mode) and (mst.st_dev, mst.st_ino) in covered_inodes:
-                            continue
-                    except OSError:
-                        pass
-                    # 另存辅种按相对路径与大小对上本组源文件
-                    if any(
-                        inf["src"] and inf["src"].endswith("/" + mv.canonical_rel_path.lstrip("/"))
-                        and sizes_match(extract_fileitem_meta(inf["rec"].src_fileitem)[0] or inf["dst_st"].st_size, mv.size)
-                        for inf in group_infos
-                    ):
-                        continue
-                    pack_complete = False
-                    break
-                if not pack_complete:
-                    break
-            if not pack_complete:
+            if not self._torrent_pack_fully_covered(torrents, group_entries, inventory, video_exts, exclude_words):
                 continue
 
-            specs = self._build_file_specs(group_infos)
-            if not specs:
-                continue
-            freed_est = self._estimate_freed_bytes(group_infos, torrents, inventory)
-            head = group_infos[0]["rec"]
-            title = str(head.title or "").strip() or PurePosixPath(group_infos[0]["dest"]).stem
-            results.append(_CandidateGroup(
-                group_id=group_id,
-                title=title,
-                year=parse_optional_int(head.year),
-                media_type=group_infos[0]["mtype"],
-                poster=str(head.image or "").strip() or None,
-                server_id=specs[0].plex_server_id,
-                server_name=specs[0].plex_server_name,
-                seeding_seconds=min_group_seeding,
-                torrent_names=[t.name or t.hash for t in torrents],
-                estimated_freed_bytes=freed_est,
-                files=specs,
+            results.append(self._build_candidate_group(
+                group_id=group_id, entries=group_entries, torrents=torrents,
+                seeding_seconds=min_group_seeding, inventory=inventory,
             ))
 
-        # B. 评估无种子的单条记录（整理满 min_days 天，移动整理不要求源文件）
         for hid in single_hids:
             group_id = f"single:{hid}"
-            if group_id in active_gids or group_id in kept_gids or group_id in pending_small_gids:
+            if group_id in excluded_gids:
                 continue
-            inf = record_info[hid]
-            if inf["plex_match"] is None:
-                continue
-            rec = inf["rec"]
-            rec_ts = _parse_transfer_date(rec.date)
+            entry = strm_entries[hid]
+            rec_ts = _parse_transfer_date(entry.rec.date)
             if rec_ts is None or (now - rec_ts) < min_secs:
                 continue
-            specs = self._build_file_specs([inf])
-            if not specs:
-                continue
-            freed_est = self._estimate_freed_bytes([inf], [], inventory)
-            title = str(rec.title or "").strip() or PurePosixPath(inf["dest"]).stem
-            results.append(_CandidateGroup(
-                group_id=group_id,
-                title=title,
-                year=parse_optional_int(rec.year),
-                media_type=inf["mtype"],
-                poster=str(rec.image or "").strip() or None,
-                server_id=specs[0].plex_server_id,
-                server_name=specs[0].plex_server_name,
-                seeding_seconds=now - rec_ts,
-                torrent_names=[],
-                estimated_freed_bytes=freed_est,
-                files=specs,
+            results.append(self._build_candidate_group(
+                group_id=group_id, entries=[entry], torrents=(),
+                seeding_seconds=now - rec_ts, inventory=inventory,
             ))
 
-        with self._lock:
-            for grp in results:
-                self._cached_groups[grp.group_id] = grp
+        self._replace_cached_groups(results, target_server_uuid)
         return results, skipped_notes
 
-    @staticmethod
-    def _build_file_specs(infos: Sequence[dict[str, Any]]) -> list[ReleaseGroupFileSpec]:
-        specs: list[ReleaseGroupFileSpec] = []
-        for inf in infos:
-            rec, srv, pm = inf["rec"], inf["srv"], inf["plex_match"]
-            if srv is None or not srv.server_id or pm is None:
-                return []
-            local_item, local_part, strm_item, strm_part = pm
-            if strm_part.part_id is None:
-                return []
-            title = str(rec.title or "").strip() or PurePosixPath(inf["dest"]).stem
-            if rec.seasons or rec.episodes:
-                title = f"{title} {rec.seasons or ''}{rec.episodes or ''}".strip()
-            specs.append(ReleaseGroupFileSpec(
-                history_id=int(rec.id),
-                title=title,
-                local_mp_path=inf["dest"],
-                local_plex_path=local_part.part_file,
-                local_size=inf["dst_st"].st_size,
-                src_path=None if inf["is_move"] else inf["src"],
-                src_storage=str(rec.src_storage or "local").strip() or "local",
-                mode=str(rec.mode or "link").strip(),
-                downloader=str(rec.downloader or "").strip() or None,
-                download_hash=str(rec.download_hash or "").strip().lower() or None,
-                plex_server_name=srv.name,
-                plex_server_id=srv.server_id,
-                local_section_id=local_item.section_id,
-                local_section_type=local_item.section_type,
-                local_rating_key=local_item.rating_key,
-                local_plex_dir=local_part.plex_dir,
-                strm_section_id=strm_item.section_id,
-                strm_section_type=strm_item.section_type,
-                strm_rating_key=strm_item.rating_key,
-                strm_part_id=strm_part.part_id,
-                strm_path=strm_part.part_file,
-                strm_plex_size=strm_part.size,
-            ))
-        return specs
+    def _build_candidate_group(
+        self,
+        *,
+        group_id: str,
+        entries: Sequence[_RecordEntry],
+        torrents: Sequence[TorrentSnapshot],
+        seeding_seconds: float,
+        inventory: Optional[DownloaderInventory],
+    ) -> _CandidateGroup:
+        specs = [self._make_file_spec(e) for e in entries]
+        head = entries[0]
+        return _CandidateGroup(
+            group_id=group_id,
+            title=str(head.rec.title or "").strip() or PurePosixPath(head.dest).stem,
+            year=parse_optional_int(head.rec.year), media_type=head.mtype,
+            poster=str(head.rec.image or "").strip() or None,
+            server_id=specs[0].plex_server_id, server_name=specs[0].plex_server_name,
+            seeding_seconds=seeding_seconds, torrent_names=[t.name or t.hash for t in torrents],
+            estimated_freed_bytes=self._estimate_freed_bytes(entries, torrents, inventory),
+            files=specs,
+        )
+
+    def _replace_cached_groups(self, results: Sequence[_CandidateGroup], target_server_uuid: Optional[str]) -> None:
+        with self._lock:
+            if target_server_uuid is None:
+                self._cached_groups = {g.group_id: g for g in results}
+            else:
+                kept = {gid: g for gid, g in self._cached_groups.items() if g.server_id != target_server_uuid}
+                for g in results:
+                    kept[g.group_id] = g
+                self._cached_groups = kept
+
+    def _torrent_pack_fully_covered(
+        self,
+        torrents: Sequence[TorrentSnapshot],
+        entries: Sequence[_RecordEntry],
+        inventory: DownloaderInventory,
+        video_exts: frozenset[str],
+        exclude_words: Sequence[str],
+    ) -> bool:
+        """整季包中每个选中正片都必须对应到本组已找到 STRM 的整理记录，缺一集整包不动。"""
+        covered_paths: set[str] = set()
+        covered_inodes: set[tuple[int, int]] = set()
+        for e in entries:
+            if e.src:
+                covered_paths.add(e.src)
+                try:
+                    sst = os.lstat(e.src)
+                    if stat.S_ISREG(sst.st_mode):
+                        covered_inodes.add((sst.st_dev, sst.st_ino))
+                except OSError:
+                    pass
+
+        for t in torrents:
+            try:
+                t_files = inventory.get_files(t)
+            except DownloaderQueryError:
+                return False
+            ref_sz = max((f.size for f in t_files if f.wanted and is_video_path(f.raw_name, video_exts)), default=0)
+            main_videos = [
+                f for f in t_files
+                if f.wanted and is_video_path(f.raw_name, video_exts)
+                and not self._is_non_main_feature_fn(f, t.name, ref_sz, exclude_words)
+            ]
+            if not main_videos:
+                return False
+            for mv in main_videos:
+                if not mv.mapped_path:
+                    return False
+                if mv.mapped_path in covered_paths:
+                    continue
+                try:
+                    mst = os.lstat(mv.mapped_path)
+                    if stat.S_ISREG(mst.st_mode) and (mst.st_dev, mst.st_ino) in covered_inodes:
+                        continue
+                except OSError:
+                    pass
+                if any(
+                    e.src and e.src.endswith("/" + mv.canonical_rel_path.lstrip("/"))
+                    and sizes_match(extract_fileitem_meta(e.rec.src_fileitem)[0] or e.dst_st.st_size, mv.size)
+                    for e in entries
+                ):
+                    continue
+                return False
+        return True
 
     @staticmethod
-    def _estimate_freed_bytes(
-        infos: Sequence[dict[str, Any]],
-        torrents: Sequence[TorrentSnapshot],
-        inventory: DownloaderInventory,
-    ) -> int:
-        """按 inode 去重估算释放本地媒体文件与源文件可腾出的真实磁盘字节。"""
+    def _make_file_spec(entry: _RecordEntry) -> ReleaseGroupFileSpec:
+        rec, lh, sr = entry.rec, entry.local_hit, entry.strm_ref
+        title = str(rec.title or "").strip() or PurePosixPath(entry.dest).stem
+        if rec.seasons or rec.episodes:
+            title = f"{title} {rec.seasons or ''}{rec.episodes or ''}".strip()
+        return ReleaseGroupFileSpec(
+            history_id=int(rec.id), title=title, local_mp_path=entry.dest, local_plex_path=lh.part_file,
+            local_size=entry.dst_st.st_size, src_path=None if entry.is_move else entry.src,
+            src_storage=str(rec.src_storage or "local").strip() or "local", mode=str(rec.mode or "link").strip(),
+            downloader=str(rec.downloader or "").strip() or None,
+            download_hash=str(rec.download_hash or "").strip().lower() or None,
+            plex_server_name=entry.srv.name, plex_server_id=entry.srv.server_id or "",
+            local_section_id=lh.section_id, local_section_type=lh.section_type,
+            local_rating_key=lh.rating_key, local_plex_dir=lh.plex_dir,
+            strm_section_id=sr.section_id, strm_section_type=sr.section_type,
+            strm_rating_key=sr.rating_key, strm_part_id=sr.part_id, strm_path=sr.part_file,
+        )
+
+    @staticmethod
+    def _estimate_freed_bytes(entries: Sequence[_RecordEntry], torrents: Sequence[TorrentSnapshot], inventory: Optional[DownloaderInventory]) -> int:
         seen_inodes: set[tuple[int, int]] = set()
         total = 0
 
@@ -1038,41 +984,33 @@ class ReleaseLocalManager:
                 st = os.lstat(p)
             except OSError:
                 return
-            if not stat.S_ISREG(st.st_mode):
-                return
-            ino = (st.st_dev, st.st_ino)
-            if ino not in seen_inodes:
+            if stat.S_ISREG(st.st_mode) and (ino := (st.st_dev, st.st_ino)) not in seen_inodes:
                 seen_inodes.add(ino)
                 total += st.st_size
 
-        for inf in infos:
-            add_path(inf["dest"])
-            if not inf["is_move"]:
-                add_path(inf["src"])
-        for t in torrents:
-            try:
-                for f in inventory.get_files(t):
-                    add_path(f.mapped_path)
-            except DownloaderQueryError:
-                continue
+        for e in entries:
+            add_path(e.dest)
+            if not e.is_move:
+                add_path(e.src)
+        if inventory is not None:
+            for t in torrents:
+                try:
+                    for f in inventory.get_files(t):
+                        add_path(f.mapped_path)
+                except DownloaderQueryError:
+                    continue
         return total
 
     def preview_candidates(self) -> ReleasePreviewData:
-        """首次清单与状态预览（不访问网盘）。"""
         groups, notes = self._evaluate_for_servers(None)
         previews = [g.to_preview() for g in groups]
         return ReleasePreviewData(
-            enabled=self.enabled,
-            confirmed=self.confirmed,
-            min_seeding_days=self.min_seeding_days,
-            total_groups=len(previews),
-            total_estimated_freed_bytes=sum(g.estimated_freed_bytes for g in previews),
-            groups=previews,
-            skipped_notes=notes,
+            enabled=self.enabled, confirmed=self.confirmed, min_seeding_days=self.min_seeding_days,
+            total_groups=len(previews), total_estimated_freed_bytes=sum(g.estimated_freed_bytes for g in previews),
+            groups=previews, skipped_notes=notes,
         )
 
     def build_release_list(self, server_uuid: str) -> dict[str, Any]:
-        """POST /release/list：仅在功能开启且用户已确认首次清单时返回待查组。"""
         if not self.enabled or not self.confirmed or not server_uuid:
             return {"groups": []}
         groups, _ = self._evaluate_for_servers(server_uuid)
@@ -1086,7 +1024,6 @@ class ReleaseLocalManager:
         checked_at: int,
         files_result: Sequence[dict[str, Any]],
     ) -> tuple[int, dict[str, Any]]:
-        """POST /release/result：校验时效、去重、比大小，通过即落盘建单，网盘较小则列给用户确认。"""
         if not self.enabled or not self.confirmed:
             return 200, {"status": "ignored", "reason": "release_local_disabled"}
 
@@ -1097,90 +1034,60 @@ class ReleaseLocalManager:
         with self._lock:
             if any(j.group_id == group_id for j in self._active_jobs.values()):
                 return 200, {"status": "duplicate"}
-            if (prev_done := self._completed_groups.get(group_id)) is not None and (now - prev_done) < _CHECK_RESULT_MAX_AGE_SECONDS:
-                return 200, {"status": "duplicate"}
             if group_id in self._kept_local_groups:
                 return 200, {"status": "ignored", "reason": "kept_local"}
             group = self._cached_groups.get(group_id)
 
         if group is None:
-            # 进程刚重启缓存为空时，按该服务器现算一次定位对应 group_id。
             groups, _ = self._evaluate_for_servers(server_uuid)
             group = next((g for g in groups if g.group_id == group_id), None)
         if group is None or group.server_id != server_uuid:
             return 200, {"status": "ignored", "reason": "group_not_found"}
 
-        by_part_id: dict[int, dict[str, Any]] = {}
-        for item in files_result:
-            by_part_id[int(item["strm_part_id"])] = item
-
-        # 组里有一个不是 ok 就不能释放
-        non_ok_statuses: set[str] = set()
-        for f in group.files:
-            res = by_part_id.get(f.strm_part_id)
-            if res is None:
-                non_ok_statuses.add("unknown")
-            elif res["status"] != "ok":
-                non_ok_statuses.add(str(res["status"]))
-
-        if non_ok_statuses:
-            if "unsafe" in non_ok_statuses:
+        by_part_id = {int(item["strm_part_id"]): item for item in files_result}
+        non_ok = {
+            "unknown" if (res := by_part_id.get(f.strm_part_id)) is None else str(res["status"])
+            for f in group.files
+            if by_part_id.get(f.strm_part_id) is None or by_part_id[f.strm_part_id]["status"] != "ok"
+        }
+        if non_ok:
+            if "unsafe" in non_ok:
                 self._executor.add_attention(
-                    item_id=f"release_unsafe:{group_id}",
-                    title=group.title,
-                    category="manual_check",
-                    reason="STRM 指向的文件和正要删的本地文件在同一块盘或是同一份，已停止释放，请核对 STRM 配置",
-                    retryable=False,
+                    item_id=f"release_unsafe:{group_id}", title=group.title, category="manual_check",
+                    reason="STRM 指向的文件和正要删的本地文件在同一块盘或是同一份，已停止释放，请核对 STRM 配置", retryable=False,
                 )
-            elif "unavailable" in non_ok_statuses:
+            elif "unavailable" in non_ok:
                 self._executor.add_attention(
-                    item_id=f"release_unavail:{group_id}",
-                    title=group.title,
-                    category="manual_check",
-                    reason="网盘上的 STRM 暂时打不开或文件已不存在，未释放本地文件",
-                    retryable=False,
+                    item_id=f"release_unavail:{group_id}", title=group.title, category="manual_check",
+                    reason="网盘上的 STRM 暂时打不开或文件已不存在，未释放本地文件", retryable=False,
                 )
-            return 200, {"status": "skipped", "reasons": sorted(non_ok_statuses)}
+            return 200, {"status": "skipped", "reasons": sorted(non_ok)}
 
-        # 全部 ok：由插件比对网盘大小与本地大小
-        total_local = 0
-        total_cloud = 0
-        smaller_found = False
+        total_local = total_cloud = 0
+        smaller = False
         strm_sizes: dict[str, int] = {}
         updated_files: list[ReleaseGroupFileSpec] = []
         for f in group.files:
-            res = by_part_id[f.strm_part_id]
-            csize = res.get("size")
+            csize = by_part_id[f.strm_part_id].get("size")
             if not isinstance(csize, int) or isinstance(csize, bool) or csize < 0:
                 self._executor.add_attention(
-                    item_id=f"release_nosize:{group_id}",
-                    title=group.title,
-                    category="manual_check",
-                    reason="网盘未返回有效文件大小，无法确认是否完整，未释放本地文件",
-                    retryable=False,
+                    item_id=f"release_nosize:{group_id}", title=group.title, category="manual_check",
+                    reason="网盘未返回有效文件大小，无法确认是否完整，未释放本地文件", retryable=False,
                 )
                 return 200, {"status": "skipped", "reason": "missing_cloud_size"}
             total_local += f.local_size
             total_cloud += csize
             strm_sizes[str(f.strm_part_id)] = csize
             if csize < f.local_size:
-                smaller_found = True
+                smaller = True
             updated_files.append(f.model_copy(update={"cloud_checked_size": csize}))
 
+        self._clear_group_notices(group_id)
         with self._lock:
-            confirmed_map = self._confirmed_small_groups.get(group_id)
-            small_already_confirmed = confirmed_map is not None and confirmed_map == strm_sizes
-            if smaller_found and not small_already_confirmed:
+            if smaller and self._confirmed_small_groups.get(group_id) != strm_sizes:
                 self._small_confirm_items[group_id] = ReleaseSmallConfirmItem(
-                    group_id=group_id,
-                    title=group.title,
-                    year=group.year,
-                    media_type=group.media_type,
-                    poster=group.poster,
-                    local_size=total_local,
-                    cloud_size=total_cloud,
-                    checked_at=checked_at,
-                    strm_sizes=strm_sizes,
+                    group_id=group_id, title=group.title, year=group.year, media_type=group.media_type, poster=group.poster,
+                    local_size=total_local, cloud_size=total_cloud, checked_at=checked_at, strm_sizes=strm_sizes,
                     reason=f"网盘版本（{format_size(total_cloud)}）比本地文件（{format_size(total_local)}）小，确认后再释放本地文件",
                     created_at=now,
                 )
@@ -1188,20 +1095,12 @@ class ReleaseLocalManager:
                 return 200, {"status": "needs_confirmation"}
 
             job = ReleaseJob(
-                job_id=f"rel:{group_id}:{int(now * 1000)}",
-                group_id=group_id,
-                title=group.title,
-                year=group.year,
-                media_type=group.media_type,
-                poster=group.poster,
-                server_id=group.server_id,
-                server_name=group.server_name,
-                checked_at=checked_at,
-                created_at=now,
-                phase="delete_media",
-                files=updated_files,
+                job_id=f"rel:{group_id}:{int(now * 1000)}", group_id=group_id, title=group.title, year=group.year,
+                media_type=group.media_type, poster=group.poster, server_id=group.server_id, server_name=group.server_name,
+                checked_at=checked_at, created_at=now, phase="delete_media", files=updated_files,
             )
             self._active_jobs[job.job_id] = job
+            self._cached_groups.pop(group_id, None)
             self._confirmed_small_groups.pop(group_id, None)
             self._small_confirm_items.pop(group_id, None)
             self._persist_locked()
@@ -1217,90 +1116,77 @@ class ReleaseLocalManager:
             self._persist_locked()
             return True
 
-    def _abort_job(self, job: ReleaseJob, *, reason: str, category: str = "manual_check") -> None:
+    def _drop_job_quietly(self, job: ReleaseJob, reason: str) -> None:
+        """尚未动手前条件不再满足时只记日志并移除任务，等待下小时自动重查，不打扰用户。"""
+        logger.info(f"Cirvel 释放本地「{job.title}」本次取消，下小时重查：{reason}")
         with self._lock:
             self._active_jobs.pop(job.job_id, None)
             self._persist_locked()
-        self._executor.add_attention(
-            item_id=f"release_abort:{job.job_id}",
-            title=job.title,
-            category=category,  # type: ignore[arg-type]
-            reason=reason,
-            retryable=False,
-        )
 
     def _finish_job(self, job: ReleaseJob, *, activity: Optional[RecentCleanupActivity] = None) -> None:
         with self._lock:
             self._active_jobs.pop(job.job_id, None)
-            self._completed_groups[job.group_id] = self._clock()
-            # 只保留近 256 条去重记录
-            if len(self._completed_groups) > 256:
-                for k in sorted(self._completed_groups, key=lambda x: self._completed_groups[x])[:-256]:
-                    self._completed_groups.pop(k, None)
             self._persist_locked()
         if activity is not None:
             self._executor.add_recent(activity)
 
-    def _reverify_before_delete(self, job: ReleaseJob) -> Optional[str]:
-        """动手前复核全部条件：checked_at 未超 2 小时、整理记录仍在、本地文件大小未变、种子仍合格。"""
+    def _finish_job_stopped(self, job: ReleaseJob) -> None:
+        self._finish_job(job, activity=RecentCleanupActivity(
+            activity_id=f"req:release:{job.group_id}", kind="release_local", title=job.title, year=job.year,
+            media_type=job.media_type, poster=job.poster, item_count=len(job.files),
+            summary="已停止释放本地，源文件与种子仍保留", kept_notes=["已停止释放本地，源文件与种子仍保留"],
+            completed_at=self._clock(),
+        ))
+
+    def _reverify_before_delete(self, job: ReleaseJob, get_inv: Callable[[], DownloaderInventory]) -> Optional[str]:
         now = self._clock()
         if (now - float(job.checked_at)) > _CHECK_RESULT_MAX_AGE_SECONDS:
-            return "网盘校验结果已超过 2 小时，已取消本次自动释放，等待下轮重新检查"
-
+            return "网盘校验结果已超过 2 小时"
         for f in job.files:
             rec = self._get_history_fn(f.history_id)
             if rec is None or rec.status is not True or normalize_posix_path(str(rec.dest or "")) != f.local_mp_path:
-                return "整理记录已发生变化，已取消本次自动释放"
+                return "整理记录已发生变化"
             try:
                 st = os.lstat(f.local_mp_path)
             except OSError:
-                return "本地媒体库文件已不存在，已取消本次自动释放"
+                return "本地媒体库文件已不存在"
             if not stat.S_ISREG(st.st_mode) or st.st_size != f.local_size:
-                return "本地媒体库文件大小已变化，已取消本次自动释放"
+                return "本地媒体库文件大小已变化"
 
-        # 复核非移动文件的种子条件
         if any(f.src_path for f in job.files):
             try:
-                inventory = self._downloaders.inspect_all()
+                inventory = get_inv()
             except DownloaderQueryError as exc:
                 return str(exc)
             if inventory.unavailable_downloaders:
-                return "有下载器暂时离线，无法复核关联种子状态，已取消本次自动释放"
+                return "有下载器暂时离线"
             protected = self._executor.protected_tags_folded
             min_secs = self._min_seeding_seconds()
+            dl_roots = tuple(self._download_roots_provider())
             for f in job.files:
                 if not f.src_path:
                     continue
                 try:
-                    matched, _, _, _ = self._find_related_torrents_fn(
-                        inventory, f.src_path, f.downloader, f.download_hash, f.local_size
+                    matched, _, _, _ = self._resolve_source_and_torrents_fn(
+                        inventory, src_path=f.src_path, rec_dl=f.downloader, rec_hash=f.download_hash,
+                        src_exp_sz=f.local_size, roots=dl_roots,
                     )
-                except DownloaderQueryError as exc:
+                except (DownloaderQueryError, RetryableStepError, PermanentBlockError) as exc:
                     return str(exc)
                 for t in matched.values():
                     try:
                         check_torrent_guard(t, protected_tags_folded=protected)
                     except Exception as exc:  # noqa: BLE001
                         return str(exc)
-                    if t.is_downloading:
-                        return f"种子「{t.name}」当前正在下载或校验，已取消本次自动释放"
-                    s_sec = effective_seeding_seconds(t, now=now)
-                    if s_sec is None or s_sec < min_secs:
-                        return f"种子「{t.name}」做种时长不再满足门槛，已取消本次自动释放"
+                    if t.is_downloading or (s_sec := effective_seeding_seconds(t, now=now)) is None or s_sec < min_secs:
+                        return f"种子「{t.name}」不再满足做种条件"
         return None
 
-    def _verify_plex_parts(
-        self,
-        job: ReleaseJob,
-        *,
-        require_local_gone: bool,
-    ) -> tuple[Literal["ok", "waiting", "strm_missing", "error"], str]:
-        """仅用列表接口核对 Plex 中本地版本与 STRM 版本状态，绝不调用 /library/metadata/{id}。"""
+    def _verify_plex_parts(self, job: ReleaseJob, *, require_local_gone: bool) -> tuple[Literal["ok", "waiting", "strm_missing", "error"], str]:
         ep = self._endpoints_provider().get(job.server_name)
         if ep is None:
             return "error", f"暂时找不到 Plex「{job.server_name}」的连接配置"
 
-        # 按 (section_id, section_type) 分组批量查询，避免逐条发请求
         by_sec: dict[tuple[str, str], set[str]] = {}
         for f in job.files:
             by_sec.setdefault((f.local_section_id, f.local_section_type), set()).add(f.local_rating_key)
@@ -1309,8 +1195,7 @@ class ReleaseLocalManager:
         fetched: dict[tuple[str, str], PlexMediaItemInfo] = {}
         try:
             for (sec_id, sec_type), rks in by_sec.items():
-                got = self._client.fetch_section_items_media_info(ep, sec_id, sec_type, sorted(rks))
-                for rk, info in got.items():
+                for rk, info in self._client.fetch_section_items_media_info(ep, sec_id, sec_type, sorted(rks)).items():
                     fetched[(sec_id, rk)] = info
         except PlexClientError as exc:
             return "error", f"查询 Plex 条目状态失败：{exc}"
@@ -1318,31 +1203,21 @@ class ReleaseLocalManager:
         all_local_gone = True
         for f in job.files:
             strm_item = fetched.get((f.strm_section_id, f.strm_rating_key))
-            if strm_item is None:
-                return "strm_missing", f"释放中途条目「{f.title}」的 STRM 版本从 Plex 中消失，已中止释放并保留源文件与种子"
-            strm_part = next(
-                (p for p in strm_item.parts if p.is_strm and (p.part_id == f.strm_part_id or p.part_file == f.strm_path)),
-                None,
-            )
-            if strm_part is None:
-                return "strm_missing", f"释放中途条目「{f.title}」的 STRM 版本从 Plex 中消失，已中止释放并保留源文件与种子"
-            if f.strm_plex_size and strm_part.size is not None and strm_part.size != f.strm_plex_size:
-                return "strm_missing", f"释放中途条目「{f.title}」的 STRM 大小发生变化，已中止释放并保留源文件与种子"
-
+            if strm_item is None or not any(
+                p.is_strm and (p.part_id == f.strm_part_id or p.part_file == f.strm_path)
+                for p in strm_item.parts
+            ):
+                return "strm_missing", f"暂时未在 Plex 中看到「{f.title}」的 STRM 版本，已暂停等待并保留源文件与种子，每 10 分钟自动重查"
             if require_local_gone:
                 local_item = fetched.get((f.local_section_id, f.local_rating_key))
                 if local_item is not None and any(p.part_file == f.local_plex_path for p in local_item.parts):
                     all_local_gone = False
-
-        if require_local_gone and not all_local_gone:
-            return "waiting", "已删除本地媒体库视频并触发扫描，等待 Plex 移除本地版本登记"
-        return "ok", ""
+        return ("waiting", "已删除本地媒体库视频并触发扫描，等待 Plex 移除本地版本登记") if (require_local_gone and not all_local_gone) else ("ok", "")
 
     def _send_job_scans(self, job: ReleaseJob) -> bool:
         ep = self._endpoints_provider().get(job.server_name)
         if ep is None:
             return False
-        sent_any = False
         seen: set[tuple[str, str]] = set()
         for f in job.files:
             key = (f.local_section_id, f.local_plex_dir)
@@ -1351,46 +1226,60 @@ class ReleaseLocalManager:
             seen.add(key)
             try:
                 self._client.refresh_section_path(ep, f.local_section_id, f.local_plex_dir)
-                sent_any = True
             except PlexClientError as exc:
                 logger.warning(f"Cirvel 释放本地触发 Plex 局部扫描失败（{f.local_plex_dir}）：{exc}")
                 return False
-        return sent_any
+        return bool(seen)
+
+    def _new_batch_loader(self) -> tuple[Callable[[], DownloaderInventory], Callable[[], Optional[DownloaderInventory]]]:
+        box: list[Optional[DownloaderInventory]] = [None]
+        err: list[Optional[DownloaderQueryError]] = [None]
+
+        def load() -> DownloaderInventory:
+            if err[0] is not None:
+                raise err[0]
+            if box[0] is None:
+                try:
+                    box[0] = self._downloaders.inspect_all()
+                except DownloaderQueryError as exc:
+                    err[0] = exc
+                    raise
+            return box[0]
+
+        return load, lambda: box[0]
 
     def process_active_jobs(self, *, should_stop: Callable[[], bool] = lambda: False) -> None:
-        """在共享后台线程推进全部到期释放本地任务，每步落盘、重启续做。"""
         with self._job_exec_lock:
             if not self.enabled or should_stop():
                 return
             now = self._clock()
             with self._lock:
-                due_ids = [
-                    j.job_id for j in sorted(self._active_jobs.values(), key=lambda x: x.created_at)
-                    if j.retry_after <= now
-                ]
+                due_ids = [j.job_id for j in sorted(self._active_jobs.values(), key=lambda x: x.created_at) if j.retry_after <= now]
+            get_inv, peek_inv = self._new_batch_loader()
             for jid in due_ids:
                 if should_stop() or not self.enabled:
                     return
                 with self._lock:
-                    job = self._active_jobs.get(jid)
-                    job = job.model_copy(deep=True) if job is not None else None
+                    job = j.model_copy(deep=True) if (j := self._active_jobs.get(jid)) is not None else None
                 if job is not None:
-                    self._step_job(job, should_stop=should_stop)
+                    self._step_job(job, get_inv=get_inv, peek_inv=peek_inv, should_stop=should_stop)
 
-    def _step_job(self, job: ReleaseJob, *, should_stop: Callable[[], bool]) -> None:
-        # Step 1: 删本地媒体库视频（留文件夹）并发局部扫描
+    def _step_job(
+        self,
+        job: ReleaseJob,
+        *,
+        get_inv: Callable[[], DownloaderInventory],
+        peek_inv: Callable[[], Optional[DownloaderInventory]],
+        should_stop: Callable[[], bool],
+    ) -> None:
         if job.phase == "delete_media":
             if not any(f.media_deleted for f in job.files):
-                # 零进度动手前最后复核全部条件 + 确认 STRM 仍在 Plex
-                if err := self._reverify_before_delete(job):
-                    self._abort_job(job, reason=err)
+                if reason := self._reverify_before_delete(job, get_inv):
+                    self._drop_job_quietly(job, reason)
                     return
                 st_code, st_msg = self._verify_plex_parts(job, require_local_gone=False)
-                if st_code == "strm_missing":
-                    self._abort_job(job, reason=st_msg)
-                    return
-                if st_code == "error":
-                    self._save_job(job.model_copy(update={"last_error": st_msg, "retry_after": self._clock() + 15.0}))
+                if st_code != "ok":
+                    self._drop_job_quietly(job, st_msg)
                     return
 
             for idx, f in enumerate(job.files):
@@ -1420,17 +1309,15 @@ class ReleaseLocalManager:
 
             now = self._clock()
             scan_ok = self._send_job_scans(job)
-            job = job.model_copy(update={
+            self._save_job(job.model_copy(update={
                 "phase": "wait_plex",
                 "scan_sent_at": now if scan_ok else None,
                 "last_scan_retry_at": now if scan_ok else None,
                 "last_error": None if scan_ok else "发送 Plex 局部扫描失败，稍后自动重试",
                 "retry_after": now + _WAIT_PLEX_POLL_SECONDS,
-            })
-            self._save_job(job)
+            }))
             return
 
-        # Step 2: 等 Plex 去掉本地版本并确认 STRM 版本还在；STRM 不见立刻停下报错！
         if job.phase == "wait_plex":
             now = self._clock()
             if job.scan_sent_at is None:
@@ -1443,7 +1330,8 @@ class ReleaseLocalManager:
 
             st_code, st_msg = self._verify_plex_parts(job, require_local_gone=True)
             if st_code == "strm_missing":
-                self._abort_job(job, reason=st_msg)
+                # 本地文件已删后若 STRM 暂时消失，停在这一步每 10 分钟重查，不放弃也不删源文件。
+                self._save_job(job.model_copy(update={"last_error": st_msg, "retry_after": now + RETRY_INTERVAL_SECONDS}))
                 return
             if st_code == "error":
                 self._save_job(job.model_copy(update={"last_error": st_msg, "retry_after": now + 15.0}))
@@ -1453,23 +1341,17 @@ class ReleaseLocalManager:
                 if (now - last_retry) >= _WAIT_PLEX_RESCAN_SECONDS:
                     self._send_job_scans(job)
                     last_retry = now
-                self._save_job(job.model_copy(update={
-                    "last_scan_retry_at": last_retry,
-                    "last_error": st_msg,
-                    "retry_after": now + _WAIT_PLEX_POLL_SECONDS,
-                }))
+                self._save_job(job.model_copy(update={"last_scan_retry_at": last_retry, "last_error": st_msg, "retry_after": now + _WAIT_PLEX_POLL_SECONDS}))
                 return
 
             job = job.model_copy(update={
                 "phase": "cleanup_companions",
                 "files": [f.model_copy(update={"plex_local_gone": True}) for f in job.files],
-                "last_error": None,
-                "retry_after": 0.0,
+                "last_error": None, "retry_after": 0.0,
             })
             if not self._save_job(job) or should_stop() or not self.enabled:
                 return
 
-        # Step 3: 删媒体库附属文件与空文件夹（共用清理函数）
         if job.phase == "cleanup_companions":
             roots = tuple(self._roots_provider())
             for idx, f in enumerate(job.files):
@@ -1478,13 +1360,7 @@ class ReleaseLocalManager:
                 if should_stop() or not self.enabled:
                     return
                 mkind: MediaKind = "show" if f.local_section_type == "show" else "movie"
-                _rem_files, _rem_dirs, freed_inc = cleanup_media_library_folder(
-                    f.local_mp_path,
-                    media_kind=mkind,
-                    roots=roots,
-                    delete_sync=None,
-                    direct_rmdir=True,
-                )
+                _, _, freed_inc = cleanup_media_library_folder(f.local_mp_path, media_kind=mkind, roots=roots, direct_rmdir=True)
                 job.files[idx] = f.model_copy(update={"companions_cleaned": True})
                 job.freed_media_bytes += freed_inc
                 if not self._save_job(job):
@@ -1493,176 +1369,112 @@ class ReleaseLocalManager:
             if not self._save_job(job) or should_stop() or not self.enabled:
                 return
 
-        # Step 4: 按单子删源文件、种子与整理记录（复用 1E 同一套执行器，不再查第二次网盘）
         if job.phase == "cleanup_source":
             if not job.source_cleanup_task_ids:
-                # 删源文件前再核对一次 Plex STRM 仍在且大小未变（绝不访问网盘）
                 st_code, st_msg = self._verify_plex_parts(job, require_local_gone=False)
                 if st_code == "strm_missing":
-                    self._abort_job(job, reason=st_msg)
+                    self._save_job(job.model_copy(update={"last_error": st_msg, "retry_after": self._clock() + RETRY_INTERVAL_SECONDS}))
                     return
                 if st_code == "error":
                     self._save_job(job.model_copy(update={"last_error": st_msg, "retry_after": self._clock() + 15.0}))
                     return
-                task_id = self._enqueue_source_cleanup_task(job)
-                if task_id is None:
-                    self._save_job(job.model_copy(update={
-                        "last_error": "准备清理源文件与种子失败，稍后自动重试",
-                        "retry_after": self._clock() + 30.0,
-                    }))
+                tid = self._enqueue_source_cleanup_task(job, get_inv=get_inv)
+                if tid is None:
+                    self._save_job(job.model_copy(update={"last_error": "准备清理源文件与种子失败，稍后自动重试", "retry_after": self._clock() + 30.0}))
                     return
-                job = job.model_copy(update={"source_cleanup_task_ids": [task_id], "last_error": None})
+                job = job.model_copy(update={"source_cleanup_task_ids": [tid], "last_error": None})
                 if not self._save_job(job):
                     return
 
             tid = job.source_cleanup_task_ids[0]
             task = self._executor.get_task(tid)
-            if task is not None:
-                self._executor.execute_task(task, should_stop=should_stop)
-                if self._executor.is_task_active(tid):
-                    self._save_job(job.model_copy(update={"retry_after": self._clock() + 15.0}))
-                    return
+            if task is None:
+                # 关联清理任务已不在（用户点了忽略），按「已停止」收尾，绝不报「已释放」。
+                self._finish_job_stopped(job)
+                return
 
-            # 第 4 步已完成：写出合并的释放本地最近动态并收尾任务（与第 4 步任务共用 activity_id）
-            act = RecentCleanupActivity(
-                activity_id=f"req:release:{job.group_id}",
-                kind="release_local",
-                title=job.title,
-                year=job.year,
-                media_type=job.media_type,
-                poster=job.poster,
-                item_count=len(job.files),
-                summary="",
+            done = self._executor.execute_task(task, batch_inventory=peek_inv(), should_stop=should_stop)
+            if (cur_task := self._executor.get_task(tid)) is not None:
+                self._save_job(job.model_copy(update={"retry_after": max(self._clock() + 15.0, cur_task.retry_after)}))
+                return
+            if (
+                not done
+                or not all(f.done for f in task.files)
+                or not all(t.torrent_done for t in task.torrents)
+                or not all(h.done for h in task.histories)
+            ):
+                self._finish_job_stopped(job)
+                return
+
+            self._finish_job(job, activity=RecentCleanupActivity(
+                activity_id=f"req:release:{job.group_id}", kind="release_local", title=job.title, year=job.year,
+                media_type=job.media_type, poster=job.poster, item_count=len(job.files),
+                summary=f"已释放本地版本保留 STRM，释放 {len(job.files)} 个本地媒体文件",
                 deleted_files=[
                     CleanupFileRecord(
-                        name=PurePosixPath(f.local_mp_path).name,
-                        path=f.local_mp_path,
-                        storage="local",
-                        size=f.local_size,
-                        freed_size=job.freed_media_bytes if i == 0 else 0,
+                        name=PurePosixPath(f.local_mp_path).name, path=f.local_mp_path, storage="local",
+                        size=f.local_size, freed_size=job.freed_media_bytes if i == 0 else 0,
                     )
                     for i, f in enumerate(job.files)
                 ],
-                kept_notes=["已释放本地版本保留 STRM"],
-                completed_at=self._clock(),
-            )
-            self._finish_job(job, activity=act.model_copy(update={"summary": f"已释放本地版本保留 STRM，释放 {len(job.files)} 个本地媒体文件"}))
+                kept_notes=["已释放本地版本保留 STRM"], completed_at=self._clock(),
+            ))
 
-    def _enqueue_source_cleanup_task(self, job: ReleaseJob) -> Optional[str]:
-        """复用 1E 认种与 CleanupExecutor，为释放组构造一张统一的执行中任务并落盘。"""
-        source_files: dict[str, int] = {}
+    def _enqueue_source_cleanup_task(self, job: ReleaseJob, *, get_inv: Callable[[], DownloaderInventory]) -> Optional[str]:
+        """复用统一认种与建单逻辑生成 release_source 任务，联动清理绝不认领。"""
+        source_files_map: dict[str, int] = {}
         matched_torrents: dict[tuple[str, str], TorrentSnapshot] = {}
         file_ids: dict[tuple[str, str], set[int]] = {}
         del_sizes: dict[tuple[str, str], int] = {}
-        histories: list[TaskHistoryItem] = []
+        base_histories: list[TaskHistoryItem] = []
 
-        has_source = any(f.src_path for f in job.files)
         inventory: Optional[DownloaderInventory] = None
-        if has_source:
+        if any(f.src_path for f in job.files):
             try:
-                inventory = self._downloaders.inspect_all()
+                inventory = get_inv()
             except DownloaderQueryError:
                 return None
 
+        dl_roots = tuple(self._download_roots_provider())
         for f in job.files:
             rec = self._get_history_fn(f.history_id)
             if rec is not None and rec.status is True:
-                histories.append(build_history_snapshot(rec))
+                base_histories.append(build_history_snapshot(rec))
             if f.src_path and inventory is not None:
                 try:
-                    m_t, f_ids, d_sz, v_files = self._find_related_torrents_fn(
-                        inventory, f.src_path, f.downloader, f.download_hash, f.local_size
+                    m_t, f_ids, d_sz, v_files = self._resolve_source_and_torrents_fn(
+                        inventory, src_path=f.src_path, rec_dl=f.downloader, rec_hash=f.download_hash,
+                        src_exp_sz=f.local_size, roots=dl_roots,
                     )
-                except DownloaderQueryError:
+                except (DownloaderQueryError, RetryableStepError, PermanentBlockError):
                     return None
                 matched_torrents.update(m_t)
                 for k, s in f_ids.items():
                     file_ids.setdefault(k, set()).update(s)
                 for k, sz in d_sz.items():
                     del_sizes[k] = max(del_sizes.get(k, 0), sz)
-                source_files.update(v_files)
+                source_files_map.update(v_files)
 
-        video_exts = host_video_extensions()
-        exclude_words = tuple(self._exclude_words_provider())
-        t_items: list[TaskTorrentItem] = []
-        comp_paths: set[str] = set()
-        planned_videos = set(source_files.keys())
+        src_items = [TaskFileItem(path=p, role="source", size=sz) for p, sz in sorted(source_files_map.items())]
+        try:
+            all_files, t_items, all_histories = self._build_cleanup_plan_parts_fn(
+                matched=matched_torrents, file_ids=file_ids, del_sizes=del_sizes, staying=(), inventory=inventory,
+                source_files=src_items, base_histories=base_histories, exclude_hids={h.history_id for h in base_histories},
+            )
+        except DownloaderQueryError:
+            return None
 
-        if inventory is not None:
-            removing_keys: set[tuple[str, str]] = set()
-            torrent_files_map: dict[tuple[str, str], list[TorrentFileEntry]] = {}
-            for key in sorted(matched_torrents):
-                t = matched_torrents[key]
-                del_ids = file_ids.get(key, set())
-                ref_sz = del_sizes.get(key, 0)
-                try:
-                    all_files = inventory.get_files(t)
-                except DownloaderQueryError:
-                    return None
-                torrent_files_map[key] = all_files
-                has_video = any(is_video_path(fl.raw_name, video_exts) for fl in all_files)
-                remaining = [
-                    fl for fl in all_files
-                    if fl.wanted and is_video_path(fl.raw_name, video_exts) and fl.file_id not in del_ids
-                    and not self._is_non_main_feature_fn(fl, t.name, ref_sz, exclude_words)
-                ]
-                if has_video and not remaining:
-                    removing_keys.add(key)
-                    t_items.append(TaskTorrentItem(
-                        downloader=t.downloader, hash=t.hash, raw_hash=t.raw_hash, name=t.name,
-                        action="remove", save_path=t.mapped_save_path, cleanup_stop_dir=torrent_rmdir_stop_dir(t),
-                        torrent_file_paths=[fl.mapped_path for fl in all_files if fl.mapped_path],
-                    ))
-                else:
-                    t_items.append(TaskTorrentItem(
-                        downloader=t.downloader, hash=t.hash, raw_hash=t.raw_hash, name=t.name,
-                        action="keep", save_path=t.mapped_save_path, cleanup_stop_dir=torrent_rmdir_stop_dir(t),
-                        unwanted_file_ids=sorted(del_ids),
-                        remaining_videos=[PurePosixPath(fl.raw_name).name for fl in remaining],
-                    ))
-
-            for idx, item in enumerate(t_items):
-                if item.action != "remove":
-                    continue
-                key = (item.downloader, item.hash)
-                all_files = torrent_files_map[key]
-                ref_sz = del_sizes.get(key, 0)
-                t = matched_torrents[key]
-                if self._has_peer_in_folder_fn is not None and self._has_peer_in_folder_fn(t, all_files, inventory, removing_keys):
-                    t_items[idx] = item.model_copy(update={"rmdir_done": True})
-                    continue
-                comp_paths.update(
-                    fl.mapped_path for fl in all_files
-                    if fl.mapped_path and fl.mapped_path not in planned_videos and os.path.exists(fl.mapped_path)
-                    and not (is_video_path(fl.raw_name, video_exts) and not self._is_non_main_feature_fn(fl, t.name, ref_sz, exclude_words))
-                )
-
-        dl_roots = tuple(self._download_roots_provider())
-        first_src = next(iter(source_files), None)
+        first_src = next(iter(source_files_map), None)
         src_stop = (
             max((r for raw in dl_roots if (r := normalize_posix_path(raw)) and is_relative_to(first_src, r, strict=True)), key=lambda r: len(path_parts(r)), default=None)
             if (not t_items and first_src)
             else None
         )
-
         tid = f"relsrc:{job.job_id}"
-        task = CleanupTask(
-            task_id=tid,
-            kind="plex_delete",
-            phase="executing",
-            title=job.title,
-            media_title=job.title,
-            year=job.year,
-            media_type=job.media_type,
-            poster=job.poster,
-            created_at=self._clock(),
-            server_key="release",
-            request_id=job.group_id,
-            files=[TaskFileItem(path=p, role="source", size=sz) for p, sz in sorted(source_files.items())]
-            + [TaskFileItem(path=p, role="companion") for p in sorted(comp_paths)],
-            torrents=t_items,
-            histories=histories,
-            source_cleanup_stop_dir=src_stop,
-        )
-        self._executor.accept_tasks([task])
+        self._executor.accept_tasks([CleanupTask(
+            task_id=tid, kind="release_source", phase="executing", title=job.title, media_title=job.title,
+            year=job.year, media_type=job.media_type, poster=job.poster, created_at=self._clock(),
+            server_key="release", request_id=job.group_id, files=all_files, torrents=t_items,
+            histories=all_histories, source_cleanup_stop_dir=src_stop,
+        )])
         return tid
