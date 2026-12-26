@@ -149,7 +149,7 @@ class Cirvel(_PluginBase):
 
     plugin_name = "Cirvel"
     plugin_desc = "删片联动清理、释放本地空间、入库同步与通知"
-    plugin_icon = "https://raw.githubusercontent.com/InfinityPacer/MoviePilot-Plugins/main/icons/Plex_A.png"
+    plugin_icon = "https://raw.githubusercontent.com/InfinityPacer/MoviePilot-Plugins/main/icons/cirvel.png"
     plugin_version = "0.1.0"
     plugin_author = "InfinityPacer"
     author_url = "https://github.com/InfinityPacer"
@@ -635,6 +635,43 @@ class Cirvel(_PluginBase):
             }
         ]
 
+    @staticmethod
+    def get_render_mode() -> Tuple[str, str]:
+        """使用 Vue 联邦组件渲染状态页、配置页、独立全页与仪表盘小组件。"""
+        return "vue", "frontend/dist/assets"
+
+    def get_sidebar_nav(self) -> List[Dict[str, Any]]:
+        """在左侧导航栏「开始」分组下声明 Cirvel 独立全页入口，停用时自动收起。"""
+        if not self.get_state():
+            return []
+        return [
+            {
+                "nav_key": "main",
+                "title": "Cirvel",
+                "icon": "mdi-play-network",
+                "section": "start",
+                "permission": "admin",
+                "order": 20,
+            }
+        ]
+
+    def get_dashboard(
+        self,
+        key: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> Optional[Tuple[Dict[str, Any], Dict[str, Any], List[Dict[str, Any]]]]:
+        """声明仪表盘小组件尺寸、自动刷新周期与 Vue 渲染占位。"""
+        if not self.get_state():
+            return None
+        cols = {"cols": 12, "sm": 6, "md": 4}
+        attrs = {
+            "title": "Cirvel",
+            "refresh": 60,
+            "rows": 14,
+            "border": False,
+        }
+        return cols, attrs, []
+
     def get_form(self) -> Tuple[Optional[List[Dict[str, Any]]], Dict[str, Any]]:
         """配置页由 Vue 联邦组件 ./Config 渲染，仅向宿主返回默认配置模型。"""
         return None, {
@@ -654,8 +691,8 @@ class Cirvel(_PluginBase):
         }
 
     def get_page(self) -> Optional[List[Dict[str, Any]]]:
-        """详情页由 Vue 联邦组件 ./Page 渲染；与前端分支合并引入 get_render_mode 后改为 return None 以声明 has_page=True。"""
-        pass
+        """详情页由 Vue 联邦组件 ./Page 渲染，返回 None 以向宿主声明 has_page=True。"""
+        return None
 
     def stop_service(self) -> None:
         self._stop_background()
