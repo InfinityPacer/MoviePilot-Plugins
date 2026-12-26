@@ -1,0 +1,65 @@
+/* 仅保留清晰文字层级、等宽数字与 Cirvel 连接圆点；颜色、卡片、圆角、阴影与玻璃材质均交由 MoviePilot 宿主。 */
+
+.cv-num {
+  font-variant-numeric: tabular-nums;
+}
+
+.cv-mono {
+  font-family: ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 明确对齐宿主高强调度标题阶梯，避免被主题覆盖里的 text-body-2/subtitle-1 淡化成说明文字。 */
+.cv-section-title {
+  margin: 0;
+  color: rgba(var(--v-theme-on-surface), var(--v-high-emphasis-opacity, 0.92));
+  font-size: var(--mp-text-title, 1rem);
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.cv-group-title {
+  margin: 0;
+  color: rgba(var(--v-theme-on-surface), var(--v-high-emphasis-opacity, 0.92));
+  font-size: var(--mp-text-subbody, 0.8125rem);
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.cv-item-title {
+  color: rgba(var(--v-theme-on-surface), var(--v-high-emphasis-opacity, 0.92));
+  font-size: var(--mp-text-body, 0.875rem);
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.cv-desc {
+  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity, 0.68));
+  font-size: var(--mp-text-subbody, 0.8125rem);
+  font-weight: 400;
+  line-height: 1.5;
+  text-wrap: pretty;
+}
+
+.cv-meta {
+  color: var(--mp-faint, rgba(var(--v-theme-on-surface), 0.5));
+  font-size: var(--mp-text-caption, 0.75rem);
+  line-height: 1.4;
+}
+
+.cv-conn-dot {
+  display: inline-block;
+  flex: 0 0 auto;
+  inline-size: 0.5rem;
+  block-size: 0.5rem;
+  border-radius: 999px;
+  background: #2fae9e;
+}
+
+.cv-conn-dot--dark {
+  background: #7fd6c8;
+}
+
+.cv-pretty {
+  text-wrap: pretty;
+}

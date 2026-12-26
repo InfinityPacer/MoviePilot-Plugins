@@ -1,0 +1,42 @@
+{
+  "name": "moviepilot-plugin-cirvel",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "build": "vite build",
+    "build:mock": "vite build --mode mock",
+    "build:watch": "vite build --mode mock --watch",
+    "format": "prettier --config .prettierrc.json --ignore-path .prettierignore . --write",
+    "format:check": "prettier --config .prettierrc.json --ignore-path .prettierignore . --check",
+    "lint": "eslint --config eslint.config.js eslint.config.js src vite.config.ts --max-warnings=0",
+    "lint:fix": "eslint --config eslint.config.js eslint.config.js src vite.config.ts --fix",
+    "typecheck": "vue-tsc --noEmit"
+  },
+  "dependencies": {
+    "vue": "^3.5.13",
+    "vuetify": "3.7.3"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@originjs/vite-plugin-federation": "^1.4.1",
+    "@types/node": "^24.3.0",
+    "@vitejs/plugin-vue": "^5.0.4",
+    "@vue/compiler-dom": "^3.5.39",
+    "@vue/compiler-sfc": "^3.5.13",
+    "eslint": "^10.7.0",
+    "eslint-plugin-sonarjs": "^4.2.0",
+    "eslint-plugin-vue": "^10.9.2",
+    "globals": "^17.3.0",
+    "prettier": "^3.9.5",
+    "typescript": "^5.0.4",
+    "typescript-eslint": "^8.64.0",
+    "vite": "^5.4.11",
+    "vue-eslint-parser": "^10.4.1",
+    "vue-tsc": "^2.0.10"
+  },
+  "packageManager": "yarn@1.22.22",
+  "engines": {
+    "node": ">=20.19"
+  }
+}
