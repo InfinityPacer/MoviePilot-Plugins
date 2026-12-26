@@ -1118,7 +1118,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                           for: "cv-refresh-plex",
                           class: "cv-item-title cv-setting-label"
                         }, "整理后刷新 Plex"),
-                        _createElementVNode("div", { class: "cv-desc mt-1" }, " 默认开启。整理完成只刷新新片所在的文件夹，不用全库扫描，装了同类插件可关掉其中一个 ")
+                        _createElementVNode("div", { class: "cv-desc mt-1" }, "默认开启。整理完成只刷新新片所在的文件夹，不用全库扫描")
                       ], -1)),
                       _createVNode(_component_VSwitch, {
                         id: "cv-refresh-plex",
@@ -1135,7 +1135,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                           for: "cv-backfill-sub",
                           class: "cv-item-title cv-setting-label"
                         }, "已有集数补进订阅"),
-                        _createElementVNode("div", { class: "cv-desc mt-1" }, " 默认开启。把 Plex 里已经有的集数补进剧集订阅，不再重复下载，装了同类插件可关掉其中一个 ")
+                        _createElementVNode("div", { class: "cv-desc mt-1" }, "默认开启。把 Plex 里已经有的集数补进剧集订阅，不再重复下载")
                       ], -1)),
                       _createVNode(_component_VSwitch, {
                         id: "cv-backfill-sub",
@@ -1152,7 +1152,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                           for: "cv-plexmatch",
                           class: "cv-item-title cv-setting-label"
                         }, "生成 .plexmatch", -1)),
-                        _cache[22] || (_cache[22] = _createElementVNode("div", { class: "cv-desc mt-1" }, " 剧集整理后在剧的文件夹写入 .plexmatch，帮 Plex 准确识别。打开后可关掉旧的「PlexMatch」插件 ", -1)),
+                        _cache[22] || (_cache[22] = _createElementVNode("div", { class: "cv-desc mt-1" }, "剧集整理后在剧的文件夹写入 .plexmatch，帮 Plex 准确识别", -1)),
                         _createElementVNode("div", _hoisted_15, [
                           _createVNode(_component_VBtn, {
                             color: "default",
@@ -1818,7 +1818,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                           for: "cv-notify-library",
                           class: "cv-item-title cv-setting-label"
                         }, "入库通知"),
-                        _createElementVNode("div", { class: "cv-desc mt-1" }, " 电影和剧集入库就绪时经 MoviePilot 发通知，同一季多集自动合并。两边都开会收到两条，装了同类插件可关掉其中一个 ")
+                        _createElementVNode("div", { class: "cv-desc mt-1" }, " 电影和剧集入库就绪时经 MoviePilot 发通知，同一季多集自动合并。两边都开会收到两条 ")
                       ], -1)),
                       _createVNode(_component_VSwitch, {
                         id: "cv-notify-library",
@@ -1988,6 +1988,6 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
   }
 });
 
-const SettingsPanel = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-e2733d9a"]]);
+const SettingsPanel = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-06b6ef30"]]);
 
 export { SettingsPanel as S };
