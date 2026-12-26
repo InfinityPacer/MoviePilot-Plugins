@@ -1,7 +1,7 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
 import { a as formatBytes, h as formatLastMessageText, C as CirvelMark, g as CirvelWordmark, j as formatTrimmedNumber, i as copyToClipboard, k as splitBytesValue, _ as _export_sfc, u as useHostBridge, n as notifyCirvelStatusChanged, e as createCirvelApi } from './layout-CsNon5Zh.js';
 import { f as formatMaskedKey } from './pendingMeta-VOTWkCBC.js';
-import { S as SettingsPanel } from './SettingsPanel-CZy1pd_Z.js';
+import { S as SettingsPanel } from './SettingsPanel-6bn924gF.js';
 import { S as StatusPanel } from './StatusPanel-BhrbNqYg.js';
 import { c as createEmptyStatusViewModel } from './useCirvelState-SvpiZITU.js';
 
