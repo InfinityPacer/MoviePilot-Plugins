@@ -1,7 +1,12 @@
 import { buildMockStatusData } from '@cirvel-mock-scenarios'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 
-import { createCirvelApi, notifyCirvelStatusChanged, subscribeCirvelStatusChanged } from '@/data/cirvelApi'
+import {
+  createCirvelApi,
+  notifyCirvelStatusChanged,
+  resolveHostGlobalImageCache,
+  subscribeCirvelStatusChanged,
+} from '@/data/cirvelApi'
 import { installMockWindowHelper, readMockScenario, setMockScenario, subscribeMockScenario } from '@/data/mockRuntime'
 import { createEmptyStatusViewModel, mapCirvelStatusToViewModel } from '@/data/statusMapper'
 import type {
@@ -31,13 +36,14 @@ export function useCirvelStatus(
   const errorMessage = ref<string | null>(null)
   const refreshing = ref(false)
   const busyIds = ref<string[]>([])
+  let useGlobalImageCache = false
 
   let unsubscribeMock: (() => void) | null = null
   let unsubscribeStatusSync: (() => void) | null = null
 
   function applyStatusData(data: CirvelStatusData) {
     rawStatus.value = data
-    snapshot.value = mapCirvelStatusToViewModel(data)
+    snapshot.value = mapCirvelStatusToViewModel(data, Date.now(), useGlobalImageCache)
     errorMessage.value = null
   }
 
@@ -77,7 +83,11 @@ export function useCirvelStatus(
     if (forceRefresh) refreshing.value = true
 
     try {
-      const result = forceRefresh ? await cirvelApi.refreshStatus() : await cirvelApi.getStatus()
+      const [globalCache, result] = await Promise.all([
+        resolveHostGlobalImageCache(getApi()),
+        forceRefresh ? cirvelApi.refreshStatus() : cirvelApi.getStatus(),
+      ])
+      useGlobalImageCache = globalCache
       if (result.ok && result.data) {
         applyStatusData(result.data)
         if (forceRefresh) getToast()?.success?.(result.message || '状态已更新')

@@ -1,13 +1,13 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
-import { a as formatBytes, i as formatLastMessageText, C as CirvelMark, g as CirvelWordmark, j as formatTrimmedNumber, h as copyToClipboard, k as splitBytesValue, _ as _export_sfc, u as useHostBridge, n as notifyCirvelStatusChanged, e as createCirvelApi } from './layout-CjVcP_H6.js';
-import { f as formatMaskedKey } from './pendingMeta-vwLJtDVo.js';
-import { S as SettingsPanel } from './SettingsPanel-CNnd6GCo.js';
-import { S as StatusPanel } from './StatusPanel-DKx-33PN.js';
-import { c as createEmptyStatusViewModel } from './useCirvelState-BA5Dq3G0.js';
+import { a as formatBytes, h as formatLastMessageText, C as CirvelMark, g as CirvelWordmark, j as formatTrimmedNumber, i as copyToClipboard, k as splitBytesValue, _ as _export_sfc, u as useHostBridge, n as notifyCirvelStatusChanged, e as createCirvelApi } from './layout-CsNon5Zh.js';
+import { f as formatMaskedKey } from './pendingMeta-VOTWkCBC.js';
+import { S as SettingsPanel } from './SettingsPanel-CZy1pd_Z.js';
+import { S as StatusPanel } from './StatusPanel-BhrbNqYg.js';
+import { c as createEmptyStatusViewModel } from './useCirvelState-SvpiZITU.js';
 
 const {defineComponent:_defineComponent$1} = await importShared('vue');
 
-const {openBlock:_openBlock$1,createElementBlock:_createElementBlock$1,createCommentVNode:_createCommentVNode$1,Transition:_Transition,withCtx:_withCtx$1,createVNode:_createVNode$1,createElementVNode:_createElementVNode$1,normalizeClass:_normalizeClass,toDisplayString:_toDisplayString,Fragment:_Fragment,resolveComponent:_resolveComponent$1,createTextVNode:_createTextVNode$1,renderList:_renderList,createStaticVNode:_createStaticVNode} = await importShared('vue');
+const {openBlock:_openBlock$1,createElementBlock:_createElementBlock$1,createCommentVNode:_createCommentVNode$1,Transition:_Transition,withCtx:_withCtx$1,createVNode:_createVNode$1,createElementVNode:_createElementVNode$1,normalizeClass:_normalizeClass$1,toDisplayString:_toDisplayString,Fragment:_Fragment,resolveComponent:_resolveComponent$1,createTextVNode:_createTextVNode$1,renderList:_renderList,createStaticVNode:_createStaticVNode} = await importShared('vue');
 
 const _hoisted_1$1 = {
   class: "cv-stage__bg",
@@ -21,152 +21,134 @@ const _hoisted_4$1 = {
   class: "cv-stage__emblem",
   "aria-hidden": "true"
 };
-const _hoisted_5$1 = { class: "cv-stage__bar" };
-const _hoisted_6$1 = { class: "cv-stage__brand-cluster" };
-const _hoisted_7$1 = { class: "cv-stage__brand" };
-const _hoisted_8$1 = ["aria-label"];
-const _hoisted_9$1 = { class: "cv-stage__conn-primary" };
-const _hoisted_10$1 = { class: "cv-stage__conn-state" };
-const _hoisted_11$1 = ["title"];
-const _hoisted_12 = { class: "cv-stage__conn-time cv-hide-sm" };
-const _hoisted_13 = { class: "cv-stage__controls" };
-const _hoisted_14 = {
+const _hoisted_5$1 = { class: "cv-stage__brand" };
+const _hoisted_6$1 = { class: "cv-stage__bar-right" };
+const _hoisted_7$1 = ["aria-label"];
+const _hoisted_8$1 = { class: "cv-stage__conn-primary" };
+const _hoisted_9$1 = { class: "cv-stage__conn-state" };
+const _hoisted_10$1 = ["title"];
+const _hoisted_11 = { class: "cv-stage__conn-time cv-hide-sm" };
+const _hoisted_12 = {
+  key: 1,
+  class: "cv-stage__controls"
+};
+const _hoisted_13 = {
   class: "cv-stage__seg",
   role: "tablist",
   "aria-label": "Cirvel 页面视图"
 };
+const _hoisted_14 = ["aria-selected"];
 const _hoisted_15 = ["aria-selected"];
-const _hoisted_16 = ["aria-selected"];
-const _hoisted_17 = { class: "cv-stage__actions-right" };
-const _hoisted_18 = {
+const _hoisted_16 = {
   href: "https://cirvel.tidewren.com",
   target: "_blank",
   rel: "noopener noreferrer",
   class: "cv-stage__icon-link",
   "aria-label": "打开 Cirvel 教程"
 };
-const _hoisted_19 = ["disabled"];
-const _hoisted_20 = { class: "cv-stage__main" };
-const _hoisted_21 = {
+const _hoisted_17 = ["disabled"];
+const _hoisted_18 = { class: "cv-stage__main" };
+const _hoisted_19 = {
   key: 0,
   class: "cv-stage__skeleton",
   "aria-busy": "true",
   "aria-label": "正在读取插件状态"
 };
-const _hoisted_22 = {
+const _hoisted_20 = {
   key: 1,
   class: "cv-stage__copy"
 };
-const _hoisted_23 = {
+const _hoisted_21 = {
   key: 0,
   class: "cv-stage__eyebrow"
 };
-const _hoisted_24 = { class: "cv-stage__title cv-num" };
-const _hoisted_25 = { class: "cv-stage__line-1" };
+const _hoisted_22 = { class: "cv-stage__title cv-num" };
+const _hoisted_23 = { class: "cv-stage__line-1" };
+const _hoisted_24 = {
+  key: 1,
+  class: "cv-stage__accent"
+};
+const _hoisted_25 = { class: "cv-stage__line-2" };
 const _hoisted_26 = {
   key: 1,
   class: "cv-stage__accent"
 };
-const _hoisted_27 = { class: "cv-stage__line-2" };
+const _hoisted_27 = { class: "cv-stage__subline cv-num" };
 const _hoisted_28 = {
-  key: 1,
-  class: "cv-stage__accent"
-};
-const _hoisted_29 = { class: "cv-stage__subline cv-num" };
-const _hoisted_30 = {
   key: 1,
   class: "cv-stage__meta-row"
 };
-const _hoisted_31 = ["disabled"];
-const _hoisted_32 = {
+const _hoisted_29 = ["disabled"];
+const _hoisted_30 = {
   key: 2,
   class: "cv-stage__meta-row"
 };
-const _hoisted_33 = { class: "cv-num" };
-const _hoisted_34 = {
+const _hoisted_31 = { class: "cv-num" };
+const _hoisted_32 = {
   key: 0,
-  class: "cv-stage__strip-head"
+  class: "cv-stage__lower",
+  "aria-label": "最近入库影片"
 };
-const _hoisted_35 = {
+const _hoisted_33 = {
+  key: 0,
+  class: "cv-solo-bar"
+};
+const _hoisted_34 = { class: "cv-solo-bar__left" };
+const _hoisted_35 = { class: "cv-solo-bar__title" };
+const _hoisted_36 = {
+  key: 0,
+  class: "cv-solo-bar__year cv-num"
+};
+const _hoisted_37 = {
+  key: 1,
+  class: "cv-solo-bar__badge cv-num"
+};
+const _hoisted_38 = { class: "cv-solo-bar__right" };
+const _hoisted_39 = { class: "cv-solo-bar__spec" };
+const _hoisted_40 = { class: "cv-solo-bar__time cv-num" };
+const _hoisted_41 = { class: "cv-stage__strip-head" };
+const _hoisted_42 = {
   key: 0,
   class: "cv-stage__strip-nav cv-hide-xs"
 };
-const _hoisted_36 = ["disabled"];
-const _hoisted_37 = ["disabled"];
-const _hoisted_38 = {
-  key: 1,
-  class: "cv-stage__strip-head"
-};
-const _hoisted_39 = {
-  key: 0,
-  class: "cv-arrivals-shell",
-  "aria-label": "最近入库影片"
-};
-const _hoisted_40 = {
-  key: 0,
-  class: "cv-arrival-solo"
-};
-const _hoisted_41 = { class: "cv-arrival-solo__media" };
-const _hoisted_42 = ["src", "alt"];
-const _hoisted_43 = {
-  key: 1,
-  class: "cv-arrival-card__empty cv-arrival-card__empty--solo",
-  "aria-hidden": "true"
-};
-const _hoisted_44 = {
-  key: 2,
-  class: "cv-arrival-card__count cv-num"
-};
-const _hoisted_45 = { class: "cv-arrival-solo__body" };
-const _hoisted_46 = { class: "cv-arrival-solo__title-row" };
-const _hoisted_47 = { class: "cv-arrival-solo__title" };
+const _hoisted_43 = ["disabled"];
+const _hoisted_44 = ["disabled"];
+const _hoisted_45 = ["aria-pressed", "onMouseenter", "onFocus", "onClick"];
+const _hoisted_46 = { class: "cv-arrival-card__media" };
+const _hoisted_47 = ["src", "alt", "onError"];
 const _hoisted_48 = {
-  key: 0,
-  class: "cv-arrival-solo__year cv-num"
-};
-const _hoisted_49 = { class: "cv-arrival-solo__spec" };
-const _hoisted_50 = {
-  key: 0,
-  class: "cv-arrival-solo__summary"
-};
-const _hoisted_51 = { class: "cv-arrival-solo__time cv-num" };
-const _hoisted_52 = ["aria-pressed", "onMouseenter", "onFocus", "onClick"];
-const _hoisted_53 = { class: "cv-arrival-card__media" };
-const _hoisted_54 = ["src", "alt", "onError"];
-const _hoisted_55 = {
   key: 1,
   class: "cv-arrival-card__empty",
   "aria-hidden": "true"
 };
-const _hoisted_56 = {
+const _hoisted_49 = {
   key: 2,
   class: "cv-arrival-card__count cv-num"
 };
-const _hoisted_57 = { class: "cv-arrival-card__overlay" };
-const _hoisted_58 = { class: "cv-arrival-card__title" };
-const _hoisted_59 = { class: "cv-arrival-card__name" };
-const _hoisted_60 = {
+const _hoisted_50 = { class: "cv-arrival-card__overlay" };
+const _hoisted_51 = ["title"];
+const _hoisted_52 = {
   key: 0,
   class: "cv-arrival-card__year cv-num"
 };
-const _hoisted_61 = { class: "cv-arrival-card__spec" };
-const _hoisted_62 = {
+const _hoisted_53 = { class: "cv-arrival-card__spec" };
+const _hoisted_54 = {
   key: 1,
-  class: "cv-arrivals-shell",
+  class: "cv-stage__lower",
   "aria-label": "连接 Cirvel 三步引导"
 };
-const _hoisted_63 = { class: "cv-onboard-grid" };
-const _hoisted_64 = { class: "cv-onboard-card" };
-const _hoisted_65 = { class: "cv-onboard-key" };
-const _hoisted_66 = { class: "cv-mono cv-onboard-key__val" };
-const _hoisted_67 = { class: "cv-onboard-key__actions" };
-const _hoisted_68 = ["disabled"];
-const _hoisted_69 = { class: "cv-onboard-card" };
-const _hoisted_70 = {
+const _hoisted_55 = { class: "cv-onboard-grid" };
+const _hoisted_56 = { class: "cv-onboard-card" };
+const _hoisted_57 = { class: "cv-onboard-key" };
+const _hoisted_58 = { class: "cv-mono cv-onboard-key__val" };
+const _hoisted_59 = { class: "cv-onboard-key__actions" };
+const _hoisted_60 = ["disabled"];
+const _hoisted_61 = { class: "cv-onboard-card" };
+const _hoisted_62 = {
   key: 0,
   class: "cv-onboard-card__foot"
 };
-const {computed: computed$1,onBeforeUnmount,onMounted: onMounted$1,ref: ref$1,watch} = await importShared('vue');
+const {computed: computed$1,onBeforeUnmount,onMounted: onMounted$1,ref: ref$1,watch: watch$1} = await importShared('vue');
 const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
   __name: "CirvelHeroStage",
   props: {
@@ -179,6 +161,7 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
     newArrivals: {},
     pendingDecisionCount: {},
     showSettingsEntry: { type: Boolean, default: true },
+    hideHeaderControls: { type: Boolean, default: false },
     loading: { type: Boolean, default: false },
     error: { type: Boolean, default: false },
     errorMessage: { default: null },
@@ -246,7 +229,7 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
         window.removeEventListener("resize", updateTrackScrollState);
       }
     });
-    watch(
+    watch$1(
       () => props.loading,
       (loading) => {
         if (!loading) runCountUpOnce();
@@ -256,8 +239,8 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
     const showArrivalsStrip = computed$1(
       () => props.connected && !props.loading && !props.error && visibleArrivals.value.length > 0
     );
+    const isSoloArrival = computed$1(() => showArrivalsStrip.value && visibleArrivals.value.length === 1);
     const showOnboardingStrip = computed$1(() => !props.connected && !props.loading && !props.error);
-    const hasOverlapStrip = computed$1(() => showArrivalsStrip.value || showOnboardingStrip.value);
     const activeArrival = computed$1(() => {
       if (visibleArrivals.value.length === 0) return null;
       if (activeArrivalId.value) {
@@ -298,7 +281,62 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
     }
     const activeStageSrc = computed$1(() => resolveStageSrc(activeArrival.value));
     const activeStageKey = computed$1(() => `${activeArrival.value?.id ?? "none"}:${activeStageSrc.value ?? "empty"}`);
-    const hasStageBackdrop = computed$1(() => props.connected && !props.error && Boolean(activeStageSrc.value));
+    const displayedStageSrc = ref$1(void 0);
+    const displayedStageKey = ref$1("none:empty");
+    let stageLoadSeq = 0;
+    function commitStageBackdrop(src, key) {
+      displayedStageSrc.value = src;
+      displayedStageKey.value = key;
+    }
+    function loadStageBackdrop(targetSrc, targetKey, fallbackItem) {
+      stageLoadSeq += 1;
+      const seq = stageLoadSeq;
+      if (!targetSrc) {
+        commitStageBackdrop(void 0, "none:empty");
+        return;
+      }
+      if (targetSrc === displayedStageSrc.value) {
+        displayedStageKey.value = targetKey;
+        return;
+      }
+      if (typeof Image === "undefined") {
+        commitStageBackdrop(targetSrc, targetKey);
+        return;
+      }
+      const loader = new Image();
+      const finish = () => {
+        if (seq !== stageLoadSeq) return;
+        commitStageBackdrop(targetSrc, targetKey);
+      };
+      loader.onload = () => {
+        if (typeof loader.decode === "function") {
+          loader.decode().then(finish, finish);
+        } else {
+          finish();
+        }
+      };
+      loader.onerror = () => {
+        if (seq !== stageLoadSeq) return;
+        handleStageImgError(fallbackItem);
+      };
+      loader.src = targetSrc;
+      if (loader.complete && loader.naturalWidth > 0) {
+        finish();
+      }
+    }
+    watch$1(
+      [() => props.connected, () => props.error, activeStageSrc, activeStageKey],
+      ([connected, error, src, key]) => {
+        if (!connected || error) {
+          stageLoadSeq += 1;
+          commitStageBackdrop(void 0, "none:empty");
+          return;
+        }
+        loadStageBackdrop(src, key, activeArrival.value);
+      },
+      { immediate: true }
+    );
+    const hasStageBackdrop = computed$1(() => props.connected && !props.error && Boolean(displayedStageSrc.value));
     function formatAnimatedBytes(targetBytes) {
       const split = splitBytesValue(targetBytes);
       const current = split.value * animProgress.value;
@@ -414,7 +452,7 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
         keyCopied.value = false;
       }, 1800);
     }
-    watch(
+    watch$1(
       visibleArrivals,
       () => {
         setTimeout(updateTrackScrollState, 50);
@@ -424,21 +462,21 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
     return (_ctx, _cache) => {
       const _component_VIcon = _resolveComponent$1("VIcon");
       return _openBlock$1(), _createElementBlock$1("section", {
-        class: _normalizeClass(["cv-hero-wrap", { "cv-hero-wrap--entered": entered.value }]),
+        class: _normalizeClass$1(["cv-hero-wrap", { "cv-hero-wrap--entered": entered.value }]),
         "aria-label": "Cirvel 首屏舞台"
       }, [
         _createElementVNode$1("div", {
-          class: _normalizeClass(["cv-stage", {
-            "cv-stage--with-strip": hasOverlapStrip.value,
-            "cv-stage--has-backdrop": hasStageBackdrop.value
+          class: _normalizeClass$1(["cv-stage", {
+            "cv-stage--has-backdrop": hasStageBackdrop.value,
+            "cv-stage--with-strip": showArrivalsStrip.value || showOnboardingStrip.value
           }])
         }, [
           _createElementVNode$1("div", _hoisted_1$1, [
             _createVNode$1(_Transition, { name: "cv-backdrop-fade" }, {
               default: _withCtx$1(() => [
                 hasStageBackdrop.value ? (_openBlock$1(), _createElementBlock$1("img", {
-                  key: `amb:${activeStageKey.value}`,
-                  src: activeStageSrc.value,
+                  key: `amb:${displayedStageKey.value}`,
+                  src: displayedStageSrc.value,
                   alt: "",
                   class: "cv-stage__ambient"
                 }, null, 8, _hoisted_2$1)) : _createCommentVNode$1("", true)
@@ -448,8 +486,8 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
             _createVNode$1(_Transition, { name: "cv-backdrop-fade" }, {
               default: _withCtx$1(() => [
                 hasStageBackdrop.value ? (_openBlock$1(), _createElementBlock$1("img", {
-                  key: `fg:${activeStageKey.value}`,
-                  src: activeStageSrc.value,
+                  key: `fg:${displayedStageKey.value}`,
+                  src: displayedStageSrc.value,
                   alt: "",
                   class: "cv-stage__backdrop",
                   onError: _cache[0] || (_cache[0] = ($event) => handleStageImgError(activeArrival.value))
@@ -457,7 +495,7 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
               ]),
               _: 1
             }),
-            !hasStageBackdrop.value ? (_openBlock$1(), _createElementBlock$1("svg", _hoisted_4$1, [..._cache[14] || (_cache[14] = [
+            !hasStageBackdrop.value ? (_openBlock$1(), _createElementBlock$1("svg", _hoisted_4$1, [..._cache[10] || (_cache[10] = [
               _createElementVNode$1("path", {
                 d: "M44 22a14 14 0 1 0 0 20",
                 fill: "none",
@@ -472,72 +510,75 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
                 fill: "#7fd6c8"
               }, null, -1)
             ])])) : _createCommentVNode$1("", true),
-            _cache[15] || (_cache[15] = _createElementVNode$1("div", { class: "cv-stage__scrim" }, null, -1))
+            _cache[11] || (_cache[11] = _createElementVNode$1("div", { class: "cv-stage__scrim" }, null, -1))
           ]),
-          _createElementVNode$1("header", _hoisted_5$1, [
+          _createElementVNode$1("header", {
+            class: _normalizeClass$1(["cv-stage__bar", { "cv-stage__bar--minimal": __props.hideHeaderControls }])
+          }, [
+            _createElementVNode$1("div", _hoisted_5$1, [
+              _createVNode$1(CirvelMark, {
+                size: 30,
+                class: "cv-brand-mark"
+              }),
+              _createVNode$1(CirvelWordmark, {
+                height: 16,
+                tone: "light"
+              })
+            ]),
             _createElementVNode$1("div", _hoisted_6$1, [
-              _createElementVNode$1("div", _hoisted_7$1, [
-                _createVNode$1(CirvelMark, { size: 34 }),
-                _createVNode$1(CirvelWordmark, {
-                  height: 18,
-                  tone: "light"
-                })
-              ]),
               !__props.loading && !__props.error ? (_openBlock$1(), _createElementBlock$1("div", {
                 key: 0,
                 class: "cv-stage__conn",
                 "aria-label": __props.connected ? "已连接 Cirvel" : "等待连接"
               }, [
-                _createElementVNode$1("span", _hoisted_9$1, [
+                _createElementVNode$1("span", _hoisted_8$1, [
                   _createElementVNode$1("span", {
-                    class: _normalizeClass(["cv-stage__conn-dot", { "cv-stage__conn-dot--idle": !__props.connected }]),
+                    class: _normalizeClass$1(["cv-stage__conn-dot", { "cv-stage__conn-dot--idle": !__props.connected }]),
                     "aria-hidden": "true"
                   }, null, 2),
-                  _createElementVNode$1("span", _hoisted_10$1, _toDisplayString(__props.connected ? "已连接" : "未连接"), 1)
+                  _createElementVNode$1("span", _hoisted_9$1, _toDisplayString(__props.connected ? "已连接" : "未连接"), 1)
                 ]),
                 __props.connected && __props.serverName ? (_openBlock$1(), _createElementBlock$1(_Fragment, { key: 0 }, [
-                  _cache[16] || (_cache[16] = _createElementVNode$1("span", {
+                  _cache[12] || (_cache[12] = _createElementVNode$1("span", {
                     class: "cv-stage__conn-sep",
                     "aria-hidden": "true"
                   }, "·", -1)),
                   _createElementVNode$1("span", {
                     class: "cv-stage__conn-server",
                     title: __props.serverName
-                  }, _toDisplayString(__props.serverName), 9, _hoisted_11$1)
+                  }, _toDisplayString(__props.serverName), 9, _hoisted_10$1)
                 ], 64)) : _createCommentVNode$1("", true),
                 __props.connected && connectionHintText.value ? (_openBlock$1(), _createElementBlock$1(_Fragment, { key: 1 }, [
-                  _cache[17] || (_cache[17] = _createElementVNode$1("span", {
+                  _cache[13] || (_cache[13] = _createElementVNode$1("span", {
                     class: "cv-stage__conn-sep cv-hide-sm",
                     "aria-hidden": "true"
                   }, "·", -1)),
-                  _createElementVNode$1("span", _hoisted_12, _toDisplayString(connectionHintText.value), 1)
+                  _createElementVNode$1("span", _hoisted_11, _toDisplayString(connectionHintText.value), 1)
                 ], 64)) : _createCommentVNode$1("", true)
-              ], 8, _hoisted_8$1)) : _createCommentVNode$1("", true)
-            ]),
-            _createElementVNode$1("div", _hoisted_13, [
-              _createElementVNode$1("div", _hoisted_14, [
-                _createElementVNode$1("button", {
-                  type: "button",
-                  role: "tab",
-                  class: _normalizeClass(["cv-stage__seg-btn", { "cv-stage__seg-btn--active": __props.activeTab === "status" }]),
-                  "aria-selected": __props.activeTab === "status",
-                  onClick: _cache[1] || (_cache[1] = ($event) => emit("update:activeTab", "status"))
-                }, " 状态 ", 10, _hoisted_15),
-                _createElementVNode$1("button", {
-                  type: "button",
-                  role: "tab",
-                  class: _normalizeClass(["cv-stage__seg-btn", { "cv-stage__seg-btn--active": __props.activeTab === "settings" }]),
-                  "aria-selected": __props.activeTab === "settings",
-                  onClick: _cache[2] || (_cache[2] = ($event) => emit("update:activeTab", "settings"))
-                }, " 设置 ", 10, _hoisted_16)
-              ]),
-              _createElementVNode$1("div", _hoisted_17, [
-                _createElementVNode$1("a", _hoisted_18, [
+              ], 8, _hoisted_7$1)) : _createCommentVNode$1("", true),
+              !__props.hideHeaderControls ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_12, [
+                _createElementVNode$1("div", _hoisted_13, [
+                  _createElementVNode$1("button", {
+                    type: "button",
+                    role: "tab",
+                    class: _normalizeClass$1(["cv-stage__seg-btn", { "cv-stage__seg-btn--active": __props.activeTab === "status" }]),
+                    "aria-selected": __props.activeTab === "status",
+                    onClick: _cache[1] || (_cache[1] = ($event) => emit("update:activeTab", "status"))
+                  }, " 状态 ", 10, _hoisted_14),
+                  _createElementVNode$1("button", {
+                    type: "button",
+                    role: "tab",
+                    class: _normalizeClass$1(["cv-stage__seg-btn", { "cv-stage__seg-btn--active": __props.activeTab === "settings" }]),
+                    "aria-selected": __props.activeTab === "settings",
+                    onClick: _cache[2] || (_cache[2] = ($event) => emit("update:activeTab", "settings"))
+                  }, " 设置 ", 10, _hoisted_15)
+                ]),
+                _createElementVNode$1("a", _hoisted_16, [
                   _createVNode$1(_component_VIcon, {
                     icon: "mdi-book-open-page-variant-outline",
                     size: "16"
                   }),
-                  _cache[18] || (_cache[18] = _createElementVNode$1("span", { class: "cv-hide-xs" }, "教程", -1))
+                  _cache[14] || (_cache[14] = _createElementVNode$1("span", { class: "cv-hide-xs" }, "教程", -1))
                 ]),
                 _createElementVNode$1("button", {
                   type: "button",
@@ -549,42 +590,42 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
                   _createVNode$1(_component_VIcon, {
                     icon: "mdi-refresh",
                     size: "18",
-                    class: _normalizeClass({ "cv-spin": __props.refreshing })
+                    class: _normalizeClass$1({ "cv-spin": __props.refreshing })
                   }, null, 8, ["class"])
-                ], 8, _hoisted_19)
-              ])
+                ], 8, _hoisted_17)
+              ])) : _createCommentVNode$1("", true)
             ])
-          ]),
-          _createElementVNode$1("div", _hoisted_20, [
-            __props.loading ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_21, [..._cache[19] || (_cache[19] = [
+          ], 2),
+          _createElementVNode$1("div", _hoisted_18, [
+            __props.loading ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_19, [..._cache[15] || (_cache[15] = [
               _createElementVNode$1("div", { class: "cv-skel-bar cv-skel-bar--h1" }, null, -1),
               _createElementVNode$1("div", { class: "cv-skel-bar cv-skel-bar--h2" }, null, -1),
               _createElementVNode$1("div", { class: "cv-skel-bar cv-skel-bar--sub" }, null, -1)
-            ])])) : (_openBlock$1(), _createElementBlock$1("div", _hoisted_22, [
-              headline.value.eyebrow ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_23, _toDisplayString(headline.value.eyebrow), 1)) : _createCommentVNode$1("", true),
-              _createElementVNode$1("h1", _hoisted_24, [
-                _createElementVNode$1("span", _hoisted_25, [
+            ])])) : (_openBlock$1(), _createElementBlock$1("div", _hoisted_20, [
+              headline.value.eyebrow ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_21, _toDisplayString(headline.value.eyebrow), 1)) : _createCommentVNode$1("", true),
+              _createElementVNode$1("h1", _hoisted_22, [
+                _createElementVNode$1("span", _hoisted_23, [
                   headline.value.line1.prefix ? (_openBlock$1(), _createElementBlock$1(_Fragment, { key: 0 }, [
                     _createTextVNode$1(_toDisplayString(headline.value.line1.prefix), 1)
                   ], 64)) : _createCommentVNode$1("", true),
-                  headline.value.line1.accent ? (_openBlock$1(), _createElementBlock$1("span", _hoisted_26, _toDisplayString(headline.value.line1.accent), 1)) : _createCommentVNode$1("", true),
+                  headline.value.line1.accent ? (_openBlock$1(), _createElementBlock$1("span", _hoisted_24, _toDisplayString(headline.value.line1.accent), 1)) : _createCommentVNode$1("", true),
                   headline.value.line1.suffix ? (_openBlock$1(), _createElementBlock$1(_Fragment, { key: 2 }, [
                     _createTextVNode$1(_toDisplayString(headline.value.line1.suffix), 1)
                   ], 64)) : _createCommentVNode$1("", true)
                 ]),
-                _cache[20] || (_cache[20] = _createElementVNode$1("br", null, null, -1)),
-                _createElementVNode$1("span", _hoisted_27, [
+                _cache[16] || (_cache[16] = _createElementVNode$1("br", null, null, -1)),
+                _createElementVNode$1("span", _hoisted_25, [
                   headline.value.line2.prefix ? (_openBlock$1(), _createElementBlock$1(_Fragment, { key: 0 }, [
                     _createTextVNode$1(_toDisplayString(headline.value.line2.prefix), 1)
                   ], 64)) : _createCommentVNode$1("", true),
-                  headline.value.line2.accent ? (_openBlock$1(), _createElementBlock$1("span", _hoisted_28, _toDisplayString(headline.value.line2.accent), 1)) : _createCommentVNode$1("", true),
+                  headline.value.line2.accent ? (_openBlock$1(), _createElementBlock$1("span", _hoisted_26, _toDisplayString(headline.value.line2.accent), 1)) : _createCommentVNode$1("", true),
                   headline.value.line2.suffix ? (_openBlock$1(), _createElementBlock$1(_Fragment, { key: 2 }, [
                     _createTextVNode$1(_toDisplayString(headline.value.line2.suffix), 1)
                   ], 64)) : _createCommentVNode$1("", true)
                 ])
               ]),
-              _createElementVNode$1("p", _hoisted_29, _toDisplayString(statsSubline.value), 1),
-              __props.error ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_30, [
+              _createElementVNode$1("p", _hoisted_27, _toDisplayString(statsSubline.value), 1),
+              __props.error ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_28, [
                 _createElementVNode$1("button", {
                   type: "button",
                   class: "cv-stage__retry-pill",
@@ -594,21 +635,21 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
                   _createVNode$1(_component_VIcon, {
                     icon: "mdi-refresh",
                     size: "16",
-                    class: _normalizeClass({ "cv-spin": __props.refreshing })
+                    class: _normalizeClass$1({ "cv-spin": __props.refreshing })
                   }, null, 8, ["class"]),
-                  _cache[21] || (_cache[21] = _createElementVNode$1("span", null, "重新加载", -1))
-                ], 8, _hoisted_31)
-              ])) : __props.connected && __props.pendingDecisionCount > 0 ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_32, [
+                  _cache[17] || (_cache[17] = _createElementVNode$1("span", null, "重新加载", -1))
+                ], 8, _hoisted_29)
+              ])) : __props.connected && __props.pendingDecisionCount > 0 ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_30, [
                 _createElementVNode$1("button", {
                   type: "button",
                   class: "cv-stage__pending-pill",
                   onClick: _cache[5] || (_cache[5] = ($event) => emit("jumpToPending"))
                 }, [
-                  _cache[22] || (_cache[22] = _createElementVNode$1("span", {
+                  _cache[18] || (_cache[18] = _createElementVNode$1("span", {
                     class: "cv-stage__pending-dot",
                     "aria-hidden": "true"
                   }, null, -1)),
-                  _createElementVNode$1("span", _hoisted_33, _toDisplayString(__props.pendingDecisionCount) + " 件事等你决定", 1),
+                  _createElementVNode$1("span", _hoisted_31, _toDisplayString(__props.pendingDecisionCount) + " 件事等你决定", 1),
                   _createVNode$1(_component_VIcon, {
                     icon: "mdi-arrow-down",
                     size: "15"
@@ -617,231 +658,244 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
               ])) : _createCommentVNode$1("", true)
             ]))
           ]),
-          showArrivalsStrip.value ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_34, [
-            _cache[23] || (_cache[23] = _createElementVNode$1("span", { class: "cv-stage__strip-label" }, "最近入库", -1)),
-            canScrollLeft.value || canScrollRight.value ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_35, [
-              _createElementVNode$1("button", {
-                type: "button",
-                class: "cv-stage__nav-btn",
-                "aria-label": "向左浏览新片",
-                disabled: !canScrollLeft.value,
-                onClick: _cache[6] || (_cache[6] = ($event) => scrollArrivals(-1))
-              }, [
-                _createVNode$1(_component_VIcon, {
-                  icon: "mdi-chevron-left",
-                  size: "18"
-                })
-              ], 8, _hoisted_36),
-              _createElementVNode$1("button", {
-                type: "button",
-                class: "cv-stage__nav-btn",
-                "aria-label": "向右浏览新片",
-                disabled: !canScrollRight.value,
-                onClick: _cache[7] || (_cache[7] = ($event) => scrollArrivals(1))
-              }, [
-                _createVNode$1(_component_VIcon, {
-                  icon: "mdi-chevron-right",
-                  size: "18"
-                })
-              ], 8, _hoisted_37)
-            ])) : _createCommentVNode$1("", true)
-          ])) : showOnboardingStrip.value ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_38, [..._cache[24] || (_cache[24] = [
-            _createElementVNode$1("span", { class: "cv-stage__strip-label" }, "三步完成连接", -1)
-          ])])) : _createCommentVNode$1("", true)
-        ], 2),
-        showArrivalsStrip.value ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_39, [
-          visibleArrivals.value.length === 1 ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_40, [
-            _createElementVNode$1("button", {
-              type: "button",
-              class: "cv-arrival-solo__card",
-              onMouseenter: _cache[9] || (_cache[9] = ($event) => selectArrival(visibleArrivals.value[0].id)),
-              onFocus: _cache[10] || (_cache[10] = ($event) => selectArrival(visibleArrivals.value[0].id)),
-              onClick: _cache[11] || (_cache[11] = ($event) => selectArrival(visibleArrivals.value[0].id))
-            }, [
-              _createElementVNode$1("div", _hoisted_41, [
-                resolveCardSrc(visibleArrivals.value[0]) ? (_openBlock$1(), _createElementBlock$1("img", {
-                  key: 0,
-                  src: resolveCardSrc(visibleArrivals.value[0]),
-                  alt: visibleArrivals.value[0].title,
-                  class: "cv-arrival-card__img",
-                  loading: "lazy",
-                  onError: _cache[8] || (_cache[8] = ($event) => handleCardImgError(visibleArrivals.value[0]))
-                }, null, 40, _hoisted_42)) : (_openBlock$1(), _createElementBlock$1("div", _hoisted_43, [
-                  _cache[25] || (_cache[25] = _createElementVNode$1("svg", {
-                    viewBox: "0 0 64 64",
-                    class: "cv-arrival-card__empty-ring"
-                  }, [
-                    _createElementVNode$1("path", {
-                      d: "M44 22a14 14 0 1 0 0 20",
-                      fill: "none",
-                      stroke: "currentColor",
-                      "stroke-width": "2.5",
-                      "stroke-linecap": "round"
-                    }),
-                    _createElementVNode$1("circle", {
-                      cx: "46",
-                      cy: "32",
-                      r: "2.2",
-                      fill: "#7fd6c8"
-                    })
-                  ], -1)),
-                  _createVNode$1(_component_VIcon, {
-                    icon: arrivalEmptyIcon(visibleArrivals.value[0]),
-                    size: "28"
-                  }, null, 8, ["icon"])
-                ])),
-                arrivalBadgeText(visibleArrivals.value[0]) ? (_openBlock$1(), _createElementBlock$1("span", _hoisted_44, _toDisplayString(arrivalBadgeText(visibleArrivals.value[0])), 1)) : _createCommentVNode$1("", true)
+          showArrivalsStrip.value ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_32, [
+            isSoloArrival.value ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_33, [
+              _createElementVNode$1("div", _hoisted_34, [
+                _cache[19] || (_cache[19] = _createElementVNode$1("span", { class: "cv-solo-bar__kicker" }, "最近入库", -1)),
+                _cache[20] || (_cache[20] = _createElementVNode$1("span", {
+                  class: "cv-solo-bar__sep",
+                  "aria-hidden": "true"
+                }, "·", -1)),
+                _createElementVNode$1("span", _hoisted_35, _toDisplayString(visibleArrivals.value[0].title), 1),
+                visibleArrivals.value[0].year ? (_openBlock$1(), _createElementBlock$1("span", _hoisted_36, _toDisplayString(visibleArrivals.value[0].year), 1)) : _createCommentVNode$1("", true),
+                arrivalBadgeText(visibleArrivals.value[0]) ? (_openBlock$1(), _createElementBlock$1("span", _hoisted_37, _toDisplayString(arrivalBadgeText(visibleArrivals.value[0])), 1)) : _createCommentVNode$1("", true)
               ]),
-              _createElementVNode$1("div", _hoisted_45, [
-                _createElementVNode$1("div", _hoisted_46, [
-                  _createElementVNode$1("span", _hoisted_47, _toDisplayString(visibleArrivals.value[0].title), 1),
-                  visibleArrivals.value[0].year ? (_openBlock$1(), _createElementBlock$1("span", _hoisted_48, _toDisplayString(visibleArrivals.value[0].year), 1)) : _createCommentVNode$1("", true)
-                ]),
-                _createElementVNode$1("div", _hoisted_49, _toDisplayString(visibleArrivals.value[0].specLabel), 1),
-                visibleArrivals.value[0].summary !== visibleArrivals.value[0].specLabel ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_50, _toDisplayString(visibleArrivals.value[0].summary), 1)) : _createCommentVNode$1("", true),
-                _createElementVNode$1("div", _hoisted_51, _toDisplayString(visibleArrivals.value[0].timeLabel), 1)
+              _createElementVNode$1("div", _hoisted_38, [
+                _createElementVNode$1("span", _hoisted_39, _toDisplayString(visibleArrivals.value[0].specLabel), 1),
+                _cache[21] || (_cache[21] = _createElementVNode$1("span", {
+                  class: "cv-solo-bar__sep",
+                  "aria-hidden": "true"
+                }, "·", -1)),
+                _createElementVNode$1("span", _hoisted_40, _toDisplayString(visibleArrivals.value[0].timeLabel), 1)
               ])
-            ], 32)
-          ])) : (_openBlock$1(), _createElementBlock$1("div", {
-            key: 1,
-            ref_key: "arrivalTrackRef",
-            ref: arrivalTrackRef,
-            class: _normalizeClass(["cv-arrivals-track", {
-              "cv-arrivals-track--pair": visibleArrivals.value.length === 2,
-              "cv-arrivals-track--fade-left": canScrollLeft.value,
-              "cv-arrivals-track--fade-right": canScrollRight.value
-            }]),
-            onScrollPassive: updateTrackScrollState
-          }, [
-            (_openBlock$1(true), _createElementBlock$1(_Fragment, null, _renderList(visibleArrivals.value, (item) => {
-              return _openBlock$1(), _createElementBlock$1("button", {
-                key: item.id,
-                type: "button",
-                class: _normalizeClass(["cv-arrival-card", { "cv-arrival-card--active": activeArrival.value?.id === item.id }]),
-                "aria-pressed": activeArrival.value?.id === item.id,
-                onMouseenter: ($event) => selectArrival(item.id),
-                onFocus: ($event) => selectArrival(item.id),
-                onClick: ($event) => selectArrival(item.id)
-              }, [
-                _createElementVNode$1("div", _hoisted_53, [
-                  resolveCardSrc(item) ? (_openBlock$1(), _createElementBlock$1("img", {
-                    key: 0,
-                    src: resolveCardSrc(item),
-                    alt: item.title,
-                    class: "cv-arrival-card__img",
-                    loading: "lazy",
-                    onError: ($event) => handleCardImgError(item)
-                  }, null, 40, _hoisted_54)) : (_openBlock$1(), _createElementBlock$1("div", _hoisted_55, [
-                    _cache[26] || (_cache[26] = _createElementVNode$1("svg", {
-                      viewBox: "0 0 64 64",
-                      class: "cv-arrival-card__empty-ring"
-                    }, [
-                      _createElementVNode$1("path", {
-                        d: "M44 22a14 14 0 1 0 0 20",
-                        fill: "none",
-                        stroke: "currentColor",
-                        "stroke-width": "2.5",
-                        "stroke-linecap": "round"
-                      }),
-                      _createElementVNode$1("circle", {
-                        cx: "46",
-                        cy: "32",
-                        r: "2.2",
-                        fill: "#7fd6c8"
-                      })
-                    ], -1)),
-                    _createVNode$1(_component_VIcon, {
-                      icon: arrivalEmptyIcon(item),
-                      size: "26"
-                    }, null, 8, ["icon"])
-                  ])),
-                  arrivalBadgeText(item) ? (_openBlock$1(), _createElementBlock$1("span", _hoisted_56, _toDisplayString(arrivalBadgeText(item)), 1)) : _createCommentVNode$1("", true),
-                  _cache[27] || (_cache[27] = _createElementVNode$1("div", {
-                    class: "cv-arrival-card__scrim",
-                    "aria-hidden": "true"
-                  }, null, -1)),
-                  _createElementVNode$1("div", _hoisted_57, [
-                    _createElementVNode$1("div", _hoisted_58, [
-                      _createElementVNode$1("span", _hoisted_59, _toDisplayString(item.title), 1),
-                      item.year ? (_openBlock$1(), _createElementBlock$1("span", _hoisted_60, _toDisplayString(item.year), 1)) : _createCommentVNode$1("", true)
-                    ]),
-                    _createElementVNode$1("div", _hoisted_61, _toDisplayString(item.specLabel), 1)
-                  ])
-                ])
-              ], 42, _hoisted_52);
-            }), 128))
-          ], 34))
-        ])) : showOnboardingStrip.value ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_62, [
-          _createElementVNode$1("div", _hoisted_63, [
-            _createElementVNode$1("div", _hoisted_64, [
-              _cache[28] || (_cache[28] = _createElementVNode$1("div", { class: "cv-onboard-card__head" }, [
-                _createElementVNode$1("span", { class: "cv-onboard-num cv-num" }, "1"),
-                _createElementVNode$1("span", { class: "cv-onboard-title" }, "复制插件密钥")
-              ], -1)),
-              _cache[29] || (_cache[29] = _createElementVNode$1("p", { class: "cv-onboard-desc" }, "启用插件时已自动生成密钥，复制后填进 Cirvel", -1)),
-              _createElementVNode$1("div", _hoisted_65, [
-                _createElementVNode$1("code", _hoisted_66, _toDisplayString(displayPluginKey.value), 1),
-                _createElementVNode$1("div", _hoisted_67, [
-                  __props.pluginKey ? (_openBlock$1(), _createElementBlock$1("button", {
-                    key: 0,
-                    type: "button",
-                    class: "cv-onboard-btn cv-onboard-btn--ghost",
-                    onClick: _cache[12] || (_cache[12] = ($event) => revealKey.value = !revealKey.value)
-                  }, [
-                    _createVNode$1(_component_VIcon, {
-                      icon: revealKey.value ? "mdi-eye-off-outline" : "mdi-eye-outline",
-                      size: "15"
-                    }, null, 8, ["icon"]),
-                    _createElementVNode$1("span", null, _toDisplayString(revealKey.value ? "隐藏" : "显示"), 1)
-                  ])) : _createCommentVNode$1("", true),
+            ])) : (_openBlock$1(), _createElementBlock$1(_Fragment, { key: 1 }, [
+              _createElementVNode$1("div", _hoisted_41, [
+                _cache[22] || (_cache[22] = _createElementVNode$1("span", { class: "cv-stage__strip-label" }, "最近入库", -1)),
+                canScrollLeft.value || canScrollRight.value ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_42, [
                   _createElementVNode$1("button", {
                     type: "button",
-                    class: "cv-onboard-btn cv-onboard-btn--primary",
-                    disabled: !__props.pluginKey,
-                    onClick: handleCopyKey
+                    class: "cv-stage__nav-btn",
+                    "aria-label": "向左浏览新片",
+                    disabled: !canScrollLeft.value,
+                    onClick: _cache[6] || (_cache[6] = ($event) => scrollArrivals(-1))
                   }, [
                     _createVNode$1(_component_VIcon, {
-                      icon: keyCopied.value ? "mdi-check" : "mdi-content-copy",
-                      size: "14"
-                    }, null, 8, ["icon"]),
-                    _createElementVNode$1("span", null, _toDisplayString(keyCopied.value ? "已复制" : "复制"), 1)
-                  ], 8, _hoisted_68)
-                ])
-              ])
-            ]),
-            _cache[33] || (_cache[33] = _createStaticVNode('<div class="cv-onboard-card" data-v-fe4e74ee><div class="cv-onboard-card__head" data-v-fe4e74ee><span class="cv-onboard-num cv-num" data-v-fe4e74ee>2</span><span class="cv-onboard-title" data-v-fe4e74ee>在 Cirvel 填写地址与密钥</span></div><p class="cv-onboard-desc" data-v-fe4e74ee> 打开 Cirvel 侧栏的集成，进入 MoviePilot 页面，填入 MoviePilot 的访问地址和上面的密钥 </p></div>', 1)),
-            _createElementVNode$1("div", _hoisted_69, [
-              _cache[31] || (_cache[31] = _createElementVNode$1("div", { class: "cv-onboard-card__head" }, [
-                _createElementVNode$1("span", { class: "cv-onboard-num cv-num" }, "3"),
-                _createElementVNode$1("span", { class: "cv-onboard-title" }, "测试连接并按需开启功能")
-              ], -1)),
-              _cache[32] || (_cache[32] = _createElementVNode$1("p", { class: "cv-onboard-desc" }, " 测试连通后这里会自动更新状态，联动清理、删网盘与释放本地默认关闭，没打开前不会删文件 ", -1)),
-              __props.showSettingsEntry ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_70, [
-                _createElementVNode$1("button", {
-                  type: "button",
-                  class: "cv-onboard-btn cv-onboard-btn--ghost",
-                  onClick: _cache[13] || (_cache[13] = ($event) => emit("openSettings"))
+                      icon: "mdi-chevron-left",
+                      size: "18"
+                    })
+                  ], 8, _hoisted_43),
+                  _createElementVNode$1("button", {
+                    type: "button",
+                    class: "cv-stage__nav-btn",
+                    "aria-label": "向右浏览新片",
+                    disabled: !canScrollRight.value,
+                    onClick: _cache[7] || (_cache[7] = ($event) => scrollArrivals(1))
+                  }, [
+                    _createVNode$1(_component_VIcon, {
+                      icon: "mdi-chevron-right",
+                      size: "18"
+                    })
+                  ], 8, _hoisted_44)
+                ])) : _createCommentVNode$1("", true)
+              ]),
+              _createElementVNode$1("div", {
+                class: _normalizeClass$1(["cv-arrivals-viewport", {
+                  "cv-arrivals-viewport--fade-left": canScrollLeft.value,
+                  "cv-arrivals-viewport--fade-right": canScrollRight.value
+                }])
+              }, [
+                _createElementVNode$1("div", {
+                  ref_key: "arrivalTrackRef",
+                  ref: arrivalTrackRef,
+                  class: _normalizeClass$1(["cv-arrivals-track", { "cv-arrivals-track--pair": visibleArrivals.value.length === 2 }]),
+                  onScrollPassive: updateTrackScrollState
                 }, [
-                  _cache[30] || (_cache[30] = _createElementVNode$1("span", null, "前往设置", -1)),
-                  _createVNode$1(_component_VIcon, {
-                    icon: "mdi-chevron-right",
-                    size: "16"
-                  })
+                  (_openBlock$1(true), _createElementBlock$1(_Fragment, null, _renderList(visibleArrivals.value, (item) => {
+                    return _openBlock$1(), _createElementBlock$1("button", {
+                      key: item.id,
+                      type: "button",
+                      class: _normalizeClass$1(["cv-arrival-card", { "cv-arrival-card--active": activeArrival.value?.id === item.id }]),
+                      "aria-pressed": activeArrival.value?.id === item.id,
+                      onMouseenter: ($event) => selectArrival(item.id),
+                      onFocus: ($event) => selectArrival(item.id),
+                      onClick: ($event) => selectArrival(item.id)
+                    }, [
+                      _createElementVNode$1("div", _hoisted_46, [
+                        resolveCardSrc(item) ? (_openBlock$1(), _createElementBlock$1("img", {
+                          key: 0,
+                          src: resolveCardSrc(item),
+                          alt: item.title,
+                          class: "cv-arrival-card__img",
+                          loading: "lazy",
+                          onError: ($event) => handleCardImgError(item)
+                        }, null, 40, _hoisted_47)) : (_openBlock$1(), _createElementBlock$1("div", _hoisted_48, [
+                          _createVNode$1(_component_VIcon, {
+                            icon: arrivalEmptyIcon(item),
+                            size: "28"
+                          }, null, 8, ["icon"])
+                        ])),
+                        arrivalBadgeText(item) ? (_openBlock$1(), _createElementBlock$1("span", _hoisted_49, _toDisplayString(arrivalBadgeText(item)), 1)) : _createCommentVNode$1("", true),
+                        _cache[23] || (_cache[23] = _createElementVNode$1("div", {
+                          class: "cv-arrival-card__scrim",
+                          "aria-hidden": "true"
+                        }, null, -1)),
+                        _createElementVNode$1("div", _hoisted_50, [
+                          _createElementVNode$1("div", {
+                            class: "cv-arrival-card__title",
+                            title: item.title
+                          }, [
+                            _createTextVNode$1(_toDisplayString(item.title), 1),
+                            item.year ? (_openBlock$1(), _createElementBlock$1("span", _hoisted_52, _toDisplayString(item.year), 1)) : _createCommentVNode$1("", true)
+                          ], 8, _hoisted_51),
+                          _createElementVNode$1("div", _hoisted_53, _toDisplayString(item.specLabel), 1)
+                        ])
+                      ])
+                    ], 42, _hoisted_45);
+                  }), 128))
+                ], 34)
+              ], 2)
+            ], 64))
+          ])) : showOnboardingStrip.value ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_54, [
+            _cache[30] || (_cache[30] = _createElementVNode$1("div", { class: "cv-stage__strip-head" }, [
+              _createElementVNode$1("span", { class: "cv-stage__strip-label" }, "三步完成连接")
+            ], -1)),
+            _createElementVNode$1("div", _hoisted_55, [
+              _createElementVNode$1("div", _hoisted_56, [
+                _cache[24] || (_cache[24] = _createElementVNode$1("div", { class: "cv-onboard-card__head" }, [
+                  _createElementVNode$1("span", { class: "cv-onboard-num cv-num" }, "1"),
+                  _createElementVNode$1("span", { class: "cv-onboard-title" }, "复制插件密钥")
+                ], -1)),
+                _cache[25] || (_cache[25] = _createElementVNode$1("p", { class: "cv-onboard-desc" }, "启用插件时已自动生成密钥，复制后填进 Cirvel", -1)),
+                _createElementVNode$1("div", _hoisted_57, [
+                  _createElementVNode$1("code", _hoisted_58, _toDisplayString(displayPluginKey.value), 1),
+                  _createElementVNode$1("div", _hoisted_59, [
+                    __props.pluginKey ? (_openBlock$1(), _createElementBlock$1("button", {
+                      key: 0,
+                      type: "button",
+                      class: "cv-onboard-btn cv-onboard-btn--ghost",
+                      onClick: _cache[8] || (_cache[8] = ($event) => revealKey.value = !revealKey.value)
+                    }, [
+                      _createVNode$1(_component_VIcon, {
+                        icon: revealKey.value ? "mdi-eye-off-outline" : "mdi-eye-outline",
+                        size: "15"
+                      }, null, 8, ["icon"]),
+                      _createElementVNode$1("span", null, _toDisplayString(revealKey.value ? "隐藏" : "显示"), 1)
+                    ])) : _createCommentVNode$1("", true),
+                    _createElementVNode$1("button", {
+                      type: "button",
+                      class: "cv-onboard-btn cv-onboard-btn--primary",
+                      disabled: !__props.pluginKey,
+                      onClick: handleCopyKey
+                    }, [
+                      _createVNode$1(_component_VIcon, {
+                        icon: keyCopied.value ? "mdi-check" : "mdi-content-copy",
+                        size: "14"
+                      }, null, 8, ["icon"]),
+                      _createElementVNode$1("span", null, _toDisplayString(keyCopied.value ? "已复制" : "复制"), 1)
+                    ], 8, _hoisted_60)
+                  ])
                 ])
-              ])) : _createCommentVNode$1("", true)
+              ]),
+              _cache[29] || (_cache[29] = _createStaticVNode('<div class="cv-onboard-card" data-v-1fed09df><div class="cv-onboard-card__head" data-v-1fed09df><span class="cv-onboard-num cv-num" data-v-1fed09df>2</span><span class="cv-onboard-title" data-v-1fed09df>在 Cirvel 填写地址与密钥</span></div><p class="cv-onboard-desc" data-v-1fed09df> 打开 Cirvel 侧栏的集成，进入 MoviePilot 页面，填入 MoviePilot 的访问地址和上面的密钥 </p></div>', 1)),
+              _createElementVNode$1("div", _hoisted_61, [
+                _cache[27] || (_cache[27] = _createElementVNode$1("div", { class: "cv-onboard-card__head" }, [
+                  _createElementVNode$1("span", { class: "cv-onboard-num cv-num" }, "3"),
+                  _createElementVNode$1("span", { class: "cv-onboard-title" }, "测试连接并按需开启功能")
+                ], -1)),
+                _cache[28] || (_cache[28] = _createElementVNode$1("p", { class: "cv-onboard-desc" }, " 测试连通后这里会自动更新状态，联动清理、删网盘与释放本地默认关闭，没打开前不会删文件 ", -1)),
+                __props.showSettingsEntry ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_62, [
+                  _createElementVNode$1("button", {
+                    type: "button",
+                    class: "cv-onboard-btn cv-onboard-btn--ghost",
+                    onClick: _cache[9] || (_cache[9] = ($event) => emit("openSettings"))
+                  }, [
+                    _cache[26] || (_cache[26] = _createElementVNode$1("span", null, "前往设置", -1)),
+                    _createVNode$1(_component_VIcon, {
+                      icon: "mdi-chevron-right",
+                      size: "16"
+                    })
+                  ])
+                ])) : _createCommentVNode$1("", true)
+              ])
             ])
-          ])
-        ])) : _createCommentVNode$1("", true)
+          ])) : _createCommentVNode$1("", true)
+        ], 2)
       ], 2);
     };
   }
 });
 
-const CirvelHeroStage = /* @__PURE__ */ _export_sfc(_sfc_main$1, [["__scopeId", "data-v-fe4e74ee"]]);
+const CirvelHeroStage = /* @__PURE__ */ _export_sfc(_sfc_main$1, [["__scopeId", "data-v-1fed09df"]]);
+
+const {inject,onActivated,onBeforeMount,onDeactivated,onUnmounted,watch} = await importShared('vue');
+
+function getWindowBridge() {
+  return typeof window !== "undefined" ? window : null;
+}
+function useHostDynamicHeaderTab(options) {
+  const injectedRegister = inject("registerDynamicHeaderTab", void 0);
+  const injectedUnregister = inject("unregisterDynamicHeaderTab", void 0);
+  const resolveRegister = () => injectedRegister ?? getWindowBridge()?.__VUE_INJECT_DYNAMIC_HEADER_TAB__;
+  const resolveUnregister = () => injectedUnregister ?? getWindowBridge()?.__VUE_UNINJECT_DYNAMIC_HEADER_TAB__;
+  const hasHostHeaderTab = Boolean(resolveRegister());
+  const ownerId = `cirvel-header:${globalThis.crypto?.randomUUID?.() ?? `${Date.now()}:${Math.random().toString(36).slice(2)}`}`;
+  let active = false;
+  let boundRoutePath;
+  function publish() {
+    if (!active) return;
+    const register = resolveRegister();
+    if (!register) return;
+    const config = {
+      ownerId,
+      items: options.items,
+      modelValue: options.modelValue.value,
+      appendButtons: options.appendButtons,
+      routePath: boundRoutePath,
+      onUpdateModelValue: (next) => {
+        void options.onSelectTab(next);
+      }
+    };
+    register(config);
+    if (config.routePath) {
+      boundRoutePath = config.routePath;
+    }
+  }
+  function registerNow() {
+    active = true;
+    boundRoutePath = void 0;
+    publish();
+  }
+  function unregisterNow() {
+    active = false;
+    const unregister = resolveUnregister();
+    unregister?.(boundRoutePath, ownerId);
+  }
+  watch(options.modelValue, () => {
+    publish();
+  });
+  onBeforeMount(registerNow);
+  onActivated(registerNow);
+  onDeactivated(unregisterNow);
+  onUnmounted(unregisterNow);
+  return {
+    hasHostHeaderTab,
+    syncHeaderTab: publish
+  };
+}
 
 const {defineComponent:_defineComponent} = await importShared('vue');
 
-const {createVNode:_createVNode,createElementVNode:_createElementVNode,openBlock:_openBlock,createElementBlock:_createElementBlock,createCommentVNode:_createCommentVNode,resolveComponent:_resolveComponent,createTextVNode:_createTextVNode,withCtx:_withCtx,createBlock:_createBlock} = await importShared('vue');
+const {unref:_unref,createVNode:_createVNode,createElementVNode:_createElementVNode,openBlock:_openBlock,createElementBlock:_createElementBlock,createCommentVNode:_createCommentVNode,resolveComponent:_resolveComponent,createTextVNode:_createTextVNode,withCtx:_withCtx,normalizeClass:_normalizeClass} = await importShared('vue');
 
 const _hoisted_1 = { class: "cv-app-page" };
 const _hoisted_2 = {
@@ -853,7 +907,10 @@ const _hoisted_4 = {
   key: 1,
   class: "cv-app-page__settings"
 };
-const _hoisted_5 = { class: "cv-settings-sticky" };
+const _hoisted_5 = {
+  key: 0,
+  class: "cv-settings-fallback"
+};
 const _hoisted_6 = { class: "cv-settings-head" };
 const _hoisted_7 = { class: "cv-settings-head__left" };
 const _hoisted_8 = { class: "cv-settings-head__brand" };
@@ -863,7 +920,6 @@ const _hoisted_9 = {
   "aria-label": "Cirvel 页面视图"
 };
 const _hoisted_10 = { class: "cv-settings-head__actions" };
-const _hoisted_11 = { class: "cv-app-body" };
 const {computed,onMounted,ref} = await importShared('vue');
 const _sfc_main = /* @__PURE__ */ _defineComponent({
   __name: "AppPage",
@@ -893,6 +949,49 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
     const heroLoading = computed(() => statusRef.value?.isLoading ?? true);
     const heroError = computed(() => statusRef.value?.isError ?? false);
     const heroErrorMessage = computed(() => statusRef.value?.errorMessage ?? null);
+    function openDocs() {
+      if (typeof window !== "undefined") {
+        window.open("https://cirvel.tidewren.com", "_blank", "noopener,noreferrer");
+      }
+    }
+    const { hasHostHeaderTab, syncHeaderTab } = useHostDynamicHeaderTab({
+      items: [
+        { title: "状态", tab: "status", icon: "mdi-pulse" },
+        { title: "设置", tab: "settings", icon: "mdi-cog-outline" }
+      ],
+      modelValue: activeTab,
+      appendButtons: [
+        {
+          title: "刷新状态",
+          icon: "mdi-refresh",
+          variant: "text",
+          show: computed(() => activeTab.value === "status"),
+          loading: computed(() => Boolean(statusRef.value?.refreshing)),
+          action: () => {
+            statusRef.value?.refresh();
+          }
+        },
+        {
+          title: "保存设置",
+          icon: "mdi-content-save-outline",
+          variant: "tonal",
+          color: computed(() => settingsDirty.value ? "primary" : "default"),
+          show: computed(() => activeTab.value === "settings"),
+          disabled: computed(() => !settingsDirty.value),
+          loading: computed(() => savingConfig.value),
+          action: () => {
+            void handleSaveClick();
+          }
+        },
+        {
+          title: "Cirvel 教程",
+          icon: "mdi-book-open-page-variant-outline",
+          variant: "text",
+          action: openDocs
+        }
+      ],
+      onSelectTab: (next) => switchTab(next)
+    });
     async function loadPluginConfig() {
       loadingConfig.value = true;
       try {
@@ -908,7 +1007,10 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
       if (next === activeTab.value) return;
       if (activeTab.value === "settings" && settingsDirty.value) {
         const canLeave = await settingsRef.value?.confirmLeaveIfDirty() ?? true;
-        if (!canLeave) return;
+        if (!canLeave) {
+          syncHeaderTab();
+          return;
+        }
       }
       activeTab.value = next;
       if (next === "settings") {
@@ -948,7 +1050,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
       const target = document.getElementById("cv-pending-anchor");
       if (!target) return;
       const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
-      const top = Math.max(0, window.scrollY + target.getBoundingClientRect().top - 84);
+      const top = Math.max(0, window.scrollY + target.getBoundingClientRect().top - 108);
       window.scrollTo({ top, behavior: reduced ? "auto" : "smooth" });
     }
     onMounted(() => {
@@ -957,7 +1059,6 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
     return (_ctx, _cache) => {
       const _component_VIcon = _resolveComponent("VIcon");
       const _component_VBtn = _resolveComponent("VBtn");
-      const _component_VChip = _resolveComponent("VChip");
       return _openBlock(), _createElementBlock("section", _hoisted_1, [
         activeTab.value === "status" ? (_openBlock(), _createElementBlock("div", _hoisted_2, [
           _createVNode(CirvelHeroStage, {
@@ -970,6 +1071,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
             "new-arrivals": heroSnapshot.value.newArrivals,
             "pending-decision-count": heroPendingCount.value,
             "show-settings-entry": true,
+            "hide-header-controls": _unref(hasHostHeaderTab),
             loading: heroLoading.value,
             error: heroError.value,
             "error-message": heroErrorMessage.value,
@@ -979,7 +1081,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
             onJumpToPending: scrollToPendingSection,
             onOpenSettings: _cache[1] || (_cache[1] = ($event) => switchTab("settings")),
             onCopyFailed: handleCopyFailed
-          }, null, 8, ["active-tab", "connected", "last-message-relative", "server-name", "plugin-key", "stats", "new-arrivals", "pending-decision-count", "loading", "error", "error-message", "refreshing"]),
+          }, null, 8, ["active-tab", "connected", "last-message-relative", "server-name", "plugin-key", "stats", "new-arrivals", "pending-decision-count", "hide-header-controls", "loading", "error", "error-message", "refreshing"]),
           _createElementVNode("div", _hoisted_3, [
             _createVNode(StatusPanel, {
               ref_key: "statusRef",
@@ -989,7 +1091,6 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
               "plugin-id": props.pluginId,
               "show-settings-entry": true,
               "two-column": "",
-              "hide-connection-bar": "",
               "hide-new-arrivals": "",
               "hide-onboarding": "",
               "hide-error-state": "",
@@ -998,7 +1099,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
             }, null, 8, ["api", "host-sdk", "plugin-id"])
           ])
         ])) : (_openBlock(), _createElementBlock("div", _hoisted_4, [
-          _createElementVNode("header", _hoisted_5, [
+          !_unref(hasHostHeaderTab) ? (_openBlock(), _createElementBlock("header", _hoisted_5, [
             _createElementVNode("div", _hoisted_6, [
               _createElementVNode("div", _hoisted_7, [
                 _createElementVNode("div", _hoisted_8, [
@@ -1030,7 +1131,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                   size: "small",
                   target: "_blank",
                   variant: "text",
-                  class: "cv-docs-link cv-hide-xs"
+                  class: "cv-docs-link"
                 }, {
                   default: _withCtx(() => [
                     _createVNode(_component_VIcon, {
@@ -1043,37 +1144,6 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                   _: 1
                 }),
                 _createVNode(_component_VBtn, {
-                  "aria-label": "打开 Cirvel 教程",
-                  color: "default",
-                  href: "https://cirvel.tidewren.com",
-                  rel: "noopener noreferrer",
-                  icon: "",
-                  size: "small",
-                  target: "_blank",
-                  variant: "text",
-                  class: "cv-docs-link cv-show-xs"
-                }, {
-                  default: _withCtx(() => [
-                    _createVNode(_component_VIcon, {
-                      icon: "mdi-book-open-page-variant-outline",
-                      size: "18"
-                    })
-                  ]),
-                  _: 1
-                }),
-                settingsDirty.value ? (_openBlock(), _createBlock(_component_VChip, {
-                  key: 0,
-                  color: "primary",
-                  size: "x-small",
-                  variant: "tonal",
-                  class: "cv-hide-xs"
-                }, {
-                  default: _withCtx(() => [..._cache[8] || (_cache[8] = [
-                    _createTextVNode(" 未保存 ", -1)
-                  ])]),
-                  _: 1
-                })) : _createCommentVNode("", true),
-                _createVNode(_component_VBtn, {
                   color: settingsDirty.value ? "primary" : "default",
                   disabled: !settingsDirty.value,
                   loading: savingConfig.value,
@@ -1081,15 +1151,17 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                   variant: settingsDirty.value ? "flat" : "tonal",
                   onClick: handleSaveClick
                 }, {
-                  default: _withCtx(() => [..._cache[9] || (_cache[9] = [
+                  default: _withCtx(() => [..._cache[8] || (_cache[8] = [
                     _createTextVNode(" 保存 ", -1)
                   ])]),
                   _: 1
                 }, 8, ["color", "disabled", "loading", "variant"])
               ])
             ])
-          ]),
-          _createElementVNode("div", _hoisted_11, [
+          ])) : _createCommentVNode("", true),
+          _createElementVNode("div", {
+            class: _normalizeClass(["cv-app-body", { "cv-app-body--flush": _unref(hasHostHeaderTab) }])
+          }, [
             _createVNode(SettingsPanel, {
               ref_key: "settingsRef",
               ref: settingsRef,
@@ -1101,13 +1173,13 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
               onSave: handleSaveConfig,
               "onUpdate:dirty": _cache[6] || (_cache[6] = ($event) => settingsDirty.value = $event)
             }, null, 8, ["initial-config", "api", "host-sdk", "plugin-id", "loading"])
-          ])
+          ], 2)
         ]))
       ]);
     };
   }
 });
 
-const AppPage = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-9bf73443"]]);
+const AppPage = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-cc943f43"]]);
 
 export { AppPage as default };

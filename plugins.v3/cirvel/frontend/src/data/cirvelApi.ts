@@ -177,6 +177,32 @@ export function createCirvelApi(getApi: () => HostPluginApi | null, getPluginId:
   }
 }
 
+let cachedGlobalImageCache: boolean | null = null
+let globalImageCachePromise: Promise<boolean> | null = null
+
+/** 读取宿主「全局图片缓存」开关（单次会话只查一次，失败默认直连并保留缓存地址兜底）。 */
+export async function resolveHostGlobalImageCache(api: HostPluginApi | null): Promise<boolean> {
+  if (cachedGlobalImageCache !== null) return cachedGlobalImageCache
+  if (!api?.get) return false
+  if (!globalImageCachePromise) {
+    globalImageCachePromise = api
+      .get('system/global', { ...SILENT_OPTIONS, params: { token: 'moviepilot' } })
+      .then(raw => {
+        const payload = isEnvelope(raw) ? raw.data : raw
+        const enabled = Boolean(
+          payload && typeof payload === 'object' && (payload as Record<string, unknown>).GLOBAL_IMAGE_CACHE,
+        )
+        cachedGlobalImageCache = enabled
+        return enabled
+      })
+      .catch(() => false)
+      .finally(() => {
+        globalImageCachePromise = null
+      })
+  }
+  return globalImageCachePromise
+}
+
 export type CirvelApiClient = ReturnType<typeof createCirvelApi>
 
 const STATUS_SYNC_EVENT = 'cirvel:status-changed'

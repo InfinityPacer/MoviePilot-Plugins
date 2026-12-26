@@ -357,7 +357,7 @@ onMounted(() => {
 })
 
 const cardVariant = computed(() => (props.nestedInDialog ? 'flat' : 'elevated'))
-const cardClass = computed(() => (props.nestedInDialog ? 'border' : ''))
+const cardClass = computed(() => (props.nestedInDialog ? 'border cv-glass-card' : 'cv-glass-card'))
 
 const configDirty = computed(() => JSON.stringify(draft) !== JSON.stringify(baseline.value))
 const currentMappingInputs = computed(() => toMappingInputs(cloudRows.value))
@@ -683,12 +683,21 @@ function closeReleaseChecklist() {
 
 async function handleRestoreKeptLocal() {
   if (restoringKeptLocal.value) return
+  const count = keptLocalCount.value
+  const confirmed = await bridge.confirm({
+    type: 'warn',
+    title: '重新允许自动释放',
+    content: `确定后，这 ${count} 部保留本地的作品会重新进入自动释放候选，满足条件后将自动删除本地文件且无法恢复`,
+    confirmText: '重新允许释放',
+    cancelText: '取消',
+  })
+  if (!confirmed) return
+
   restoringKeptLocal.value = true
   try {
     if (__CIRVEL_MOCK__) {
-      const count = keptLocalCount.value
       keptLocalCount.value = 0
-      bridge.getToast()?.success?.(`已恢复 ${count} 部保留本地的影视，将在下轮检查时重新进入候选清单`)
+      bridge.getToast()?.success?.(`已重新允许 ${count} 部影视进入自动释放，将在下轮检查时重新进入候选清单`)
       return
     }
     const res = await cirvelApi.restoreKeptReleaseLocal()
@@ -697,7 +706,7 @@ async function handleRestoreKeptLocal() {
       return
     }
     keptLocalCount.value = Math.max(0, res.data?.kept_local_count ?? 0)
-    bridge.getToast()?.success?.(res.message || '已恢复全部保留本地的影视')
+    bridge.getToast()?.success?.(res.message || '已重新允许这些作品进入自动释放')
     if (showReleaseChecklist.value) {
       await loadReleasePreviewData(true)
     }
@@ -1036,25 +1045,36 @@ defineExpose({
 <template>
   <div class="cv-settings-panel">
     <div v-if="props.loading" class="cv-sections" aria-busy="true">
-      <VCard :variant="cardVariant" :class="['pa-3', cardClass]">
-        <VSkeletonLoader type="list-item-two-line" />
+      <VCard :variant="cardVariant" :class="cardClass">
+        <div class="cv-reading-liner pa-3">
+          <VSkeletonLoader type="list-item-two-line" />
+        </div>
       </VCard>
-      <VCard :variant="cardVariant" :class="['pa-3', cardClass]">
-        <VSkeletonLoader v-for="idx in 3" :key="idx" type="list-item-two-line" />
+      <VCard :variant="cardVariant" :class="cardClass">
+        <div class="cv-reading-liner pa-3">
+          <VSkeletonLoader v-for="idx in 3" :key="idx" type="list-item-two-line" />
+        </div>
       </VCard>
     </div>
 
     <div v-else class="cv-sections">
       <!-- 1. 基础 -->
       <section class="cv-group" aria-label="基础">
-        <div class="cv-group-title px-1">基础</div>
+        <div class="cv-group-head">
+          <span class="cv-group-title cv-canvas-pill">基础</span>
+        </div>
         <VCard :variant="cardVariant" :class="cardClass">
-          <div class="cv-setting-row">
-            <div class="cv-setting-row__copy">
-              <label for="cv-enabled" class="cv-item-title cv-setting-label">启用 Cirvel 插件</label>
-              <div class="cv-desc mt-1">接收 Cirvel 的消息，在 MoviePilot 删除本地文件时保住网盘版本与播放记录</div>
+          <div class="cv-reading-liner">
+            <div class="cv-setting-row">
+              <div class="cv-setting-row__copy">
+                <label for="cv-enabled" class="cv-item-title cv-setting-label">启用 Cirvel 插件</label>
+                <div class="cv-desc mt-1">
+                  插件总开关，关闭后所有同步、清理、释放与通知都会暂停。开启后接收 Cirvel 的消息，并在 MoviePilot
+                  删除本地文件时保住网盘版本与播放记录
+                </div>
+              </div>
+              <VSwitch id="cv-enabled" v-model="draft.enabled" color="primary" hide-details />
             </div>
-            <VSwitch id="cv-enabled" v-model="draft.enabled" color="primary" hide-details />
           </div>
         </VCard>
       </section>
@@ -1073,49 +1093,53 @@ defineExpose({
       <div class="cv-feature-sections" :class="{ 'cv-feature-sections--dimmed': !draft.enabled }">
         <!-- 2. 整理与入库 -->
         <section class="cv-group" aria-label="整理与入库">
-          <div class="cv-group-title px-1">整理与入库</div>
+          <div class="cv-group-head">
+            <span class="cv-group-title cv-canvas-pill">整理与入库</span>
+          </div>
           <VCard :variant="cardVariant" :class="cardClass">
-            <div class="cv-setting-row">
-              <div class="cv-setting-row__copy">
-                <label for="cv-refresh-plex" class="cv-item-title cv-setting-label">整理后刷新 Plex</label>
-                <div class="cv-desc mt-1">
-                  默认开启。整理完成只刷新新片所在的文件夹，不用全库扫描，装了同类插件可关掉其中一个
+            <div class="cv-reading-liner">
+              <div class="cv-setting-row">
+                <div class="cv-setting-row__copy">
+                  <label for="cv-refresh-plex" class="cv-item-title cv-setting-label">整理后刷新 Plex</label>
+                  <div class="cv-desc mt-1">
+                    默认开启。整理完成只刷新新片所在的文件夹，不用全库扫描，装了同类插件可关掉其中一个
+                  </div>
                 </div>
+                <VSwitch id="cv-refresh-plex" v-model="draft.transferRefreshEnabled" color="primary" hide-details />
               </div>
-              <VSwitch id="cv-refresh-plex" v-model="draft.transferRefreshEnabled" color="primary" hide-details />
-            </div>
 
-            <VDivider />
-            <div class="cv-setting-row">
-              <div class="cv-setting-row__copy">
-                <label for="cv-backfill-sub" class="cv-item-title cv-setting-label">已有集数补进订阅</label>
-                <div class="cv-desc mt-1">
-                  默认开启。把 Plex 里已经有的集数补进剧集订阅，不再重复下载，装了同类插件可关掉其中一个
+              <VDivider />
+              <div class="cv-setting-row">
+                <div class="cv-setting-row__copy">
+                  <label for="cv-backfill-sub" class="cv-item-title cv-setting-label">已有集数补进订阅</label>
+                  <div class="cv-desc mt-1">
+                    默认开启。把 Plex 里已经有的集数补进剧集订阅，不再重复下载，装了同类插件可关掉其中一个
+                  </div>
                 </div>
+                <VSwitch id="cv-backfill-sub" v-model="draft.subscribeBackfillEnabled" color="primary" hide-details />
               </div>
-              <VSwitch id="cv-backfill-sub" v-model="draft.subscribeBackfillEnabled" color="primary" hide-details />
-            </div>
 
-            <VDivider />
-            <div class="cv-setting-row cv-setting-row--top">
-              <div class="cv-setting-row__copy">
-                <label for="cv-plexmatch" class="cv-item-title cv-setting-label">生成 .plexmatch</label>
-                <div class="cv-desc mt-1">
-                  剧集整理后在剧的文件夹写入 .plexmatch，帮 Plex 准确识别。打开后可关掉旧的「PlexMatch」插件
+              <VDivider />
+              <div class="cv-setting-row cv-setting-row--top">
+                <div class="cv-setting-row__copy">
+                  <label for="cv-plexmatch" class="cv-item-title cv-setting-label">生成 .plexmatch</label>
+                  <div class="cv-desc mt-1">
+                    剧集整理后在剧的文件夹写入 .plexmatch，帮 Plex 准确识别。打开后可关掉旧的「PlexMatch」插件
+                  </div>
+                  <div class="mt-2">
+                    <VBtn
+                      color="default"
+                      size="small"
+                      variant="tonal"
+                      :loading="backfillingPlexmatch"
+                      @click="handleBackfillPlexmatch"
+                    >
+                      按整理记录补全一次
+                    </VBtn>
+                  </div>
                 </div>
-                <div class="mt-2">
-                  <VBtn
-                    color="default"
-                    size="small"
-                    variant="tonal"
-                    :loading="backfillingPlexmatch"
-                    @click="handleBackfillPlexmatch"
-                  >
-                    按整理记录补全一次
-                  </VBtn>
-                </div>
+                <VSwitch id="cv-plexmatch" v-model="draft.plexmatchEnabled" color="primary" hide-details />
               </div>
-              <VSwitch id="cv-plexmatch" v-model="draft.plexmatchEnabled" color="primary" hide-details />
             </div>
           </VCard>
         </section>
@@ -1123,585 +1147,623 @@ defineExpose({
         <!-- 3. 清理与空间释放 -->
         <section class="cv-group" aria-label="清理与空间释放">
           <div class="cv-group-head">
-            <span class="cv-group-title">清理与空间释放</span>
-            <span class="cv-meta">开启后会按规则自动删除源文件、种子或网盘视频</span>
+            <span class="cv-group-title cv-canvas-pill">清理与空间释放</span>
+            <span class="cv-meta cv-canvas-note">开启后会按规则自动删除源文件、种子或网盘视频</span>
           </div>
           <VCard :variant="cardVariant" :class="cardClass">
-            <div class="cv-setting-row">
-              <div class="cv-setting-row__copy">
-                <label for="cv-linked-cleanup" class="cv-item-title cv-setting-label">联动清理</label>
-                <div class="cv-desc mt-1">Plex 删片后自动清理本地源文件、关联种子和整理记录，删除后无法恢复</div>
-              </div>
-              <VSwitch id="cv-linked-cleanup" v-model="draft.linkedCleanupEnabled" color="primary" hide-details />
-            </div>
-
-            <!-- 删除网盘文件与联动清理同级，各自独立开启；网盘目录对应缩进在它下面 -->
-            <VDivider />
-            <div class="cv-setting-row">
-              <div class="cv-setting-row__copy">
-                <label for="cv-delete-cloud" class="cv-item-title cv-setting-label">删除网盘文件</label>
-                <div class="cv-desc mt-1">
-                  在 Plex 里删掉 STRM 版本时，删除网盘里对应的视频。在 MoviePilot 里删掉网盘文件时，移除 Plex 里对应的
-                  STRM。删除后无法恢复
-                </div>
-              </div>
-              <VSwitch id="cv-delete-cloud" v-model="draft.cloudDeleteEnabled" color="primary" hide-details />
-            </div>
-
-            <!-- 网盘目录对应（打开删除网盘文件后出现） -->
-            <VExpandTransition>
-              <div v-show="showCloudDirMapping" class="cv-dependent-group">
-                <VDivider />
-                <div class="cv-setting-row cv-setting-row--nested cv-setting-row--stacked">
-                  <div class="cv-setting-row__copy">
-                    <div class="cv-item-title">网盘目录对应</div>
-                    <div class="cv-desc mt-1">
-                      让插件知道 STRM 对应网盘里的哪个文件。MoviePilot 直接整理到网盘的，在 Plex 里删不用配。想在
-                      MoviePilot 里删网盘文件时也清掉 STRM，或 STRM 由其他工具生成的，要配
-                    </div>
+            <div class="cv-reading-liner">
+              <div class="cv-setting-row">
+                <div class="cv-setting-row__copy">
+                  <div class="cv-setting-title-row">
+                    <label for="cv-linked-cleanup" class="cv-item-title cv-setting-label">联动清理</label>
+                    <span class="cv-danger-tag">会删文件</span>
                   </div>
+                  <div class="cv-desc mt-1">Plex 删片后自动清理本地源文件、关联种子和整理记录，删除后无法恢复</div>
+                </div>
+                <VSwitch id="cv-linked-cleanup" v-model="draft.linkedCleanupEnabled" color="primary" hide-details />
+              </div>
 
-                  <VSkeletonLoader v-if="loadingCloudCandidates && !cloudCandidatesLoaded" type="list-item" />
+              <!-- 删除网盘文件与联动清理同级，各自独立开启；网盘目录对应缩进在它下面 -->
+              <VDivider />
+              <div class="cv-setting-row">
+                <div class="cv-setting-row__copy">
+                  <div class="cv-setting-title-row">
+                    <label for="cv-delete-cloud" class="cv-item-title cv-setting-label">删除网盘文件</label>
+                    <span class="cv-danger-tag">会删文件</span>
+                  </div>
+                  <div class="cv-desc mt-1">
+                    在 Plex 里删掉 STRM 版本时，删除网盘里对应的视频。在 MoviePilot 里删掉网盘文件时，移除 Plex 里对应的
+                    STRM。删除后无法恢复
+                  </div>
+                </div>
+                <VSwitch id="cv-delete-cloud" v-model="draft.cloudDeleteEnabled" color="primary" hide-details />
+              </div>
 
-                  <template v-else>
-                    <VAlert
-                      v-if="cloudLoadError || cloudCandidates.plex_error || cloudCandidates.cloud_error"
-                      type="warning"
-                      variant="tonal"
-                      density="compact"
-                      class="text-body-2"
-                    >
-                      {{ cloudLoadError || cloudCandidates.plex_error || cloudCandidates.cloud_error }}
-                    </VAlert>
+              <!-- 网盘目录对应（打开删除网盘文件后出现） -->
+              <VExpandTransition>
+                <div v-show="showCloudDirMapping" class="cv-dependent-group">
+                  <VDivider />
+                  <div class="cv-setting-row cv-setting-row--nested cv-setting-row--stacked">
+                    <div class="cv-setting-row__copy">
+                      <div class="cv-item-title">网盘目录对应</div>
+                      <div class="cv-desc mt-1">
+                        想在 MoviePilot 删网盘文件时顺带清掉 STRM（网盘播放链接文件），或它不是由 MoviePilot
+                        生成的，需要配。只在 Plex 里删、且文件是 MoviePilot 直接整理到网盘的，不用配
+                      </div>
+                    </div>
 
-                    <div v-if="cloudRows.length > 0" class="cv-mapping-list">
-                      <div v-for="(row, rowIdx) in cloudRows" :key="row.rowId" class="cv-mapping-row">
-                        <div class="cv-mapping-mobile-head">
-                          <span class="cv-meta cv-num">对应 {{ rowIdx + 1 }} · Plex → 网盘</span>
+                    <VSkeletonLoader v-if="loadingCloudCandidates && !cloudCandidatesLoaded" type="list-item" />
+
+                    <template v-else>
+                      <VAlert
+                        v-if="cloudLoadError || cloudCandidates.plex_error || cloudCandidates.cloud_error"
+                        type="warning"
+                        variant="tonal"
+                        density="compact"
+                        class="text-body-2"
+                      >
+                        {{ cloudLoadError || cloudCandidates.plex_error || cloudCandidates.cloud_error }}
+                      </VAlert>
+
+                      <div v-if="cloudRows.length > 0" class="cv-mapping-list">
+                        <div v-for="(row, rowIdx) in cloudRows" :key="row.rowId" class="cv-mapping-row">
+                          <div class="cv-mapping-mobile-head">
+                            <span class="cv-meta cv-num">对应 {{ rowIdx + 1 }} · Plex → 网盘</span>
+                            <VBtn
+                              aria-label="移除这条目录对应"
+                              color="default"
+                              icon
+                              size="x-small"
+                              variant="text"
+                              @click="removeCloudMappingRow(row.rowId)"
+                            >
+                              <VIcon icon="mdi-close" size="17" />
+                            </VBtn>
+                          </div>
+
+                          <div class="cv-mapping-col">
+                            <span class="cv-mapping-field-label">Plex STRM 目录</span>
+                            <VSelect
+                              :model-value="plexRowSelectValue(row)"
+                              :items="buildPlexOptionsForRow(row)"
+                              :loading="row.loadingPlexSubdirs"
+                              item-title="title"
+                              item-value="value"
+                              aria-label="Plex STRM 目录"
+                              color="primary"
+                              density="compact"
+                              hide-details
+                              no-data-text="未检测到 Plex 媒体库目录"
+                              placeholder="选择 Plex 的 STRM 目录"
+                              variant="outlined"
+                              @update:model-value="val => handleSelectPlexPath(row, String(val || ''))"
+                            />
+                            <div v-if="canStepUpPlex(row)" class="cv-mapping-sub">
+                              <VBtn
+                                color="default"
+                                size="x-small"
+                                variant="tonal"
+                                prepend-icon="mdi-arrow-u-left-top"
+                                @click="stepUpPlexPath(row)"
+                              >
+                                返回上一级 Plex 目录
+                              </VBtn>
+                            </div>
+                          </div>
+
+                          <VIcon
+                            icon="mdi-swap-horizontal"
+                            size="18"
+                            class="cv-mapping-arrow text-medium-emphasis"
+                            aria-hidden="true"
+                          />
+
+                          <div class="cv-mapping-cloud-pair">
+                            <div class="cv-mapping-col">
+                              <span class="cv-mapping-field-label">网盘存储</span>
+                              <VSelect
+                                :model-value="row.storage"
+                                :items="cloudCandidates.storages"
+                                item-title="name"
+                                item-value="id"
+                                aria-label="网盘存储"
+                                color="primary"
+                                density="compact"
+                                hide-details
+                                no-data-text="未配置非本地网盘存储"
+                                placeholder="选择网盘存储"
+                                variant="outlined"
+                                class="cv-storage-select"
+                                @update:model-value="val => handleSelectStorage(row, String(val || ''))"
+                              />
+                            </div>
+                            <div class="cv-mapping-col">
+                              <span class="cv-mapping-field-label">网盘对应目录</span>
+                              <VSelect
+                                :model-value="row.cloudPrefix"
+                                :items="buildCloudDirOptionsForRow(row)"
+                                :disabled="!row.storage"
+                                :loading="row.loadingCloudDirs"
+                                item-title="title"
+                                item-value="value"
+                                aria-label="网盘对应目录"
+                                color="primary"
+                                density="compact"
+                                hide-details
+                                no-data-text="该目录下没有子文件夹"
+                                placeholder="选择网盘目录"
+                                variant="outlined"
+                                @update:model-value="val => handleSelectCloudPrefix(row, String(val || '/'))"
+                              />
+                              <div v-if="row.cloudPrefix && row.cloudPrefix !== '/'" class="cv-mapping-sub">
+                                <VBtn
+                                  color="default"
+                                  size="x-small"
+                                  variant="tonal"
+                                  prepend-icon="mdi-arrow-u-left-top"
+                                  @click="stepUpCloudPrefix(row)"
+                                >
+                                  返回上一级网盘目录
+                                </VBtn>
+                              </div>
+                            </div>
+                          </div>
+
                           <VBtn
                             aria-label="移除这条目录对应"
                             color="default"
                             icon
-                            size="x-small"
+                            size="small"
                             variant="text"
+                            class="cv-mapping-remove"
                             @click="removeCloudMappingRow(row.rowId)"
                           >
-                            <VIcon icon="mdi-close" size="17" />
+                            <VIcon icon="mdi-close" size="18" />
                           </VBtn>
                         </div>
+                      </div>
+                      <div v-else class="cv-meta">当前没有配置目录对应，MoviePilot 直接整理到网盘的作品会自动匹配</div>
 
-                        <div class="cv-mapping-col">
-                          <VSelect
-                            :model-value="plexRowSelectValue(row)"
-                            :items="buildPlexOptionsForRow(row)"
-                            :loading="row.loadingPlexSubdirs"
-                            item-title="title"
-                            item-value="value"
-                            label="Plex STRM 目录"
-                            color="primary"
-                            density="compact"
-                            hide-details
-                            no-data-text="未检测到 Plex 媒体库目录"
-                            placeholder="选择 Plex 的 STRM 目录"
-                            variant="outlined"
-                            @update:model-value="val => handleSelectPlexPath(row, String(val || ''))"
-                          />
-                          <div v-if="canStepUpPlex(row)" class="cv-mapping-sub">
-                            <button type="button" class="cv-step-up-btn" @click="stepUpPlexPath(row)">
-                              返回上一级 Plex 目录
-                            </button>
-                          </div>
-                        </div>
-
-                        <VIcon
-                          icon="mdi-swap-horizontal"
-                          size="18"
-                          class="cv-mapping-arrow text-medium-emphasis"
-                          aria-hidden="true"
-                        />
-
-                        <div class="cv-mapping-cloud-pair">
-                          <VSelect
-                            :model-value="row.storage"
-                            :items="cloudCandidates.storages"
-                            item-title="name"
-                            item-value="id"
-                            label="网盘存储"
-                            color="primary"
-                            density="compact"
-                            hide-details
-                            no-data-text="未配置非本地网盘存储"
-                            placeholder="选择网盘存储"
-                            variant="outlined"
-                            class="cv-storage-select"
-                            @update:model-value="val => handleSelectStorage(row, String(val || ''))"
-                          />
-                          <div class="cv-mapping-col">
-                            <VSelect
-                              :model-value="row.cloudPrefix"
-                              :items="buildCloudDirOptionsForRow(row)"
-                              :disabled="!row.storage"
-                              :loading="row.loadingCloudDirs"
-                              item-title="title"
-                              item-value="value"
-                              label="网盘对应目录"
-                              color="primary"
-                              density="compact"
-                              hide-details
-                              no-data-text="该目录下没有子文件夹"
-                              placeholder="选择网盘目录"
-                              variant="outlined"
-                              @update:model-value="val => handleSelectCloudPrefix(row, String(val || '/'))"
-                            />
-                            <div v-if="row.cloudPrefix && row.cloudPrefix !== '/'" class="cv-mapping-sub">
-                              <button type="button" class="cv-step-up-btn" @click="stepUpCloudPrefix(row)">
-                                返回上一级网盘目录
-                              </button>
-                            </div>
-                          </div>
-                        </div>
+                      <div class="cv-inline-actions">
+                        <VBtn
+                          color="default"
+                          size="small"
+                          variant="tonal"
+                          :disabled="cloudCandidates.plex_roots.length === 0 && cloudCandidates.storages.length === 0"
+                          @click="addCloudMappingRow"
+                        >
+                          <VIcon icon="mdi-plus" size="16" start />
+                          添加对应
+                        </VBtn>
 
                         <VBtn
-                          aria-label="移除这条目录对应"
-                          color="default"
-                          icon
+                          v-if="cloudRows.length > 0"
+                          color="primary"
                           size="small"
-                          variant="text"
-                          class="cv-mapping-remove"
-                          @click="removeCloudMappingRow(row.rowId)"
+                          :variant="needsCloudPreviewReview ? 'flat' : 'tonal'"
+                          :loading="previewingCloud"
+                          @click="runCloudMappingPreview"
                         >
-                          <VIcon icon="mdi-close" size="18" />
+                          {{ cloudPreviews ? '重新试算' : '试算对应结果' }}
                         </VBtn>
+
+                        <span v-if="needsCloudPreviewReview" class="cv-meta">改动后先试算核对，看过结果再保存</span>
+                        <span v-else-if="cloudPreviews" class="cv-meta">已试算，确认路径对得上即可保存</span>
                       </div>
-                    </div>
-                    <div v-else class="cv-meta">当前没有配置目录对应，MoviePilot 直接整理到网盘的作品会自动匹配</div>
 
-                    <div class="cv-inline-actions">
-                      <VBtn
-                        color="default"
-                        size="small"
-                        variant="tonal"
-                        :disabled="cloudCandidates.plex_roots.length === 0 && cloudCandidates.storages.length === 0"
-                        @click="addCloudMappingRow"
-                      >
-                        <VIcon icon="mdi-plus" size="16" start />
-                        添加对应
-                      </VBtn>
+                      <!-- 试算样例结果 -->
+                      <VExpandTransition>
+                        <div v-if="cloudPreviews && cloudPreviews.length > 0" class="cv-subbox">
+                          <div class="cv-group-title mb-2">试算结果</div>
+                          <div class="cv-preview-groups">
+                            <div
+                              v-for="(group, gIdx) in cloudPreviews"
+                              :key="`${group.plex_prefix}-${group.storage}-${group.cloud_prefix}`"
+                              class="cv-preview-group"
+                            >
+                              <VDivider v-if="gIdx > 0" class="mb-3" />
+                              <div class="cv-preview-group__head">
+                                <span class="cv-meta cv-mono">
+                                  {{ group.plex_prefix }} → {{ group.storage_name || group.storage }}
+                                  {{ group.cloud_prefix }}
+                                </span>
+                                <VChip
+                                  size="x-small"
+                                  variant="tonal"
+                                  :color="group.matched_count > 0 ? 'success' : 'warning'"
+                                  class="cv-num cv-no-shrink"
+                                >
+                                  抽查 {{ group.sample_count }} 部 · 对上 {{ group.matched_count }} 部
+                                </VChip>
+                              </div>
 
-                      <VBtn
-                        v-if="cloudRows.length > 0"
-                        color="primary"
-                        size="small"
-                        :variant="needsCloudPreviewReview ? 'flat' : 'tonal'"
-                        :loading="previewingCloud"
-                        @click="runCloudMappingPreview"
-                      >
-                        {{ cloudPreviews ? '重新试算' : '试算对应结果' }}
-                      </VBtn>
-
-                      <span v-if="needsCloudPreviewReview" class="cv-meta">改动后先试算核对，看过结果再保存</span>
-                      <span v-else-if="cloudPreviews" class="cv-meta">已试算，确认路径对得上即可保存</span>
-                    </div>
-
-                    <!-- 试算样例结果 -->
-                    <VExpandTransition>
-                      <div v-if="cloudPreviews && cloudPreviews.length > 0" class="cv-subbox">
-                        <div class="cv-group-title mb-2">试算结果</div>
-                        <div class="cv-preview-groups">
-                          <div
-                            v-for="(group, gIdx) in cloudPreviews"
-                            :key="`${group.plex_prefix}-${group.storage}-${group.cloud_prefix}`"
-                            class="cv-preview-group"
-                          >
-                            <VDivider v-if="gIdx > 0" class="mb-3" />
-                            <div class="cv-preview-group__head">
-                              <span class="cv-meta cv-mono">
-                                {{ group.plex_prefix }} → {{ group.storage_name || group.storage }}
-                                {{ group.cloud_prefix }}
-                              </span>
-                              <VChip
-                                size="x-small"
-                                variant="tonal"
-                                :color="group.matched_count > 0 ? 'success' : 'warning'"
-                                class="cv-num cv-no-shrink"
-                              >
-                                抽查 {{ group.sample_count }} 部 · 对上 {{ group.matched_count }} 部
-                              </VChip>
-                            </div>
-
-                            <div v-if="group.plex_error" class="cv-desc mt-2">{{ group.plex_error }}</div>
-                            <div v-else-if="group.items.length === 0" class="cv-desc mt-2">
-                              这个 Plex 目录里暂时没有找到 STRM 文件，请确认选对了 STRM 目录
-                            </div>
-                            <ul v-else class="cv-preview-list mt-2">
-                              <li v-for="(sample, sIdx) in group.items" :key="sIdx" class="cv-preview-item">
-                                <div class="cv-preview-item__head">
-                                  <VIcon
-                                    :icon="previewStatusIcon(sample.status).icon"
-                                    :color="previewStatusIcon(sample.status).color"
-                                    size="16"
-                                    class="cv-no-shrink"
-                                  />
-                                  <span class="cv-desc">{{ formatPreviewSampleMessage(sample) }}</span>
-                                  <span v-if="sample.matched_size" class="cv-meta cv-num cv-no-shrink">
-                                    {{ formatBytes(sample.matched_size) }}
-                                  </span>
-                                </div>
-                                <div class="cv-preview-paths mt-1">
-                                  <div class="cv-mono cv-meta">
-                                    <span class="cv-path-badge">Plex</span>
-                                    <template v-for="(part, pIdx) in splitBreakablePath(sample.plex_path)" :key="pIdx"
-                                      >{{ part }}<wbr
-                                    /></template>
+                              <div v-if="group.plex_error" class="cv-desc mt-2">{{ group.plex_error }}</div>
+                              <div v-else-if="group.items.length === 0" class="cv-desc mt-2">
+                                这个 Plex 目录里暂时没有找到 STRM 文件，请确认选对了 STRM 目录
+                              </div>
+                              <ul v-else class="cv-preview-list mt-2">
+                                <li v-for="(sample, sIdx) in group.items" :key="sIdx" class="cv-preview-item">
+                                  <div class="cv-preview-item__head">
+                                    <VIcon
+                                      :icon="previewStatusIcon(sample.status).icon"
+                                      :color="previewStatusIcon(sample.status).color"
+                                      size="16"
+                                      class="cv-no-shrink"
+                                    />
+                                    <span class="cv-desc">{{ formatPreviewSampleMessage(sample) }}</span>
+                                    <span v-if="sample.matched_size" class="cv-meta cv-num cv-no-shrink">
+                                      {{ formatBytes(sample.matched_size) }}
+                                    </span>
                                   </div>
-                                  <div class="cv-mono cv-meta">
-                                    <span class="cv-path-badge">{{
-                                      sample.status === 'missing' ? '查找路径' : '网盘'
-                                    }}</span>
-                                    <template
-                                      v-for="(part, pIdx) in splitBreakablePath(
-                                        sample.matched_path || sample.mapped_cloud_path,
-                                      )"
-                                      :key="pIdx"
-                                      >{{ part }}<wbr
-                                    /></template>
+                                  <div class="cv-preview-paths mt-1">
+                                    <div class="cv-mono cv-meta">
+                                      <span class="cv-path-badge">Plex</span>
+                                      <template v-for="(part, pIdx) in splitBreakablePath(sample.plex_path)" :key="pIdx"
+                                        >{{ part }}<wbr
+                                      /></template>
+                                    </div>
+                                    <div class="cv-mono cv-meta">
+                                      <span class="cv-path-badge">{{
+                                        sample.status === 'missing' ? '查找路径' : '网盘'
+                                      }}</span>
+                                      <template
+                                        v-for="(part, pIdx) in splitBreakablePath(
+                                          sample.matched_path || sample.mapped_cloud_path,
+                                        )"
+                                        :key="pIdx"
+                                        >{{ part }}<wbr
+                                      /></template>
+                                    </div>
                                   </div>
-                                </div>
-                              </li>
-                            </ul>
+                                </li>
+                              </ul>
+                            </div>
                           </div>
                         </div>
-                      </div>
-                    </VExpandTransition>
-                  </template>
-                </div>
-              </div>
-            </VExpandTransition>
-
-            <VDivider />
-            <div class="cv-setting-row">
-              <div class="cv-setting-row__copy">
-                <label for="cv-release-local" class="cv-item-title cv-setting-label">释放本地</label>
-                <div class="cv-desc mt-1">
-                  网盘版本能播、做种满设定天数后，自动删除本地文件和种子腾出空间，删除后无法恢复，播放记录保留
-                </div>
-              </div>
-              <VSwitch id="cv-release-local" v-model="draft.releaseLocalEnabled" color="primary" hide-details />
-            </div>
-
-            <!-- 释放本地子项：做种天数 + 首次释放清单确认 -->
-            <VExpandTransition>
-              <div v-show="draft.releaseLocalEnabled" class="cv-dependent-group">
-                <VDivider />
-                <div class="cv-setting-row cv-setting-row--nested">
-                  <div class="cv-setting-row__copy">
-                    <label for="cv-min-seed-days" class="cv-item-title cv-setting-label">最少做种天数</label>
-                    <div class="cv-desc mt-1">满足这个天数且网盘版本可播放时才会释放本地，默认 7 天</div>
-                    <div v-if="releaseMinDaysMismatch" class="mt-2">
-                      <VBtn
-                        color="primary"
-                        size="small"
-                        variant="tonal"
-                        :loading="refreshingSeedDays"
-                        @click="saveDaysAndReloadPreview"
-                      >
-                        按新天数刷新清单
-                      </VBtn>
-                    </div>
-                  </div>
-                  <VTextField
-                    id="cv-min-seed-days"
-                    v-model.number="draft.releaseLocalMinDays"
-                    class="cv-days-input cv-num"
-                    color="primary"
-                    density="compact"
-                    hide-details
-                    max="365"
-                    min="0"
-                    suffix="天"
-                    type="number"
-                    variant="outlined"
-                    @blur="normalizeSeedDaysInput"
-                  />
-                </div>
-
-                <!-- 释放清单：已确认态默认收起，仅首次未确认或主动点「重新核对」时展开 -->
-                <VDivider />
-                <div
-                  v-if="loadingReleasePreview && !releasePreview"
-                  class="cv-setting-row cv-setting-row--nested cv-setting-row--stacked"
-                >
-                  <VSkeletonLoader type="list-item-two-line" />
-                </div>
-
-                <div
-                  v-else-if="(releasePreview && !releaseConfirmed) || showReleaseChecklist"
-                  class="cv-setting-row cv-setting-row--nested cv-setting-row--stacked"
-                >
-                  <div class="cv-checklist-head">
-                    <div class="cv-setting-row__copy">
-                      <div class="cv-item-title">{{ releaseConfirmed ? '待释放清单' : '首次释放清单' }}</div>
-                      <div class="cv-desc mt-1">
-                        {{
-                          releaseConfirmed
-                            ? '当前符合条件、将在后续轮次自动释放的作品，不想释放的可以点「保留本地」'
-                            : '第一次打开先核对即将释放的作品，不想释放的可以点「保留本地」。确认后 Cirvel 每小时检查一次，最晚一小时内开始执行'
-                        }}
-                      </div>
-                    </div>
-                    <VChip
-                      v-if="releasePreview"
-                      color="primary"
-                      size="small"
-                      variant="tonal"
-                      class="cv-num cv-no-shrink"
-                    >
-                      {{ activeReleaseItems.length }} 部 · 腾出 {{ totalReleaseSpaceLabel }}
-                    </VChip>
-                  </div>
-
-                  <div class="cv-subbox">
-                    <VSkeletonLoader v-if="loadingReleasePreview" type="list-item-two-line@3" />
-                    <div v-else-if="releasePreviewError" class="cv-inline-actions">
-                      <span class="cv-desc">{{ releasePreviewError }}</span>
-                      <VBtn color="primary" size="small" variant="tonal" @click="loadReleasePreviewData(true)">
-                        重试
-                      </VBtn>
-                    </div>
-                    <template v-else-if="activeReleaseItems.length > 0">
-                      <VVirtualScroll
-                        :items="activeReleaseItems"
-                        :item-height="58"
-                        max-height="380"
-                        class="cv-release-list"
-                      >
-                        <template #default="{ item, index }">
-                          <div class="cv-release-row" :class="{ 'cv-release-row--bordered': index > 0 }">
-                            <div class="cv-release-row__copy">
-                              <div class="cv-release-row__title-line">
-                                <span class="cv-item-title">{{ item.title }}</span><template
-                                  v-if="formatReleaseSubtitle(item)"
-                                  >{{ ' '
-                                  }}<span class="cv-meta cv-num">{{ formatReleaseSubtitle(item) }}</span></template
-                                >
-                              </div>
-                              <div v-if="formatReleaseDaysMeta(item)" class="cv-meta cv-num mt-1">
-                                {{ formatReleaseDaysMeta(item) }}
-                              </div>
-                            </div>
-                            <div class="cv-release-row__end">
-                              <span class="cv-item-title cv-num cv-no-shrink">
-                                {{ formatBytes(item.estimated_freed_bytes) }}
-                              </span>
-                              <button
-                                type="button"
-                                class="cv-release-remove-btn"
-                                @click="excludeReleaseItem(item.group_id)"
-                              >
-                                保留本地
-                              </button>
-                            </div>
-                          </div>
-                        </template>
-                      </VVirtualScroll>
+                      </VExpandTransition>
                     </template>
-                    <div v-else class="cv-desc">
-                      当前没有立即释放的作品，确认后会在后续作品做种满 {{ draft.releaseLocalMinDays }} 天时自动执行
-                    </div>
-                  </div>
-
-                  <div
-                    v-if="releasePreview?.skipped_notes && releasePreview.skipped_notes.length > 0"
-                    class="cv-meta cv-pretty"
-                  >
-                    {{ releasePreview.skipped_notes.join(' · ') }}
-                  </div>
-
-                  <div class="cv-checklist-foot">
-                    <div class="cv-inline-actions">
-                      <span class="cv-meta">
-                        {{ releaseConfirmed ? '已在自动执行中' : '未确认前不会自动删除本地文件' }}
-                      </span>
-                      <VBtn
-                        v-if="excludedReleaseCount > 0"
-                        color="default"
-                        size="small"
-                        variant="text"
-                        @click="restoreExcludedReleaseItems"
-                      >
-                        恢复已保留本地的 {{ excludedReleaseCount }} 项
-                      </VBtn>
-                    </div>
-
-                    <div class="cv-inline-actions">
-                      <VBtn
-                        v-if="releaseConfirmed"
-                        color="default"
-                        size="small"
-                        variant="text"
-                        @click="closeReleaseChecklist"
-                      >
-                        收起
-                      </VBtn>
-                      <VBtn
-                        color="primary"
-                        size="small"
-                        variant="flat"
-                        :loading="confirmingRelease"
-                        :disabled="loadingReleasePreview || Boolean(releasePreviewError)"
-                        @click="confirmEnableReleaseLocal"
-                      >
-                        {{ releaseConfirmed ? '确认更新清单' : '确认并开始自动释放' }}
-                      </VBtn>
-                    </div>
                   </div>
                 </div>
+              </VExpandTransition>
 
-                <!-- 已确认开启后保持收起，只留「已开始自动释放」与「重新核对」入口 -->
-                <div v-else class="cv-setting-row cv-setting-row--nested">
-                  <div class="cv-setting-row__copy">
-                    <div class="cv-item-title">已开始自动释放</div>
-                    <div class="cv-desc mt-1">
-                      符合条件的作品会在做种满 {{ draft.releaseLocalMinDays }} 天后自动释放本地，Cirvel 每小时检查一次
-                    </div>
+              <VDivider />
+              <div class="cv-setting-row">
+                <div class="cv-setting-row__copy">
+                  <div class="cv-setting-title-row">
+                    <label for="cv-release-local" class="cv-item-title cv-setting-label">释放本地</label>
+                    <span class="cv-danger-tag">会删文件</span>
                   </div>
-                  <VBtn color="default" size="small" variant="tonal" @click="openReleaseChecklist">重新核对</VBtn>
+                  <div class="cv-desc mt-1">
+                    只处理同时有本地和网盘版本的作品。网盘版本能播、做种满设定天数后，自动删除本地文件和种子腾出空间，删除后无法恢复，播放记录保留
+                  </div>
                 </div>
+                <VSwitch id="cv-release-local" v-model="draft.releaseLocalEnabled" color="primary" hide-details />
+              </div>
 
-                <!-- 已有设为「保留本地」的影视时展示数量与全部恢复入口 -->
-                <template v-if="keptLocalCount > 0">
+              <!-- 释放本地子项：做种天数 + 首次释放清单确认 -->
+              <VExpandTransition>
+                <div v-show="draft.releaseLocalEnabled" class="cv-dependent-group">
                   <VDivider />
                   <div class="cv-setting-row cv-setting-row--nested">
                     <div class="cv-setting-row__copy">
-                      <div class="cv-item-title cv-num">已保留本地 {{ keptLocalCount }} 部</div>
-                      <div class="cv-desc mt-1">这些作品当前不会自动释放，全部恢复后将在下轮检查重新进入候选清单</div>
+                      <label for="cv-min-seed-days" class="cv-item-title cv-setting-label">最少做种天数</label>
+                      <div class="cv-desc mt-1">满足这个天数且网盘版本可播放时才会释放本地，默认 7 天</div>
+                      <div v-if="releaseMinDaysMismatch" class="mt-2">
+                        <VBtn
+                          color="primary"
+                          size="small"
+                          variant="tonal"
+                          :loading="refreshingSeedDays"
+                          @click="saveDaysAndReloadPreview"
+                        >
+                          按新天数刷新清单
+                        </VBtn>
+                      </div>
                     </div>
-                    <VBtn
-                      color="default"
-                      size="small"
-                      variant="tonal"
-                      :loading="restoringKeptLocal"
-                      @click="handleRestoreKeptLocal"
-                    >
-                      全部恢复
-                    </VBtn>
-                  </div>
-                </template>
-              </div>
-            </VExpandTransition>
-
-            <!-- 保护标签对联动清理与释放本地都有效，任一打开即展示在本组末尾 -->
-            <VExpandTransition>
-              <div v-show="showProtectedTags">
-                <VDivider />
-                <div class="cv-setting-row cv-setting-row--stacked">
-                  <div class="cv-setting-row__copy">
-                    <label for="cv-protected-tags" class="cv-item-title cv-setting-label">保护标签</label>
-                    <div class="cv-desc mt-1">
-                      联动清理和释放本地都会跳过带有这些标签的种子与源文件，留空表示不设保护
-                    </div>
-                  </div>
-
-                  <div v-if="draft.protectedTags.length > 0" class="cv-tag-list">
-                    <VChip
-                      v-for="tag in draft.protectedTags"
-                      :key="tag"
-                      color="primary"
-                      size="small"
-                      variant="tonal"
-                      closable
-                      @click:close="removeTag(tag)"
-                    >
-                      {{ tag }}
-                    </VChip>
-                  </div>
-
-                  <div class="cv-tag-input-row">
                     <VTextField
-                      id="cv-protected-tags"
-                      v-model="tagInput"
+                      id="cv-min-seed-days"
+                      v-model.number="draft.releaseLocalMinDays"
+                      class="cv-days-input cv-num"
                       color="primary"
                       density="compact"
                       hide-details
-                      placeholder="输入标签后按回车添加，例如 H&R、保种"
+                      max="365"
+                      min="0"
+                      suffix="天"
+                      type="number"
                       variant="outlined"
-                      @keydown.enter.prevent="addTagsFromInput"
-                      @blur="addTagsFromInput"
+                      @blur="normalizeSeedDaysInput"
                     />
-                    <VBtn v-if="tagInput.trim()" color="primary" size="small" variant="tonal" @click="addTagsFromInput">
-                      添加
-                    </VBtn>
+                  </div>
+
+                  <!-- 释放清单：已确认态默认收起，仅首次未确认或主动点「重新核对」时展开 -->
+                  <VDivider />
+                  <div
+                    v-if="loadingReleasePreview && !releasePreview"
+                    class="cv-setting-row cv-setting-row--nested cv-setting-row--stacked"
+                  >
+                    <VSkeletonLoader type="list-item-two-line" />
+                  </div>
+
+                  <div
+                    v-else-if="(releasePreview && !releaseConfirmed) || showReleaseChecklist"
+                    class="cv-setting-row cv-setting-row--nested cv-setting-row--stacked"
+                  >
+                    <div class="cv-checklist-head">
+                      <div class="cv-setting-row__copy">
+                        <div class="cv-item-title">{{ releaseConfirmed ? '待释放清单' : '首次释放清单' }}</div>
+                        <div class="cv-desc mt-1">
+                          {{
+                            releaseConfirmed
+                              ? '当前符合条件、将在后续轮次自动释放的作品，不想释放的可以点「保留本地」'
+                              : '第一次打开先核对即将释放的作品，不想释放的可以点「保留本地」。确认后 Cirvel 每小时检查一次，最晚一小时内开始执行'
+                          }}
+                        </div>
+                      </div>
+                      <VChip
+                        v-if="releasePreview"
+                        color="primary"
+                        size="small"
+                        variant="tonal"
+                        class="cv-num cv-no-shrink"
+                      >
+                        {{ activeReleaseItems.length }} 部 · 腾出 {{ totalReleaseSpaceLabel }}
+                      </VChip>
+                    </div>
+
+                    <div class="cv-subbox">
+                      <VSkeletonLoader v-if="loadingReleasePreview" type="list-item-two-line@3" />
+                      <div v-else-if="releasePreviewError" class="cv-inline-actions">
+                        <span class="cv-desc">{{ releasePreviewError }}</span>
+                        <VBtn color="primary" size="small" variant="tonal" @click="loadReleasePreviewData(true)">
+                          重试
+                        </VBtn>
+                      </div>
+                      <template v-else-if="activeReleaseItems.length > 0">
+                        <VVirtualScroll
+                          :items="activeReleaseItems"
+                          :item-height="58"
+                          max-height="380"
+                          class="cv-release-list"
+                        >
+                          <template #default="{ item, index }">
+                            <div class="cv-release-row" :class="{ 'cv-release-row--bordered': index > 0 }">
+                              <div class="cv-release-row__copy">
+                                <div class="cv-release-row__title-line">
+                                  <span class="cv-item-title">{{ item.title }}</span><template
+                                    v-if="formatReleaseSubtitle(item)"
+                                    >{{ ' '
+                                    }}<span class="cv-meta cv-num">{{ formatReleaseSubtitle(item) }}</span></template
+                                  >
+                                </div>
+                                <div v-if="formatReleaseDaysMeta(item)" class="cv-meta cv-num mt-1">
+                                  {{ formatReleaseDaysMeta(item) }}
+                                </div>
+                              </div>
+                              <div class="cv-release-row__end">
+                                <span class="cv-item-title cv-num cv-no-shrink">
+                                  {{ formatBytes(item.estimated_freed_bytes) }}
+                                </span>
+                                <button
+                                  type="button"
+                                  class="cv-release-remove-btn"
+                                  @click="excludeReleaseItem(item.group_id)"
+                                >
+                                  保留本地
+                                </button>
+                              </div>
+                            </div>
+                          </template>
+                        </VVirtualScroll>
+                      </template>
+                      <div v-else class="cv-desc">
+                        当前没有立即释放的作品，确认后会在后续作品做种满 {{ draft.releaseLocalMinDays }} 天时自动执行
+                      </div>
+                    </div>
+
+                    <div
+                      v-if="releasePreview?.skipped_notes && releasePreview.skipped_notes.length > 0"
+                      class="cv-meta cv-pretty"
+                    >
+                      {{ releasePreview.skipped_notes.join(' · ') }}
+                    </div>
+
+                    <div class="cv-checklist-foot">
+                      <div class="cv-inline-actions">
+                        <span class="cv-meta">
+                          {{ releaseConfirmed ? '已在自动执行中' : '未确认前不会自动删除本地文件' }}
+                        </span>
+                        <VBtn
+                          v-if="excludedReleaseCount > 0"
+                          color="default"
+                          size="small"
+                          variant="text"
+                          @click="restoreExcludedReleaseItems"
+                        >
+                          恢复已保留本地的 {{ excludedReleaseCount }} 项
+                        </VBtn>
+                      </div>
+
+                      <div class="cv-inline-actions">
+                        <VBtn
+                          v-if="releaseConfirmed"
+                          color="default"
+                          size="small"
+                          variant="text"
+                          @click="closeReleaseChecklist"
+                        >
+                          收起
+                        </VBtn>
+                        <VBtn
+                          color="primary"
+                          size="small"
+                          variant="flat"
+                          :loading="confirmingRelease"
+                          :disabled="loadingReleasePreview || Boolean(releasePreviewError)"
+                          @click="confirmEnableReleaseLocal"
+                        >
+                          {{ releaseConfirmed ? '确认更新清单' : '确认并开始自动释放' }}
+                        </VBtn>
+                      </div>
+                    </div>
+                  </div>
+
+                  <!-- 已确认开启后保持收起，只留「已开始自动释放」与「重新核对」入口 -->
+                  <div v-else class="cv-setting-row cv-setting-row--nested">
+                    <div class="cv-setting-row__copy">
+                      <div class="cv-item-title">已开始自动释放</div>
+                      <div class="cv-desc mt-1">
+                        符合条件的作品会在做种满 {{ draft.releaseLocalMinDays }} 天后自动释放本地，Cirvel 每小时检查一次
+                      </div>
+                    </div>
+                    <VBtn color="default" size="small" variant="tonal" @click="openReleaseChecklist">重新核对</VBtn>
+                  </div>
+
+                  <!-- 已有设为「保留本地」的影视时展示数量与重新允许释放入口（带二次确认防误删） -->
+                  <template v-if="keptLocalCount > 0">
+                    <VDivider />
+                    <div class="cv-setting-row cv-setting-row--nested">
+                      <div class="cv-setting-row__copy">
+                        <div class="cv-item-title cv-num">已保留本地 {{ keptLocalCount }} 部</div>
+                        <div class="cv-desc mt-1">
+                          这些作品当前受保护不会自动释放，重新允许后将在下轮检查进入自动删除候选
+                        </div>
+                      </div>
+                      <VBtn
+                        color="warning"
+                        size="small"
+                        variant="tonal"
+                        :loading="restoringKeptLocal"
+                        @click="handleRestoreKeptLocal"
+                      >
+                        重新允许释放
+                      </VBtn>
+                    </div>
+                  </template>
+                </div>
+              </VExpandTransition>
+
+              <!-- 保护标签对联动清理与释放本地都有效，任一打开即展示在本组末尾 -->
+              <VExpandTransition>
+                <div v-show="showProtectedTags">
+                  <VDivider />
+                  <div class="cv-setting-row cv-setting-row--stacked">
+                    <div class="cv-setting-row__copy">
+                      <label for="cv-protected-tags" class="cv-item-title cv-setting-label">保护标签</label>
+                      <div class="cv-desc mt-1">
+                        联动清理和释放本地都会跳过带有这些标签的种子与源文件，留空表示不设保护
+                      </div>
+                    </div>
+
+                    <div v-if="draft.protectedTags.length > 0" class="cv-tag-list">
+                      <VChip
+                        v-for="tag in draft.protectedTags"
+                        :key="tag"
+                        color="primary"
+                        size="small"
+                        variant="tonal"
+                        closable
+                        @click:close="removeTag(tag)"
+                      >
+                        {{ tag }}
+                      </VChip>
+                    </div>
+
+                    <div class="cv-tag-input-row">
+                      <VTextField
+                        id="cv-protected-tags"
+                        v-model="tagInput"
+                        color="primary"
+                        density="compact"
+                        hide-details
+                        placeholder="输入标签后按回车添加，例如 H&R、保种"
+                        variant="outlined"
+                        @keydown.enter.prevent="addTagsFromInput"
+                        @blur="addTagsFromInput"
+                      />
+                      <VBtn
+                        v-if="tagInput.trim()"
+                        color="primary"
+                        size="small"
+                        variant="tonal"
+                        @click="addTagsFromInput"
+                      >
+                        添加
+                      </VBtn>
+                    </div>
                   </div>
                 </div>
-              </div>
-            </VExpandTransition>
+              </VExpandTransition>
+            </div>
           </VCard>
         </section>
 
         <!-- 4. 用 MoviePilot 发通知（入库、播放、故障三个独立开关与测试发送） -->
         <section class="cv-group" aria-label="用 MoviePilot 发通知">
           <div class="cv-group-head">
-            <span class="cv-group-title">用 MoviePilot 发通知</span>
-            <span class="cv-meta">与 Cirvel 面板通知各自独立</span>
+            <span class="cv-group-title cv-canvas-pill">用 MoviePilot 发通知</span>
+            <span class="cv-meta cv-canvas-note">与 Cirvel 面板通知各自独立</span>
           </div>
           <VCard :variant="cardVariant" :class="cardClass">
-            <div class="cv-setting-row">
-              <div class="cv-setting-row__copy">
-                <label for="cv-notify-library" class="cv-item-title cv-setting-label">入库通知</label>
-                <div class="cv-desc mt-1">
-                  电影和剧集入库就绪时经 MoviePilot 发通知，同一季多集自动合并。与 Cirvel
-                  面板通知各自独立，两边都开会收到两条，装了同类插件可关掉其中一个
+            <div class="cv-reading-liner">
+              <div class="cv-setting-row">
+                <div class="cv-setting-row__copy">
+                  <label for="cv-notify-library" class="cv-item-title cv-setting-label">入库通知</label>
+                  <div class="cv-desc mt-1">
+                    电影和剧集入库就绪时经 MoviePilot
+                    发通知，同一季多集自动合并。两边都开会收到两条，装了同类插件可关掉其中一个
+                  </div>
                 </div>
+                <VSwitch id="cv-notify-library" v-model="draft.ingestNotifyEnabled" color="primary" hide-details />
               </div>
-              <VSwitch id="cv-notify-library" v-model="draft.ingestNotifyEnabled" color="primary" hide-details />
-            </div>
 
-            <VDivider />
-            <div class="cv-setting-row">
-              <div class="cv-setting-row__copy">
-                <label for="cv-notify-play" class="cv-item-title cv-setting-label">播放通知</label>
-                <div class="cv-desc mt-1">
-                  有人在 Plex 开始或停止播放时经 MoviePilot 发通知，媒体库、播放范围与排除人员共用 Cirvel 里的筛选
+              <VDivider />
+              <div class="cv-setting-row">
+                <div class="cv-setting-row__copy">
+                  <label for="cv-notify-play" class="cv-item-title cv-setting-label">播放通知</label>
+                  <div class="cv-desc mt-1">
+                    有人在 Plex 开始或停止播放时经 MoviePilot 发通知，媒体库、播放范围与排除人员共用 Cirvel 里的筛选
+                  </div>
                 </div>
+                <VSwitch id="cv-notify-play" v-model="draft.playNotifyEnabled" color="primary" hide-details />
               </div>
-              <VSwitch id="cv-notify-play" v-model="draft.playNotifyEnabled" color="primary" hide-details />
-            </div>
 
-            <VDivider />
-            <div class="cv-setting-row">
-              <div class="cv-setting-row__copy">
-                <label for="cv-notify-alert" class="cv-item-title cv-setting-label">故障通知</label>
-                <div class="cv-desc mt-1">Plex 掉线、网盘读取异常等服务故障时经 MoviePilot 发通知</div>
+              <VDivider />
+              <div class="cv-setting-row">
+                <div class="cv-setting-row__copy">
+                  <label for="cv-notify-alert" class="cv-item-title cv-setting-label">故障通知</label>
+                  <div class="cv-desc mt-1">网盘持续受限或媒体库目录读不到时经 MoviePilot 发通知</div>
+                </div>
+                <VSwitch id="cv-notify-alert" v-model="draft.alertNotifyEnabled" color="primary" hide-details />
               </div>
-              <VSwitch id="cv-notify-alert" v-model="draft.alertNotifyEnabled" color="primary" hide-details />
-            </div>
 
-            <VDivider />
-            <div class="cv-setting-row cv-setting-row--top">
-              <div class="cv-setting-row__copy">
-                <div class="cv-desc">向当前已配置的 MoviePilot 通知渠道发一条示例入库通知</div>
-                <VAlert
-                  v-if="testNotifyError"
-                  type="error"
+              <VDivider />
+              <div class="cv-setting-row cv-setting-row--top">
+                <div class="cv-setting-row__copy">
+                  <div class="cv-desc">向当前已配置的 MoviePilot 通知渠道发一条示例入库通知</div>
+                  <VAlert
+                    v-if="testNotifyError"
+                    type="error"
+                    variant="tonal"
+                    density="compact"
+                    closable
+                    class="text-body-2 mt-2"
+                    @click:close="testNotifyError = null"
+                  >
+                    {{ testNotifyError }}
+                  </VAlert>
+                </div>
+                <VBtn
+                  color="primary"
+                  size="small"
                   variant="tonal"
-                  density="compact"
-                  closable
-                  class="text-body-2 mt-2"
-                  @click:close="testNotifyError = null"
+                  :loading="sendingTestNotify"
+                  @click="handleSendTestNotification"
                 >
-                  {{ testNotifyError }}
-                </VAlert>
+                  <VIcon icon="mdi-bell-ring-outline" size="16" start />
+                  发一条测试
+                </VBtn>
               </div>
-              <VBtn
-                color="primary"
-                size="small"
-                variant="tonal"
-                :loading="sendingTestNotify"
-                @click="handleSendTestNotification"
-              >
-                <VIcon icon="mdi-bell-ring-outline" size="16" start />
-                发一条测试
-              </VBtn>
             </div>
           </VCard>
         </section>
@@ -1709,37 +1771,47 @@ defineExpose({
 
       <!-- 5. 连接密钥 -->
       <section class="cv-group" aria-label="连接密钥">
-        <div class="cv-group-title px-1">连接密钥</div>
+        <div class="cv-group-head">
+          <span class="cv-group-title cv-canvas-pill">连接密钥</span>
+        </div>
         <VCard :variant="cardVariant" :class="cardClass">
-          <div class="cv-setting-row cv-setting-row--stacked">
-            <div class="cv-setting-row__copy">
-              <div class="cv-item-title">插件密钥</div>
-              <div class="cv-desc mt-1">填进 Cirvel 的 MoviePilot 页面建立连接，换新后旧密钥立即失效</div>
-            </div>
+          <div class="cv-reading-liner">
+            <div class="cv-setting-row cv-setting-row--stacked">
+              <div class="cv-setting-row__copy">
+                <div class="cv-item-title">插件密钥</div>
+                <div class="cv-desc mt-1">填进 Cirvel 的 MoviePilot 页面建立连接，换新后旧密钥立即失效</div>
+              </div>
 
-            <div class="cv-key-panel">
-              <code class="cv-mono cv-key-panel__value">{{ displayKey }}</code>
-              <div class="cv-key-panel__actions">
-                <VBtn
-                  color="default"
-                  size="small"
-                  variant="text"
-                  :disabled="!draft.pluginKey"
-                  @click="showKey = !showKey"
-                >
-                  <VIcon :icon="showKey ? 'mdi-eye-off-outline' : 'mdi-eye-outline'" size="16" start />
-                  {{ showKey ? '隐藏' : '显示' }}
-                </VBtn>
+              <div class="cv-key-panel">
+                <code class="cv-mono cv-key-panel__value">{{ displayKey }}</code>
+                <div class="cv-key-panel__actions">
+                  <VBtn
+                    color="default"
+                    size="small"
+                    variant="text"
+                    :disabled="!draft.pluginKey"
+                    @click="showKey = !showKey"
+                  >
+                    <VIcon :icon="showKey ? 'mdi-eye-off-outline' : 'mdi-eye-outline'" size="16" start />
+                    {{ showKey ? '隐藏' : '显示' }}
+                  </VBtn>
 
-                <VBtn color="primary" size="small" variant="tonal" :disabled="!draft.pluginKey" @click="handleCopyKey">
-                  <VIcon :icon="keyCopied ? 'mdi-check' : 'mdi-content-copy'" size="15" start />
-                  {{ keyCopied ? '已复制' : '复制' }}
-                </VBtn>
+                  <VBtn
+                    color="primary"
+                    size="small"
+                    variant="tonal"
+                    :disabled="!draft.pluginKey"
+                    @click="handleCopyKey"
+                  >
+                    <VIcon :icon="keyCopied ? 'mdi-check' : 'mdi-content-copy'" size="15" start />
+                    {{ keyCopied ? '已复制' : '复制' }}
+                  </VBtn>
 
-                <VBtn color="default" size="small" variant="text" :loading="rotatingKey" @click="requestRotateKey">
-                  <VIcon icon="mdi-refresh" size="16" start />
-                  换新
-                </VBtn>
+                  <VBtn color="default" size="small" variant="text" :loading="rotatingKey" @click="requestRotateKey">
+                    <VIcon icon="mdi-refresh" size="16" start />
+                    换新
+                  </VBtn>
+                </div>
               </div>
             </div>
           </div>
@@ -1817,6 +1889,34 @@ defineExpose({
   cursor: pointer;
 }
 
+.cv-setting-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+/* 克制的琥珀色风险小签，仅用于真实删除文件的三个开关，帮助普通用户快速识别风险边界。 */
+.cv-danger-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.08rem 0.45rem;
+  border: 1px solid rgba(245, 158, 11, 0.34);
+  border-radius: 9999px;
+  background: rgba(245, 158, 11, 0.14);
+  color: #d97706;
+  font-size: 0.6875rem;
+  font-weight: 600;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
+:global(.v-theme--dark) .cv-danger-tag,
+:global(.v-theme--plain) .cv-danger-tag,
+:global(html[data-glass-color-scheme='dark']) .cv-danger-tag {
+  color: #fbbf24;
+}
+
 .cv-dependent-group {
   background: var(--mp-muted, rgba(var(--v-theme-on-surface), 0.03));
 }
@@ -1854,7 +1954,17 @@ defineExpose({
 }
 
 .cv-mapping-col {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
   min-inline-size: 0;
+}
+
+.cv-mapping-field-label {
+  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity, 0.72));
+  font-size: var(--mp-text-caption, 0.75rem);
+  font-weight: 500;
+  line-height: 1.3;
 }
 
 .cv-mapping-cloud-pair {
@@ -1871,29 +1981,15 @@ defineExpose({
 
 .cv-mapping-arrow {
   flex: 0 0 auto;
-  margin-block-start: 0.65rem;
+  margin-block-start: 1.85rem;
 }
 
 .cv-mapping-remove {
-  margin-block-start: 0.125rem;
+  margin-block-start: 1.35rem;
 }
 
 .cv-mapping-sub {
-  margin-block-start: 0.25rem;
-}
-
-.cv-step-up-btn {
-  padding: 0;
-  border: 0;
-  background: transparent;
-  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity, 0.72));
-  font-size: var(--mp-text-caption, 0.75rem);
-  cursor: pointer;
-}
-
-.cv-step-up-btn:hover {
-  color: rgba(var(--v-theme-on-surface), var(--v-high-emphasis-opacity, 0.92));
-  text-decoration: underline;
+  margin-block-start: 0.35rem;
 }
 
 .cv-no-shrink {
@@ -2056,8 +2152,8 @@ defineExpose({
 
   .cv-mapping-row {
     grid-template-columns: minmax(0, 1fr);
-    gap: 0.625rem;
-    padding: 0.75rem;
+    gap: 0.5rem;
+    padding: 0.625rem 0.75rem;
     border: 1px solid var(--mp-border, rgba(var(--v-theme-on-surface), 0.1));
     border-radius: var(--app-control-radius, 0.75rem);
     background: rgba(var(--v-theme-surface), 0.45);
@@ -2077,7 +2173,7 @@ defineExpose({
 
   .cv-mapping-row > .cv-mapping-cloud-pair {
     grid-template-columns: minmax(0, 1fr);
-    gap: 0.625rem;
+    gap: 0.5rem;
   }
 
   .cv-release-row {

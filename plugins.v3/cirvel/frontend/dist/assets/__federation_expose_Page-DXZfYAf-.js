@@ -1,6 +1,8 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
-import { S as StatusPanel } from './StatusPanel-DKx-33PN.js';
-import { C as CirvelMark, g as CirvelWordmark, _ as _export_sfc } from './layout-CjVcP_H6.js';
+import { C as CirvelMiniStage } from './CirvelMiniStage-BuasJak1.js';
+import { S as StatusPanel } from './StatusPanel-BhrbNqYg.js';
+import { u as useHostBridge, C as CirvelMark, g as CirvelWordmark, _ as _export_sfc } from './layout-CsNon5Zh.js';
+import { c as createEmptyStatusViewModel } from './useCirvelState-SvpiZITU.js';
 
 const {defineComponent:_defineComponent} = await importShared('vue');
 
@@ -12,7 +14,8 @@ const _hoisted_3 = { class: "cv-dialog-head__inner" };
 const _hoisted_4 = { class: "cv-dialog-head__brand" };
 const _hoisted_5 = { class: "cv-dialog-head__actions" };
 const _hoisted_6 = { class: "cv-dialog-body" };
-const {ref} = await importShared('vue');
+const _hoisted_7 = { class: "cv-dialog-stage" };
+const {computed,ref} = await importShared('vue');
 const _sfc_main = /* @__PURE__ */ _defineComponent({
   __name: "Page",
   props: {
@@ -28,9 +31,18 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
     const props = __props;
     const emit = __emit;
     emit("layout", { maxWidth: "58rem" });
+    const bridge = useHostBridge(props);
     const panelRef = ref(null);
+    const miniSnapshot = computed(() => panelRef.value?.snapshot ?? createEmptyStatusViewModel());
+    const miniPendingCount = computed(() => panelRef.value?.activeDecisionCount ?? 0);
+    const miniLoading = computed(() => panelRef.value?.isLoading ?? true);
+    const miniError = computed(() => panelRef.value?.isError ?? false);
     function handleRefresh() {
       panelRef.value?.refresh();
+    }
+    function handleOpenFullPage() {
+      emit("close");
+      void bridge.openAppPage("main");
     }
     return (_ctx, _cache) => {
       const _component_VIcon = _resolveComponent("VIcon");
@@ -135,6 +147,20 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
           ])
         ]),
         _createElementVNode("div", _hoisted_6, [
+          _createElementVNode("div", _hoisted_7, [
+            _createVNode(CirvelMiniStage, {
+              snapshot: miniSnapshot.value,
+              "active-decision-count": miniPendingCount.value,
+              loading: miniLoading.value,
+              error: miniError.value,
+              refreshing: Boolean(panelRef.value?.refreshing),
+              "show-brand": false,
+              "open-label": "打开整页",
+              "hide-pending-pill": "",
+              onOpen: handleOpenFullPage,
+              onRefresh: handleRefresh
+            }, null, 8, ["snapshot", "active-decision-count", "loading", "error", "refreshing"])
+          ]),
           _createVNode(StatusPanel, {
             ref_key: "panelRef",
             ref: panelRef,
@@ -143,6 +169,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
             "plugin-id": props.pluginId,
             "show-settings-entry": props.show_switch,
             "nested-in-dialog": "",
+            "hide-error-state": "",
             onOpenSettings: _cache[2] || (_cache[2] = ($event) => emit("switch")),
             onRefreshed: _cache[3] || (_cache[3] = ($event) => emit("action"))
           }, null, 8, ["api", "host-sdk", "plugin-id", "show-settings-entry"])
@@ -152,6 +179,6 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
   }
 });
 
-const Page = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-4d05d901"]]);
+const Page = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-373e7daa"]]);
 
 export { Page as default };

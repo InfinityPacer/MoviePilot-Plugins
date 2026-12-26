@@ -110,10 +110,15 @@ export function optimizePosterUrl(rawUrl: string | null | undefined): string | u
   return optimizeTmdbImageUrl(rawUrl, 'poster')
 }
 
-/** 对齐宿主 getDisplayImageUrl 策略：仅对受限域走宿主代理，TMDB 等直连地址直接返回裁切后 URL。 */
+/**
+ * 对齐宿主 getDisplayImageUrl 策略：
+ * - 宿主开启「全局图片缓存」时优先走 `/api/v1/system/cache/image`，失败退回直连；
+ * - 宿主未开启时优先直连 TMDB，直连不通时自动退回 `/api/v1/system/cache/image`（豆瓣等受限域走 `/api/v1/system/img/0`）。
+ */
 export function formatProxiedMediaUrl(
   rawUrl: string | null | undefined,
   variant: MediaImageVariant,
+  useGlobalImageCache = false,
 ): { primary?: string; fallback?: string } {
   const direct = optimizeTmdbImageUrl(rawUrl, variant)
   if (!direct) return {}
@@ -121,13 +126,22 @@ export function formatProxiedMediaUrl(
     return { primary: direct }
   }
   if (direct.includes('doubanio.com')) {
-    const proxied = `/api/v1/system/img/0?imgurl=${encodeURIComponent(direct)}&cache=true`
     return {
-      primary: proxied,
+      primary: `/api/v1/system/img/0?imgurl=${encodeURIComponent(direct)}&cache=true`,
       fallback: direct,
     }
   }
-  return { primary: direct }
+  const hostCached = `/api/v1/system/cache/image?url=${encodeURIComponent(direct)}`
+  if (useGlobalImageCache) {
+    return {
+      primary: hostCached,
+      fallback: direct,
+    }
+  }
+  return {
+    primary: direct,
+    fallback: hostCached,
+  }
 }
 
 /** 从异常对象中提取面向用户的可读错误原因，优先使用后端返回的 message/detail。 */

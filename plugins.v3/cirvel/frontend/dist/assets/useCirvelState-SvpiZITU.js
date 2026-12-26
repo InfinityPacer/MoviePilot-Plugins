@@ -1,5 +1,5 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
-import { f as formatRelativeTime, a as formatBytes, o as optimizePosterUrl, b as formatClockTime, c as formatDayGroup, d as formatProxiedMediaUrl, s as subscribeCirvelStatusChanged, n as notifyCirvelStatusChanged, e as createCirvelApi } from './layout-CjVcP_H6.js';
+import { f as formatRelativeTime, a as formatBytes, b as formatProxiedMediaUrl, c as formatClockTime, d as formatDayGroup, s as subscribeCirvelStatusChanged, r as resolveHostGlobalImageCache, n as notifyCirvelStatusChanged, e as createCirvelApi } from './layout-CsNon5Zh.js';
 
 const WAITING_CATEGORIES = /* @__PURE__ */ new Set([
   "downloader_offline",
@@ -157,7 +157,7 @@ function isRedundantKeptNote(note, summary, act) {
   }
   return false;
 }
-function mapCleanupActivity(act, nowMs) {
+function mapCleanupActivity(act, nowMs, useGlobalImageCache) {
   const removed = [];
   for (const file of act.deleted_files) {
     const sizeBytes = file.size ?? (file.freed_size > 0 ? file.freed_size : null);
@@ -213,6 +213,7 @@ function mapCleanupActivity(act, nowMs) {
   else if (act.kind === "server_alert") detailHeading = "故障说明";
   const { title, year } = splitTrailingYear(act.title, act.year);
   const showBatchCount = act.item_count > 1 && (act.kind === "library_new" || act.media_type === "tv" || !act.poster);
+  const posterMedia = formatProxiedMediaUrl(act.poster, "poster", useGlobalImageCache);
   return {
     id: act.activity_id,
     kind: act.kind,
@@ -223,7 +224,8 @@ function mapCleanupActivity(act, nowMs) {
     year,
     mediaType: act.media_type ?? void 0,
     visualKind: resolveActivityVisualKind(act),
-    posterUrl: optimizePosterUrl(act.poster),
+    posterUrl: posterMedia.primary,
+    posterFallbackUrl: posterMedia.fallback,
     backdropUrl: act.backdrop ?? void 0,
     batchCount: showBatchCount ? act.item_count : void 0,
     freedLabel: act.freed_bytes > 0 ? formatBytes(act.freed_bytes) : void 0,
@@ -233,7 +235,7 @@ function mapCleanupActivity(act, nowMs) {
     detailHeading
   };
 }
-function mapSubscribeActivity(act, nowMs) {
+function mapSubscribeActivity(act, nowMs, useGlobalImageCache) {
   const removed = [];
   if (act.episodes.length > 0) {
     removed.push({
@@ -243,7 +245,7 @@ function mapSubscribeActivity(act, nowMs) {
     });
   }
   const { title, year } = splitTrailingYear(act.title, act.year ?? null);
-  const posterUrl = optimizePosterUrl(act.poster);
+  const posterMedia = formatProxiedMediaUrl(act.poster, "poster", useGlobalImageCache);
   return {
     id: act.activity_id,
     kind: "subscribe_backfill",
@@ -253,22 +255,23 @@ function mapSubscribeActivity(act, nowMs) {
     title,
     year,
     mediaType: "tv",
-    visualKind: posterUrl ? "poster" : "missing",
-    posterUrl,
+    visualKind: posterMedia.primary ? "poster" : "missing",
+    posterUrl: posterMedia.primary,
+    posterFallbackUrl: posterMedia.fallback,
     summary: act.summary,
     removed,
     kept: [],
     detailHeading: "订阅集数补齐"
   };
 }
-function mapNewArrivals(activities, nowMs) {
+function mapNewArrivals(activities, nowMs, useGlobalImageCache) {
   const items = [];
   for (const act of activities) {
     if (act.kind !== "library_new") continue;
     const { title, year } = splitTrailingYear(act.title, act.year);
     const rawBackdrop = act.backdrop ?? void 0;
-    const stageMedia = formatProxiedMediaUrl(rawBackdrop, "stage");
-    const cardMedia = formatProxiedMediaUrl(rawBackdrop, "card");
+    const stageMedia = formatProxiedMediaUrl(rawBackdrop, "stage", useGlobalImageCache);
+    const cardMedia = formatProxiedMediaUrl(rawBackdrop, "card", useGlobalImageCache);
     items.push({
       id: act.activity_id,
       title,
@@ -337,7 +340,7 @@ function buildServerNotices(status) {
   }
   return notices;
 }
-function mapCirvelStatusToViewModel(status, nowMs = Date.now()) {
+function mapCirvelStatusToViewModel(status, nowMs = Date.now(), useGlobalImageCache = false) {
   const smallMap = /* @__PURE__ */ new Map();
   for (const small of status.release_local.small_confirm_items) {
     smallMap.set(small.group_id, small);
@@ -358,8 +361,8 @@ function mapCirvelStatusToViewModel(status, nowMs = Date.now()) {
   }
   mergedPending.sort((a, b) => b.createdAt - a.createdAt);
   const mergedActivities = [
-    ...status.linked_cleanup.recent_activities.map((act) => mapCleanupActivity(act, nowMs)),
-    ...status.subscribe_backfill.recent_activities.map((act) => mapSubscribeActivity(act, nowMs))
+    ...status.linked_cleanup.recent_activities.map((act) => mapCleanupActivity(act, nowMs, useGlobalImageCache)),
+    ...status.subscribe_backfill.recent_activities.map((act) => mapSubscribeActivity(act, nowMs, useGlobalImageCache))
   ];
   mergedActivities.sort((a, b) => b.completedAt - a.completedAt);
   const serverName = status.connection.last_server_name || status.servers[0]?.name || void 0;
@@ -376,7 +379,7 @@ function mapCirvelStatusToViewModel(status, nowMs = Date.now()) {
     },
     stats: resolveHeroStats(status),
     keptLocalCount: Math.max(0, status.release_local.kept_local_count ?? 0),
-    newArrivals: mapNewArrivals(status.linked_cleanup.recent_activities, nowMs),
+    newArrivals: mapNewArrivals(status.linked_cleanup.recent_activities, nowMs, useGlobalImageCache),
     pendingItems: mergedPending,
     activities: mergedActivities
   };
@@ -414,10 +417,11 @@ function useCirvelStatus(getApi, getPluginId, getToast) {
   const errorMessage = ref(null);
   const refreshing = ref(false);
   const busyIds = ref([]);
+  let useGlobalImageCache = false;
   let unsubscribeStatusSync = null;
   function applyStatusData(data) {
     rawStatus.value = data;
-    snapshot.value = mapCirvelStatusToViewModel(data);
+    snapshot.value = mapCirvelStatusToViewModel(data, Date.now(), useGlobalImageCache);
     errorMessage.value = null;
   }
   async function fetchStatus(options) {
@@ -426,7 +430,11 @@ function useCirvelStatus(getApi, getPluginId, getToast) {
     if (!silent && !rawStatus.value) isLoading.value = true;
     if (forceRefresh) refreshing.value = true;
     try {
-      const result = forceRefresh ? await cirvelApi.refreshStatus() : await cirvelApi.getStatus();
+      const [globalCache, result] = await Promise.all([
+        resolveHostGlobalImageCache(getApi()),
+        forceRefresh ? cirvelApi.refreshStatus() : cirvelApi.getStatus()
+      ]);
+      useGlobalImageCache = globalCache;
       if (result.ok && result.data) {
         applyStatusData(result.data);
         if (forceRefresh) getToast()?.success?.(result.message || "状态已更新");

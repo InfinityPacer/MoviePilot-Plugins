@@ -438,6 +438,7 @@ export interface ActivityViewItem {
   mediaType?: MediaTypeKind
   visualKind: ActivityVisualKind
   posterUrl?: string
+  posterFallbackUrl?: string
   backdropUrl?: string
   batchCount?: number
   freedLabel?: string

@@ -6,6 +6,7 @@ const props = withDefaults(
   defineProps<{
     kind: ActivityVisualKind
     src?: string
+    fallbackSrc?: string
     alt: string
     mediaType?: 'movie' | 'tv'
     batchCount?: number
@@ -13,22 +14,37 @@ const props = withDefaults(
   }>(),
   {
     src: undefined,
+    fallbackSrc: undefined,
     mediaType: 'movie',
     batchCount: undefined,
     size: 'md',
   },
 )
 
-const imageFailed = ref(false)
+const imageState = ref<'primary' | 'fallback' | 'broken'>('primary')
 const isLandscape = ref(false)
 
 watch(
-  () => props.src,
+  () => [props.src, props.fallbackSrc],
   () => {
-    imageFailed.value = false
+    imageState.value = 'primary'
     isLandscape.value = false
   },
 )
+
+const activeSrc = computed(() => {
+  if (imageState.value === 'broken') return undefined
+  if (imageState.value === 'fallback') return props.fallbackSrc
+  return props.src || props.fallbackSrc
+})
+
+function handleImageError() {
+  if (imageState.value === 'primary' && props.fallbackSrc && props.fallbackSrc !== props.src) {
+    imageState.value = 'fallback'
+  } else {
+    imageState.value = 'broken'
+  }
+}
 
 function handleImageLoad(event: Event) {
   const img = event.target as HTMLImageElement | null
@@ -37,7 +53,7 @@ function handleImageLoad(event: Event) {
 }
 
 const showRealPoster = computed(
-  () => Boolean(props.src) && !imageFailed.value && props.kind !== 'missing' && props.kind !== 'alert',
+  () => Boolean(activeSrc.value) && imageState.value !== 'broken' && props.kind !== 'missing' && props.kind !== 'alert',
 )
 const isStackedMulti = computed(() => Boolean(props.batchCount && props.batchCount > 1))
 const fallbackIcon = computed(() => {
@@ -64,13 +80,13 @@ const fallbackIcon = computed(() => {
     >
       <img
         v-if="showRealPoster"
-        :src="src"
+        :src="activeSrc"
         :alt="alt"
         class="cv-poster__img"
         :class="{ 'cv-poster__img--landscape': isLandscape }"
         loading="lazy"
         @load="handleImageLoad"
-        @error="imageFailed = true"
+        @error="handleImageError"
       />
       <div v-else class="cv-poster__placeholder" aria-hidden="true">
         <VIcon :icon="fallbackIcon" :size="size === 'sm' ? 16 : size === 'lg' ? 22 : 20" />
