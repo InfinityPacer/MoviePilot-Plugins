@@ -32,6 +32,7 @@ from .cleanup_executor import (
     PermanentBlockError,
     RetryableStepError,
     TaskInvalidatedError,
+    as_mapping,
     build_history_snapshot,
     build_task_activity,
     check_path_gone,
@@ -91,12 +92,6 @@ class _UnmatchedHistorySkip(Exception):
 
 class _SilentSkip(Exception):
     """确认本地版本仍在或无需处理，安静结束任务，不进需要处理也不进动态。"""
-
-
-def _as_mapping(event_data: Any) -> Mapping[str, Any]:
-    if isinstance(event_data, BaseModel):
-        return event_data.model_dump(mode="python")
-    return event_data if isinstance(event_data, Mapping) else {}
 
 
 def _media_stem(filename: str, video_exts: frozenset[str]) -> str:
@@ -441,7 +436,7 @@ class LinkedCleanupManager:
         return self._executor.ignore_task(task_id)
 
     def record_download_deleted(self, event_data: Any) -> None:
-        data = _as_mapping(event_data)
+        data = as_mapping(event_data)
         if not isinstance(torrents := data.get("torrents"), list):
             return
         raw_hash, now = str(data.get("hash") or "").strip().lower(), self._clock()
@@ -482,7 +477,7 @@ class LinkedCleanupManager:
         """历史页删源成功后立即建任务并持久化，保留主种哈希、大小与文件编号供查硬链接与另存辅种。"""
         if not self.enabled:
             return False
-        data = _as_mapping(event_data)
+        data = as_mapping(event_data)
         if str(data.get("source_status") or "").strip().lower() != "deleted":
             return False
         src = normalize_posix_path(str(data.get("src") or ""))

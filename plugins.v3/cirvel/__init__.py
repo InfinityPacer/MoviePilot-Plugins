@@ -14,12 +14,14 @@ import json
 import secrets
 import threading
 import time
+from collections.abc import Mapping
 from typing import Any, Dict, List, Literal, Optional, Tuple
 
 from fastapi import Body, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from app import schemas as host_schemas
+from app.chain.subscribe import SubscribeChain
 from app.schemas.system import MediaServerConf, TransferDirectoryConf
 from app.schemas.types import EventType, SystemConfigKey
 from app.sdk.events import Event, eventmanager
@@ -28,6 +30,7 @@ from app.sdk.plugin import _PluginBase
 from app.sdk.security import verify_token
 from app.sdk.services import DownloaderHelper, MediaServerHelper
 
+from .cleanup_executor import parse_optional_int, parse_positive_int
 from .client import (
     SUPPORTED_SECTION_TYPES,
     CirvelHttpClient,
@@ -40,6 +43,7 @@ from .cloud_delete import CloudStorageAdapter
 from .delete_sync import CachedLibraryContext, DeleteSyncManager, supports_history_deleted_dest
 from .downloader_bridge import DownloaderBridge
 from .linked_cleanup import DEFAULT_PROTECTED_TAGS, LinkedCleanupManager, format_size, parse_protected_tags
+from .plexmatch import PlexMatchManager
 from .release_local import DEFAULT_RELEASE_MIN_DAYS, ReleaseLocalManager
 from .schemas import (
     CirvelConnectionStatus,
@@ -51,12 +55,21 @@ from .schemas import (
     CloudMappingsData,
     HostCompatStatus,
     IntegrationEvent,
+    PlexMatchBackfillSummary,
     PlexServerStatus,
+    RecentCleanupActivity,
     ReleaseConfirmRequest,
     ReleaseLocalStatus,
     ReleasePreviewData,
     ReleaseSmallDecisionRequest,
     SaveCloudMappingsRequest,
+)
+from .subscribe_backfill import SubscribeBackfillManager, format_episode_span
+from .transfer_refresh import (
+    DEFAULT_DEBOUNCE_SECONDS,
+    DEFAULT_VERIFY_DELAY_SECONDS,
+    TransferRefreshManager,
+    parse_transfer_complete,
 )
 
 _DATA_KEY_LIBRARY_CACHE = "library_cache"
@@ -68,6 +81,10 @@ _DATA_KEY_CLEANUP_LOG = "cleanup_state_log"
 _DATA_KEY_CONNECTION = "cirvel_connection"
 _DATA_KEY_CLOUD_MAPPINGS = "cloud_mappings"
 _DATA_KEY_RELEASE_STATE = "release_local_state"
+_DATA_KEY_TRANSFER_REFRESH_LOG = "transfer_refresh_log"
+_DATA_KEY_SUBSCRIBE_BACKFILL_LOG = "subscribe_backfill_log"
+_DATA_KEY_SUBSCRIBE_BACKFILL_ACTIVE = "subscribe_backfill_active"
+_DATA_KEY_PLEXMATCH_LOG = "plexmatch_log"
 
 _LOCATE_DEBOUNCE_SECONDS = 2.0
 _CONFIG_CHECK_SECONDS = 60.0
@@ -89,7 +106,7 @@ def _generate_plugin_key() -> str:
     return secrets.token_hex(24)
 
 
-def _parse_hook_payload(payload: dict[str, Any]) -> tuple[str, str, Optional[str], Optional[IntegrationEvent]]:
+def _parse_hook_payload(payload: dict[str, Any]) -> tuple[str, str, Optional[str], str, Optional[IntegrationEvent]]:
     """校验并解析 Cirvel 推送的 Plex Webhook 兼容 JSON 载荷，畸形一律抛出 ValueError 映射为 400。"""
     if not isinstance(raw_et := payload.get("event"), str) or not (event_type := raw_et.strip()):
         raise ValueError("missing event")
@@ -101,7 +118,7 @@ def _parse_hook_payload(payload: dict[str, Any]) -> tuple[str, str, Optional[str
     if not isinstance(extra_obj, dict) or not isinstance(raw_eid := extra_obj.get("event_id"), str) or not (event_id := raw_eid.strip()):
         raise ValueError("missing Extra.event_id")
     if event_type != "media.deleted":
-        return event_type, server_uuid, server_title, None
+        return event_type, server_uuid, server_title, event_id, None
 
     raw_req = extra_obj.get("request_id")
     request_id = (raw_req.strip() or None) if isinstance(raw_req, str) else raw_req
@@ -117,7 +134,57 @@ def _parse_hook_payload(payload: dict[str, Any]) -> tuple[str, str, Optional[str
         })
     except Exception as exc:  # noqa: BLE001
         raise ValueError("invalid event") from exc
-    return event_type, server_uuid, server_title, event
+    return event_type, server_uuid, server_title, event_id, event
+
+
+def _build_library_new_activity(
+    payload: Mapping[str, Any],
+    *,
+    event_id: str,
+    server_name: Optional[str],
+    now: float,
+) -> RecentCleanupActivity:
+    """将 Cirvel 推送的 library.new 转为一条面向界面的「入库」最近动态。"""
+    meta = payload.get("Metadata") if isinstance(payload.get("Metadata"), Mapping) else {}
+    extra = payload.get("Extra") if isinstance(payload.get("Extra"), Mapping) else {}
+    kind_raw = str(extra.get("kind") or meta.get("type") or "").strip().lower()
+    is_movie = kind_raw == "movie"
+    media_type: Optional[Literal["movie", "tv"]] = "movie" if is_movie else ("tv" if kind_raw in {"episode", "season", "show"} else None)
+    year = parse_positive_int(meta.get("year"))
+    season = parse_optional_int(extra.get("season"))
+    raw_eps = extra.get("episodes")
+    episodes = (
+        sorted({ep for x in raw_eps if (ep := parse_positive_int(x)) is not None})
+        if isinstance(raw_eps, list)
+        else []
+    )
+    if is_movie:
+        title = str(meta.get("title") or "").strip() or "新电影"
+    else:
+        show_title = str(meta.get("grandparentTitle") or meta.get("title") or "").strip() or "新剧集"
+        title = f"{show_title} 第 {season} 季" if (season is not None and f"第 {season} 季" not in show_title) else show_title
+
+    quality = str(extra.get("quality") or "").strip()
+    srv_text = f"已进入 {server_name}" if server_name else "已入库"
+    if episodes:
+        summary = f"新入库{format_episode_span(episodes)}，{srv_text}"
+    else:
+        summary = f"已入库到 {server_name}" if server_name else "已入库"
+    if quality:
+        summary = f"{summary}（{quality}）"
+
+    raw_ts = extra.get("time")
+    completed_at = float(raw_ts) if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) and raw_ts > 0 else float(now)
+    return RecentCleanupActivity(
+        activity_id=f"ingest:{event_id}",
+        kind="library_new",
+        title=title,
+        year=year,
+        media_type=media_type,
+        item_count=max(1, len(episodes)),
+        summary=summary,
+        completed_at=completed_at,
+    )
 
 
 class Cirvel(_PluginBase):
@@ -139,6 +206,9 @@ class Cirvel(_PluginBase):
         http_client: Optional[CirvelHttpClient] = None,
         downloader_bridge: Optional[DownloaderBridge] = None,
         cloud_storage_adapter: Optional[CloudStorageAdapter] = None,
+        subscribe_chain_factory: Any = SubscribeChain,
+        transfer_debounce_seconds: float = DEFAULT_DEBOUNCE_SECONDS,
+        transfer_verify_delay_seconds: float = DEFAULT_VERIFY_DELAY_SECONDS,
         clock: Any = time.time,
     ) -> None:
         super().__init__()
@@ -154,6 +224,9 @@ class Cirvel(_PluginBase):
         self._cloud_delete_enabled = False
         self._release_local_enabled = False
         self._release_local_min_days = DEFAULT_RELEASE_MIN_DAYS
+        self._transfer_refresh_enabled = True
+        self._subscribe_backfill_enabled = True
+        self._plexmatch_enabled = False
         self._protected_tags: list[str] = list(DEFAULT_PROTECTED_TAGS)
         self._plugin_key = ""
         self._raw_config: dict[str, Any] = {}
@@ -216,6 +289,26 @@ class Cirvel(_PluginBase):
             wake_worker=self._wake_worker,
             clock=self._clock,
         )
+        self._transfer_refresh = TransferRefreshManager(
+            client=self._client,
+            save_log=lambda payload: self.save_data(_DATA_KEY_TRANSFER_REFRESH_LOG, payload),
+            wake_worker=self._wake_worker,
+            clock=self._clock,
+            debounce_seconds=transfer_debounce_seconds,
+            verify_delay_seconds=transfer_verify_delay_seconds,
+        )
+        self._subscribe_backfill = SubscribeBackfillManager(
+            client=self._client,
+            subscribe_chain_factory=subscribe_chain_factory,
+            mark_full_backfill_done=lambda: self.save_data(_DATA_KEY_SUBSCRIBE_BACKFILL_ACTIVE, True),
+            save_log=lambda payload: self.save_data(_DATA_KEY_SUBSCRIBE_BACKFILL_LOG, payload),
+            wake_worker=self._wake_worker,
+            clock=self._clock,
+        )
+        self._plexmatch = PlexMatchManager(
+            save_log=lambda payload: self.save_data(_DATA_KEY_PLEXMATCH_LOG, payload),
+            clock=self._clock,
+        )
 
     def _persist_plugin_config(self, cfg: dict[str, Any]) -> bool:
         try:
@@ -234,17 +327,26 @@ class Cirvel(_PluginBase):
             self._linked_cleanup_enabled = False
             self._cloud_delete_enabled = False
             self._release_local_enabled = False
+            self._transfer_refresh_enabled = False
+            self._subscribe_backfill_enabled = False
+            self._plexmatch_enabled = False
             self._plugin_key = ""
             self._linked_cleanup.configure(enabled=False, protected_tags=DEFAULT_PROTECTED_TAGS, cloud_delete_enabled=False, plugin_enabled=False)
             self._release_local.configure(enabled=False, min_seeding_days=DEFAULT_RELEASE_MIN_DAYS)
+            self._transfer_refresh.configure(enabled=False)
+            self._subscribe_backfill.configure(enabled=False)
+            self._plexmatch.configure(enabled=False)
             logger.warning("Cirvel 插件不支持分身，已停止当前分身实例，请在主插件中使用")
             return
 
         cfg = dict(config) if isinstance(config, dict) else {}
-        self._enabled = True if not cfg else bool(cfg.get("enabled", True))
+        self._enabled = bool(cfg.get("enabled", True))
         self._linked_cleanup_enabled = bool(cfg.get("linked_cleanup_enabled", False))
         self._cloud_delete_enabled = bool(cfg.get("cloud_delete_enabled", False))
         self._release_local_enabled = bool(cfg.get("release_local_enabled", cfg.get("release_local", False)))
+        self._transfer_refresh_enabled = bool(cfg.get("transfer_refresh_enabled", True))
+        self._subscribe_backfill_enabled = bool(cfg.get("subscribe_backfill_enabled", True))
+        self._plexmatch_enabled = bool(cfg.get("plexmatch_enabled", False))
         raw_days = cfg.get("release_local_min_days", DEFAULT_RELEASE_MIN_DAYS)
         try:
             self._release_local_min_days = max(0, int(raw_days))
@@ -263,6 +365,9 @@ class Cirvel(_PluginBase):
             "cloud_delete_enabled": self._cloud_delete_enabled,
             "release_local_enabled": self._release_local_enabled,
             "release_local_min_days": self._release_local_min_days,
+            "transfer_refresh_enabled": self._transfer_refresh_enabled,
+            "subscribe_backfill_enabled": self._subscribe_backfill_enabled,
+            "plexmatch_enabled": self._plexmatch_enabled,
             "protected_tags": cfg.get("protected_tags", "H&R"),
             "plugin_key": candidate_key,
             "regenerate_key": False,
@@ -297,10 +402,17 @@ class Cirvel(_PluginBase):
             raw_cloud_mappings=self.get_data(_DATA_KEY_CLOUD_MAPPINGS),
         )
         self._release_local.load_persisted(self.get_data(_DATA_KEY_RELEASE_STATE))
+        self._transfer_refresh.load_persisted(self.get_data(_DATA_KEY_TRANSFER_REFRESH_LOG))
+        self._subscribe_backfill.load_persisted(self.get_data(_DATA_KEY_SUBSCRIBE_BACKFILL_LOG))
+        self._plexmatch.load_persisted(self.get_data(_DATA_KEY_PLEXMATCH_LOG))
 
         linked_active = self._enabled and self._linked_cleanup_enabled
         cloud_active = self._enabled and self._cloud_delete_enabled
         release_active = self._enabled and self._release_local_enabled
+        refresh_active = self._enabled and self._transfer_refresh_enabled
+        backfill_active = self._enabled and self._subscribe_backfill_enabled
+        plexmatch_active = self._enabled and self._plexmatch_enabled
+        was_backfill_active = bool(self.get_data(_DATA_KEY_SUBSCRIBE_BACKFILL_ACTIVE))
         self._linked_cleanup.configure(
             enabled=linked_active,
             protected_tags=self._protected_tags,
@@ -308,6 +420,15 @@ class Cirvel(_PluginBase):
             plugin_enabled=self._enabled,
         )
         self._release_local.configure(enabled=release_active, min_seeding_days=self._release_local_min_days)
+        self._transfer_refresh.configure(enabled=refresh_active)
+        self._subscribe_backfill.configure(enabled=backfill_active)
+        self._plexmatch.configure(enabled=plexmatch_active)
+        if backfill_active and not was_backfill_active:
+            # 真正跑完一轮补集后才持久化已执行标记，避免先装插件后配 Plex 时漏补。
+            self._subscribe_backfill.request_full_backfill()
+        elif not backfill_active and was_backfill_active:
+            # 停用插件或关闭开关后清空标记，重新启用时自动补一次。
+            self.save_data(_DATA_KEY_SUBSCRIBE_BACKFILL_ACTIVE, False)
         self._sync_configured_servers()
         self._publish_context()
 
@@ -478,6 +599,15 @@ class Cirvel(_PluginBase):
                 "summary": "对网盘较小的释放条目选择仍然释放或保留本地",
                 "response_model": host_schemas.Response[ReleaseLocalStatus],
             },
+            {
+                "path": "/plexmatch/backfill",
+                "endpoint": self.api_backfill_plexmatch,
+                "methods": ["POST"],
+                "auth": "bear",
+                "dependencies": list(admin),
+                "summary": "按整理记录一次性补全现存本地剧集目录的 .plexmatch",
+                "response_model": host_schemas.Response[PlexMatchBackfillSummary],
+            },
         ]
 
     def get_service(self) -> List[Dict[str, Any]]:
@@ -641,6 +771,56 @@ class Cirvel(_PluginBase):
                             },
                         ],
                     },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
+                                "content": [
+                                    {
+                                        "component": "VSwitch",
+                                        "props": {
+                                            "model": "transfer_refresh_enabled",
+                                            "label": "整理后刷新 Plex",
+                                            "hint": "本地整理完成后按目录触发 Plex 局部扫描并核对一次入库，开启后可停用「媒体库服务器刷新」",
+                                            "persistent-hint": True,
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
+                                "content": [
+                                    {
+                                        "component": "VSwitch",
+                                        "props": {
+                                            "model": "subscribe_backfill_enabled",
+                                            "label": "已有集数补进订阅",
+                                            "hint": "自动将 Plex 里已有的剧集补进订阅记录，避免重复下载",
+                                            "persistent-hint": True,
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
+                                "content": [
+                                    {
+                                        "component": "VSwitch",
+                                        "props": {
+                                            "model": "plexmatch_enabled",
+                                            "label": "生成 .plexmatch",
+                                            "hint": "剧集整理完成后在剧根目录写入 TMDB 编号辅助 Plex 识别，默认关闭",
+                                            "persistent-hint": True,
+                                        },
+                                    }
+                                ],
+                            },
+                        ],
+                    },
                 ],
             }
         ], {
@@ -649,6 +829,9 @@ class Cirvel(_PluginBase):
             "cloud_delete_enabled": False,
             "release_local_enabled": False,
             "release_local_min_days": DEFAULT_RELEASE_MIN_DAYS,
+            "transfer_refresh_enabled": True,
+            "subscribe_backfill_enabled": True,
+            "plexmatch_enabled": False,
             "plugin_key": self._plugin_key,
             "regenerate_key": False,
             "protected_tags": "H&R",
@@ -711,7 +894,12 @@ class Cirvel(_PluginBase):
                 add("info", f"有 {len(pending)} 个临时空文件夹正在等待 Plex 扫描确认，扫描结束后会自动清理。")
 
         lc = status.linked_cleanup
-        for att in lc.attention_items[:_PAGE_MAX_ITEMS]:
+        all_att = sorted(
+            [*lc.attention_items, *status.transfer_refresh.attention_items, *status.plexmatch.attention_items],
+            key=lambda a: a.created_at,
+            reverse=True,
+        )
+        for att in all_att[:_PAGE_MAX_ITEMS]:
             extra: list[str] = []
             if att.location:
                 extra.append(f"位置 {att.location}")
@@ -719,13 +907,18 @@ class Cirvel(_PluginBase):
                 extra.append(f"大小 {format_size(att.size)}")
             detail = f"（{'，'.join(extra)}）" if extra else ""
             add("warning", f"需要处理：{att.title}{detail}，{att.reason}。")
-        if len(lc.attention_items) > _PAGE_MAX_ITEMS:
-            add("warning", f"还有 {len(lc.attention_items) - _PAGE_MAX_ITEMS} 条需要处理的事项未在此页显示，可在状态接口查看全部。")
+        if len(all_att) > _PAGE_MAX_ITEMS:
+            add("warning", f"还有 {len(all_att) - _PAGE_MAX_ITEMS} 条需要处理的事项未在此页显示，可在状态接口查看全部。")
         for act in lc.recent_activities[:_PAGE_MAX_ITEMS]:
-            count_text = f"（共 {act.item_count} 项）" if act.item_count > 1 else ""
-            add("success", f"最近清理：{act.title}{count_text}，{act.summary}。")
+            if act.kind == "library_new":
+                add("success", f"最近入库：{act.title}，{act.summary}。")
+            else:
+                count_text = f"（共 {act.item_count} 项）" if act.item_count > 1 else ""
+                add("success", f"最近清理：{act.title}{count_text}，{act.summary}。")
         if len(lc.recent_activities) > _PAGE_MAX_ITEMS:
-            add("info", f"还有 {len(lc.recent_activities) - _PAGE_MAX_ITEMS} 条较早的清理记录未在此页显示。")
+            add("info", f"还有 {len(lc.recent_activities) - _PAGE_MAX_ITEMS} 条较早的动态未在此页显示。")
+        for sb in status.subscribe_backfill.recent_activities[:_PAGE_MAX_ITEMS]:
+            add("success", f"订阅补集：{sb.title}，{sb.summary}。")
         return alerts
 
     def stop_service(self) -> None:
@@ -896,17 +1089,31 @@ class Cirvel(_PluginBase):
             payload = json.loads(raw_payload)
             if not isinstance(payload, dict):
                 return JSONResponse(status_code=400, content={"error": "invalid_payload"})
-            event_type, server_uuid, server_title, parsed_event = _parse_hook_payload(payload)
+            event_type, server_uuid, server_title, event_id, parsed_event = _parse_hook_payload(payload)
         except Exception:  # noqa: BLE001
             return JSONResponse(status_code=400, content={"error": "invalid_payload"})
 
         servers = self._get_servers_snapshot()
         matched = next((s for s in servers if s.server_id == server_uuid), None)
+        server_label = matched.name if matched is not None else server_title
+        if event_type == "library.new":
+            with self._state_lock:
+                ready = self._ready
+            if not ready:
+                return JSONResponse(status_code=503, content={"error": "plugin_not_ready"})
+            await self._record_cirvel_contact(server_uuid, server_label)
+            if self._subscribe_backfill.enabled:
+                self._subscribe_backfill.enqueue_library_new(payload)
+            activity = _build_library_new_activity(
+                payload, event_id=event_id, server_name=server_label, now=float(self._clock())
+            )
+            await asyncio.to_thread(self._linked_cleanup.executor.add_recent, activity)
+            return JSONResponse(status_code=200, content={"status": "accepted"})
         if event_type != "media.deleted" or parsed_event is None:
-            await self._record_cirvel_contact(server_uuid, matched.name if matched is not None else server_title)
+            await self._record_cirvel_contact(server_uuid, server_label)
             return JSONResponse(status_code=200, content={"status": "ignored", "reason": "unsupported_event"})
         if not self._linked_cleanup.any_delete_enabled:
-            await self._record_cirvel_contact(server_uuid, matched.name if matched is not None else server_title)
+            await self._record_cirvel_contact(server_uuid, server_label)
             return JSONResponse(status_code=200, content={"status": "ignored", "reason": "linked_cleanup_disabled"})
 
         with self._state_lock:
@@ -1051,6 +1258,9 @@ class Cirvel(_PluginBase):
             linked_cleanup=lc_status,
             cloud_delete=self._cloud_mappings_data(),
             release_local=self._release_local.get_status(),
+            transfer_refresh=self._transfer_refresh.get_status(),
+            subscribe_backfill=self._subscribe_backfill.get_status(),
+            plexmatch=self._plexmatch.get_status(),
         )
 
     def api_get_status(self) -> host_schemas.Response[CirvelStatusData]:
@@ -1075,9 +1285,15 @@ class Cirvel(_PluginBase):
         return host_schemas.Response(success=True, message="已生成新密钥，旧密钥立即失效", data=self.get_status())
 
     def api_retry_task(self, request: CleanupTaskActionRequest) -> host_schemas.Response[CirvelStatusData]:
-        if self.is_clone or not self._enabled or not (self._linked_cleanup.any_delete_enabled or self._release_local.enabled):
-            return host_schemas.Response(success=False, message="联动清理、删网盘文件与释放本地均未启用，无法重试", data=self.get_status())
-        ok = self._release_local.retry_item_now(request.task_id) or self._linked_cleanup.retry_task_now(request.task_id)
+        if self.is_clone or not self._enabled or not (
+            self._linked_cleanup.any_delete_enabled or self._release_local.enabled or self._transfer_refresh.enabled
+        ):
+            return host_schemas.Response(success=False, message="联动清理、删网盘文件、释放本地与整理后刷新均未启用，无法重试", data=self.get_status())
+        ok = (
+            self._release_local.retry_item_now(request.task_id)
+            or self._linked_cleanup.retry_task_now(request.task_id)
+            or self._transfer_refresh.retry_attention(request.task_id)
+        )
         return host_schemas.Response(
             success=ok,
             message="已安排立即重试" if ok else "未找到对应的待处理任务",
@@ -1087,12 +1303,32 @@ class Cirvel(_PluginBase):
     def api_ignore_task(self, request: CleanupTaskActionRequest) -> host_schemas.Response[CirvelStatusData]:
         if self.is_clone:
             return host_schemas.Response(success=False, message="不支持分身操作", data=self.get_status())
-        ok = self._release_local.ignore_item(request.task_id) or self._linked_cleanup.ignore_task(request.task_id)
+        ok = (
+            self._release_local.ignore_item(request.task_id)
+            or self._linked_cleanup.ignore_task(request.task_id)
+            or self._transfer_refresh.ignore_attention(request.task_id)
+            or self._plexmatch.ignore_attention(request.task_id)
+        )
         return host_schemas.Response(
             success=ok,
             message="已忽略该项" if ok else "未找到对应的待处理项",
             data=self.get_status(),
         )
+
+    def api_backfill_plexmatch(self) -> host_schemas.Response[PlexMatchBackfillSummary]:
+        if self.is_clone or not self._enabled:
+            return host_schemas.Response(success=False, message="插件未启用，无法补全 .plexmatch", data=PlexMatchBackfillSummary())
+        with self._state_lock:
+            roots = self._configured_roots
+        summary = self._plexmatch.backfill_from_transfer_history(configured_local_roots=roots)
+        msg = f"已检查 {summary.checked_dirs} 个目录，新写入 {summary.written} 个、更新 {summary.updated} 个"
+        return host_schemas.Response(success=True, message=msg, data=summary)
+
+    def handle_cirvel_library_new(self, payload: Mapping[str, Any]) -> bool:
+        """供外部或测试调用的 library.new 入队入口，立即返回并在后台补集。"""
+        if self.is_clone or not self._enabled or not self._subscribe_backfill.enabled:
+            return False
+        return self._subscribe_backfill.enqueue_library_new(payload)
 
     async def api_release_preview(self) -> host_schemas.Response[ReleasePreviewData]:
         if self.is_clone:
@@ -1184,6 +1420,36 @@ class Cirvel(_PluginBase):
             message="已保存网盘目录对应",
             data=CloudMappingsData(enabled=self._linked_cleanup.cloud_delete_enabled, mappings=mappings),
         )
+
+    @eventmanager.register(EventType.TransferComplete)
+    async def on_transfer_complete(self, event: Event) -> None:
+        if self.is_clone or not self._enabled:
+            return
+        if not self._plexmatch.enabled and not self._transfer_refresh.enabled:
+            return
+        with self._state_lock:
+            roots, dir_types = self._configured_roots, self._directory_media_types
+        target = parse_transfer_complete(event.event_data, directory_media_types=dir_types)
+        if target is None:
+            return
+        # 先写 .plexmatch 再排局部扫描；写盘出错只记日志，不阻塞后续刷新。
+        if self._plexmatch.enabled:
+            try:
+                await asyncio.to_thread(
+                    self._plexmatch.handle_transfer_target,
+                    target,
+                    configured_local_roots=roots,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"Cirvel 写入 .plexmatch 出错：{exc}")
+        if self._transfer_refresh.enabled:
+            self._transfer_refresh.enqueue_transfer_target(target)
+
+    @eventmanager.register(EventType.SubscribeAdded)
+    async def on_subscribe_added(self, event: Event) -> None:
+        if self.is_clone or not self._enabled or not self._subscribe_backfill.enabled:
+            return
+        self._subscribe_backfill.enqueue_subscribe_added(event.event_data)
 
     @eventmanager.register(EventType.DownloadDeleted)
     async def on_download_deleted(self, event: Event) -> None:
@@ -1474,12 +1740,52 @@ class Cirvel(_PluginBase):
                     self._release_local.process_active_jobs(should_stop=stop_event.is_set)
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(f"Cirvel 执行释放本地待办出错：{exc}")
+            if stop_event.is_set():
+                break
+
+            tr_wait: Optional[float] = None
+            if self._transfer_refresh.enabled and self._transfer_refresh.has_pending():
+                with self._state_lock:
+                    tr_servers = tuple(s.model_copy(deep=True) for s in self._servers.values())
+                    tr_endpoints = dict(self._endpoints)
+                    tr_roots = self._configured_roots
+                try:
+                    tr_wait = self._transfer_refresh.process_pending(
+                        servers=tr_servers,
+                        endpoints_by_name=tr_endpoints,
+                        configured_local_roots=tr_roots,
+                        should_stop=stop_event.is_set,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(f"Cirvel 执行整理后刷新 Plex 出错：{exc}")
+            if stop_event.is_set():
+                break
+
+            sb_wait: Optional[float] = None
+            if self._subscribe_backfill.enabled and self._subscribe_backfill.has_pending():
+                with self._state_lock:
+                    sb_servers = tuple(s.model_copy(deep=True) for s in self._servers.values())
+                    sb_endpoints = dict(self._endpoints)
+                try:
+                    sb_wait = self._subscribe_backfill.process_pending(
+                        servers=sb_servers,
+                        endpoints_by_name=sb_endpoints,
+                        should_stop=stop_event.is_set,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(f"Cirvel 执行订阅已有集数补录出错：{exc}")
+            if stop_event.is_set():
+                break
 
             wait_s = max(0.5, _CONFIG_CHECK_SECONDS - (self._clock() - last_cfg_at))
             if debounce_wait > 0.0:
                 wait_s = min(wait_s, debounce_wait)
             elif summary is not None and summary.next_poll_seconds is not None:
                 wait_s = min(wait_s, max(0.5, summary.next_poll_seconds))
+            if tr_wait is not None:
+                wait_s = min(wait_s, max(0.05, tr_wait))
+            if sb_wait is not None:
+                wait_s = min(wait_s, max(0.05, sb_wait))
             if self._linked_cleanup.any_delete_enabled:
                 lc_wait = self._linked_cleanup.next_retry_wait_seconds()
                 if lc_wait is not None:

@@ -46,7 +46,7 @@ _MKDIR_RETRY_LIMIT = 3
 SCAN_SETTLE_SECONDS = 120.0
 UNFOUND_SETTLE_SECONDS = 30.0
 _MIN_POLL_SECONDS = 0.5
-_SEASON_DIR_RE = re.compile(r"^(?:season\s*\d+|s\d{1,2}|specials|第\s*\d+\s*季)$", re.IGNORECASE)
+_SEASON_DIR_RE = re.compile(r"^(?:season\s*\d+|s\d{1,2}|specials|sps|特别篇|第\s*\d+\s*季)$", re.IGNORECASE)
 _EPISODE_FILE_RE = re.compile(r"(?:^|[\s._\-\(\[])S\d{1,2}\s*E\d{1,3}(?:$|[\s._\-\)\]])|第\s*\d+\s*集", re.IGNORECASE)
 
 MediaKind = Literal["movie", "show"]

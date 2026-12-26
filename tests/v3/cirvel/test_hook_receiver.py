@@ -19,22 +19,21 @@ from typing import Any, Callable
 from unittest.mock import MagicMock, patch
 
 import pytest
-import requests
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
-from requests.adapters import BaseAdapter
 
 import app.plugins.cirvel as cirvel_mod
 from app.adapters.web.plugin.routes import FastAPIDynamicRouteRegistry
 from app.db.oper.downloadhistory import DownloadHistoryOper
 from app.db.oper.transferhistory import TransferHistoryOper
 from app.plugins.cirvel import Cirvel, _parse_hook_payload
-from app.plugins.cirvel.client import CirvelHttpClient
 from app.plugins.cirvel.downloader_bridge import DownloaderBridge
 from app.schemas.system import MediaServerConf
+from app.schemas.types import MediaSource
 from app.sdk.logging import logger as host_logger
 from app.sdk.security import verify_token
 
+from tests.v3.cirvel._helpers import make_test_client
 from tests.v3.cirvel.test_linked_cleanup import (
     _FakeDownloaderHelper,
     _FakeQbClient,
@@ -43,29 +42,11 @@ from tests.v3.cirvel.test_linked_cleanup import (
     _seed_history,
     _write_file,
 )
+from tests.v3.cirvel.test_subscribe_backfill import _InMemorySubscribeRepo, _make_real_subscribe_chain, _sub
 
 _FIXTURE_PATH = Path(__file__).parent / "fixtures" / "moviepilot-hook-v1.json"
 _FIXTURE: dict[str, Any] = json.loads(_FIXTURE_PATH.read_text(encoding="utf-8"))
-
-
-class _StubAdapter(BaseAdapter):
-    def __init__(self, handler: Callable[[str, str], tuple[int, Any]]) -> None:
-        super().__init__()
-        self._handler = handler
-
-    def send(self, request, **kwargs):
-        from urllib.parse import urlsplit
-
-        parts = urlsplit(request.url or "")
-        code, body = self._handler(parts.hostname or "", parts.path)
-        resp = requests.Response()
-        resp.status_code = code
-        resp.url = request.url or ""
-        resp._content = json.dumps(body, ensure_ascii=False).encode("utf-8")
-        return resp
-
-    def close(self) -> None:
-        pass
+_LIBRARY_NEW_SAMPLES_PATH = Path(__file__).parent / "fixtures" / "library-new-samples.json"
 
 
 def _mount_plugin(plugin: Cirvel, *, token_user: Any = None) -> TestClient:
@@ -112,19 +93,18 @@ def _make_runtime_plugin(
     *,
     helper: _FakeDownloaderHelper | None = None,
     store: dict[str, Any] | None = None,
+    subscribe_chain_factory: Any = None,
     clock: Any = time.time,
 ) -> tuple[Cirvel, dict[str, Any], list[dict[str, Any]]]:
-    adapter = _StubAdapter(plex_handler)
-
-    def sess_factory() -> requests.Session:
-        s = requests.Session()
-        s.mount("http://", adapter)
-        return s
+    http_client, _ = make_test_client(lambda h, p, _q: plex_handler(h, p))
 
     data_store = store if store is not None else {}
     saved_cfgs: list[dict[str, Any]] = []
     bridge = DownloaderBridge(helper_factory=lambda: helper) if helper is not None else None  # type: ignore[arg-type]
-    plugin = Cirvel(http_client=CirvelHttpClient(session_factory=sess_factory), downloader_bridge=bridge, clock=clock)
+    kwargs: dict[str, Any] = {"http_client": http_client, "downloader_bridge": bridge, "clock": clock}
+    if subscribe_chain_factory is not None:
+        kwargs["subscribe_chain_factory"] = subscribe_chain_factory
+    plugin = Cirvel(**kwargs)
     plugin.save_data = lambda k, v, plugin_id=None: data_store.__setitem__(k, v)
     async def _async_save(k: str, v: Any, plugin_id: Any = None) -> None:
         data_store[k] = v
@@ -349,7 +329,7 @@ def test_hook_fixture_samples_dedup_ignores_503_persist_retry_400_and_404(tmp_pa
             assert r_ig1.status_code == 200 and r_ig1.json()["reason"] == "server_unknown"
 
             unknown_ev = copy.deepcopy(samples["media_deleted_movie"])
-            unknown_ev["event"] = "library.new"
+            unknown_ev["event"] = "media.scrobble"
             r_ig2 = _post_hook_multipart(client, unknown_ev, headers=auth)
             assert r_ig2.status_code == 200 and r_ig2.json()["reason"] == "unsupported_event"
 
@@ -591,6 +571,7 @@ def test_admin_only_routes_reject_regular_user_and_allow_admin() -> None:
                 ("POST", "/api/v1/plugin/Cirvel/key/regenerate", None),
                 ("POST", "/api/v1/plugin/Cirvel/tasks/retry", {"task_id": "t1"}),
                 ("POST", "/api/v1/plugin/Cirvel/tasks/ignore", {"task_id": "t1"}),
+                ("POST", "/api/v1/plugin/Cirvel/plexmatch/backfill", None),
             ]
             for method, url, body in cases:
                 r_user = regular_client.request(method, url, json=body)
@@ -882,7 +863,7 @@ def test_hook_event_type_and_switch_checked_before_plex_identity_and_no_metadata
     # 1. 不再从 Metadata 拼条目：缺少 Extra.item 时 parsed.item 为 None
     no_item = copy.deepcopy(sample)
     no_item["Extra"].pop("item")
-    _, _, _, parsed = _parse_hook_payload(no_item)
+    _, _, _, _, parsed = _parse_hook_payload(no_item)
     assert parsed is not None and parsed.item is None
 
     # 2. Plex 身份未读到（server_id=None）：非 media.deleted 与联动清理关闭均直接 200 忽略而非 503
@@ -915,11 +896,74 @@ def test_hook_event_type_and_switch_checked_before_plex_identity_and_no_metadata
             # 打开联动清理：不认识的事件类型依然直接 200 忽略，media.deleted 才回 503
             plugin._linked_cleanup.configure(enabled=True, protected_tags=["H&R"])
             other_ev = copy.deepcopy(sample)
-            other_ev["event"] = "library.new"
+            other_ev["event"] = "media.scrobble"
             r_other = _post_hook_multipart(client, other_ev, headers=auth)
             assert r_other.status_code == 200 and r_other.json()["reason"] == "unsupported_event"
 
             r_pending = _post_hook_multipart(client, sample, headers=auth)
             assert r_pending.status_code == 503 and r_pending.json()["error"] == "server_identity_pending"
+        finally:
+            plugin.stop_service()
+
+
+def test_hook_library_new_enqueues_backfill_and_records_ingest_activity() -> None:
+    """/hook 收到 library.new 立即返回 200、后台入队补订阅集数并写入面向界面的「入库」动态，重复 event_id 去重。"""
+    samples = json.loads(_LIBRARY_NEW_SAMPLES_PATH.read_text(encoding="utf-8"))
+    known_uuid = samples["library_new_movie"]["Server"]["uuid"]
+    header_name = _FIXTURE["header"]
+    repo = _InMemorySubscribeRepo(
+        [_sub(41, name="神探夏洛克", year="2010", season=1, total_episode=3, note=[], media_source=MediaSource.TMDB, media_id="19885")]
+    )
+
+    def plex_handler(_h: str, path: str) -> tuple[int, Any]:
+        if path == "/identity":
+            return 200, {"MediaContainer": {"machineIdentifier": known_uuid}}
+        if path == "/library/sections":
+            return 200, {"MediaContainer": {"Directory": []}}
+        return 404, {}
+
+    plugin, _store, _ = _make_runtime_plugin(
+        plex_handler,
+        subscribe_chain_factory=lambda: _make_real_subscribe_chain(repo),
+    )
+    ms_confs = {
+        "客厅 Plex": MediaServerConf(name="客厅 Plex", type="plex", enabled=True, config={"host": "http://plex-home:32400", "token": "t"}),
+    }
+    with patch("app.plugins.cirvel.MediaServerHelper") as mock_ms:
+        mock_ms.return_value.get_configs.return_value = ms_confs
+        plugin.systemconfig = MagicMock()
+        plugin.systemconfig.get.return_value = []
+        # 联动清理关闭、补订阅开启：library.new 依然正常入队补集并写「入库」动态。
+        plugin.init_plugin({"enabled": True, "linked_cleanup_enabled": False, "subscribe_backfill_enabled": True})
+        try:
+            assert _wait_until(lambda: plugin._initial_sync_done)
+            client = _mount_plugin(plugin)
+            auth = {header_name: plugin.get_status().connection.plugin_key}
+
+            # 1. 未就绪时返回 503
+            plugin._ready = False
+            assert _post_hook_multipart(client, samples["library_new_movie"], headers=auth).status_code == 503
+            plugin._ready = True
+
+            # 2. 电影入库：写入 kind=library_new 动态；重复 event_id 去重不重复写两条。
+            r_mv = _post_hook_multipart(client, samples["library_new_movie"], headers=auth)
+            assert r_mv.status_code == 200 and r_mv.json()["status"] == "accepted"
+            r_mv_dup = _post_hook_multipart(client, samples["library_new_movie"], headers=auth)
+            assert r_mv_dup.status_code == 200 and r_mv_dup.json()["status"] == "accepted"
+
+            # 3. 剧集整季入库：入口立刻返回 200，后台线程自动补进订阅 [1, 2, 3] 并记一条「入库」动态。
+            r_tv = _post_hook_multipart(client, samples["library_new_season"], headers=auth)
+            assert r_tv.status_code == 200 and r_tv.json()["status"] == "accepted"
+            assert _wait_until(lambda: repo.get(41).note == [1, 2, 3])
+
+            recent = plugin.get_status().linked_cleanup.recent_activities
+            ingest_acts = [a for a in recent if a.kind == "library_new"]
+            assert len(ingest_acts) == 2
+            by_title = {a.title: a for a in ingest_acts}
+            assert "星际穿越" in by_title and by_title["星际穿越"].media_type == "movie"
+            assert "已入库到 客厅 Plex" in by_title["星际穿越"].summary
+            assert "神探夏洛克 第 1 季" in by_title and by_title["神探夏洛克 第 1 季"].media_type == "tv"
+            assert by_title["神探夏洛克 第 1 季"].item_count == 3
+            assert "新入库第 1 至 3 集" in by_title["神探夏洛克 第 1 季"].summary
         finally:
             plugin.stop_service()

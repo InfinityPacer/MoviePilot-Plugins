@@ -240,10 +240,10 @@ class CleanupTorrentRecord(BaseModel):
 
 
 class RecentCleanupActivity(BaseModel):
-    """面向用户的「最近做了什么」条目，同一次删除合成一条。"""
+    """面向用户的「最近做了什么」条目，覆盖入库、联动清理与释放本地。"""
 
     activity_id: str = Field(description="动态唯一标识")
-    kind: Literal["plex_delete", "history_source_cleanup", "cloud_delete", "release_local"] = Field(description="动作来源")
+    kind: Literal["plex_delete", "history_source_cleanup", "cloud_delete", "release_local", "library_new"] = Field(description="动作来源")
     title: str = Field(description="片名或文件摘要")
     year: Optional[int] = Field(default=None, description="发行年份")
     media_type: Optional[MediaTypeKind] = Field(default=None, description="电影或剧集")
@@ -508,6 +508,54 @@ class HostCompatStatus(BaseModel):
     message: Optional[str] = Field(default=None, description="不兼容时的升级提示")
 
 
+class TransferRefreshStatus(BaseModel):
+    """整理后刷新 Plex 的开关与待处理提示。"""
+
+    enabled: bool = Field(default=True, description="整理后刷新 Plex 开关状态")
+    pending_count: int = Field(default=0, ge=0, description="等待合并发送或入库核对的目录数")
+    attention_items: list[AttentionItem] = Field(default_factory=list, description="需要用户核对的目录或未入库提示")
+
+
+class SubscribeBackfillActivity(BaseModel):
+    """订阅补集数的最近动态条目。"""
+
+    activity_id: str = Field(description="动态唯一标识")
+    kind: Literal["subscribe_backfill"] = Field(default="subscribe_backfill", description="动作来源")
+    subscribe_id: int = Field(description="订阅编号")
+    title: str = Field(description="订阅剧集名称与季")
+    season: Optional[int] = Field(default=None, description="季号")
+    episodes: list[int] = Field(default_factory=list, description="本次新补进订阅的集号列表")
+    summary: str = Field(description="简明中文结果说明")
+    completed_at: float = Field(description="完成时间戳")
+
+
+class SubscribeBackfillStatus(BaseModel):
+    """已有集数补进订阅的开关与最近动态。"""
+
+    enabled: bool = Field(default=True, description="补订阅集数开关状态")
+    recent_activities: list[SubscribeBackfillActivity] = Field(default_factory=list, description="最近补进订阅集数的动态")
+
+
+class PlexMatchBackfillSummary(BaseModel):
+    """按整理记录补全 .plexmatch 的执行摘要。"""
+
+    scanned_records: int = Field(default=0, ge=0, description="扫描到的成功剧集整理记录数")
+    checked_dirs: int = Field(default=0, ge=0, description="去重后检查的剧集根目录数")
+    written: int = Field(default=0, ge=0, description="新写入的 .plexmatch 数量")
+    updated: int = Field(default=0, ge=0, description="TMDB 编号变更后更新的数量")
+    unchanged: int = Field(default=0, ge=0, description="编号未变化而跳过的数量")
+    skipped_user_content: int = Field(default=0, ge=0, description="用户自定义内容保持不动的文件数")
+    skipped_missing_dir: int = Field(default=0, ge=0, description="本地目录已不存在或无可写目标而跳过的数量")
+    failed: int = Field(default=0, ge=0, description="因只读或权限不足写入失败的数量")
+
+
+class PlexMatchStatus(BaseModel):
+    """.plexmatch 生成功能的开关与权限提示。"""
+
+    enabled: bool = Field(default=False, description="生成 .plexmatch 开关状态")
+    attention_items: list[AttentionItem] = Field(default_factory=list, description="写入只读或无权限提示")
+
+
 class CirvelStatusData(BaseModel):
     plugin_version: str = Field(description="插件版本")
     enabled: bool = Field(description="插件是否启用")
@@ -518,3 +566,6 @@ class CirvelStatusData(BaseModel):
     linked_cleanup: LinkedCleanupStatus = Field(default_factory=LinkedCleanupStatus, description="联动清理状态")
     cloud_delete: CloudMappingsData = Field(default_factory=CloudMappingsData, description="删网盘文件状态")
     release_local: ReleaseLocalStatus = Field(default_factory=ReleaseLocalStatus, description="释放本地状态")
+    transfer_refresh: TransferRefreshStatus = Field(default_factory=TransferRefreshStatus, description="整理后刷新 Plex 状态")
+    subscribe_backfill: SubscribeBackfillStatus = Field(default_factory=SubscribeBackfillStatus, description="补订阅集数状态")
+    plexmatch: PlexMatchStatus = Field(default_factory=PlexMatchStatus, description="生成 .plexmatch 状态")

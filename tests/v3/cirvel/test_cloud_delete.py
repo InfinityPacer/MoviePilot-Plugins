@@ -36,7 +36,8 @@ from app.schemas.exception import StorageQueryError
 from app.schemas.file import FileItem
 from app.schemas.system import MediaServerConf, StorageConf
 
-from tests.v3.cirvel.test_hook_receiver import _FIXTURE, _StubAdapter, _mount_plugin
+from tests.v3.cirvel._helpers import make_test_client
+from tests.v3.cirvel.test_hook_receiver import _FIXTURE, _mount_plugin
 from tests.v3.cirvel.test_linked_cleanup import (
     _FakeDownloaderHelper,
     _FakeQbClient,
@@ -208,17 +209,14 @@ def _make_cloud_plugin(
         helper_factory=lambda: _FakeStorageHelper(st_list),
     )
 
-    def _sess():
-        import requests
-        s = requests.Session()
-        s.mount("http://", _StubAdapter(plex_handler or (lambda _h, _p: (404, {}))))
-        return s
+    raw_plex_handler = plex_handler or (lambda _h, _p: (404, {}))
+    http_client, _ = make_test_client(lambda h, p, _q: raw_plex_handler(h, p))
 
     data_store = store if store is not None else {}
     now_box = clock_box if clock_box is not None else [time.time() + 10.0]
     bridge = DownloaderBridge(helper_factory=lambda: dl_helper) if dl_helper is not None else None  # type: ignore[arg-type]
     plugin = Cirvel(
-        http_client=CirvelHttpClient(session_factory=_sess),
+        http_client=http_client,
         downloader_bridge=bridge,
         cloud_storage_adapter=adapter,
         clock=lambda: now_box[0],

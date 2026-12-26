@@ -37,6 +37,10 @@ _PLEX_EXCLUDE_FIELDS = (
     "summary,tagline,originalTitle,art,thumb,parentArt,parentThumb,"
     "grandparentArt,grandparentThumb,banner,viewOffset,viewCount,lastViewedAt"
 )
+_PLEX_SHOW_EXCLUDE_FIELDS = (
+    "summary,tagline,art,thumb,parentArt,parentThumb,"
+    "grandparentArt,grandparentThumb,banner,viewOffset,viewCount,lastViewedAt"
+)
 
 
 def normalize_host(host: str) -> str:
@@ -95,6 +99,34 @@ def is_relative_to(path: str, ancestor: str, *, strict: bool = False) -> bool:
     return p.startswith("/") if a == "/" else (p == a or p.startswith(a + "/"))
 
 
+def parse_plex_guids(raw_guids: Any) -> tuple[Optional[int], Optional[str], Optional[str]]:
+    """解析 Plex Guid 列表（对象或字符串）中的 TMDB、IMDb、TVDB 外部编号。"""
+    tmdb_id: Optional[int] = None
+    imdb_id: Optional[str] = None
+    tvdb_id: Optional[str] = None
+    if not isinstance(raw_guids, Sequence) or isinstance(raw_guids, (str, bytes)):
+        return tmdb_id, imdb_id, tvdb_id
+    for entry in raw_guids:
+        text = entry.get("id") if isinstance(entry, dict) else (entry if isinstance(entry, str) else "")
+        if not isinstance(text, str):
+            continue
+        cleaned = text.strip()
+        lowered = cleaned.lower()
+        if lowered.startswith("tmdb://"):
+            val = cleaned[7:].strip()
+            if val.isdigit() and int(val) > 0:
+                tmdb_id = int(val)
+        elif lowered.startswith("imdb://"):
+            val = cleaned[7:].strip()
+            if val:
+                imdb_id = val
+        elif lowered.startswith("tvdb://"):
+            val = cleaned[7:].strip()
+            if val:
+                tvdb_id = val
+    return tmdb_id, imdb_id, tvdb_id
+
+
 def _is_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
@@ -125,6 +157,19 @@ class ActivePlexPart:
     rating_key: str
     part_file: str
     plex_dir: str
+
+
+@dataclass(frozen=True, slots=True)
+class PlexShowSummary:
+    """Plex 剧集列表条目摘要，用于按外部编号或片名匹配订阅。"""
+
+    rating_key: str
+    title: str
+    original_title: Optional[str] = None
+    year: Optional[int] = None
+    tmdb_id: Optional[int] = None
+    imdb_id: Optional[str] = None
+    tvdb_id: Optional[str] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -743,6 +788,173 @@ class CirvelHttpClient:
                 for rk, item_parts in self._extract_active_parts(raw_meta).items():
                     result.setdefault(rk, []).extend(item_parts)
         return result
+
+    def fetch_section_recent_parts(
+        self,
+        endpoint: PlexServerEndpoint,
+        section_id: str,
+        section_type: str,
+        *,
+        limit: int = 100,
+    ) -> tuple[list[ActivePlexPart], bool]:
+        """按 updatedAt 倒序只读一页最近变动的文件记录，返回 ``(parts, is_complete)``。"""
+        media_type = SUPPORTED_SECTION_TYPES.get(section_type)
+        if media_type is None:
+            raise PlexClientError(f"媒体库类型 {section_type} 不在查询范围内")
+        page_size = max(1, int(limit))
+        response = self._get(
+            endpoint,
+            f"/library/sections/{section_id}/all",
+            params={
+                "type": media_type,
+                "sort": "updatedAt:desc",
+                "X-Plex-Container-Start": 0,
+                "X-Plex-Container-Size": page_size,
+                "excludeElements": _PLEX_EXCLUDE_ELEMENTS,
+                "excludeFields": _PLEX_EXCLUDE_FIELDS,
+            },
+        )
+        total_size, raw_meta = self._parse_media_container(response, "媒体库最近变动", start=0)
+        if total_size == 0 or not raw_meta:
+            return [], True
+        parts = [p for item_parts in self._extract_active_parts(raw_meta).values() for p in item_parts]
+        return parts, total_size <= len(raw_meta)
+
+    def fetch_section_shows(
+        self,
+        endpoint: PlexServerEndpoint,
+        section_id: str,
+        *,
+        page_size: int = 500,
+    ) -> list[PlexShowSummary]:
+        """分页读取剧集库剧目列表及外部编号，经列表接口查询避免触发详情分析读网盘。"""
+        shows: list[PlexShowSummary] = []
+        seen_keys: set[str] = set()
+        start = 0
+
+        with self._http_scope(use_session=True) as http:
+            while True:
+                response = self._get(
+                    endpoint,
+                    f"/library/sections/{section_id}/all",
+                    params={
+                        "type": 2,
+                        "includeGuids": 1,
+                        "X-Plex-Container-Start": start,
+                        "X-Plex-Container-Size": page_size,
+                        "excludeElements": _PLEX_EXCLUDE_ELEMENTS_KEEP_GUID,
+                        "excludeFields": _PLEX_SHOW_EXCLUDE_FIELDS,
+                    },
+                    http=http,
+                )
+                total_size, raw_meta = self._parse_media_container(response, "剧集列表", start=start)
+                if total_size == 0 or not raw_meta:
+                    return shows
+                for item in raw_meta:
+                    if not isinstance(item, dict):
+                        raise PlexClientError("Plex 返回的剧集条目格式异常")
+                    rk = str(item.get("ratingKey") or "").strip()
+                    if not rk or rk in seen_keys:
+                        continue
+                    seen_keys.add(rk)
+                    tmdb_id, imdb_id, tvdb_id = parse_plex_guids(item.get("Guid"))
+                    raw_year = item.get("year")
+                    year = int(raw_year) if _is_int(raw_year) and raw_year > 0 else None
+                    orig = str(item.get("originalTitle") or "").strip() or None
+                    shows.append(
+                        PlexShowSummary(
+                            rating_key=rk,
+                            title=str(item.get("title") or "").strip(),
+                            original_title=orig,
+                            year=year,
+                            tmdb_id=tmdb_id,
+                            imdb_id=imdb_id,
+                            tvdb_id=tvdb_id,
+                        )
+                    )
+                start += len(raw_meta)
+                if start >= total_size:
+                    return shows
+
+    @staticmethod
+    def _has_active_episode_media(item: dict[str, Any]) -> bool:
+        """过滤无 Media 节点或已进回收站（deletedAt）的单集。"""
+        media_list = item.get("Media")
+        if media_list is None:
+            return False
+        if not isinstance(media_list, list):
+            raise PlexClientError("Plex 返回的媒体信息格式异常")
+        for media in media_list:
+            if not isinstance(media, dict):
+                raise PlexClientError("Plex 返回的媒体信息格式异常")
+            if media.get("deletedAt"):
+                continue
+            part_list = media.get("Part")
+            if isinstance(part_list, list) and any(
+                isinstance(part, dict)
+                and not part.get("deletedAt")
+                and normalize_posix_path(str(part.get("file") or ""))
+                for part in part_list
+            ):
+                return True
+        return False
+
+    def fetch_show_season_episodes(
+        self,
+        endpoint: PlexServerEndpoint,
+        section_id: str,
+        show_rating_key: str,
+        *,
+        page_size: int = 500,
+    ) -> dict[int, list[int]]:
+        """按 show.id 分页查询指定剧集各季已有集号。"""
+        target_rk = str(show_rating_key or "").strip()
+        if not target_rk:
+            return {}
+        season_map: dict[int, set[int]] = {}
+        seen_keys: set[str] = set()
+        start = 0
+
+        with self._http_scope(use_session=True) as http:
+            while True:
+                response = self._get(
+                    endpoint,
+                    f"/library/sections/{section_id}/all",
+                    params={
+                        "type": 4,
+                        "show.id": target_rk,
+                        "X-Plex-Container-Start": start,
+                        "X-Plex-Container-Size": page_size,
+                        "excludeElements": _PLEX_EXCLUDE_ELEMENTS,
+                        "excludeFields": _PLEX_EXCLUDE_FIELDS,
+                    },
+                    http=http,
+                )
+                total_size, raw_meta = self._parse_media_container(response, "剧集分集列表", start=start)
+                if total_size == 0 or not raw_meta:
+                    break
+                for item in raw_meta:
+                    if not isinstance(item, dict):
+                        raise PlexClientError("Plex 返回的分集条目格式异常")
+                    rk = str(item.get("ratingKey") or "").strip()
+                    if rk:
+                        if rk in seen_keys:
+                            continue
+                        seen_keys.add(rk)
+                    gp_rk = str(item.get("grandparentRatingKey") or "").strip()
+                    if gp_rk and gp_rk != target_rk:
+                        continue
+                    if not self._has_active_episode_media(item):
+                        continue
+                    s_idx = item.get("parentIndex")
+                    e_idx = item.get("index")
+                    if not _is_int(s_idx) or not _is_int(e_idx) or e_idx <= 0:
+                        continue
+                    season_map.setdefault(int(s_idx), set()).add(int(e_idx))
+                start += len(raw_meta)
+                if start >= total_size:
+                    break
+        return {s: sorted(eps) for s, eps in sorted(season_map.items())}
 
     def refresh_section_path(self, endpoint: PlexServerEndpoint, section_id: str, plex_dir: str) -> None:
         response = self._get(
