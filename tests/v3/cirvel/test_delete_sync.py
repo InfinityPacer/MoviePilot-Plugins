@@ -131,7 +131,6 @@ def _srv(
     return PlexServerStatus(
         name=name,
         host=host,
-        kind="cirvel_integration",
         server_id=f"id-{name}",
         libraries=libraries,
         libraries_synced_at=synced_at,

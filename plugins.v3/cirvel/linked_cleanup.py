@@ -34,6 +34,7 @@ from .cleanup_executor import (
     RetryableStepError,
     TaskInvalidatedError,
     build_history_snapshot,
+    build_task_activity,
     check_path_gone,
     check_torrent_guard,
     extract_fileitem_meta,
@@ -56,8 +57,8 @@ from .schemas import (
     IntegrationEvent,
     IntegrationEventPart,
     LinkedCleanupStatus,
+    MediaTypeKind,
     PlexServerStatus,
-    RecentCleanupActivity,
     TaskFileItem,
     TaskHistoryItem,
     TaskTorrentItem,
@@ -146,11 +147,19 @@ def _event_title(ev: IntegrationEvent, part: IntegrationEventPart) -> str:
     return PurePosixPath(normalize_posix_path(part.path)).name or part.path or ev.event_id
 
 
+def _event_media_meta(ev: IntegrationEvent) -> tuple[Optional[str], Optional[int], Optional[MediaTypeKind]]:
+    if (item := ev.item) is None:
+        return None, None, None
+    mtype: Optional[MediaTypeKind] = "tv" if item.type == "episode" else ("movie" if item.type == "movie" else None)
+    mtitle = (item.show_title or item.title) if item.type == "episode" else item.title
+    return (mtitle.strip() or None) if isinstance(mtitle, str) else None, item.year, mtype
+
+
 def _verify_source_size(path: str, st: os.stat_result, expected_size: Optional[int]) -> None:
     if not stat.S_ISREG(st.st_mode):
-        raise PermanentBlockError("源文件不是普通文件，未自动清理，请手动核对", location=path, size=expected_size)
+        raise PermanentBlockError("源文件不是普通文件，未自动清理，请手动核对", category="manual_check", location=path, size=expected_size)
     if has_valid_size(expected_size) and st.st_size != expected_size:
-        raise PermanentBlockError("源文件大小与整理记录不一致，可能是重新下载的文件，未自动清理，请手动核对", location=path, size=st.st_size)
+        raise PermanentBlockError("源文件大小与整理记录不一致，可能是重新下载的文件，未自动清理，请手动核对", category="manual_check", location=path, size=st.st_size)
 
 
 def _match_hardlink_torrents(
@@ -386,7 +395,7 @@ class LinkedCleanupManager:
                 try:
                     box[0] = self._downloaders.inspect_all()
                 except DownloaderQueryError as exc:
-                    err[0] = RetryableStepError(str(exc))
+                    err[0] = RetryableStepError(str(exc), category="downloader_offline")
                     raise err[0] from exc
             return box[0]
 
@@ -428,9 +437,11 @@ class LinkedCleanupManager:
             if not chosen:
                 skip_keys.append(event_key)
                 continue
+            mtitle, myear, mtype = _event_media_meta(ev)
             for idx, (p, p_kind) in enumerate(chosen):
                 new_tasks.append(CleanupTask(
-                    task_id=f"plex:{event_key}:{idx}", kind="plex_delete", phase="waiting", title=_event_title(ev, p),
+                    task_id=f"plex:{event_key}:{idx}", kind="plex_delete", phase="waiting",
+                    title=_event_title(ev, p), media_title=mtitle, year=myear, media_type=mtype,
                     created_at=now, event_key=event_key, request_id=ev.request_id, server_key=server_key,
                     part_path=p.path, part_kind="strm" if p_kind == "strm" else "local", part_size=p.size,
                     item_type=ev.item.type if ev.item is not None else None, library_id=ev.item.library_id if ev.item is not None else None,
@@ -470,26 +481,24 @@ class LinkedCleanupManager:
         except _SilentSkip:
             self._executor.finish_task(task)
         except _UnmatchedHistorySkip:
-            if self._executor.finish_task(task):
-                self._executor.record_unmatched_recent(task)
-        except TaskInvalidatedError as exc:
-            self._executor.finish_task(task, activity=RecentCleanupActivity(
-                activity_id=f"cancel:{task.task_id}:{int(self._clock() * 1000)}", kind=task.kind, title=task.title,
-                summary=str(exc), completed_at=self._clock(),
+            self._executor.finish_task(task, activity=build_task_activity(
+                task, now=self._clock(), kept_notes=["没有找到对应的整理记录，未改动源文件和种子"],
             ))
+        except TaskInvalidatedError as exc:
+            self._executor.finish_task(task, activity=build_task_activity(task, now=self._clock(), kept_notes=[str(exc)]))
         except (RetryableStepError, DownloaderQueryError) as exc:
-            delay = exc.retry_delay_seconds if isinstance(exc, RetryableStepError) else None
-            loc = exc.location if isinstance(exc, RetryableStepError) else None
-            sz = exc.size if isinstance(exc, RetryableStepError) else None
-            self._executor.defer_task(task, str(exc), retry_delay_seconds=delay, location=loc, size=sz)
+            if isinstance(exc, RetryableStepError):
+                self._executor.defer_task(task, str(exc), category=exc.category, retry_delay_seconds=exc.retry_delay_seconds, location=exc.location, size=exc.size)
+            else:
+                self._executor.defer_task(task, str(exc), category="downloader_offline")
         except PermanentBlockError as exc:
             self._executor.finish_task(task, notice=AttentionItem(
-                item_id=f"block:{task.task_id}", title=task.title, reason=str(exc),
+                item_id=f"block:{task.task_id}", title=task.title, category=exc.category, reason=str(exc),
                 location=exc.location or task.part_path or task.history_src, size=exc.size if exc.size is not None else task.part_size, retryable=False, created_at=self._clock(),
             ))
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"Cirvel 处理联动清理任务「{task.task_id}」出错：{exc}")
-            self._executor.defer_task(task, "处理联动清理任务时读取数据失败，稍后会自动重试，请检查 MoviePilot 状态")
+            self._executor.defer_task(task, "处理联动清理任务时读取数据失败，稍后会自动重试，请检查 MoviePilot 状态", category="manual_check")
 
     def _query_history(self, flt: TransferHistoryFilter) -> list[Any]:
         seen, out, page_num = set(), [], 1
@@ -526,15 +535,15 @@ class LinkedCleanupManager:
                 if (state := check_path_gone(bound.dest, roots=roots, allow_empty_root=is_local_del, expected_dev=bound.dest_dev)) == "present":
                     raise TaskInvalidatedError("媒体库里的这个文件已重新出现，已取消本次清理，无需处理")
                 if state == "unreadable":
-                    raise RetryableStepError("媒体库目录暂时读不到，可能磁盘掉线，恢复后会自动继续，请检查磁盘挂载", location=bound.dest)
+                    raise RetryableStepError("媒体库目录暂时读不到，可能磁盘掉线，恢复后会自动继续，请检查磁盘挂载", category="disk_offline", location=bound.dest)
             return bound
 
         part_segs = path_parts(task.part_path or "")
         if len(part_segs) < 2:
-            raise PermanentBlockError("删除事件缺少有效路径，无法匹配整理记录，未自动清理，请手动核对", location=task.part_path)
+            raise PermanentBlockError("删除事件缺少有效路径，无法匹配整理记录，未自动清理，请手动核对", category="manual_check", location=task.part_path)
         depth = max(2, self._plex_tail_depth(task.server_key, task.item_type, task.library_id, task.part_path or ""))
         if len(part_segs) < depth:
-            raise PermanentBlockError("删除事件里的文件路径层级不足，无法匹配整理记录，未自动清理，请手动核对", location=task.part_path)
+            raise PermanentBlockError("删除事件里的文件路径层级不足，无法匹配整理记录，未自动清理，请手动核对", category="manual_check", location=task.part_path)
 
         video_exts = host_video_extensions()
         query_name = part_segs[-1] if is_local_del else _media_stem(part_segs[-1], video_exts)
@@ -548,7 +557,6 @@ class LinkedCleanupManager:
 
         folder_tail = fold_parts(part_segs[-depth:-1])
         folded_target = fold_parts((query_name,))[0]
-        # 同一目标路径多次成功整理（洗版/重下）时先按最新一条去重，再比对大小。
         latest_by_dest: dict[tuple[str, str], Any] = {}
         for rec in rows:
             if rec.status is not True or (is_local_del and not is_local_storage(rec.dest_storage)):
@@ -583,14 +591,24 @@ class LinkedCleanupManager:
         if not is_local_del and present:
             raise _SilentSkip()
         if unreadable:
-            raise RetryableStepError("媒体库目录暂时读不到，可能磁盘掉线，恢复后会自动继续，请检查磁盘挂载")
+            raise RetryableStepError("媒体库目录暂时读不到，可能磁盘掉线，恢复后会自动继续，请检查磁盘挂载", category="disk_offline")
         if not gone:
-            raise RetryableStepError("媒体库里的这个文件还在磁盘上，暂时不删，每 10 分钟会自动重查，确认要删时可重新删除或点忽略", retry_delay_seconds=self._retry_interval, location=str(present[0].dest or ""), size=task.part_size)
+            raise RetryableStepError(
+                "媒体库里的这个文件还在磁盘上，暂时不删，每 10 分钟会自动重查，确认要删时可重新删除或点忽略",
+                category="manual_check", retry_delay_seconds=self._retry_interval, location=str(present[0].dest or ""), size=task.part_size,
+            )
         if len(gone) > 1:
-            raise PermanentBlockError(f"找到 {len(gone)} 条路径匹配且文件都已消失的整理记录，无法确定对应哪一条，未自动清理，请在整理历史里手动核对", location="、".join(str(r.dest or "") for r in gone), size=task.part_size)
+            raise PermanentBlockError(
+                f"找到 {len(gone)} 条路径匹配且文件都已消失的整理记录，无法确定对应哪一条，未自动清理，请在整理历史里手动核对",
+                category="manual_check", location="、".join(str(r.dest or "") for r in gone), size=task.part_size,
+            )
 
         bound = build_history_snapshot(gone[0], fallback_dest_size=task.part_size if (is_local_del and has_valid_size(task.part_size)) else None)
         task.bound_history = bound
+        task.poster = bound.image or task.poster
+        task.media_title = task.media_title or bound.title
+        task.year = task.year if task.year is not None else bound.year
+        task.media_type = task.media_type or bound.media_type
         self._executor.save_task(task)
         return bound
 
@@ -666,7 +684,6 @@ class LinkedCleanupManager:
                 if self._has_peer_in_folder(t, all_files, inventory=inventory, removing_keys=set(removing), extra_staying=staying):
                     t_items[idx] = item.model_copy(update={"rmdir_done": True})
                 else:
-                    # 附带文件不含正片：未在源文件清单里的正片视频不删，其整理记录也不动。
                     comp_paths.update(
                         f.mapped_path for f in all_files
                         if f.mapped_path and f.mapped_path not in planned_videos and os.path.exists(f.mapped_path)
@@ -699,9 +716,9 @@ class LinkedCleanupManager:
         rec_dl, rec_hash = bound.downloader, bound.download_hash
         rec_dl_active = bool(rec_dl and rec_dl in inventory.enabled_configs)
         if rec_dl_active and rec_dl in inventory.unavailable_downloaders:
-            raise RetryableStepError(inventory.unavailable_downloaders[rec_dl])
+            raise RetryableStepError(inventory.unavailable_downloaders[rec_dl], category="downloader_offline")
         if not rec_dl and inventory.enabled_configs and len(inventory.unavailable_downloaders) == len(inventory.enabled_configs):
-            raise RetryableStepError("已启用的下载器当前都连不上，恢复后会自动继续，请检查下载器状态")
+            raise RetryableStepError("已启用的下载器当前都连不上，恢复后会自动继续，请检查下载器状态", category="downloader_offline")
         offline_dls = sorted(dl for dl in inventory.unavailable_downloaders if dl != (rec_dl if rec_dl_active else None))
 
         src_path = bound.src
@@ -728,7 +745,7 @@ class LinkedCleanupManager:
                 src_st = None
             except OSError as exc:
                 logger.warning(f"Cirvel 读取源文件「{src_path}」失败：{exc}")
-                raise RetryableStepError("暂时读不到源文件，恢复后会自动继续，请检查磁盘挂载", location=src_path) from exc
+                raise RetryableStepError("暂时读不到源文件，恢复后会自动继续，请检查磁盘挂载", category="disk_offline", location=src_path) from exc
 
             if src_st is not None:
                 _verify_source_size(src_path, src_st, src_exp_sz)
@@ -737,7 +754,7 @@ class LinkedCleanupManager:
                 if rec_dl_active and rec_hash and (cand := inventory.find_torrent(rec_dl, rec_hash)) is not None:
                     r3 = [f for f in inventory.get_files(cand) if sizes_match(f.size, src_exp_sz) and _ends_with_segments(src_path, f.canonical_rel_path)]
                     if len(r3) > 1:
-                        raise PermanentBlockError(f"种子「{cand.name}」里有多个末尾路径匹配的文件，无法确定删哪一个，请手动核对", location=cand.mapped_save_path, size=cand.total_size)
+                        raise PermanentBlockError(f"种子「{cand.name}」里有多个末尾路径匹配的文件，无法确定删哪一个，请手动核对", category="manual_check", location=cand.mapped_save_path, size=cand.total_size)
                     if len(r3) == 1:
                         hit(cand, r3[0])
                         if cand.mapped_save_path and r3[0].mapped_path:
@@ -749,7 +766,7 @@ class LinkedCleanupManager:
                                 _verify_source_size(r3[0].mapped_path, hst, src_exp_sz)
                                 primary_path, primary_stat, video_files[r3[0].mapped_path] = r3[0].mapped_path, hst, hst.st_size
                 if primary_path is None and check_path_gone(src_path, roots=roots, allow_empty_root=False, expected_dev=bound.src_dev) == "unreadable":
-                    raise RetryableStepError("下载目录暂时读不到，可能磁盘掉线，恢复后会自动继续，请检查磁盘挂载", location=src_path)
+                    raise RetryableStepError("下载目录暂时读不到，可能磁盘掉线，恢复后会自动继续，请检查磁盘挂载", category="disk_offline", location=src_path)
 
         base_paths = {p for p in (src_path, primary_path) if p}
         for t in inventory.candidates_for_paths(list(base_paths)):
@@ -799,11 +816,11 @@ class LinkedCleanupManager:
             self._executor.finish_task(task)
             return
         if state == "unreadable":
-            raise RetryableStepError("下载目录暂时读不到，可能磁盘掉线，恢复后会自动继续，请检查磁盘挂载", location=src_path)
+            raise RetryableStepError("下载目录暂时读不到，可能磁盘掉线，恢复后会自动继续，请检查磁盘挂载", category="disk_offline", location=src_path)
 
         inventory = get_inv()
         if inventory.enabled_configs and len(inventory.unavailable_downloaders) == len(inventory.enabled_configs):
-            raise RetryableStepError("已启用的下载器当前都连不上，恢复后会自动继续，请检查下载器状态")
+            raise RetryableStepError("已启用的下载器当前都连不上，恢复后会自动继续，请检查下载器状态", category="downloader_offline")
         offline_dls = sorted(inventory.unavailable_downloaders)
 
         matched: dict[tuple[str, str], TorrentSnapshot] = {}
@@ -853,7 +870,6 @@ class LinkedCleanupManager:
         _expand_rule4_and_peers(inventory, anchor=anchor, rec_hash=task.history_hash, matched=matched, hit=hit, video_files=copy_files)
 
         if not matched:
-            # 主种编号存在但尚未找到种子与快照时，安静等一次（30 秒）再查，不进需要处理。
             if task.history_hash and not anchor and task.attempts == 0:
                 self._executor.save_task(task.model_copy(update={"attempts": 1, "retry_after": self._clock() + _HISTORY_SNAPSHOT_WAIT_SECONDS, "last_reason": None}))
                 return
@@ -892,7 +908,11 @@ class LinkedCleanupManager:
             return
 
         source_files = [TaskFileItem(path=p, role="source", size=sz) for p, sz in sorted(copy_files.items()) if p != src_path and p not in blocked_paths]
-        post_defer = {"reason": str(defer_exc), "delay": defer_exc.retry_delay_seconds, "location": defer_exc.location, "size": defer_exc.size} if defer_exc is not None else None
+        post_defer = (
+            {"reason": str(defer_exc), "category": defer_exc.category, "delay": defer_exc.retry_delay_seconds, "location": defer_exc.location, "size": defer_exc.size}
+            if defer_exc is not None
+            else None
+        )
         self._finalize_and_run(
             task, matched=eligible, file_ids=el_ids, del_sizes=el_sizes, staying=blocked, inventory=inventory,
             source_files=source_files, base_histories=[], exclude_hids={task.history_id} if task.history_id is not None else set(),

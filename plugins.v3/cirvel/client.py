@@ -1,5 +1,5 @@
 """
-Plex 与 Cirvel 只读探测、媒体库查询、局部扫描与 integration/v1 客户端。
+Plex 只读身份识别、媒体库查询与局部扫描客户端。
 
 基于宿主 RequestUtils 复用 MoviePilot 一致的内网 HTTPS 策略，令牌仅经 X-Plex-Token 请求头传递。
 """
@@ -12,15 +12,14 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
-from typing import Any, Optional, TypeVar
+from typing import Any, Optional
 from urllib.parse import urlsplit
 
 import requests
-from pydantic import BaseModel
 
 from app.sdk.network import RequestUtils
 
-from .schemas import IntegrationEventsPage, IntegrationInfo, PlexLibraryInfo, ServerKind
+from .schemas import PlexLibraryInfo
 
 # 只处理电影与剧集媒体库，不扫描音乐库与照片库。
 SUPPORTED_SECTION_TYPES: dict[str, int] = {"movie": 1, "show": 4}
@@ -34,8 +33,6 @@ _PLEX_EXCLUDE_FIELDS = (
     "summary,tagline,originalTitle,art,thumb,parentArt,parentThumb,"
     "grandparentArt,grandparentThumb,banner,viewOffset,viewCount,lastViewedAt"
 )
-
-_ModelT = TypeVar("_ModelT", bound=BaseModel)
 
 
 def normalize_host(host: str) -> str:
@@ -114,10 +111,8 @@ class ActivePlexPart:
 
 
 @dataclass(frozen=True, slots=True)
-class ServerProbeResult:
-    kind: ServerKind
+class ServerIdentityResult:
     server_id: Optional[str] = None
-    cirvel_version: Optional[str] = None
     error: Optional[str] = None
 
 
@@ -299,56 +294,18 @@ class CirvelHttpClient:
                 by_key.setdefault(rk, []).extend(parts)
         return by_key
 
-    def probe_server(self, endpoint: PlexServerEndpoint) -> ServerProbeResult:
-        """只读识别 Cirvel（新版集成或旧版）、非 Cirvel 服务或未知状态。"""
+    def fetch_server_identity(self, endpoint: PlexServerEndpoint) -> ServerIdentityResult:
+        """只读访问 Plex `/identity` 获取服务器 machineIdentifier，用于核对 Cirvel 推来的 Server.uuid。"""
         if not endpoint.host or not endpoint.token:
-            return ServerProbeResult(kind="unknown", error="Plex 地址或令牌未填写完整")
-
-        with self._http_scope(use_session=True) as http:
-            try:
-                info_resp = self._get(endpoint, "/cirvel/api/runtime/integration/v1/info", http=http)
-            except PlexClientError as exc:
-                return ServerProbeResult(kind="unknown", error=str(exc))
-
-            if info_resp.status_code == 200:
-                payload = self._json_dict(info_resp)
-                if payload is None:
-                    return ServerProbeResult(kind="unknown", error="服务返回的 Cirvel 信息格式异常")
-                try:
-                    info = IntegrationInfo.model_validate(payload)
-                except Exception:  # noqa: BLE001
-                    return ServerProbeResult(kind="unknown", error="服务返回的 Cirvel 信息字段不完整")
-                if info.api_version < 1 or not info.boot_id.strip():
-                    return ServerProbeResult(kind="unknown", error="服务返回的 Cirvel 版本或启动信息无效")
-                return ServerProbeResult("cirvel_integration", info.server_id, info.version)
-            if info_resp.status_code != 404:
-                return ServerProbeResult(kind="unknown", error=str(self._http_error(info_resp, "检查 Cirvel 服务状态")))
-
-            try:
-                health_resp = self._get(endpoint, "/cirvel/health", http=http)
-            except PlexClientError as exc:
-                return ServerProbeResult(kind="unknown", error=str(exc))
-            if health_resp.status_code == 200:
-                hp = self._json_dict(health_resp)
-                if hp and isinstance(hp.get("status"), str) and hp["status"].strip():
-                    server_id = None
-                    try:
-                        server_id = self._parse_identity(self._get(endpoint, "/identity", http=http))
-                    except PlexClientError:
-                        pass
-                    return ServerProbeResult("cirvel_legacy", server_id)
-                return ServerProbeResult(kind="unknown", error="服务返回的状态数据格式异常")
-            if health_resp.status_code != 404:
-                return ServerProbeResult(kind="unknown", error=str(self._http_error(health_resp, "检查服务状态")))
-
-            try:
-                id_resp = self._get(endpoint, "/identity", http=http)
-            except PlexClientError as exc:
-                return ServerProbeResult(kind="unknown", error=str(exc))
-            mid = self._parse_identity(id_resp)
-            if mid:
-                return ServerProbeResult("not_cirvel", mid, error="当前连接的不是 Cirvel，需要配合 Cirvel 使用")
-            return ServerProbeResult(kind="unknown", error=str(self._http_error(id_resp, "确认 Plex 身份")))
+            return ServerIdentityResult(error="Plex 地址或令牌未填写完整")
+        try:
+            id_resp = self._get(endpoint, "/identity")
+        except PlexClientError as exc:
+            return ServerIdentityResult(error=str(exc))
+        mid = self._parse_identity(id_resp)
+        if mid:
+            return ServerIdentityResult(server_id=mid)
+        return ServerIdentityResult(error=str(self._http_error(id_resp, "确认 Plex 身份")))
 
     def fetch_libraries(self, endpoint: PlexServerEndpoint) -> list[PlexLibraryInfo]:
         response = self._get(endpoint, "/library/sections")
@@ -521,41 +478,3 @@ class CirvelHttpClient:
                 if str(act.get("type") or "").strip() == "library.update.section":
                     return True
             return False
-
-    def _get_model(
-        self,
-        endpoint: PlexServerEndpoint,
-        path: str,
-        model_cls: type[_ModelT],
-        action: str,
-        *,
-        params: Optional[dict[str, Any]] = None,
-    ) -> _ModelT:
-        response = self._get(endpoint, path, params=params)
-        if response.status_code != 200:
-            raise self._http_error(response, action)
-        payload = self._json_dict(response)
-        if payload is None:
-            raise PlexClientError(f"{action}应答格式异常")
-        try:
-            return model_cls.model_validate(payload)
-        except Exception as exc:  # noqa: BLE001
-            raise PlexClientError(f"{action}缺少必要字段") from exc
-
-    def fetch_integration_info(self, endpoint: PlexServerEndpoint) -> IntegrationInfo:
-        return self._get_model(endpoint, "/cirvel/api/runtime/integration/v1/info", IntegrationInfo, "读取 Cirvel 集成信息")
-
-    def fetch_integration_events(
-        self,
-        endpoint: PlexServerEndpoint,
-        *,
-        after: int,
-        limit: int = 100,
-    ) -> IntegrationEventsPage:
-        return self._get_model(
-            endpoint,
-            "/cirvel/api/runtime/integration/v1/events",
-            IntegrationEventsPage,
-            "拉取 Cirvel 事件",
-            params={"after": max(0, int(after)), "limit": max(1, min(int(limit), 200))},
-        )

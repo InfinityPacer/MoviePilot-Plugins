@@ -151,9 +151,9 @@ def test_short_transferred_episode_kept_while_untransferred_extras_cleaned(tmp_p
     mgr, _ = _make_manager(helper, exclude_words=["导演访谈"])
 
     _dispatch(mgr, "id:srv1", [
-        _make_event(event_id="ev-short", cursor=1, plex_path="/plex/ShortEp (2025)/Season 01/ShortEp - S01E01.mp4", size=4000, item_type="episode", show_title="ShortEp", season=1, episode=1),
-        _make_event(event_id="ev-quarter", cursor=2, plex_path="/plex/QuarterEp (2025)/Season 01/QuarterEp - S01E01.mp4", size=4000, item_type="episode", show_title="QuarterEp", season=1, episode=1),
-        _make_event(event_id="ev-bonus", cursor=3, plex_path="/plex/BonusFilm (2025)/BonusFilm (2025).mp4", size=4000),
+        _make_event(event_id="ev-short", plex_path="/plex/ShortEp (2025)/Season 01/ShortEp - S01E01.mp4", size=4000, item_type="episode", show_title="ShortEp", season=1, episode=1),
+        _make_event(event_id="ev-quarter", plex_path="/plex/QuarterEp (2025)/Season 01/QuarterEp - S01E01.mp4", size=4000, item_type="episode", show_title="QuarterEp", season=1, episode=1),
+        _make_event(event_id="ev-bonus", plex_path="/plex/BonusFilm (2025)/BonusFilm (2025).mp4", size=4000),
     ])
     assert not e1.exists() and e2_short.exists() and "h-short" in qb.torrents
     assert not q1.exists() and q2.exists() and "h-quarter" in qb.torrents
@@ -167,7 +167,7 @@ def test_unmatched_history_goes_to_recent_merged_per_request_not_attention() -> 
 
     def mk(ev_id: str, req_id: str, path: str, ep: int) -> IntegrationEvent:
         return IntegrationEvent(
-            cursor=ep, event_id=ev_id, type="media.deleted", time=1766700000, request_id=req_id,
+            event_id=ev_id, type="media.deleted", time=1766700000, request_id=req_id,
             item=IntegrationEventItem(type="episode", title=f"E0{ep}", show_title="UnmatchedShow", season=1, episode=ep, library_id="1"),
             deleted_parts=[IntegrationEventPart(path=path, kind="local", size=1000)],
         )
@@ -182,9 +182,9 @@ def test_unmatched_history_goes_to_recent_merged_per_request_not_attention() -> 
     assert status.attention_items == []
     assert len(status.recent_activities) == 2
     by_req = {a.activity_id: a for a in status.recent_activities}
-    assert by_req["unmatched:id:srv1:req-season-del"].item_count == 3
-    assert "3" in by_req["unmatched:id:srv1:req-season-del"].summary
-    assert by_req["unmatched:id:srv1:req-other-del"].item_count == 1
+    assert by_req["req:id:srv1:req-season-del"].item_count == 3
+    assert "3" in by_req["req:id:srv1:req-season-del"].summary
+    assert by_req["req:id:srv1:req-other-del"].item_count == 1
 
 
 def test_other_downloader_offline_still_cleans_primary_and_notes_offline(tmp_path: Path) -> None:
@@ -217,7 +217,7 @@ def test_other_downloader_offline_still_cleans_primary_and_notes_offline(tmp_pat
     mgr, _ = _make_manager(helper)
 
     # 1. tr 离线时照常清 qb，不进需要处理，把离线说明写入本次最近动态
-    _dispatch(mgr, "id:srv1", [_make_event(event_id="ev-oo", cursor=1, plex_path="/plex/OfflineOther (2025)/OfflineOther (2025).mp4", size=src.stat().st_size)])
+    _dispatch(mgr, "id:srv1", [_make_event(event_id="ev-oo", plex_path="/plex/OfflineOther (2025)/OfflineOther (2025).mp4", size=src.stat().st_size)])
     assert not src.exists() and "h-oo" not in qb.torrents and TransferHistoryOper().get(hid) is None
     st1 = mgr.get_status()
     assert st1.attention_items == []
@@ -225,7 +225,7 @@ def test_other_downloader_offline_still_cleans_primary_and_notes_offline(tmp_pat
 
     # 2. tr 恢复后下一次清理的动态不再带离线说明
     tr.error_flag = False
-    _dispatch(mgr, "id:srv1", [_make_event(event_id="ev-oo2", cursor=2, plex_path="/plex/RecoverNext (2025)/RecoverNext (2025).mp4", size=src2.stat().st_size)])
+    _dispatch(mgr, "id:srv1", [_make_event(event_id="ev-oo2", plex_path="/plex/RecoverNext (2025)/RecoverNext (2025).mp4", size=src2.stat().st_size)])
     assert not src2.exists() and "h-oo2" not in qb.torrents and TransferHistoryOper().get(hid2) is None
     assert "离线" not in mgr.get_status().recent_activities[0].summary
 
@@ -302,9 +302,9 @@ def test_already_deleted_source_with_empty_torrent_and_subdir_cleans_both(tmp_pa
     mgr, _ = _make_manager(helper)
 
     _dispatch(mgr, "id:srv1", [
-        _make_event(event_id="ev-e1", cursor=1, plex_path="/plex/EmptySeed (2025)/EmptySeed (2025).mp4", size=len(payload)),
-        _make_event(event_id="ev-e2", cursor=2, plex_path="/plex/GoneAll (2025)/GoneAll (2025).mp4", size=len(payload)),
-        _make_event(event_id="ev-e3", cursor=3, plex_path="/plex/ZeroSel (2025)/ZeroSel (2025).mp4", size=len(payload)),
+        _make_event(event_id="ev-e1", plex_path="/plex/EmptySeed (2025)/EmptySeed (2025).mp4", size=len(payload)),
+        _make_event(event_id="ev-e2", plex_path="/plex/GoneAll (2025)/GoneAll (2025).mp4", size=len(payload)),
+        _make_event(event_id="ev-e3", plex_path="/plex/ZeroSel (2025)/ZeroSel (2025).mp4", size=len(payload)),
     ])
     assert qb.torrents == {}
     assert TransferHistoryOper().get(hid1) is None and TransferHistoryOper().get(hid2) is None and TransferHistoryOper().get(hid3) is None
@@ -337,8 +337,8 @@ def test_path_matching_never_drops_below_two_levels_or_mixes_servers(tmp_path: P
     mgr, _ = _make_manager(helper, servers=[srv_other, srv_main])
 
     _dispatch(mgr, "id:srv-main", [
-        _make_event(event_id="ev-no-degrade", cursor=1, plex_path="/plex/B/a.mp4", size=len(payload)),
-        _make_event(event_id="ev-flat-ep", cursor=2, plex_path="/plex/tv/FlatShow/S01E01.mp4", size=len(payload), item_type="episode", show_title="FlatShow", season=1, episode=1),
+        _make_event(event_id="ev-no-degrade", plex_path="/plex/B/a.mp4", size=len(payload)),
+        _make_event(event_id="ev-flat-ep", plex_path="/plex/tv/FlatShow/S01E01.mp4", size=len(payload), item_type="episode", show_title="FlatShow", season=1, episode=1),
     ])
     assert src_a.exists() and TransferHistoryOper().get(hid_a) is not None
     assert not src_ep.exists() and TransferHistoryOper().get(hid_ep) is None
@@ -432,7 +432,7 @@ def test_multi_part_event_independent_tasks_and_crash_replay_dedup(tmp_path: Pat
     mgr, _ = _make_manager(helper, store=store, clock_box=clock_box)
 
     ev = IntegrationEvent(
-        cursor=1, event_id="ev-dual", type="media.deleted", time=1766700000,
+        event_id="ev-dual", type="media.deleted", time=1766700000,
         item=IntegrationEventItem(type="movie", title="DualVer", year=2025, library_id="1"),
         deleted_parts=[
             IntegrationEventPart(path="/plex/DualVer (2025)/DualVer.4K.mp4", kind="local", size=s4k.stat().st_size),
@@ -451,7 +451,7 @@ def test_multi_part_event_independent_tasks_and_crash_replay_dedup(tmp_path: Pat
     mgr.process_pending()
     assert not s4k.exists() and "h-4k" not in qb.torrents and TransferHistoryOper().get(hid4k) is None
 
-    # 重建实例后重放同一事件（模拟游标未推进崩溃）-> 已记住事件编号，绝不二次处理新文件
+    # 重建实例后重放同一事件（模拟推送重试）-> 已记住事件编号，绝不二次处理新文件
     _write_file(s2k, b"2k-payload")
     _write_file(d2k, b"2k-payload")
     hid_new = _seed_history(src=s2k, dest=d2k, title="DualVer", downloader=None, download_hash=None)
@@ -543,7 +543,7 @@ def test_disable_via_real_init_plugin_stops_in_flight_batch(tmp_path: Path) -> N
     lib_root.mkdir(parents=True)
 
     srcs: list[Path] = []
-    events_json: list[dict[str, Any]] = []
+    events: list[IntegrationEvent] = []
     qb = _FakeQbClient()
     for i in range(6):
         s = dl_root / f"m{i}" / f"StopM{i}.mp4"
@@ -555,7 +555,7 @@ def test_disable_via_real_init_plugin_stops_in_flight_batch(tmp_path: Path) -> N
         d.unlink()
         qb.add_torrent(thash=f"h-sm-{i}", name=f"StopM{i}.mp4", save_path=(dl_root / f"m{i}").as_posix(), files=[{"id": 0, "name": f"StopM{i}.mp4", "size": len(data), "priority": 1}])
         srcs.append(s)
-        events_json.append({"cursor": i + 1, "event_id": f"ev-stop-{i}", "type": "media.deleted", "time": 1766700000, "item": {"type": "movie", "title": f"StopM{i}", "year": 2025, "library_id": "1"}, "deleted_parts": [{"path": f"/plex/StopM{i} (2025)/StopM{i} (2025).mp4", "kind": "local", "size": len(data)}], "remaining_parts": []})
+        events.append(_make_event(event_id=f"ev-stop-{i}", plex_path=f"/plex/StopM{i} (2025)/StopM{i} (2025).mp4", size=len(data), title=f"StopM{i}"))
 
     first_deleted = threading.Event()
     resume_gate = threading.Event()
@@ -577,10 +577,8 @@ def test_disable_via_real_init_plugin_stops_in_flight_batch(tmp_path: Path) -> N
             resp = requests.Response()
             resp.status_code = 200
             resp.url = request.url or ""
-            if "/integration/v1/info" in resp.url:
-                body = {"api_version": 1, "server_id": "srv-s", "version": "0.1.55", "boot_id": "b1", "latest_cursor": 0, "features": ["media.deleted"]}
-            elif "/integration/v1/events" in resp.url:
-                body = {"boot_id": "b1", "latest_cursor": 6, "truncated": False, "events": events_json}
+            if "/identity" in resp.url:
+                body = {"MediaContainer": {"machineIdentifier": "srv-s"}}
             else:
                 body = {"MediaContainer": {"Directory": []}}
             resp._content = json.dumps(body).encode()
@@ -593,10 +591,7 @@ def test_disable_via_real_init_plugin_stops_in_flight_batch(tmp_path: Path) -> N
         s.mount("http://", _Adapter())
         return s
 
-    store: dict[str, Any] = {
-        "event_cursors": {"id:srv-s": {"server_key": "id:srv-s", "server_name": "Lab", "server_id": "srv-s", "boot_id": "b1", "cursor": 0}},
-        "linked_cleanup_active": True,
-    }
+    store: dict[str, Any] = {}
     plugin = Cirvel(http_client=CirvelHttpClient(session_factory=sess_factory), downloader_bridge=DownloaderBridge(helper_factory=lambda: helper))  # type: ignore[arg-type]
     plugin.save_data = lambda k, v, plugin_id=None: store.__setitem__(k, v)
     plugin.get_data = lambda k=None, plugin_id=None: store.get(k) if k else dict(store)
@@ -606,9 +601,9 @@ def test_disable_via_real_init_plugin_stops_in_flight_batch(tmp_path: Path) -> N
         mock_ms.return_value.get_configs.return_value = ms_configs
         plugin.systemconfig = MagicMock()
         plugin.systemconfig.get.return_value = []
-        plugin._poller._interval_seconds = 1
         plugin.init_plugin({"enabled": True, "linked_cleanup_enabled": True})
         try:
+            plugin._linked_cleanup.accept_events("id:srv-s", events)
             assert first_deleted.wait(timeout=5.0)
             stopper = threading.Thread(target=lambda: plugin.init_plugin({"enabled": True, "linked_cleanup_enabled": False}))
             stopper.start()
@@ -727,7 +722,7 @@ def test_benchmark_1000_torrents_delete_40_episodes(tmp_path: Path, with_hardlin
         _seed_history(src=s, dest=d, mtype="电视剧", title="MegaShow", seasons="S01", episodes=ep, downloader="qb", download_hash="h-mega-qb")
         d.unlink()
         qb_files.append({"id": i - 1, "name": f"MegaShow.S01/{ep}.mp4", "size": len(data), "priority": 1})
-        events.append(_make_event(event_id=f"ev-m-{i}", cursor=i, plex_path=f"/plex/MegaShow (2025)/Season 01/MegaShow - S01{ep}.mp4", size=len(data), item_type="episode", show_title="MegaShow", season=1, episode=i))
+        events.append(_make_event(event_id=f"ev-m-{i}", plex_path=f"/plex/MegaShow (2025)/Season 01/MegaShow - S01{ep}.mp4", size=len(data), item_type="episode", show_title="MegaShow", season=1, episode=i))
 
     qb.add_torrent(thash="h-mega-qb", name="MegaShow.S01", save_path=(dl_root / "qb").as_posix(), files=qb_files)
     if with_hardlink:
@@ -780,7 +775,7 @@ def test_concurrent_accept_and_execute_40_episodes_never_loses_tasks(tmp_path: P
         hids.append(_seed_history(src=s, dest=d, mtype="电视剧", title="Conc", seasons="S01", episodes=f"E{i:02d}", downloader=None, download_hash=None))
         d.unlink()
         srcs.append(s)
-        events.append(_make_event(event_id=f"ev-c-{i}", cursor=i, plex_path=f"/plex/Conc (2025)/Season 01/Conc - S01E{i:02d}.mp4", size=len(data), item_type="episode", show_title="Conc", season=1, episode=i))
+        events.append(_make_event(event_id=f"ev-c-{i}", plex_path=f"/plex/Conc (2025)/Season 01/Conc - S01E{i:02d}.mp4", size=len(data), item_type="episode", show_title="Conc", season=1, episode=i))
 
     helper = _FakeDownloaderHelper()
     store: dict[str, Any] = {}
@@ -900,7 +895,7 @@ def test_online_downloader_get_files_error_and_unrecorded_dl_all_offline_retry(t
     clock_box = [1000.0]
     mgr, _ = _make_manager(helper, clock_box=clock_box, roots=[dl_root.as_posix(), lib_root.as_posix()])
 
-    _dispatch(mgr, "id:srv1", [_make_event(event_id="ev-gf", cursor=1, plex_path="/plex/GfFilm (2025)/GfFilm (2025).mp4", size=len(payload))])
+    _dispatch(mgr, "id:srv1", [_make_event(event_id="ev-gf", plex_path="/plex/GfFilm (2025)/GfFilm (2025).mp4", size=len(payload))])
     assert s_a.exists() and "h-gf-qb" in qb.torrents and "h-gf-tr" in tr.torrents and TransferHistoryOper().get(hid_a) is not None
 
     tr.fail_get_files = False
@@ -916,7 +911,7 @@ def test_online_downloader_get_files_error_and_unrecorded_dl_all_offline_retry(t
     d_b.unlink()
     qb.error_flag = True
     tr.error_flag = True
-    _dispatch(mgr, "id:srv1", [_make_event(event_id="ev-nodl", cursor=2, plex_path="/plex/NoDlFilm (2025)/NoDlFilm (2025).mp4", size=len(payload))])
+    _dispatch(mgr, "id:srv1", [_make_event(event_id="ev-nodl", plex_path="/plex/NoDlFilm (2025)/NoDlFilm (2025).mp4", size=len(payload))])
     assert s_b.exists() and TransferHistoryOper().get(hid_b) is not None and len(mgr.get_status().tasks) == 1
 
     qb.error_flag = False

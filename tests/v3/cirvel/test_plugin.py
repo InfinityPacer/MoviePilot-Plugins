@@ -1,8 +1,8 @@
 """
 Cirvel 插件端到端单测：经宿主 eventmanager 派发与真实启动流程验证。
 
-覆盖：开箱即用、状态页文案边界、插件分身禁用、配置变化自动检测、零条目详情请求、
-真实重启保留事件游标、重载不留双线程与停用遗留目录提示。
+覆盖：开箱即用、插件密钥生命周期与换钥、连接状态持久化、状态页文案边界、插件分身禁用、
+配置变化自动检测、零条目详情请求、重载不留双线程与停用遗留目录提示。
 """
 
 from __future__ import annotations
@@ -121,32 +121,25 @@ def _start_event_bus(plugin: Cirvel, resolver_name: str):
 def test_out_of_box_status_page_copy_and_clone_rejection() -> None:
     def handler(host: str, path: str, _headers: dict[str, str], _query: dict[str, Any]):
         if host == "plex-ok":
-            if path == "/cirvel/api/runtime/integration/v1/info":
-                return 200, {"api_version": 1, "server_id": "id-c", "version": "0.1.55", "boot_id": "b1", "latest_cursor": 0, "features": []}
+            if path == "/identity":
+                return 200, {"MediaContainer": {"machineIdentifier": "id-c"}}
             if path == "/library/sections":
                 return 200, {"MediaContainer": {"Directory": [{"key": "5", "title": "Hybrid", "type": "movie", "Location": [{"path": "/a"}, {"path": "/b"}]}]}}
             return 404, {}
         if host == "plex-bad":
-            if path == "/cirvel/health":
-                return 200, {"status": "ok"}
             if path == "/identity":
                 return 200, {"MediaContainer": {"machineIdentifier": "id-bad"}}
             if path == "/library/sections":
                 return 401, {}
             return 404, {}
-        if host == "plex-plain":
-            if path == "/identity":
-                return 200, {"MediaContainer": {"machineIdentifier": "id-plain"}}
-            if path == "/library/sections":
-                return 200, {"MediaContainer": {"Directory": []}}
-            return 404, {}
         return 404, {}
 
     plugin, _adapter, _store = _make_plugin(handler)
+    saved_cfgs: list[dict[str, Any]] = []
+    plugin.update_config = lambda cfg, plugin_id=None: saved_cfgs.append(dict(cfg)) or True
     ms_configs = {
-        "CirvelSrv": MediaServerConf(name="CirvelSrv", type="plex", enabled=True, config={"host": "http://plex-ok:32400/web?X-Plex-Token=URL_SECRET", "token": "SECRET_1"}),
-        "LegacySrv": MediaServerConf(name="LegacySrv", type="plex", enabled=True, config={"host": "http://plex-bad:32400", "token": "SECRET_2"}),
-        "PlainPlex": MediaServerConf(name="PlainPlex", type="plex", enabled=True, config={"host": "http://plex-plain:32400", "token": "SECRET_3"}),
+        "MainPlex": MediaServerConf(name="MainPlex", type="plex", enabled=True, config={"host": "http://plex-ok:32400/web?X-Plex-Token=URL_SECRET", "token": "SECRET_1"}),
+        "BadTokenPlex": MediaServerConf(name="BadTokenPlex", type="plex", enabled=True, config={"host": "http://plex-bad:32400", "token": "SECRET_2"}),
     }
 
     with patch("app.plugins.cirvel.MediaServerHelper") as mock_ms:
@@ -159,12 +152,18 @@ def test_out_of_box_status_page_copy_and_clone_rejection() -> None:
             resp = plugin.api_refresh()
             assert resp.success is True and resp.data is not None
             raw_json = resp.model_dump_json()
-            assert "SECRET_1" not in raw_json and "SECRET_2" not in raw_json and "SECRET_3" not in raw_json and "URL_SECRET" not in raw_json
+            assert "SECRET_1" not in raw_json and "SECRET_2" not in raw_json and "URL_SECRET" not in raw_json
+            assert len(resp.data.connection.plugin_key) == 48
+            assert resp.data.connection.connected is False
+            assert saved_cfgs and saved_cfgs[-1]["plugin_key"] == resp.data.connection.plugin_key
 
             page_text = "\n".join(el["props"]["text"] for el in plugin.get_page())
-            assert "LegacySrv" in page_text and "令牌" in page_text
-            assert "PlainPlex" in page_text and "需要配合 Cirvel 使用" in page_text
-            for forbidden in ("官方 Plex", "支持事件同步", "请刷新", "点击刷新", "重新刷新", "刷新状态", "手动删除", "脱钩", "卡住", "24 小时", "；", ";"):
+            assert "BadTokenPlex" in page_text and "令牌" in page_text
+            assert "尚未收到 Cirvel 消息" in page_text and "集成" in page_text and "MoviePilot" in page_text
+            for forbidden in (
+                "官方 Plex", "支持事件同步", "正在拉取", "游标", "遗漏",
+                "请刷新", "点击刷新", "重新刷新", "刷新状态", "手动删除", "脱钩", "卡住", "24 小时", "；", ";",
+            ):
                 assert forbidden not in page_text
         finally:
             plugin.stop_service()
@@ -179,58 +178,73 @@ def test_out_of_box_status_page_copy_and_clone_rejection() -> None:
     assert "不支持分身" in "\n".join(el["props"]["text"] for el in clone.get_page())
 
 
-def test_real_startup_flow_preserves_event_cursor_across_restart() -> None:
-    """经过真实的 init_plugin -> poll -> stop_service -> init_plugin 重启流程后，事件位置依然保留。"""
-    events_calls: list[dict[str, Any]] = []
-    info_calls = {"n": 0}
-
-    def handler(_host: str, path: str, _headers: dict[str, str], query: dict[str, Any]):
-        if path == "/cirvel/api/runtime/integration/v1/info":
-            info_calls["n"] += 1
-            return 200, {"api_version": 1, "server_id": "srv-1", "version": "0.1.55", "boot_id": "b1", "latest_cursor": 42, "features": ["media.deleted"]}
-        if path == "/cirvel/api/runtime/integration/v1/events":
-            events_calls.append(dict(query))
-            return 200, {"boot_id": "b1", "latest_cursor": 43, "truncated": False, "events": [{"cursor": 43, "event_id": "e43", "type": "media.deleted"}]}
+def test_plugin_key_lifecycle_auto_generate_persist_and_regenerate() -> None:
+    """首次启用自动生成密钥并持久化，重启保持不变，配置页换钥开关与接口换钥均立即生效且旧密钥作废。"""
+    def handler(_host: str, path: str, _headers: dict[str, str], _query: dict[str, Any]):
+        if path == "/identity":
+            return 200, {"MediaContainer": {"machineIdentifier": "srv-1"}}
         if path == "/library/sections":
             return 200, {"MediaContainer": {"Directory": []}}
         return 404, {}
 
+    persisted_cfg: dict[str, Any] = {}
     shared_store: dict[str, Any] = {}
-    ms_configs = {"MainCirvel": MediaServerConf(name="MainCirvel", type="plex", enabled=True, config={"host": "http://127.0.0.1:32400", "token": "tok"})}
+    ms_configs = {"MainPlex": MediaServerConf(name="MainPlex", type="plex", enabled=True, config={"host": "http://127.0.0.1:32400", "token": "tok"})}
+
+    def save_cfg(cfg: dict[str, Any], plugin_id: Any = None) -> bool:
+        persisted_cfg.clear()
+        persisted_cfg.update(cfg)
+        return True
 
     with patch("app.plugins.cirvel.MediaServerHelper") as mock_ms:
         mock_ms.return_value.get_configs.return_value = ms_configs
 
+        # 1. 首次启用自动生成并保存
         p1, _, _ = _make_plugin(handler, store=shared_store)
+        p1.update_config = save_cfg
         p1.systemconfig = MagicMock()
         p1.systemconfig.get.return_value = []
         p1.init_plugin({"enabled": True})
         try:
-            assert _wait_until(lambda: bool(p1.get_status().servers and p1.get_status().servers[0].server_id == "srv-1"))
-            ep = p1._endpoints["MainCirvel"]
-            p1._poller.start()
-            p1._poller.poll_server(ep, server_id="srv-1")
-            assert shared_store["event_cursors"]["id:srv-1"]["cursor"] == 42
+            key1 = p1.get_status().connection.plugin_key
+            assert len(key1) == 48 and persisted_cfg["plugin_key"] == key1
+            assert persisted_cfg["regenerate_key"] is False
+            form_elements, form_model = p1.get_form()
+            form_json = json.dumps(form_elements, ensure_ascii=False)
+            assert '"model": "plugin_key"' in form_json and '"readonly": true' in form_json
+            assert '"model": "regenerate_key"' in form_json and "MoviePilot" in form_json
+            assert form_model["plugin_key"] == key1 and form_model["regenerate_key"] is False
         finally:
             p1.stop_service()
 
-        # 真实重启：新实例走 init_plugin -> start() 后必须接着从 42 拉取，不能清空重取 /info
+        # 2. 真实重启：已有密钥保持不变
         p2, _, _ = _make_plugin(handler, store=shared_store)
+        p2.update_config = save_cfg
         p2.systemconfig = MagicMock()
         p2.systemconfig.get.return_value = []
-        p2.init_plugin({"enabled": True})
+        p2.init_plugin(dict(persisted_cfg))
         try:
-            assert _wait_until(lambda: info_calls["n"] >= 3, timeout=5.0)
-            ep2 = p2._endpoints["MainCirvel"]
-            info_before_poll = info_calls["n"]
-            p2._poller.start()
-            got = p2._poller.poll_server(ep2, server_id="srv-1")
-            assert [ev.cursor for ev in got] == [43]
-            assert events_calls == [{"after": "42", "limit": "100"}]
-            assert shared_store["event_cursors"]["id:srv-1"]["cursor"] == 43
-            assert info_calls["n"] == info_before_poll
+            assert p2.get_status().connection.plugin_key == key1
+            # 3. 通过接口换密钥
+            res = p2.api_regenerate_key()
+            assert res.success is True and res.data is not None
+            key2 = res.data.connection.plugin_key
+            assert len(key2) == 48 and key2 != key1 and persisted_cfg["plugin_key"] == key2
         finally:
             p2.stop_service()
+
+        # 4. 通过配置页 regenerate_key=True 换密钥，并重置开关为 False
+        p3, _, _ = _make_plugin(handler, store=shared_store)
+        p3.update_config = save_cfg
+        p3.systemconfig = MagicMock()
+        p3.systemconfig.get.return_value = []
+        p3.init_plugin({**persisted_cfg, "regenerate_key": True})
+        try:
+            key3 = p3.get_status().connection.plugin_key
+            assert len(key3) == 48 and key3 != key2 and persisted_cfg["plugin_key"] == key3
+            assert persisted_cfg["regenerate_key"] is False
+        finally:
+            p3.stop_service()
 
 
 def test_real_eventmanager_dispatch_zero_metadata_detail_and_config_change_refresh(tmp_path: Path, monkeypatch) -> None:
@@ -481,135 +495,56 @@ def test_new_plex_protects_before_probe_finishes_directories_error_protects_and_
     assert called["exec"] is False
 
 
-def test_linked_cleanup_toggle_cursor_lifecycle_dedup_and_async_callbacks() -> None:
-    """联动清理默认关；开启后从最新游标起步，重启续读且不重复消费同一 event_id，主动关闭再开从最新起步。"""
+def test_connection_contact_persisted_across_restart_and_async_callbacks() -> None:
+    """事件处理器保持异步；最近收到 Cirvel 消息的时间落盘并在重启后展示；联动清理默认关，大小格式化无分号。"""
     assert inspect.iscoroutinefunction(Cirvel.on_history_deleted)
     assert inspect.iscoroutinefunction(Cirvel.on_download_deleted)
 
-    state = {"latest_cursor": 10, "events": []}
-    events_queries: list[dict[str, Any]] = []
-
-    def handler(_host: str, path: str, _headers: dict[str, str], query: dict[str, Any]):
-        if path == "/cirvel/api/runtime/integration/v1/info":
-            return 200, {
-                "api_version": 1,
-                "server_id": "srv-lc",
-                "version": "0.1.55",
-                "boot_id": "boot-1",
-                "latest_cursor": state["latest_cursor"],
-                "features": ["media.deleted"],
-            }
-        if path == "/cirvel/api/runtime/integration/v1/events":
-            events_queries.append(dict(query))
-            return 200, {
-                "boot_id": "boot-1",
-                "latest_cursor": state["latest_cursor"],
-                "truncated": False,
-                "events": list(state["events"]),
-            }
+    def handler(_host: str, path: str, _headers: dict[str, str], _query: dict[str, Any]):
+        if path == "/identity":
+            return 200, {"MediaContainer": {"machineIdentifier": "srv-lc"}}
         if path == "/library/sections":
             return 200, {"MediaContainer": {"Directory": []}}
         return 404, {}
 
     shared_store: dict[str, Any] = {}
+    clock_box = [1766700000.0]
     ms_configs = {
-        "MainCirvel": MediaServerConf(
-            name="MainCirvel", type="plex", enabled=True, config={"host": "http://127.0.0.1:32400", "token": "tok"}
+        "MainPlex": MediaServerConf(
+            name="MainPlex", type="plex", enabled=True, config={"host": "http://127.0.0.1:32400", "token": "tok"}
         )
     }
 
     with patch("app.plugins.cirvel.MediaServerHelper") as mock_ms:
         mock_ms.return_value.get_configs.return_value = ms_configs
 
-        # 1. 默认配置：联动清理关闭，不拉事件
-        p0, _, _ = _make_plugin(handler, store=shared_store)
-        p0.systemconfig = MagicMock()
-        p0.systemconfig.get.return_value = []
-        p0.init_plugin({"enabled": True})
-        try:
-            assert p0.get_status().linked_cleanup.enabled is False
-            assert p0.get_status().event_polling.enabled is False
-            assert p0.get_status().linked_cleanup.protected_tags == ["H&R"]
-        finally:
-            p0.stop_service()
-
-        # 2. 打开联动清理：从最新游标 10 开始，不补做旧删除
-        p1, _, _ = _make_plugin(handler, store=shared_store)
+        p1, _, _ = _make_plugin(handler, store=shared_store, clock=lambda: clock_box[0])
         p1.systemconfig = MagicMock()
         p1.systemconfig.get.return_value = []
-        p1.init_plugin({"enabled": True, "linked_cleanup_enabled": True, "protected_tags": "H&R, keep"})
+        p1.init_plugin({"enabled": True, "plugin_key": "k" * 48})
         try:
-            assert _wait_until(
-                lambda: shared_store.get("event_cursors", {}).get("id:srv-lc", {}).get("cursor") == 10,
-                timeout=5.0,
-            )
-            assert p1.get_status().linked_cleanup.protected_tags == ["H&R", "keep"]
+            assert p1.get_status().linked_cleanup.enabled is False
+            assert p1.get_status().linked_cleanup.protected_tags == ["H&R"]
+            assert "尚未收到 Cirvel 消息" in "\n".join(el["props"]["text"] for el in p1.get_page())
+            p1._record_cirvel_contact("srv-lc", "MainPlex", force_persist=True)
+            assert p1.get_status().connection.connected is True
+            assert p1.get_status().connection.last_message_at == 1766700000.0
         finally:
             p1.stop_service()
 
-        # 3. 模拟重启后收到同一事件两次（例如崩溃未落盘游标）：只处理一次
-        marked_keys: list[str] = []
-        state["latest_cursor"] = 11
-        state["events"] = [
-            {
-                "cursor": 11,
-                "event_id": "ev-once-11",
-                "type": "media.deleted",
-                "time": 1766700000,
-                "item": {"type": "movie", "title": "Once"},
-                "deleted_parts": [{"path": "/plex/Once (2020)/Once (2020).strm", "kind": "strm", "size": 100}],
-                "remaining_parts": [],
-            }
-        ]
-        p2, _, _ = _make_plugin(handler, store=shared_store)
+        # 重启后最近连接时间与服务器名称仍在，页面正确展示且大小格式化无分号
+        p2, _, _ = _make_plugin(handler, store=shared_store, clock=lambda: clock_box[0])
         p2.systemconfig = MagicMock()
         p2.systemconfig.get.return_value = []
-        orig_mark = p2._linked_cleanup.executor.mark_event_processed
-
-        def spy_mark(event_key):
-            if event_key:
-                marked_keys.append(event_key)
-            return orig_mark(event_key)
-
-        p2._linked_cleanup.executor.mark_event_processed = spy_mark  # type: ignore[method-assign]
-        p2.init_plugin({"enabled": True, "linked_cleanup_enabled": True})
+        p2.init_plugin({"enabled": True, "linked_cleanup_enabled": True, "protected_tags": "H&R, keep", "plugin_key": "k" * 48})
         try:
-            assert _wait_until(
-                lambda: shared_store.get("event_cursors", {}).get("id:srv-lc", {}).get("cursor") == 11
-                and "id:srv-lc:ev-once-11" in marked_keys,
-                timeout=5.0,
-            )
-            assert marked_keys == ["id:srv-lc:ev-once-11"]
-            # 重放同一条 event_id 不得二次处理
-            replay_ev = p2._poller._client.fetch_integration_events(p2._endpoints["MainCirvel"], after=10).events[0]
-            p2._linked_cleanup.accept_events("id:srv-lc", [replay_ev])
-            p2._linked_cleanup.process_pending()
-            assert marked_keys == ["id:srv-lc:ev-once-11"]
-        finally:
-            p2.stop_service()
+            st = p2.get_status()
+            assert st.linked_cleanup.protected_tags == ["H&R", "keep"]
+            assert st.connection.connected is True
+            assert st.connection.last_message_at == 1766700000.0
+            assert st.connection.last_server_name == "MainPlex"
 
-        # 4. 主动关闭联动清理：清空已存游标，再次打开时从最新 25 起步
-        state["latest_cursor"] = 25
-        state["events"] = []
-        p3, _, _ = _make_plugin(handler, store=shared_store)
-        p3.systemconfig = MagicMock()
-        p3.systemconfig.get.return_value = []
-        p3.init_plugin({"enabled": True, "linked_cleanup_enabled": False})
-        try:
-            assert shared_store.get("event_cursors") == {}
-        finally:
-            p3.stop_service()
-
-        p4, _, _ = _make_plugin(handler, store=shared_store)
-        p4.systemconfig = MagicMock()
-        p4.systemconfig.get.return_value = []
-        p4.init_plugin({"enabled": True, "linked_cleanup_enabled": True})
-        try:
-            assert _wait_until(
-                lambda: shared_store.get("event_cursors", {}).get("id:srv-lc", {}).get("cursor") == 25,
-                timeout=5.0,
-            )
-            p4._linked_cleanup.executor.add_attention(
+            p2._linked_cleanup.executor.add_attention(
                 item_id="att-size-fmt",
                 title="BigMovie",
                 reason="发现疑似改名的种子，未自动清理",
@@ -617,11 +552,12 @@ def test_linked_cleanup_toggle_cursor_lifecycle_dedup_and_async_callbacks() -> N
                 size=2 * 1024 * 1024 * 1024 + 512 * 1024 * 1024,
                 retryable=False,
             )
-            page_text = "\n".join(el["props"]["text"] for el in p4.get_page())
+            page_text = "\n".join(el["props"]["text"] for el in p2.get_page())
+            assert "已收到 Cirvel 消息" in page_text and "MainPlex" in page_text
             assert "2.50 GB" in page_text and "字节" not in page_text
             assert "；" not in page_text and ";" not in page_text
         finally:
-            p4.stop_service()
+            p2.stop_service()
 
 
 def test_task_retry_now_and_ignore_api_endpoints(tmp_path: Path) -> None:
@@ -682,7 +618,7 @@ def test_task_retry_now_and_ignore_api_endpoints(tmp_path: Path) -> None:
         try:
             plex_evs = [
                 IntegrationEvent(
-                    cursor=ep, event_id=f"ev-grp-{ep}", type="media.deleted", time=1766700000, request_id="req-season-hr",
+                    event_id=f"ev-grp-{ep}", type="media.deleted", time=1766700000, request_id="req-season-hr",
                     item=IntegrationEventItem(type="episode", title=f"E0{ep}", show_title="Show", season=1, episode=ep),
                     deleted_parts=[IntegrationEventPart(path=f"/plex/Show (2025)/Season 01/Show - S01E0{ep}.mp4", kind="local", size=s_eps[ep - 1].stat().st_size)],
                 )
