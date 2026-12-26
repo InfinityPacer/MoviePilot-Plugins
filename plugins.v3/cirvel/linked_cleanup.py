@@ -31,6 +31,7 @@ from .cleanup_executor import (
     CleanupExecutor,
     PermanentBlockError,
     RetryableStepError,
+    build_history_snapshot,
     check_dest_disk_state,
     check_torrent_guard,
     coerce_int,
@@ -678,13 +679,40 @@ class LinkedCleanupManager:
             _verify_source_stat(hf.mapped_path, hst, expected_size=expected_size, expected_ns=expected_ns, expected_s=expected_s)
         return (hf, hst), None
 
+    def _collect_companion_history_snapshots(
+        self,
+        companions: Sequence[ManifestFileEntry],
+        *,
+        exclude_ids: set[int],
+    ) -> list[ManifestHistorySnapshot]:
+        """查找随本次附带文件一同删除、源路径完全一致的成功本地整理记录，写入清单以便删前复核。"""
+        if not companions:
+            return []
+        h_oper = self._transfer_history_factory()
+        seen_ids = set(exclude_ids)
+        snapshots: list[ManifestHistorySnapshot] = []
+        for comp in companions:
+            if comp.storage != "local" or not comp.path:
+                continue
+            rows = h_oper.list_success_by_src(comp.path, storage=None, recursive=False)
+            for row in rows:
+                rid = int(row.id)
+                if rid in seen_ids or row.status is not True:
+                    continue
+                if not self._is_local_storage(row.src_storage):
+                    continue
+                if normalize_posix_path(str(row.src or "")) != comp.path:
+                    continue
+                seen_ids.add(rid)
+                snapshots.append(build_history_snapshot(row))
+        return snapshots
+
     def _plan_plex_delete_manifest(
         self, *, server_key: str, event: IntegrationEvent, part: IntegrationEventPart, record: Any, batch_cache: _BatchInventoryCache
     ) -> tuple[CleanupManifest, list[AttentionItem]]:
         title = _event_display_title(event, part)
-        src_path, dest_path = normalize_posix_path(str(record.src or "")), normalize_posix_path(str(record.dest or ""))
+        src_path = normalize_posix_path(str(record.src or ""))
         src_storage = str(record.src_storage or "local").strip() or "local"
-        dest_storage = str(record.dest_storage or "local").strip() or "local"
         mode = str(record.mode or "").strip().lower()
         rec_dl = str(record.downloader or "").strip() or None
         rec_hash = str(record.download_hash or "").strip().lower() or None
@@ -700,8 +728,13 @@ class LinkedCleanupManager:
         primary_stat: Optional[os.stat_result] = None
         matched_torrents: dict[tuple[str, str], TorrentSnapshot] = {}
         matched_files: dict[tuple[str, str], TorrentFileEntry] = {}
+        matched_file_ids: dict[tuple[str, str], set[int]] = {}
         files_to_delete: dict[str, ManifestFileEntry] = {}
         notices: list[AttentionItem] = []
+
+        def record_unwanted(tkey: tuple[str, str], entry: TorrentFileEntry) -> None:
+            if entry.file_id is not None:
+                matched_file_ids.setdefault(tkey, set()).add(entry.file_id)
 
         def add_src(path: str, st: os.stat_result, *, save_path: Optional[str], save_dev: Optional[int]) -> None:
             np = normalize_posix_path(path)
@@ -748,7 +781,9 @@ class LinkedCleanupManager:
                         mf, mst = r3_res
                         assert mst is not None
                         primary_path, primary_stat = mf.mapped_path, mst
-                        matched_torrents[(cand.downloader, cand.hash)], matched_files[(cand.downloader, cand.hash)] = cand, mf
+                        tkey_r3 = (cand.downloader, cand.hash)
+                        matched_torrents[tkey_r3], matched_files[tkey_r3] = cand, mf
+                        record_unwanted(tkey_r3, mf)
                         add_src(mf.mapped_path, mst, save_path=cand.mapped_save_path, save_dev=dir_readable_dev(cand.mapped_save_path))
                 if primary_path is None:
                     parent = PurePosixPath(src_path).parent.as_posix()
@@ -781,10 +816,12 @@ class LinkedCleanupManager:
             except DownloaderQueryError as exc:
                 raise RetryableStepError(str(exc)) from exc
 
-            r1 = next((f for f in t_files if f.wanted and f.is_local and f.mapped_path in {src_path, primary_path}), None)
-            if r1 is not None:
-                matched_torrents[tkey], matched_files[tkey] = torrent, r1
-                if primary_path and primary_stat is not None and r1.mapped_path == primary_path:
+            r1_hits = [f for f in t_files if f.wanted and f.is_local and f.mapped_path in {src_path, primary_path}]
+            if r1_hits:
+                matched_torrents[tkey], matched_files[tkey] = torrent, r1_hits[0]
+                for hf in r1_hits:
+                    record_unwanted(tkey, hf)
+                if primary_path and primary_stat is not None and any(hf.mapped_path == primary_path for hf in r1_hits):
                     add_src(primary_path, primary_stat, save_path=torrent.mapped_save_path, save_dev=dir_readable_dev(torrent.mapped_save_path))
                 continue
 
@@ -803,6 +840,7 @@ class LinkedCleanupManager:
                     matched_torrents[tkey], matched_files[tkey] = torrent, r2_hits[0][0]
                     save_dev = dir_readable_dev(torrent.mapped_save_path)
                     for hf, hst in r2_hits:
+                        record_unwanted(tkey, hf)
                         add_src(hf.mapped_path, hst, save_path=torrent.mapped_save_path, save_dev=save_dev)
                     continue
 
@@ -815,6 +853,7 @@ class LinkedCleanupManager:
                 elif r3_res is not None:
                     hf, hst = r3_res
                     matched_torrents[tkey], matched_files[tkey] = torrent, hf
+                    record_unwanted(tkey, hf)
                     if hst is not None:
                         add_src(hf.mapped_path, hst, save_path=torrent.mapped_save_path, save_dev=dir_readable_dev(torrent.mapped_save_path))
 
@@ -878,6 +917,7 @@ class LinkedCleanupManager:
                             raise PermanentBlockError("关联辅种文件大小与种子清单不一致，未自动清理", location=hf.mapped_path, size=hst.st_size)
                         add_src(hf.mapped_path, hst, save_path=torrent.mapped_save_path, save_dev=save_dev)
                     matched_torrents[tkey], matched_files[tkey] = torrent, hf
+                    record_unwanted(tkey, hf)
                 elif len(r4) > 1:
                     notices.append(
                         AttentionItem(
@@ -911,6 +951,7 @@ class LinkedCleanupManager:
                     save_path=torrent.mapped_save_path,
                     cleanup_stop_dir=torrent_rmdir_stop_dir(torrent),
                     save_path_dev=save_dev,
+                    unwanted_file_ids=sorted(matched_file_ids.get((torrent.downloader, torrent.hash), ())),
                     done=False,
                 )
             )
@@ -927,8 +968,8 @@ class LinkedCleanupManager:
         notices.extend(comp_notices)
         for comp in companions:
             files_to_delete.setdefault(comp.path, comp)
+        companion_histories = self._collect_companion_history_snapshots(companions, exclude_ids={int(record.id)})
 
-        dest_sz, _, _, dest_dev = extract_fileitem_meta(record.dest_fileitem)
         manifest = CleanupManifest(
             manifest_id=f"plex:{event.event_id}:{record.id}",
             kind="plex_delete",
@@ -938,27 +979,8 @@ class LinkedCleanupManager:
             created_at=self._clock(),
             files=sorted(files_to_delete.values(), key=lambda f: f.path),
             torrents=manifest_torrents,
-            history=ManifestHistorySnapshot(
-                history_id=int(record.id),
-                src=src_path,
-                src_storage=src_storage,
-                dest=dest_path,
-                dest_storage=dest_storage,
-                date=str(record.date) if record.date is not None else None,
-                mode=str(record.mode) if record.mode is not None else None,
-                title=str(record.title) if record.title is not None else None,
-                year=str(record.year) if record.year is not None else None,
-                seasons=str(record.seasons) if record.seasons is not None else None,
-                episodes=str(record.episodes) if record.episodes is not None else None,
-                downloader=rec_dl,
-                download_hash=rec_hash,
-                src_size=exp_sz,
-                src_mtime_ns=exp_ns,
-                src_mtime=exp_s,
-                dest_size=dest_sz if dest_sz is not None else part.size,
-                dest_dev=dest_dev,
-                done=False,
-            ),
+            history=build_history_snapshot(record, fallback_dest_size=part.size),
+            companion_histories=companion_histories,
         )
         return manifest, notices
 
@@ -1048,15 +1070,16 @@ class LinkedCleanupManager:
             defer_hist(exc)
             return
 
-        matched: list[TorrentSnapshot] = []
+        matched: list[tuple[TorrentSnapshot, list[int]]] = []
         for torrent in inventory.candidates_for_paths([src_path]):
             try:
                 t_files = inventory.get_files(torrent)
             except DownloaderQueryError as exc:
                 defer_hist(RetryableStepError(str(exc)))
                 return
-            if any(f.wanted and f.is_local and f.mapped_path == src_path for f in t_files):
-                matched.append(torrent)
+            hits = [f for f in t_files if f.is_local and f.mapped_path == src_path]
+            if hits:
+                matched.append((torrent, sorted({f.file_id for f in hits if f.wanted and f.file_id is not None})))
         if not matched:
             self._clear_retry(item_rid)
             return
@@ -1067,7 +1090,7 @@ class LinkedCleanupManager:
         retry_defer: Optional[RetryableStepError] = None
         protected = self._executor.protected_tags_folded
 
-        for torrent in matched:
+        for torrent, unwanted_ids in matched:
             try:
                 t_files = inventory.get_files(torrent)
                 save_dev = check_torrent_guard(torrent, protected_tags_folded=protected, hourly_retry_seconds=self._hourly_retry_seconds, live_files=t_files)
@@ -1098,6 +1121,7 @@ class LinkedCleanupManager:
                     save_path=torrent.mapped_save_path,
                     cleanup_stop_dir=torrent_rmdir_stop_dir(torrent),
                     save_path_dev=save_dev,
+                    unwanted_file_ids=unwanted_ids,
                     done=False,
                 )
             )
@@ -1125,6 +1149,10 @@ class LinkedCleanupManager:
         for n in notices:
             self._executor.add_attention(item_id=n.item_id, title=n.title, reason=n.reason, location=n.location, size=n.size, retryable=n.retryable)
 
+        companion_histories = self._collect_companion_history_snapshots(
+            companions,
+            exclude_ids={int(queued.history_id)} if queued.history_id is not None else set(),
+        )
         manifest = CleanupManifest(
             manifest_id=f"hist:{queued.history_id or 0}:{int(self._clock() * 1000)}:{len(manifest_torrents)}",
             kind="history_source_cleanup",
@@ -1133,6 +1161,7 @@ class LinkedCleanupManager:
             files=companions,
             torrents=manifest_torrents,
             history=None,
+            companion_histories=companion_histories,
         )
         self._executor.persist_new_manifest(manifest)
         self._executor.execute_manifest(manifest, is_resume=False, batch_inventory=batch_cache.current, should_stop=should_stop)

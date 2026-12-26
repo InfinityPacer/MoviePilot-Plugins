@@ -8,8 +8,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Optional
 
@@ -78,6 +79,7 @@ class TorrentSnapshot:
     content_path_is_local: bool
     tags: tuple[str, ...]
     is_downloading: bool
+    raw_hash: str = ""
     seeding_time_seconds: Optional[int] = None
     _files: Optional[list[TorrentFileEntry]] = field(default=None, repr=False)
 
@@ -211,13 +213,23 @@ def _extract_attr_or_key(obj: Any, *names: str) -> Any:
     return None
 
 
+def _is_positive_completion_value(value: Any) -> bool:
+    """判断下载器历史完成时间（Unix 秒数或 datetime）是否表明任务曾经下完过。"""
+    if isinstance(value, datetime):
+        return value.timestamp() > 0
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return value > 0
+    return False
+
+
 def _parse_qb_torrent(
     downloader_name: str,
     service: ServiceInfo,
     config: DownloaderConf,
     raw: Any,
 ) -> Optional[TorrentSnapshot]:
-    thash = str(_extract_attr_or_key(raw, "hash") or "").strip().lower()
+    raw_hash = str(_extract_attr_or_key(raw, "hash") or "").strip()
+    thash = raw_hash.lower()
     if not thash:
         return None
     name = str(_extract_attr_or_key(raw, "name") or "")
@@ -235,15 +247,20 @@ def _parse_qb_torrent(
         raw_content, downloader_name=downloader_name, service=service, config=config
     )
 
-    state = str(_extract_attr_or_key(raw, "state") or "").strip().lower()
-    amount_left = _extract_attr_or_key(raw, "amount_left")
-    progress = _extract_attr_or_key(raw, "progress")
-    is_downloading = state in _QB_DOWNLOADING_STATES
-    if not is_downloading and state not in _QB_MISSING_OR_ERROR_STATES:
-        if amount_left is not None and int(amount_left) > 0:
-            is_downloading = True
-        elif progress is not None and float(progress) < 1.0:
-            is_downloading = True
+    # qBittorrent 的 completion_on 在删集、手动校验与重启后仍保留；大于 0 表示曾经下完过，不算下载中。
+    ever_completed = _is_positive_completion_value(_extract_attr_or_key(raw, "completion_on"))
+    if ever_completed:
+        is_downloading = False
+    else:
+        state = str(_extract_attr_or_key(raw, "state") or "").strip().lower()
+        amount_left = _extract_attr_or_key(raw, "amount_left")
+        progress = _extract_attr_or_key(raw, "progress")
+        is_downloading = state in _QB_DOWNLOADING_STATES
+        if not is_downloading and state not in _QB_MISSING_OR_ERROR_STATES:
+            if amount_left is not None and int(amount_left) > 0:
+                is_downloading = True
+            elif progress is not None and float(progress) < 1.0:
+                is_downloading = True
 
     seeding_raw = _extract_attr_or_key(raw, "seeding_time")
     seeding_seconds = int(seeding_raw) if isinstance(seeding_raw, (int, float)) and seeding_raw >= 0 else None
@@ -251,6 +268,7 @@ def _parse_qb_torrent(
         downloader=downloader_name,
         downloader_type="qbittorrent",
         hash=thash,
+        raw_hash=raw_hash,
         name=name,
         total_size=total_size,
         raw_save_path=raw_save,
@@ -271,7 +289,8 @@ def _parse_tr_torrent(
     config: DownloaderConf,
     raw: Any,
 ) -> Optional[TorrentSnapshot]:
-    thash = str(_extract_attr_or_key(raw, "hashString", "hash_string", "hash") or "").strip().lower()
+    raw_hash = str(_extract_attr_or_key(raw, "hashString", "hash_string", "hash") or "").strip()
+    thash = raw_hash.lower()
     if not thash:
         return None
     name = str(_extract_attr_or_key(raw, "name") or "")
@@ -289,16 +308,26 @@ def _parse_tr_torrent(
         raw_content, downloader_name=downloader_name, service=service, config=config
     )
 
-    status = str(_extract_attr_or_key(raw, "status") or "").strip().lower()
-    tr_error = int(_extract_attr_or_key(raw, "error") or 0)
-    left_until_done = _extract_attr_or_key(raw, "left_until_done", "leftUntilDone")
-    percent_done = _extract_attr_or_key(raw, "percent_done", "percentDone")
-    is_downloading = status in _TR_DOWNLOADING_STATES
-    if not is_downloading and tr_error != _TR_LOCAL_ERROR:
-        if left_until_done is not None and int(left_until_done) > 0:
-            is_downloading = True
-        elif percent_done is not None and float(percent_done) < 1.0:
-            is_downloading = True
+    # Transmission 的 doneDate（transmission_rpc.Torrent.done_date）在删集、手动校验与重启后仍保留。
+    raw_done = _extract_attr_or_key(raw, "done_date", "doneDate")
+    if raw_done is None:
+        raw_fields = getattr(raw, "fields", None)
+        if isinstance(raw_fields, Mapping):
+            raw_done = raw_fields.get("doneDate")
+    ever_completed = _is_positive_completion_value(raw_done)
+    if ever_completed:
+        is_downloading = False
+    else:
+        status = str(_extract_attr_or_key(raw, "status") or "").strip().lower()
+        tr_error = int(_extract_attr_or_key(raw, "error") or 0)
+        left_until_done = _extract_attr_or_key(raw, "left_until_done", "leftUntilDone")
+        percent_done = _extract_attr_or_key(raw, "percent_done", "percentDone")
+        is_downloading = status in _TR_DOWNLOADING_STATES
+        if not is_downloading and tr_error != _TR_LOCAL_ERROR:
+            if left_until_done is not None and int(left_until_done) > 0:
+                is_downloading = True
+            elif percent_done is not None and float(percent_done) < 1.0:
+                is_downloading = True
 
     seeding_raw = _extract_attr_or_key(raw, "seconds_seeding", "secondsSeeding")
     seeding_seconds = int(seeding_raw) if isinstance(seeding_raw, (int, float)) and seeding_raw >= 0 else None
@@ -306,6 +335,7 @@ def _parse_tr_torrent(
         downloader=downloader_name,
         downloader_type="transmission",
         hash=thash,
+        raw_hash=raw_hash,
         name=name,
         total_size=total_size,
         raw_save_path=raw_save,
@@ -326,7 +356,8 @@ def _parse_rt_torrent(
     config: DownloaderConf,
     raw: Any,
 ) -> Optional[TorrentSnapshot]:
-    thash = str(_extract_attr_or_key(raw, "hash") or "").strip().lower()
+    raw_hash = str(_extract_attr_or_key(raw, "hash") or "").strip()
+    thash = raw_hash.lower()
     if not thash:
         return None
     name = str(_extract_attr_or_key(raw, "name") or "")
@@ -349,6 +380,7 @@ def _parse_rt_torrent(
         downloader=downloader_name,
         downloader_type="rtorrent",
         hash=thash,
+        raw_hash=raw_hash,
         name=name,
         total_size=total_size,
         raw_save_path=raw_save,
@@ -441,6 +473,27 @@ class DownloaderInventory:
             self.torrents_by_downloader[downloader] = [t for t in items if t.hash != target]
             self._by_size = self._by_save_dir = self._by_content_path = None
 
+    def mark_files_unwanted(self, downloader: str, torrent_hash: str, file_ids: Sequence[int]) -> None:
+        """在批次共享视图中把已设为不下载的文件标记为未选中，保持同批后续事件视图一致。"""
+        id_set = set(file_ids)
+        if not id_set:
+            return
+        torrent = self.find_torrent(downloader, torrent_hash)
+        if torrent is None or torrent._files is None:
+            return
+        torrent._files = [
+            TorrentFileEntry(
+                file_id=f.file_id,
+                raw_name=f.raw_name,
+                canonical_rel_path=f.canonical_rel_path,
+                mapped_path=f.mapped_path,
+                is_local=f.is_local,
+                size=f.size,
+                wanted=False if (f.file_id in id_set) else f.wanted,
+            )
+            for f in torrent._files
+        ]
+
     def get_files(self, torrent: TorrentSnapshot) -> list[TorrentFileEntry]:
         """读取并缓存单个种子的文件清单；下载器返回 None 或报错时立即抛错。"""
         if torrent._files is not None:
@@ -451,7 +504,7 @@ class DownloaderInventory:
             raise DownloaderQueryError(f"下载器「{torrent.downloader}」未连接，无法读取种子文件清单")
         client = service.instance
         try:
-            raw_files = client.get_files(torrent.hash)
+            raw_files = client.get_files(torrent.raw_hash or torrent.hash)
         except Exception as exc:  # noqa: BLE001
             raise DownloaderQueryError(f"读取下载器「{torrent.downloader}」种子文件清单失败：{exc}") from exc
         if not raw_files:
@@ -631,6 +684,35 @@ class DownloaderBridge:
             services=services_by_name,
             torrents_by_downloader=torrents_by_downloader,
         )
+
+    def set_files_unwanted(self, downloader: str, torrent_hash: str, file_ids: Sequence[int]) -> bool:
+        """
+        调用宿主下载器客户端现成的文件选择接口，把保留种子内已删文件设为不下载。
+        """
+        ids = list(dict.fromkeys(int(fid) for fid in file_ids))
+        if not ids:
+            return True
+        try:
+            helper = self._helper_factory()
+            service = helper.get_service(name=downloader)
+        except Exception as exc:  # noqa: BLE001
+            raise DownloaderQueryError(f"获取下载器「{downloader}」连接失败：{exc}") from exc
+        if service is None or service.instance is None:
+            raise DownloaderQueryError(f"下载器「{downloader}」未连接，无法取消已删文件下载")
+        client = service.instance
+        dl_type = str(service.type or (service.config.type if service.config else "") or "").strip().lower()
+        try:
+            if dl_type == "transmission":
+                ok = bool(client.set_unwanted_files(tid=torrent_hash, file_ids=ids))
+            elif dl_type in {"qbittorrent", "rtorrent"}:
+                ok = bool(client.set_files(torrent_hash=torrent_hash, file_ids=ids, priority=0))
+            else:
+                raise DownloaderQueryError(f"下载器「{downloader}」类型「{dl_type}」暂不支持设置文件不下载")
+        except DownloaderQueryError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise DownloaderQueryError(f"设置下载器「{downloader}」已删文件不下载失败：{exc}") from exc
+        return ok
 
     def remove_torrent_keep_data(self, downloader: str, torrent_hash: str) -> bool:
         """

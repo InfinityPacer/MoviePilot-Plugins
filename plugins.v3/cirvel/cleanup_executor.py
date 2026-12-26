@@ -37,6 +37,7 @@ from .schemas import (
     AttentionItem,
     CleanupManifest,
     ManifestFileEntry,
+    ManifestHistorySnapshot,
     RecentCleanupActivity,
 )
 
@@ -308,13 +309,14 @@ def collect_companion_files(
 
     for torrent in eligible_torrents:
         try:
-            selected = [f for f in inventory.get_files(torrent) if f.wanted]
+            all_files = inventory.get_files(torrent)
         except DownloaderQueryError as exc:
             raise RetryableStepError(str(exc)) from exc
-        videos = [f for f in selected if is_video_path(f.raw_name, video_exts)]
-        if not videos:
+        selected = [f for f in all_files if f.wanted]
+        if not any(is_video_path(f.raw_name, video_exts) for f in all_files):
             staying.append((torrent, selected))
             continue
+        videos = [f for f in selected if is_video_path(f.raw_name, video_exts)]
 
         remaining_videos: list[TorrentFileEntry] = []
         for vf in videos:
@@ -404,6 +406,49 @@ def collect_companion_files(
                 done=False,
             )
     return sorted(companions.values(), key=lambda f: f.path), notices
+
+
+def history_snapshot_matches(current: Any, snapshot: ManifestHistorySnapshot) -> bool:
+    """核对整理记录当前内容与清单落盘快照完全一致，防止重新整理沿用旧编号后误删。"""
+    cur_sz, cur_ns, cur_mt, _ = extract_fileitem_meta(current.src_fileitem)
+    return (
+        current.status is True
+        and normalize_posix_path(str(current.src or "")) == snapshot.src
+        and normalize_posix_path(str(current.dest or "")) == snapshot.dest
+        and (str(current.src_storage or "local").strip() or "local") == snapshot.src_storage
+        and (str(current.dest_storage or "local").strip() or "local") == snapshot.dest_storage
+        and (str(current.date) if current.date is not None else None) == snapshot.date
+        and (str(current.downloader or "").strip() or None) == snapshot.downloader
+        and (str(current.download_hash or "").strip().lower() or None) == snapshot.download_hash
+        and (cur_sz, cur_ns, cur_mt) == (snapshot.src_size, snapshot.src_mtime_ns, snapshot.src_mtime)
+    )
+
+
+def build_history_snapshot(record: Any, *, fallback_dest_size: Optional[int] = None) -> ManifestHistorySnapshot:
+    """从宿主整理记录构造清单落盘快照，供主视频记录与附带文件记录共用。"""
+    exp_sz, exp_ns, exp_s, _ = extract_fileitem_meta(record.src_fileitem)
+    dest_sz, _, _, dest_dev = extract_fileitem_meta(record.dest_fileitem)
+    return ManifestHistorySnapshot(
+        history_id=int(record.id),
+        src=normalize_posix_path(str(record.src or "")),
+        src_storage=str(record.src_storage or "local").strip() or "local",
+        dest=normalize_posix_path(str(record.dest or "")),
+        dest_storage=str(record.dest_storage or "local").strip() or "local",
+        date=str(record.date) if record.date is not None else None,
+        mode=str(record.mode) if record.mode is not None else None,
+        title=str(record.title) if record.title is not None else None,
+        year=str(record.year) if record.year is not None else None,
+        seasons=str(record.seasons) if record.seasons is not None else None,
+        episodes=str(record.episodes) if record.episodes is not None else None,
+        downloader=str(record.downloader or "").strip() or None,
+        download_hash=str(record.download_hash or "").strip().lower() or None,
+        src_size=exp_sz,
+        src_mtime_ns=exp_ns,
+        src_mtime=exp_s,
+        dest_size=dest_sz if dest_sz is not None else fallback_dest_size,
+        dest_dev=dest_dev,
+        done=False,
+    )
 
 
 def rmdir_empty_torrent_dirs(file_paths: Sequence[str], stop_dir: str) -> list[str]:
@@ -598,6 +643,8 @@ class CleanupExecutor:
         except DownloaderQueryError as exc:
             raise RetryableStepError(str(exc)) from exc
 
+        h_oper = self._transfer_history_factory()
+        all_files_and_torrents_done = all(f.done for f in manifest.files) and all(t.done for t in manifest.torrents)
         if manifest.history is not None and not manifest.history.done:
             h = manifest.history
             dest_state = check_dest_disk_state(h.dest, {"fileid": f"{h.dest_dev}:1"} if h.dest_dev is not None else None, self._library_roots_provider())
@@ -605,24 +652,22 @@ class CleanupExecutor:
                 raise ManifestInvalidatedError("媒体库文件重新出现，可能已重新整理，整张清理清单已作废")
             if dest_state == "unreadable":
                 raise RetryableStepError("媒体库目录暂时不可读或磁盘可能掉线，恢复后会自动继续")
-            current = self._transfer_history_factory().get(h.history_id)
+            current = h_oper.get(h.history_id)
             if current is None:
-                if not (all(f.done for f in manifest.files) and all(t.done for t in manifest.torrents)):
+                if not all_files_and_torrents_done:
                     raise ManifestInvalidatedError("整理记录已不存在，整张清理清单已作废")
-            else:
-                cur_sz, cur_ns, cur_mt, _ = extract_fileitem_meta(current.src_fileitem)
-                if (
-                    current.status is not True
-                    or normalize_posix_path(str(current.src or "")) != h.src
-                    or normalize_posix_path(str(current.dest or "")) != h.dest
-                    or (str(current.src_storage or "local").strip() or "local") != h.src_storage
-                    or (str(current.dest_storage or "local").strip() or "local") != h.dest_storage
-                    or (str(current.date) if current.date is not None else None) != h.date
-                    or (str(current.downloader or "").strip() or None) != h.downloader
-                    or (str(current.download_hash or "").strip().lower() or None) != h.download_hash
-                    or (cur_sz, cur_ns, cur_mt) != (h.src_size, h.src_mtime_ns, h.src_mtime)
-                ):
-                    raise ManifestInvalidatedError("整理记录内容已变化（可能已重新整理），整张清理清单已作废")
+            elif not history_snapshot_matches(current, h):
+                raise ManifestInvalidatedError("整理记录内容已变化（可能已重新整理），整张清理清单已作废")
+
+        for ch in manifest.companion_histories:
+            if ch.done:
+                continue
+            current = h_oper.get(ch.history_id)
+            if current is None:
+                if not all_files_and_torrents_done:
+                    raise ManifestInvalidatedError("附带文件整理记录已不存在，整张清理清单已作废")
+            elif not history_snapshot_matches(current, ch):
+                raise ManifestInvalidatedError("附带文件整理记录内容已变化（可能已重新整理），整张清理清单已作废")
 
         changed = False
         for idx, entry in enumerate(manifest.files):
@@ -776,8 +821,9 @@ class CleanupExecutor:
         if any(not f.done for f in manifest.files):
             return
 
-        # 步骤 2：选中文件一个都不剩才按 delete_file=False 移除种子，随后从里往外 rmdir 空目录
-        removed_dirs: list[str] = []
+        # 步骤 2：选中文件一个都不剩才按 delete_file=False 移除种子；全部关联种子收尾后再统一 rmdir 空目录，
+        # 避免先移除的种子删掉任务目录后导致同清单里 rTorrent 的 save_path 核验误判掉盘。
+        pending_rmdir: list[tuple[list[str], str]] = []
         for idx, entry in enumerate(manifest.torrents):
             if should_stop():
                 return
@@ -792,7 +838,8 @@ class CleanupExecutor:
                 manifest.torrents[idx] = entry.model_copy(update={"done": True, "outcome": "already_gone"})
                 self._save_manifest_progress(manifest)
                 continue
-            selected_files = [f for f in live_files_map.get((entry.downloader, entry.hash), ()) if f.wanted]
+            all_live_files = live_files_map.get((entry.downloader, entry.hash), ())
+            selected_files = [f for f in all_live_files if f.wanted]
             if not selected_files:
                 self._defer_manifest(manifest, f"无法确认种子「{live.name}」的选中文件清单，暂停移除", retryable=True)
                 return
@@ -810,10 +857,26 @@ class CleanupExecutor:
                     return
 
             if has_remaining:
+                # 种子保留时，将本次已删文件在下载器中设为不下载；先删文件再设，失败按重试走，做完即划掉。
+                ids_to_unwant = [
+                    fid for fid in entry.unwanted_file_ids
+                    if any(sf.file_id == fid for sf in selected_files)
+                ]
+                if ids_to_unwant:
+                    try:
+                        ok = self._downloaders.set_files_unwanted(entry.downloader, live.raw_hash or entry.hash, ids_to_unwant)
+                    except DownloaderQueryError as exc:
+                        self._defer_manifest(manifest, str(exc), retryable=True)
+                        return
+                    if not ok:
+                        self._defer_manifest(manifest, f"设置下载器「{entry.downloader}」已删文件不下载失败，稍后重试", retryable=True)
+                        return
+                    if batch_inventory is not None:
+                        batch_inventory.mark_files_unwanted(entry.downloader, entry.hash, ids_to_unwant)
                 manifest.torrents[idx] = entry.model_copy(update={"done": True, "outcome": "kept_remaining_files"})
             else:
                 try:
-                    removed = self._downloaders.remove_torrent_keep_data(entry.downloader, entry.hash)
+                    removed = self._downloaders.remove_torrent_keep_data(entry.downloader, live.raw_hash or entry.hash)
                 except DownloaderQueryError as exc:
                     self._defer_manifest(manifest, str(exc), retryable=True)
                     return
@@ -823,40 +886,82 @@ class CleanupExecutor:
                 if batch_inventory is not None:
                     batch_inventory.mark_removed(entry.downloader, entry.hash)
                 stop_dir = entry.cleanup_stop_dir or torrent_rmdir_stop_dir(live) or entry.save_path
-                removed_dirs.extend(rmdir_empty_torrent_dirs([f.mapped_path for f in selected_files if f.is_local], stop_dir))
+                pending_rmdir.append(([f.mapped_path for f in all_live_files if f.is_local], stop_dir))
                 manifest.torrents[idx] = entry.model_copy(update={"done": True, "outcome": "removed"})
             self._save_manifest_progress(manifest)
 
         if any(not t.done for t in manifest.torrents):
             return
 
-        # 步骤 3：删整理记录，把本地源文件在下载文件表标成已删除，删完再查一次确认生效
+        removed_dirs: list[str] = []
+        for rmdir_paths, stop_dir in pending_rmdir:
+            removed_dirs.extend(rmdir_empty_torrent_dirs(rmdir_paths, stop_dir))
+
+        # 步骤 3：删主整理记录及附带文件整理记录，把本地源文件在下载文件表标成已删除，删完再查一次确认生效
         deleted_history_ids: list[int] = []
+        h_oper = self._transfer_history_factory()
+        d_oper = self._download_history_factory()
+
+        def mark_download_files_deleted(paths: Sequence[str]) -> bool:
+            for fp in dict.fromkeys(p for p in paths if p):
+                uri = FileURI(storage="local", path=fp).uri
+                d_oper.delete_file_by_fullpath(uri)
+                if any(getattr(row, "state", None) == 1 for row in (d_oper.get_files_by_fullpath(uri) or [])):
+                    return False
+            return True
+
         if manifest.history is not None and not manifest.history.done:
             if should_stop():
                 return
             h = manifest.history
             try:
-                h_oper = self._transfer_history_factory()
-                h_oper.delete(h.history_id)
-                if h_oper.get(h.history_id) is not None:
-                    self._defer_manifest(manifest, "整理记录未能成功删除，稍后重试", retryable=True)
-                    return
-                d_oper = self._download_history_factory()
-                src_paths = list(dict.fromkeys([h.src, *(f.path for f in manifest.files if f.storage == "local" and f.role == "source")]))
-                for fp in src_paths:
-                    if not fp:
-                        continue
-                    uri = FileURI(storage="local", path=fp).uri
-                    d_oper.delete_file_by_fullpath(uri)
-                    if any(getattr(row, "state", None) == 1 for row in (d_oper.get_files_by_fullpath(uri) or [])):
-                        self._defer_manifest(manifest, "下载文件记录未能标记为已删除，稍后重试", retryable=True)
+                current = h_oper.get(h.history_id)
+                if current is not None:
+                    if not history_snapshot_matches(current, h):
+                        self._invalidate_manifest(manifest, "删除前核对发现整理记录内容已变化，整张清理清单已作废")
                         return
+                    h_oper.delete(h.history_id)
+                    if h_oper.get(h.history_id) is not None:
+                        self._defer_manifest(manifest, "整理记录未能成功删除，稍后重试", retryable=True)
+                        return
+                src_paths = [h.src, *(f.path for f in manifest.files if f.storage == "local" and f.role == "source")]
+                if not mark_download_files_deleted(src_paths):
+                    self._defer_manifest(manifest, "下载文件记录未能标记为已删除，稍后重试", retryable=True)
+                    return
             except Exception as exc:  # noqa: BLE001
                 self._defer_manifest(manifest, f"清理整理记录或下载文件状态失败（{exc}），稍后重试", retryable=True)
                 return
             manifest.history = h.model_copy(update={"done": True})
             deleted_history_ids.append(h.history_id)
+            self._save_manifest_progress(manifest)
+
+        for idx, ch in enumerate(manifest.companion_histories):
+            if ch.done:
+                continue
+            if should_stop():
+                return
+            try:
+                current = h_oper.get(ch.history_id)
+                if current is not None:
+                    if not history_snapshot_matches(current, ch):
+                        self._invalidate_manifest(manifest, "删除前核对发现附带文件整理记录内容已变化，整张清理清单已作废")
+                        return
+                    h_oper.delete(ch.history_id)
+                    if h_oper.get(ch.history_id) is not None:
+                        self._defer_manifest(manifest, "附带文件整理记录未能成功删除，稍后重试", retryable=True)
+                        return
+                if not mark_download_files_deleted([ch.src]):
+                    self._defer_manifest(manifest, "附带下载文件记录未能标记为已删除，稍后重试", retryable=True)
+                    return
+            except Exception as exc:  # noqa: BLE001
+                self._defer_manifest(manifest, f"清理附带文件整理记录失败（{exc}），稍后重试", retryable=True)
+                return
+            manifest.companion_histories[idx] = ch.model_copy(update={"done": True})
+            deleted_history_ids.append(ch.history_id)
+            self._save_manifest_progress(manifest)
+
+        if any(not ch.done for ch in manifest.companion_histories):
+            return
 
         with self._lock:
             self._manifests.pop(manifest.manifest_id, None)
@@ -867,13 +972,18 @@ class CleanupExecutor:
         removed_torrents = [f"{t.downloader}/{t.hash}" for t in manifest.torrents if t.outcome == "removed"]
         kept_torrents = [f"{t.downloader}/{t.hash}" for t in manifest.torrents if t.outcome == "kept_remaining_files"]
         unique_dirs = list(dict.fromkeys(removed_dirs))
+        history_summary = (
+            f"清理 {len(deleted_history_ids)} 条整理记录"
+            if len(deleted_history_ids) > 1
+            else ("清理整理记录" if deleted_history_ids else "")
+        )
         parts = [
             p for p in (
                 f"删除 {len(deleted_files)} 个本地文件" if deleted_files else "",
                 f"移除 {len(removed_torrents)} 个种子" if removed_torrents else "",
                 f"保留 {len(kept_torrents)} 个仍有其余文件的种子" if kept_torrents else "",
                 f"清理 {len(unique_dirs)} 个空文件夹" if unique_dirs else "",
-                "清理整理记录" if deleted_history_ids else "",
+                history_summary,
             ) if p
         ]
         self.add_recent(
