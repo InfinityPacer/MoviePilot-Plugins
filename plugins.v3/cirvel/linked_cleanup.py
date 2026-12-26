@@ -57,7 +57,6 @@ from .cleanup_executor import (
 )
 from .client import CirvelHttpClient, PlexServerEndpoint, fold_name, fold_parts, is_relative_to, is_vlib_path, normalize_posix_path, path_parts
 from .cloud_delete import CloudDeleteBatchState, CloudDeleteManager, CloudRateLimitError, CloudStorageAdapter
-from .delete_sync import _SEASON_DIR_RE
 from .downloader_bridge import DownloaderBridge, DownloaderInventory, DownloaderQueryError, TorrentFileEntry, TorrentSnapshot, torrent_rmdir_stop_dir
 from .schemas import (
     AttentionItem,
@@ -90,48 +89,6 @@ _EXTRA_FILE_RE = re.compile(
     r"(?:^|[\s._\-\[\(])(?:sample|trailer|ncop|nced|preview|promo|teaser|making[\s._\-]?of|behind[\s._\-]?the[\s._\-]?scenes)(?:$|[\s._\-\]\)\d])",
     re.IGNORECASE,
 )
-_SEASON_NUM_RE = re.compile(r"(\d+)")
-_EP_SEASON_RE = re.compile(r"S(\d{1,2})E\d{1,3}", re.IGNORECASE)
-
-
-def _parse_season_num(raw: Any) -> Optional[int]:
-    if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
-        return raw
-    text = str(raw or "").strip()
-    if not text:
-        return None
-    if m := _SEASON_NUM_RE.search(text):
-        return int(m.group(1))
-    return 0 if text.casefold() in {"specials", "sps", "特别篇"} else None
-
-
-def _format_media_title(raw_title: str, *, year: Optional[int], mtype: Optional[MediaTypeKind], season: Optional[int]) -> tuple[str, Optional[int]]:
-    clean, resolved_year = split_title_year(raw_title, year)
-    if mtype == "tv" and clean and (label := format_season_label(season)):
-        return f"{clean} · {label}", resolved_year
-    return clean, resolved_year
-
-
-def _infer_media_from_dest(dest: str) -> tuple[Optional[str], Optional[int], Optional[MediaTypeKind]]:
-    """从整理目标路径（如 电影 (2016)/电影 (2016).mp4 或 剧名 (2001)/Season 01/...）推断作品名、年份与类型。"""
-    segs = path_parts(dest)
-    if not segs:
-        return None, None, None
-    stem = PurePosixPath(segs[-1]).stem
-    if len(segs) >= 3 and _SEASON_DIR_RE.match(segs[-2]):
-        title, year = _format_media_title(segs[-3], year=None, mtype="tv", season=_parse_season_num(segs[-2]))
-        return (title or None), year, "tv"
-    if (ep_m := _EP_SEASON_RE.search(stem)) and len(segs) >= 2:
-        title, year = _format_media_title(segs[-2], year=None, mtype="tv", season=int(ep_m.group(1)))
-        return (title or None), year, "tv"
-    if len(segs) >= 2:
-        folder_title, folder_year = split_title_year(segs[-2])
-        if folder_year is not None:
-            return folder_title, folder_year, "movie"
-    stem_title, stem_year = split_title_year(stem)
-    if stem_year is not None:
-        return stem_title, stem_year, "movie"
-    return None, None, None
 
 
 class _UnmatchedHistorySkip(Exception):
@@ -492,59 +449,6 @@ class LinkedCleanupManager:
                 for stale in sorted(self._download_deleted.values(), key=lambda x: x.recorded_at)[: len(self._download_deleted) - _MAX_DD_SNAPSHOTS]:
                     self._download_deleted.pop(stale.hash, None)
 
-    def _resolve_history_deleted_media(
-        self,
-        data: Mapping[str, Any],
-        *,
-        hid: Optional[int],
-        src: str,
-        dest: str,
-        raw_hash: Optional[str],
-    ) -> tuple[Optional[str], Optional[int], Optional[MediaTypeKind], Optional[str]]:
-        """按 事件字段 -> 整理记录 -> 同批任务 -> 整理目标路径 依次解析历史删源动态的作品名、年份、类型与海报。"""
-        if raw_t := str(data.get("title") or "").strip():
-            mtype = record_media_type(data.get("type"))
-            season = _parse_season_num(data.get("seasons") if data.get("seasons") is not None else data.get("season"))
-            title, year = _format_media_title(raw_t, year=parse_optional_int(data.get("year")), mtype=mtype, season=season)
-            poster = str(data.get("image") or data.get("poster") or "").strip() or None
-            if title:
-                return title, year, mtype, poster
-
-        rec = None
-        try:
-            if hid is not None and data.get("history_deleted") is not True:
-                rec = self._get_history_fn(hid)
-            if rec is None and raw_hash:
-                page = self._list_history_fn(TransferHistoryFilter(status=True, download_hash=raw_hash), QueryPageRequest(page=1, count=1, sort=_SORT_DESC))
-                rec = page.items[0] if page.items else None
-            if rec is None and src:
-                page = self._list_history_fn(TransferHistoryFilter(status=True, src=src), QueryPageRequest(page=1, count=1, sort=_SORT_DESC))
-                rec = page.items[0] if page.items else None
-        except Exception:  # noqa: BLE001
-            rec = None
-        if rec is not None and (rec_t := str(rec.title or "").strip()):
-            mtype = record_media_type(rec.type)
-            season = _parse_season_num(rec.seasons)
-            if season is None and mtype == "tv" and dest:
-                segs = path_parts(dest)
-                if len(segs) >= 3 and _SEASON_DIR_RE.match(segs[-2]):
-                    season = _parse_season_num(segs[-2])
-                elif ep_m := _EP_SEASON_RE.search(PurePosixPath(segs[-1]).stem if segs else ""):
-                    season = int(ep_m.group(1))
-            title, year = _format_media_title(rec_t, year=parse_optional_int(rec.year), mtype=mtype, season=season)
-            poster = str(rec.image or "").strip() or None
-            if title:
-                return title, year, mtype, poster
-
-        if raw_hash and (peer := self._executor.find_hash_peer_meta(raw_hash)) is not None:
-            return peer
-
-        if dest:
-            title, year, mtype = _infer_media_from_dest(dest)
-            if title:
-                return title, year, mtype, None
-        return None, None, None, None
-
     def enqueue_history_deleted(self, event_data: Any) -> bool:
         """历史页删源（含已不在）后建本地收尾任务，删网盘文件且命中目录对应时按 Plex 各自建反向移 STRM 任务。"""
         data = as_mapping(event_data)
@@ -557,10 +461,16 @@ class LinkedCleanupManager:
                 src_sz, src_dev, src_ino = extract_fileitem_meta(data.get("src_fileitem"))
                 raw_hash = str(data.get("download_hash") or "").strip().lower() or None
                 suffix = hashlib.sha1(src.encode("utf-8")).hexdigest()[:8]
-                mtitle, myear, mtype, mposter = self._resolve_history_deleted_media(data, hid=hid, src=src, dest=dest, raw_hash=raw_hash)
+                raw_t = str(data.get("title") or "").strip()
+                mtype = record_media_type(data.get("type"))
+                mtitle, myear = split_title_year(raw_t, parse_optional_int(data.get("year"))) if raw_t else ("", None)
+                if mtitle and mtype == "tv" and (raw_s := data.get("seasons")) is not None:
+                    if (sec := parse_optional_int(str(raw_s).strip().lstrip("Ss"))) is not None and (label := format_season_label(sec)):
+                        mtitle = f"{mtitle} · {label}"
+                mposter = str(data.get("image") or "").strip() or None
                 new_tasks.append(CleanupTask(
                     task_id=f"hist:{hid or 0}:{int(now * 1000)}:{suffix}", kind="history_source_cleanup", phase="waiting",
-                    title=mtitle or PurePosixPath(src).name or src, media_title=mtitle, year=myear, media_type=mtype, poster=mposter,
+                    title=mtitle or PurePosixPath(src).name or src, media_title=mtitle or None, year=myear, media_type=mtype, poster=mposter,
                     created_at=now, history_src=src,
                     history_src_dev=src_dev, history_src_ino=src_ino, history_src_size=src_sz, history_hash=raw_hash, history_id=hid,
                 ))
