@@ -1128,7 +1128,7 @@ def test_both_switches_step4_retry_isolation_companion_history_ignore_and_confir
     plugin._release_local.process_active_jobs()
     assert "h-db" in qb.torrents and TransferHistoryOper().get(hid_b) is not None
     acts_by_t = {a.title: a for a in plugin.get_status().linked_cleanup.recent_activities}
-    assert "已释放" in acts_by_t["DualFilmA"].summary
+    assert "已释放" in acts_by_t["DualFilmA"].summary and acts_by_t["DualFilmA"].item_count == 1
     assert "已停止" in acts_by_t["DualFilmB"].summary and "已释放" not in acts_by_t["DualFilmB"].summary
 
 
@@ -1383,4 +1383,100 @@ def test_release_300_jobs_concurrency_limit_2min_rescan_wait_attention_and_defau
     assert (lib2 / "Edge_7 (2024)" / "Edge_7 (2024).mp4").exists()
     assert not any(j.title == "Edge_7" for j in p2._release_local.get_status().active_jobs)
     assert not any(a.title == "Edge_7" for a in p2._release_local.attention_items())
+
+
+def test_release_local_recovers_when_strm_vanishes_and_returns_with_new_rating_key(tmp_path: Path):
+    """本地媒体已删后 STRM 短暂消失导致 Plex 清掉旧条目并重新扫出新 ratingKey 时，应按原库 STRM 路径找回并继续完成。"""
+    now_box = [1_760_000_000.0]
+    src = tmp_path / "dl" / "Vanish.2024" / "Vanish.2024.mp4"
+    dest = tmp_path / "lib" / "Vanish (2024)" / "Vanish (2024).mp4"
+    _write_file(src, b"V" * 2048)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    os.link(src, dest)
+    hid = _seed_dated_history(
+        src=src, dest=dest, date_ts=now_box[0] - 10 * 86400,
+        title="Vanish", year="2024", downloader="qb", download_hash="h-vanish",
+    )
+    qb = _FakeQbClient()
+    qb.add_torrent(
+        thash="h-vanish", name="Vanish.2024", save_path=(tmp_path / "dl").as_posix(),
+        files=[{"id": 0, "name": "Vanish.2024/Vanish.2024.mp4", "size": 2048, "priority": 1}],
+        completion_on=int(now_box[0] - 10 * 86400),
+    )
+    qb.torrents["h-vanish"]["seeding_time"] = 10 * 86400
+    helper = _FakeDownloaderHelper()
+    helper.register("qb", "qbittorrent", qb)
+    known_uuid = "uuid-vanish-test-1"
+    plex_state: dict[str, Any] = {
+        "items": {
+            "50": {
+                "ratingKey": "50", "title": "Vanish", "year": 2024,
+                "Media": [
+                    {"id": 501, "Part": [{"id": 501, "file": "/plex/l/Vanish (2024)/Vanish (2024).mp4", "size": 2048}]},
+                    {"id": 502, "Part": [{"id": 502, "file": "/plex/s/Vanish (2024)/Vanish (2024).strm"}]},
+                ],
+            }
+        }
+    }
+
+    def plex(_h: str, path: str, query: dict[str, Any]):
+        if path == "/identity":
+            return 200, {"MediaContainer": {"machineIdentifier": known_uuid}}
+        if path == "/library/sections":
+            return 200, {"MediaContainer": {"Directory": [{"key": "1", "title": "Hybrid", "type": "movie", "Location": [{"path": "/plex/l"}, {"path": "/plex/s"}]}]}}
+        if path == "/library/sections/1/refresh":
+            return 200, {}
+        if path == "/library/sections/1/all":
+            wanted = [x for x in str(query.get("id") or "").split(",") if x]
+            meta = [plex_state["items"][rk] for rk in wanted if rk in plex_state["items"]] if wanted else list(plex_state["items"].values())
+            return 200, {"MediaContainer": {"totalSize": len(meta), "size": len(meta), "Metadata": meta}}
+        return 404, {}
+
+    plugin, _, _ = _make_release_plugin(plex, helper, clock_box=now_box)
+    ms_configs = {"HomePlex": MediaServerConf(name="HomePlex", type="plex", enabled=True, config={"host": "http://plex:32400", "token": "tok"})}
+    with patch("app.plugins.cirvel.MediaServerHelper") as mock_ms:
+        mock_ms.return_value.get_configs.return_value = ms_configs
+        plugin.systemconfig = MagicMock()
+        plugin.systemconfig.get.return_value = [{"library_path": (tmp_path / "lib").as_posix(), "download_path": (tmp_path / "dl").as_posix()}]
+        plugin.init_plugin({"enabled": True, "linked_cleanup_enabled": True, "release_local_enabled": True, "release_local_min_days": 7})
+        try:
+            plugin.refresh_servers_and_libraries()
+            plugin._release_local.confirm_initial_list()
+
+            lst = plugin._release_local.build_release_list(known_uuid)
+            assert len(lst["groups"]) == 1
+            gid = lst["groups"][0]["group_id"]
+            code, res = plugin._release_local.handle_release_result(
+                server_uuid=known_uuid, group_id=gid, checked_at=int(now_box[0]),
+                files_result=[{"strm_part_id": 502, "status": "ok", "size": 2048}],
+            )
+            assert code == 200 and res["status"] == "accepted"
+
+            # Step 1 删除本地文件并进入 wait_plex
+            plugin._release_local.process_active_jobs()
+            assert not dest.exists() and src.exists()
+
+            # 模拟 Plex 扫描时 STRM 短暂消失，旧条目 ratingKey=50 整个被清掉 -> 必须暂停保护源/种/记录
+            plex_state["items"].clear()
+            now_box[0] += 10.0
+            plugin._release_local.process_active_jobs()
+            assert src.exists() and "h-vanish" in qb.torrents and TransferHistoryOper().get(hid) is not None
+            jobs = plugin._release_local.get_status().active_jobs
+            assert len(jobs) == 1 and jobs[0].strm_missing_paused is True
+            assert any(a.title == "Vanish" and "STRM" in a.reason for a in plugin._release_local.attention_items())
+
+            # 模拟 STRM 恢复后被 Plex 扫成新条目 ratingKey=99（part_id=999），重试后应找回并走完剩余步骤
+            plex_state["items"]["99"] = {
+                "ratingKey": "99", "title": "Vanish", "year": 2024,
+                "Media": [{"id": 999, "Part": [{"id": 999, "file": "/plex/s/Vanish (2024)/Vanish (2024).strm"}]}],
+            }
+            assert plugin._release_local.retry_item_now(f"release_job:{jobs[0].job_id}") is True
+            plugin._release_local.process_active_jobs()
+            assert not dest.parent.exists()
+            assert not src.exists()
+            assert "h-vanish" not in qb.torrents
+            assert TransferHistoryOper().get(hid) is None
+            assert plugin._release_local.get_status().active_jobs == []
+        finally:
+            plugin.stop_service()
 
