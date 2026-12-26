@@ -1,0 +1,40 @@
+
+.cv-dialog-config[data-v-300c1e58] {
+  container-type: inline-size;
+  min-inline-size: 0;
+}
+.cv-dialog-head__inner[data-v-300c1e58],
+.cv-dialog-body[data-v-300c1e58] {
+  max-inline-size: 46rem;
+  margin-inline: auto;
+  padding-inline: 1.5rem;
+}
+.cv-dialog-head__inner[data-v-300c1e58] {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  min-block-size: 3.75rem;
+  padding-block: 0.625rem;
+}
+.cv-dialog-head__brand[data-v-300c1e58],
+.cv-dialog-head__actions[data-v-300c1e58] {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+.cv-docs-link[data-v-300c1e58] {
+  opacity: 0.72;
+}
+.cv-docs-link[data-v-300c1e58]:hover {
+  opacity: 1;
+}
+.cv-dialog-body[data-v-300c1e58] {
+  padding-block: 1.25rem 1.75rem;
+}
+@container (width <= 600px) {
+.cv-dialog-head__inner[data-v-300c1e58],
+  .cv-dialog-body[data-v-300c1e58] {
+    padding-inline: 0.875rem;
+}
+}
