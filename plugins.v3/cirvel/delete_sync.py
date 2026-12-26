@@ -1,25 +1,28 @@
 """
-MoviePilot 整理历史删除后保护混合库 STRM 的核心逻辑。
+MoviePilot 整理历史删除后保护混合库 STRM 与触发 Plex 局部扫描的核心逻辑。
 
-不推算两边目录对应，仅在确认所有启用的 Plex 均无多目录电影/剧集库时跳过补文件夹。
+不推算两边目录对应，仅在确认所有启用的 Plex 均无多目录电影/剧集库时跳过补文件夹；
+只要本地媒体库文件删除成功，无论是否补文件夹、单集还是单目录库，均按电影或剧集类型
+分别在对应媒体库中查找并发送局部扫描。
 补文件夹在插件专属单线程串行执行，事件入口无锁且不等待数据库写入；后台线程负责按末尾文件夹名
 建索引查库、发局部扫描、确认扫描完成与收尾 rmdir，避免坏挂载点拖住好盘补文件夹。
 找到过本地登记且全部确认消失时立即 rmdir；找到过但未全部消失时，在扫描成功发出满 2 分钟、
-相关 Plex 已结束扫描且之后又成功查询过一次后 rmdir；一开始未找到时，在最后一次补回满 2 分钟、
+相关 Plex 已结束扫描且之后又成功查询过一次后 rmdir；一开始未找到时，在最后一次补回满 30 秒、
 所有多目录库都已读到且均不在扫描时 rmdir。等待期间持续按快速间隔加退避轮询。
 """
 
 from __future__ import annotations
 
 import os
+import re
 import threading
 import time
 import unicodedata
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Literal, Optional
 
 from pydantic import BaseModel
 
@@ -39,7 +42,12 @@ _ELIGIBLE_DEST_STATUSES = frozenset({"deleted", "failed"})
 _MAX_FALLBACK_CREATE_DEPTH = 4
 _MKDIR_RETRY_LIMIT = 3
 SCAN_SETTLE_SECONDS = 120.0
+UNFOUND_SETTLE_SECONDS = 30.0
 _MIN_POLL_SECONDS = 0.5
+_SEASON_DIR_RE = re.compile(r"^(?:season\s*\d+|s\d{1,2}|specials|第\s*\d+\s*季)$", re.IGNORECASE)
+_EPISODE_FILE_RE = re.compile(r"(?:^|[\s._\-\(\[])S\d{1,2}\s*E\d{1,3}(?:$|[\s._\-\)\]])|第\s*\d+\s*集", re.IGNORECASE)
+
+MediaKind = Literal["movie", "show"]
 
 
 def _backoff_interval(elapsed: float) -> float:
@@ -99,6 +107,35 @@ def _split_normalized(path: str) -> tuple[str, ...]:
 def _sort_inner_to_outer(paths: list[str]) -> list[str]:
     unique = {normalize_posix_path(x) for x in paths if normalize_posix_path(x)}
     return sorted(unique, key=lambda x: (-len(_parts(x)), x))
+
+
+def _infer_media_kind(
+    data: Mapping[str, Any],
+    *,
+    mp_dir: str,
+    target_path: str,
+    directory_media_types: Sequence[tuple[str, MediaKind]],
+) -> MediaKind:
+    """按事件类型字段、宿主目录配置或季集命名推断电影/剧集，避免跨类型读库。"""
+    raw_type = str(data.get("type") or "").strip().lower()
+    if raw_type in {"电影", "movie"}:
+        return "movie"
+    if raw_type in {"电视剧", "show", "episode", "tv"}:
+        return "show"
+    matched = [
+        (len(_parts(root)), kind)
+        for root, kind in directory_media_types
+        if _is_descendant(mp_dir, root, strict=False)
+    ]
+    if matched:
+        return max(matched, key=lambda x: x[0])[1]
+    dir_segs = _parts(mp_dir)
+    if dir_segs and _SEASON_DIR_RE.match(dir_segs[-1]):
+        return "show"
+    file_segs = _parts(target_path)
+    if file_segs and _EPISODE_FILE_RE.search(file_segs[-1]):
+        return "show"
+    return "movie"
 
 
 def mkdir_recording_created(target_dir: str, stop_at: Optional[str] = None) -> list[str]:
@@ -259,10 +296,15 @@ class _PendingEntry:
     created_dirs: list[str]
     recreated_at: float
     last_error: Optional[str] = None
+    media_kind: Optional[MediaKind] = None
     located_servers: set[str] = field(default_factory=set)
     located_at: Optional[float] = None
     tracked_folders: list[TrackedPlexFolder] = field(default_factory=list)
     generation: int = 1
+
+    @property
+    def is_scan_only(self) -> bool:
+        return not self.created_dirs
 
     def to_schema(self) -> PendingCleanupStatus:
         return PendingCleanupStatus(
@@ -279,6 +321,7 @@ class _PendingEntry:
             "created_dirs": list(self.created_dirs),
             "recreated_at": self.recreated_at,
             "last_error": self.last_error,
+            "media_kind": self.media_kind,
         }
 
     @classmethod
@@ -290,12 +333,19 @@ class _PendingEntry:
         created = _sort_inner_to_outer([x for x in raw_created if isinstance(x, str)]) if isinstance(raw_created, list) else []
         raw_root = raw.get("mp_root")
         ts = raw.get("recreated_at")
+        raw_kind = raw.get("media_kind")
+        if raw_kind in {"movie", "show"}:
+            media_kind: Optional[MediaKind] = raw_kind
+        else:
+            segs = _parts(mp_dir)
+            media_kind = "show" if (segs and _SEASON_DIR_RE.match(segs[-1])) else None
         return cls(
             mp_dir=mp_dir,
             mp_root=normalize_posix_path(raw_root) if isinstance(raw_root, str) and raw_root else None,
             created_dirs=created or [mp_dir],
             recreated_at=float(ts) if ts is not None else now,
             last_error=raw["last_error"] if isinstance(raw.get("last_error"), str) else None,
+            media_kind=media_kind,
         )
 
 
@@ -305,6 +355,9 @@ class RecreationPlan:
     is_dir_target: bool
     mp_dir: str
     mp_root: Optional[str]
+    allow_recreate: bool = True
+    destination_status: str = "deleted"
+    media_kind: Optional[MediaKind] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -312,6 +365,7 @@ class CachedLibraryContext:
     servers: tuple[PlexServerStatus, ...] = ()
     configured_local_roots: tuple[str, ...] = ()
     config_read_error: bool = False
+    directory_media_types: tuple[tuple[str, MediaKind], ...] = ()
 
     @property
     def should_protect(self) -> bool:
@@ -326,6 +380,15 @@ class CachedLibraryContext:
             or any(lib.is_multi_root and lib.type in SUPPORTED_SECTION_TYPES for lib in s.libraries)
             for s in self.servers
         )
+
+    def all_media_libraries(self) -> list[tuple[str, PlexLibraryInfo]]:
+        return [
+            (s.name, lib)
+            for s in self.servers
+            if s.libraries_synced_at is not None and s.libraries_error is None
+            for lib in s.libraries
+            if lib.type in SUPPORTED_SECTION_TYPES
+        ]
 
     def multi_root_libraries(self) -> list[tuple[str, PlexLibraryInfo]]:
         return [
@@ -352,12 +415,14 @@ class DeleteSyncManager:
         wake_worker: Callable[[], None],
         clock: Callable[[], float] = time.time,
         settle_seconds: float = SCAN_SETTLE_SECONDS,
+        unfound_settle_seconds: float = UNFOUND_SETTLE_SECONDS,
     ) -> None:
         self._client = client
         self._save_pending = save_pending
         self._wake_worker = wake_worker
         self._clock = clock
         self._settle_seconds = max(1.0, float(settle_seconds))
+        self._unfound_settle_seconds = max(1.0, float(unfound_settle_seconds))
 
         # _lock 仅保护极短内存状态读写，严禁持锁做磁盘、网络或数据库 I/O。
         self._lock = threading.RLock()
@@ -404,7 +469,7 @@ class DeleteSyncManager:
             s.name for s in context.servers if prev_hosts.get(s.name) and prev_hosts[s.name] != s.host
         }
         valid_sections: dict[str, set[str]] = {
-            s.name: {lib.id for lib in s.libraries if lib.is_multi_root and lib.type in SUPPORTED_SECTION_TYPES}
+            s.name: {lib.id for lib in s.libraries if lib.type in SUPPORTED_SECTION_TYPES}
             for s in context.servers
             if s.libraries_synced_at is not None and s.libraries_error is None
         }
@@ -439,7 +504,7 @@ class DeleteSyncManager:
 
     def pending_dirs(self) -> list[str]:
         with self._lock:
-            return sorted(self._pending.keys())
+            return sorted(k for k, e in self._pending.items() if e.created_dirs)
 
     def unlocated_debounce_remaining(self, debounce_seconds: float) -> float:
         with self._lock:
@@ -448,7 +513,7 @@ class DeleteSyncManager:
 
     def get_status(self) -> DeleteSyncStatus:
         with self._lock:
-            entries = sorted(self._pending.values(), key=lambda item: item.recreated_at)
+            entries = sorted((e for e in self._pending.values() if e.created_dirs), key=lambda item: item.recreated_at)
             return DeleteSyncStatus(active=self._active, pending_cleanups=[e.to_schema() for e in entries])
 
     def _mark_dirty_locked(self) -> None:
@@ -462,7 +527,11 @@ class DeleteSyncManager:
                 if not self._pending_dirty:
                     return
                 seq = self._persist_seq
-                payload = [e.to_persisted() for e in sorted(self._pending.values(), key=lambda x: x.recreated_at)]
+                payload = [
+                    e.to_persisted()
+                    for e in sorted(self._pending.values(), key=lambda x: x.recreated_at)
+                    if e.created_dirs
+                ]
             try:
                 self._save_pending(payload)
             except Exception as exc:  # noqa: BLE001
@@ -473,14 +542,20 @@ class DeleteSyncManager:
                     self._pending_dirty = False
 
     def plan_event(self, event_data: Any) -> Optional[RecreationPlan]:
-        """无锁、零 I/O 判断是否需要补文件夹，旧记录缺省存储字段时按 local 处理。"""
+        """无锁、零 I/O 判断是否需要补文件夹或发局部扫描，旧记录缺省存储字段时按 local 处理。"""
         if not self._active:
             return None
         ctx = self._context
-        if not ctx.should_protect:
-            return None
         data = event_data.model_dump(mode="python") if isinstance(event_data, BaseModel) else (dict(event_data) if isinstance(event_data, Mapping) else None)
-        if data is None or data.get("destination_status") not in _ELIGIBLE_DEST_STATUSES:
+        if data is None:
+            return None
+        dest_status = data.get("destination_status")
+        if dest_status not in _ELIGIBLE_DEST_STATUSES:
+            return None
+        allow_recreate = ctx.should_protect
+        if dest_status == "failed" and not allow_recreate:
+            return None
+        if dest_status == "deleted" and not allow_recreate and not ctx.servers:
             return None
         raw_dest = data.get("dest")
         if not isinstance(raw_dest, str) or not raw_dest.strip():
@@ -502,10 +577,23 @@ class DeleteSyncManager:
         if not target_path or not mp_dir or mp_dir == "/":
             return None
         roots = [r for r in ctx.configured_local_roots if _is_descendant(mp_dir, r)]
-        return RecreationPlan(target_path, is_dir, mp_dir, max(roots, key=lambda r: len(_parts(r))) if roots else None)
+        media_kind = _infer_media_kind(
+            data, mp_dir=mp_dir, target_path=target_path, directory_media_types=ctx.directory_media_types
+        )
+        return RecreationPlan(
+            target_path,
+            is_dir,
+            mp_dir,
+            max(roots, key=lambda r: len(_parts(r))) if roots else None,
+            allow_recreate=allow_recreate,
+            destination_status=str(dest_status),
+            media_kind=media_kind,
+        )
 
     def _propagate_ancestors_locked(self, newly_created: list[str]) -> None:
         for e in self._pending.values():
+            if e.is_scan_only:
+                continue
             extra = [
                 d for d in newly_created
                 if _is_descendant(e.mp_dir, d, strict=False)
@@ -515,9 +603,17 @@ class DeleteSyncManager:
             if extra:
                 e.created_dirs = _sort_inner_to_outer(e.created_dirs + extra)
 
-    def _reset_recreated_locked(self, entry: _PendingEntry, created: list[str], now: float, mp_root: Optional[str]) -> None:
+    def _reset_recreated_locked(
+        self,
+        entry: _PendingEntry,
+        created: list[str],
+        now: float,
+        mp_root: Optional[str],
+        media_kind: Optional[MediaKind] = None,
+    ) -> None:
         entry.created_dirs = _sort_inner_to_outer(entry.created_dirs + created)
         entry.mp_root = entry.mp_root or mp_root
+        entry.media_kind = media_kind or entry.media_kind
         entry.recreated_at = now
         entry.last_error = None
         entry.located_servers.clear()
@@ -526,45 +622,74 @@ class DeleteSyncManager:
         entry.generation += 1
 
     def execute_plan_on_fs_thread(self, plan: RecreationPlan) -> bool:
-        """在专属单线程上只补文件夹并一并补回同剧被连带删除的未收尾季文件夹。"""
+        """在专属单线程上补文件夹（满足保护条件时），或登记仅发局部扫描的待办。"""
         target_missing = not os.path.lexists(plan.target_path)
-        if not (target_missing if plan.is_dir_target else (target_missing and not os.path.lexists(plan.mp_dir))):
-            return False
-        created = mkdir_recording_created(plan.mp_dir, stop_at=plan.mp_root)
-        if not created:
+        folder_gone = target_missing if plan.is_dir_target else (target_missing and not os.path.lexists(plan.mp_dir))
+        if plan.allow_recreate and folder_gone:
+            created = mkdir_recording_created(plan.mp_dir, stop_at=plan.mp_root)
+            if created:
+                now = self._clock()
+                with self._lock:
+                    existing = self._pending.get(plan.mp_dir)
+                    if existing is None:
+                        self._pending[plan.mp_dir] = _PendingEntry(
+                            plan.mp_dir, plan.mp_root, created, now, media_kind=plan.media_kind
+                        )
+                    else:
+                        self._reset_recreated_locked(existing, created, now, plan.mp_root, plan.media_kind)
+                    self._propagate_ancestors_locked(created)
+                    siblings = [
+                        (e.mp_dir, e.mp_root)
+                        for e in self._pending.values()
+                        if e.created_dirs and e.mp_dir != plan.mp_dir and any(_is_descendant(e.mp_dir, anc) for anc in created)
+                    ]
+                    if self._first_unlocated_at is None:
+                        self._first_unlocated_at = now
+                    self._mark_dirty_locked()
+
+                logger.info(f"Cirvel 已补回空文件夹以保护混合库 STRM：{plan.mp_dir}（新建 {len(created)} 层）")
+
+                for sibling_dir, sibling_root in siblings:
+                    if os.path.lexists(sibling_dir):
+                        continue
+                    recreated = mkdir_recording_created(sibling_dir, stop_at=sibling_root)
+                    if recreated:
+                        with self._lock:
+                            if (sib := self._pending.get(sibling_dir)) is not None:
+                                self._reset_recreated_locked(sib, recreated, now, sibling_root)
+                                self._propagate_ancestors_locked(recreated)
+                                self._mark_dirty_locked()
+                        logger.info(f"Cirvel 已一并补回同一部剧被连带删除的空季文件夹：{sibling_dir}")
+
+                self._wake_worker()
+                return True
+
+        if plan.destination_status != "deleted":
             return False
 
+        # 只要本地媒体库文件删除成功，单集、单目录库或文件夹仍在磁盘上时均排入局部扫描。
         now = self._clock()
         with self._lock:
             existing = self._pending.get(plan.mp_dir)
             if existing is None:
-                self._pending[plan.mp_dir] = _PendingEntry(plan.mp_dir, plan.mp_root, created, now)
-            else:
-                self._reset_recreated_locked(existing, created, now, plan.mp_root)
-            self._propagate_ancestors_locked(created)
-            siblings = [
-                (e.mp_dir, e.mp_root)
-                for e in self._pending.values()
-                if e.mp_dir != plan.mp_dir and any(_is_descendant(e.mp_dir, anc) for anc in created)
-            ]
+                self._pending[plan.mp_dir] = _PendingEntry(
+                    plan.mp_dir, plan.mp_root, [], now, media_kind=plan.media_kind
+                )
+            elif existing.is_scan_only:
+                existing.recreated_at = now
+                existing.media_kind = plan.media_kind or existing.media_kind
+                existing.located_servers.clear()
+                existing.located_at = None
+                existing.tracked_folders = []
+                existing.generation += 1
+            elif existing.located_servers:
+                existing.media_kind = plan.media_kind or existing.media_kind
+                existing.located_servers.clear()
+                existing.located_at = None
+                existing.tracked_folders = []
+                existing.generation += 1
             if self._first_unlocated_at is None:
                 self._first_unlocated_at = now
-            self._mark_dirty_locked()
-
-        logger.info(f"Cirvel 已补回空文件夹以保护混合库 STRM：{plan.mp_dir}（新建 {len(created)} 层）")
-
-        for sibling_dir, sibling_root in siblings:
-            if os.path.lexists(sibling_dir):
-                continue
-            recreated = mkdir_recording_created(sibling_dir, stop_at=sibling_root)
-            if recreated:
-                with self._lock:
-                    if (sib := self._pending.get(sibling_dir)) is not None:
-                        self._reset_recreated_locked(sib, recreated, now, sibling_root)
-                        self._propagate_ancestors_locked(recreated)
-                        self._mark_dirty_locked()
-                logger.info(f"Cirvel 已一并补回同一部剧被连带删除的空季文件夹：{sibling_dir}")
-
         self._wake_worker()
         return True
 
@@ -607,27 +732,32 @@ class DeleteSyncManager:
 
     def _locate_batch(
         self,
-        unlocated: list[tuple[str, int, frozenset[str]]],
+        unlocated: list[tuple[str, int, frozenset[str], Optional[MediaKind]]],
         ctx: CachedLibraryContext,
         endpoints: dict[str, PlexServerEndpoint],
         *,
         should_stop: Callable[[], bool],
     ) -> bool:
-        """每个尚待检查的多目录电影/剧集库只读一次，建末尾文件夹名索引后 O(1) 匹配全部待办。"""
+        """每个尚待检查且类型匹配的电影/剧集库只读一次，建末尾文件夹名索引后 O(1) 匹配全部待办。"""
         server_names = {s.name for s in ctx.servers}
         if not server_names:
             return ctx.config_read_error
 
         unsynced = {s.name for s in ctx.servers if s.libraries_synced_at is None or s.libraries_error is not None}
         missing_ep = {s.name for s in ctx.servers if s.name not in unsynced and s.name not in endpoints}
-        needed_servers = {name for _d, _g, done in unlocated for name in (server_names - done)}
-        server_errors: dict[str, str] = {}
-        discovered: dict[str, list[TrackedPlexFolder]] = {mp_dir: [] for mp_dir, _, _ in unlocated}
+        needed_types_by_server: dict[str, set[str]] = {}
+        for _d, _g, done, media_kind in unlocated:
+            types = {media_kind} if media_kind is not None else set(SUPPORTED_SECTION_TYPES)
+            for name in server_names - done:
+                needed_types_by_server.setdefault(name, set()).update(types)
 
-        for srv_name, lib in ctx.multi_root_libraries():
+        server_type_errors: dict[tuple[str, str], str] = {}
+        discovered: dict[str, list[TrackedPlexFolder]] = {mp_dir: [] for mp_dir, _, _, _ in unlocated}
+
+        for srv_name, lib in ctx.all_media_libraries():
             if should_stop():
                 return False
-            if srv_name not in needed_servers:
+            if lib.type not in needed_types_by_server.get(srv_name, ()):
                 continue
             ep = endpoints.get(srv_name)
             if ep is None:
@@ -636,7 +766,9 @@ class DeleteSyncManager:
             try:
                 parts = self._client.fetch_section_active_parts(ep, lib.id, lib.type)
             except PlexClientError as exc:
-                server_errors.setdefault(srv_name, f"读取 Plex「{srv_name}」媒体库「{lib.title}」失败：{exc}")
+                server_type_errors.setdefault(
+                    (srv_name, lib.type), f"读取 Plex「{srv_name}」媒体库「{lib.title}」失败：{exc}"
+                )
                 continue
             if should_stop():
                 return False
@@ -648,8 +780,8 @@ class DeleteSyncManager:
                 locations=lib.locations,
             )
 
-            for mp_dir, _gen, done in unlocated:
-                if srv_name in done:
+            for mp_dir, _gen, done, media_kind in unlocated:
+                if srv_name in done or (media_kind is not None and media_kind != lib.type):
                     continue
                 folded_mp = _fold_parts(_parts(mp_dir))
                 if not folded_mp:
@@ -679,17 +811,16 @@ class DeleteSyncManager:
         if should_stop():
             return False
 
-        clean_servers = needed_servers - unsynced - missing_ep - set(server_errors)
-        reason = (
+        base_reason = (
             f"尚未获取到 Plex（{'、'.join(sorted(unsynced))}）的媒体库列表，恢复后会自动继续"
             if unsynced
             else f"Plex（{'、'.join(sorted(missing_ep))}）当前不可用，恢复后会自动继续"
             if missing_ep
-            else next(iter(server_errors.values()), None)
+            else None
         )
         now = self._clock()
         with self._lock:
-            for mp_dir, gen, _done in unlocated:
+            for mp_dir, gen, done, media_kind in unlocated:
                 live = self._pending.get(mp_dir)
                 if live is None or live.generation != gen:
                     continue
@@ -698,12 +829,24 @@ class DeleteSyncManager:
                     if (tf.server_name, tf.section_id, tf.plex_dir) not in existing:
                         live.tracked_folders.append(tf)
                         existing.add((tf.server_name, tf.section_id, tf.plex_dir))
-                live.located_servers.update(clean_servers)
+                entry_types = {media_kind} if media_kind is not None else set(SUPPORTED_SECTION_TYPES)
+                entry_err = base_reason
+                for srv_name in server_names - done:
+                    if srv_name in unsynced or srv_name in missing_ep:
+                        continue
+                    err_for_srv = next(
+                        (server_type_errors[(srv_name, t)] for t in sorted(entry_types) if (srv_name, t) in server_type_errors),
+                        None,
+                    )
+                    if err_for_srv is not None:
+                        entry_err = entry_err or err_for_srv
+                    else:
+                        live.located_servers.add(srv_name)
                 if server_names.issubset(live.located_servers):
                     live.located_at = live.located_at if live.located_at is not None else now
                     live.last_error = None
                 else:
-                    live.last_error = reason
+                    live.last_error = entry_err
         return bool(unsynced)
 
     def _next_poll_delay_locked(
@@ -717,13 +860,16 @@ class DeleteSyncManager:
         if not located_all:
             return _backoff_interval(max(0.0, now - e.recreated_at))
 
+        if e.is_scan_only:
+            return _backoff_interval(max(0.0, now - e.recreated_at))
+
         if not e.tracked_folders:
             elapsed = max(0.0, now - e.recreated_at)
             if not all_readable:
                 return _backoff_interval(elapsed)
-            if elapsed < self._settle_seconds:
-                return max(_MIN_POLL_SECONDS, self._settle_seconds - elapsed)
-            return _backoff_interval(elapsed - self._settle_seconds)
+            if elapsed < self._unfound_settle_seconds:
+                return max(_MIN_POLL_SECONDS, self._unfound_settle_seconds - elapsed)
+            return _backoff_interval(elapsed - self._unfound_settle_seconds)
 
         unconfirmed = [tf for tf in e.tracked_folders if not tf.confirmed_gone]
         if not unconfirmed:
@@ -745,11 +891,13 @@ class DeleteSyncManager:
         should_stop: Callable[[], bool] = lambda: False,
     ) -> ProcessRoundSummary:
         """
-        推进全部待清理空文件夹一轮：
-        1. 找到过且全部确认消失：立即 rmdir；
-        2. 找到过但未全部消失：扫描成功发出满 settle_seconds，相关 Plex 已结束扫描，
+        推进全部待清理空文件夹与仅局部扫描待办一轮：
+        1. 仅局部扫描待办：查库命中并成功发完局部扫描（或未命中）即刻移出；
+        2. 补回文件夹且找到过并全部确认消失：立即 rmdir；
+        3. 补回文件夹且找到过但未全部消失：扫描成功发出满 settle_seconds（2 分钟），相关 Plex 已结束扫描，
            且之后又成功查询过一次条目状态后 rmdir；扫描未发成或连不上则留着并在恢复后重发；
-        3. 一开始未找到：最后一次补回满 settle_seconds，所有多目录库都已读到且均不在扫描时 rmdir。
+        4. 补回文件夹且一开始未找到：最后一次补回满 unfound_settle_seconds（30 秒），所有多目录库都已读到
+           且整台 Plex 不在扫描时 rmdir。
         """
         if should_stop():
             return ProcessRoundSummary(None, False)
@@ -764,8 +912,8 @@ class DeleteSyncManager:
 
         with self._lock:
             active: list[tuple[str, int]] = [(e.mp_dir, e.generation) for e in self._pending.values()]
-            unlocated: list[tuple[str, int, frozenset[str]]] = [
-                (e.mp_dir, e.generation, frozenset(e.located_servers))
+            unlocated: list[tuple[str, int, frozenset[str], Optional[MediaKind]]] = [
+                (e.mp_dir, e.generation, frozenset(e.located_servers), e.media_kind)
                 for e in self._pending.values()
                 if not server_names.issubset(e.located_servers)
             ]
@@ -829,15 +977,16 @@ class DeleteSyncManager:
                             tf.last_error = None
                         else:
                             tf.last_error = scan_err[skey]
-                    if not tf.confirmed_gone and tf.scan_sent_at is not None:
+                    if not e.is_scan_only and not tf.confirmed_gone and tf.scan_sent_at is not None:
                         watch_keys.setdefault((tf.server_name, tf.section_id, tf.section_type), set()).update(tf.watched_rating_keys)
                         if (now - tf.scan_sent_at) >= self._settle_seconds:
                             scan_check_servers.add(tf.server_name)
                 if (
-                    all_readable
+                    not e.is_scan_only
+                    and all_readable
                     and server_names.issubset(e.located_servers)
                     and not e.tracked_folders
-                    and (now - e.recreated_at) >= self._settle_seconds
+                    and (now - e.recreated_at) >= self._unfound_settle_seconds
                 ):
                     scan_check_servers.update(multi_root_servers)
 
@@ -881,6 +1030,13 @@ class DeleteSyncManager:
         with self._lock:
             for e in _live():
                 located_all = server_names.issubset(e.located_servers)
+                if e.is_scan_only:
+                    if (not server_names and not ctx.config_read_error) or (
+                        located_all and all(tf.scan_sent_at is not None for tf in e.tracked_folders)
+                    ):
+                        self._pending.pop(e.mp_dir, None)
+                    continue
+
                 # 全部已定位后先清掉历史临时错误，仅保留本轮仍未解决的新错误。
                 err = None if located_all else e.last_error
                 for tf in e.tracked_folders:
@@ -921,7 +1077,7 @@ class DeleteSyncManager:
                     settled = (
                         all_readable
                         and located_all
-                        and (now - e.recreated_at) >= self._settle_seconds
+                        and (now - e.recreated_at) >= self._unfound_settle_seconds
                         and all(server_idle.get(srv_name) is True for srv_name in multi_root_servers)
                     )
                 else:

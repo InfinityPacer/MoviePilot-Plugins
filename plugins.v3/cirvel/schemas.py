@@ -8,7 +8,7 @@ from typing import Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
-ServerKind = Literal["official_plex", "cirvel_legacy", "cirvel_integration", "unknown"]
+ServerKind = Literal["cirvel_legacy", "cirvel_integration", "not_cirvel", "unknown"]
 
 
 class IntegrationInfo(BaseModel):
@@ -168,14 +168,21 @@ class CleanupTask(BaseModel):
     title: str = Field(description="展示用片名或文件名")
     created_at: float = Field(description="创建时间戳")
     event_key: Optional[str] = Field(default=None, description="来源事件去重键")
+    request_id: Optional[str] = Field(default=None, description="同一次删除请求的关联标识")
     server_key: Optional[str] = Field(default=None, description="来源 Cirvel 服务器键")
     part_path: Optional[str] = Field(default=None, description="Plex 被删文件路径")
+    part_kind: Literal["local", "strm"] = Field(default="local", description="Plex 被删文件种类")
     part_size: Optional[int] = Field(default=None, description="Plex 被删文件大小")
     item_type: Optional[str] = Field(default=None, description="媒体条目类型，如 movie 或 episode")
     library_id: Optional[str] = Field(default=None, description="所属 Plex 媒体库编号")
     history_src: Optional[str] = Field(default=None, description="历史页删除的源文件路径")
     history_src_dev: Optional[int] = Field(default=None, description="历史页源文件设备号")
+    history_src_size: Optional[int] = Field(default=None, description="历史页删除记录的源文件大小")
+    history_hash: Optional[str] = Field(default=None, description="历史页删除记录的种子哈希")
     history_id: Optional[int] = Field(default=None, description="历史页记录编号")
+    anchor_name: Optional[str] = Field(default=None, description="缓存的主种名称，供主种移除后重试继续匹配另存辅种")
+    anchor_total_size: Optional[int] = Field(default=None, description="缓存的主种总字节数")
+    anchor_rel_path: Optional[str] = Field(default=None, description="缓存的种子内相对文件路径")
     bound_history: Optional[TaskHistoryItem] = Field(default=None, description="首次匹配绑定的主整理记录")
     files: list[TaskFileItem] = Field(default_factory=list, description="待删本地文件清单")
     torrents: list[TaskTorrentItem] = Field(default_factory=list, description="待收尾关联种子清单")
@@ -223,7 +230,14 @@ class RecentCleanupActivity(BaseModel):
     kept_torrents: list[str] = Field(default_factory=list, description="因仍有其余视频而保留的种子标识")
     removed_dirs: list[str] = Field(default_factory=list, description="移除种子后已清理的空文件夹")
     deleted_history_ids: list[int] = Field(default_factory=list, description="已删除的整理记录编号")
+    item_count: int = Field(default=1, ge=1, description="同一次删除合并展示的条目数")
     completed_at: float = Field(description="完成时间戳")
+
+
+class CleanupTaskActionRequest(BaseModel):
+    """联动清理任务「立即重试」或「忽略」接口的请求体。"""
+
+    task_id: str = Field(description="待处理任务或事项标识")
 
 
 class LinkedCleanupStatus(BaseModel):

@@ -112,8 +112,9 @@ def test_lan_https_uses_host_request_utils_with_verify_false_and_header_only_tok
     assert "LEAKED" not in ep.host
 
     res = client.probe_server(ep)
-    assert res.kind == "official_plex"
+    assert res.kind == "not_cirvel"
     assert res.server_id == "lan-plex-id"
+    assert res.error and "Cirvel" in res.error
     assert adapter.calls
     for call in adapter.calls:
         assert call.method == "GET"
@@ -123,7 +124,7 @@ def test_lan_https_uses_host_request_utils_with_verify_false_and_header_only_tok
         assert "LEAKED" not in call.url
 
 
-def test_probe_distinguishes_official_legacy_integration_and_unknown() -> None:
+def test_probe_distinguishes_not_cirvel_legacy_integration_and_unknown() -> None:
     client1, _ = _make_client(
         lambda req: (
             200,
@@ -209,28 +210,17 @@ def test_fetch_section_active_parts_large_paginated_library_and_skips_missing_me
     [
         "empty_with_positive_total",
         "missing_metadata_with_positive_total",
-        "total_changes_mid_pagination",
-        "duplicate_rating_key_across_pages",
         "size_mismatch",
         "missing_total_size",
         "http_500",
     ],
 )
-def test_fetch_section_active_parts_rejects_incomplete_or_mutating_responses(case: str) -> None:
-    page_calls = {"n": 0}
-
+def test_fetch_section_active_parts_rejects_incomplete_responses(case: str) -> None:
     def handler(_req: _RecordedRequest):
-        page_calls["n"] += 1
         if case == "empty_with_positive_total":
             return 200, {"MediaContainer": {"totalSize": 900, "size": 0, "Metadata": []}}
         if case == "missing_metadata_with_positive_total":
             return 200, {"MediaContainer": {"totalSize": 900, "size": 0}}
-        if case == "total_changes_mid_pagination":
-            if page_calls["n"] == 1:
-                return 200, {"MediaContainer": {"totalSize": 2, "size": 1, "Metadata": [{"ratingKey": "1", "Media": [{"Part": [{"file": "/a/1.mp4"}]}]}]}}
-            return 200, {"MediaContainer": {"totalSize": 3, "size": 1, "Metadata": [{"ratingKey": "2", "Media": [{"Part": [{"file": "/a/2.mp4"}]}]}]}}
-        if case == "duplicate_rating_key_across_pages":
-            return 200, {"MediaContainer": {"totalSize": 2, "size": 1, "Metadata": [{"ratingKey": "1", "Media": [{"Part": [{"file": "/a/1.mp4"}]}]}]}}
         if case == "size_mismatch":
             return 200, {"MediaContainer": {"totalSize": 2, "size": 2, "Metadata": [{"ratingKey": "1", "Media": [{"Part": [{"file": "/a/1.mp4"}]}]}]}}
         if case == "missing_total_size":
@@ -241,6 +231,49 @@ def test_fetch_section_active_parts_rejects_incomplete_or_mutating_responses(cas
     ep = PlexServerEndpoint("Plex", "http://127.0.0.1:32400", "tok")
     with pytest.raises(PlexClientError):
         client.fetch_section_active_parts(ep, "5", "movie", page_size=1)
+
+
+def test_fetch_section_active_parts_tolerates_total_and_order_changes_until_last_page() -> None:
+    """翻页中途总数增减或条目移位重复时不作废，翻到最后一页即视为完整。"""
+    ep = PlexServerEndpoint("Plex", "http://127.0.0.1:32400", "tok")
+
+    # 1. 翻页途中总数增长（2 -> 3），继续翻到新末尾
+    calls_grow = {"n": 0}
+
+    def grow_handler(_req: _RecordedRequest):
+        calls_grow["n"] += 1
+        if calls_grow["n"] == 1:
+            return 200, {"MediaContainer": {"totalSize": 2, "size": 1, "Metadata": [{"ratingKey": "1", "Media": [{"Part": [{"file": "/a/1.mp4"}]}]}]}}
+        if calls_grow["n"] == 2:
+            return 200, {"MediaContainer": {"totalSize": 3, "size": 1, "Metadata": [{"ratingKey": "2", "Media": [{"Part": [{"file": "/a/2.mp4"}]}]}]}}
+        return 200, {"MediaContainer": {"totalSize": 3, "size": 1, "Metadata": [{"ratingKey": "3", "Media": [{"Part": [{"file": "/a/3.mp4"}]}]}]}}
+
+    c_grow, _ = _make_client(grow_handler)
+    assert [p.part_file for p in c_grow.fetch_section_active_parts(ep, "5", "movie", page_size=1)] == ["/a/1.mp4", "/a/2.mp4", "/a/3.mp4"]
+
+    # 2. 翻页途中总数缩小导致下一页 start >= totalSize 且 Metadata 为空 -> 正常结束
+    calls_shrink = {"n": 0}
+
+    def shrink_handler(_req: _RecordedRequest):
+        calls_shrink["n"] += 1
+        if calls_shrink["n"] == 1:
+            return 200, {"MediaContainer": {"totalSize": 2, "size": 1, "Metadata": [{"ratingKey": "1", "Media": [{"Part": [{"file": "/a/1.mp4"}]}]}]}}
+        return 200, {"MediaContainer": {"totalSize": 1, "size": 0, "Metadata": []}}
+
+    c_shrink, _ = _make_client(shrink_handler)
+    assert [p.part_file for p in c_shrink.fetch_section_active_parts(ep, "5", "movie", page_size=1)] == ["/a/1.mp4"]
+
+    # 3. 翻页途中顺序变化导致 ratingKey 跨页重复 -> 去重不报错
+    calls_dup = {"n": 0}
+
+    def dup_handler(_req: _RecordedRequest):
+        calls_dup["n"] += 1
+        if calls_dup["n"] == 1:
+            return 200, {"MediaContainer": {"totalSize": 2, "size": 1, "Metadata": [{"ratingKey": "1", "Media": [{"Part": [{"file": "/a/1.mp4"}]}]}]}}
+        return 200, {"MediaContainer": {"totalSize": 2, "size": 1, "Metadata": [{"ratingKey": "1", "Media": [{"Part": [{"file": "/a/1.mp4"}]}]}]}}
+
+    c_dup, _ = _make_client(dup_handler)
+    assert [p.part_file for p in c_dup.fetch_section_active_parts(ep, "5", "movie", page_size=1)] == ["/a/1.mp4"]
 
 
 def test_fetch_section_items_active_parts_verifies_pagination_params_and_skips_deleted_at() -> None:

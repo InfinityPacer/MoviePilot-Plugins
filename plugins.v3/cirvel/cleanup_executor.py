@@ -31,8 +31,8 @@ from .downloader_bridge import DownloaderBridge, DownloaderInventory, Downloader
 from .schemas import AttentionItem, CleanupTask, RecentCleanupActivity, TaskHistoryItem
 
 DEFAULT_PROTECTED_TAGS: tuple[str, ...] = ("H&R",)
-HOURLY_RETRY_SECONDS: float = 3600.0
-_RETRY_BACKOFF: tuple[float, ...] = (15.0, 30.0, 60.0, 120.0, 300.0)
+RETRY_INTERVAL_SECONDS: float = 600.0
+_RETRY_BACKOFF: tuple[float, ...] = (15.0, 30.0, 60.0, 120.0, 300.0, 600.0)
 _MAX_PROCESSED_EVENTS = 2048
 _MAX_LOG_ITEMS = 100
 _TAG_SPLIT_RE = re.compile(r"[,，;；\r\n]+")
@@ -45,7 +45,7 @@ class _TaskError(RuntimeError):
 
 
 class RetryableStepError(_TaskError):
-    """可恢复条件不满足，任务留在任务表中按退避或每小时重查。"""
+    """可恢复条件不满足，任务留在任务表中按退避或每 10 分钟重查。"""
 
 
 class PermanentBlockError(_TaskError):
@@ -106,8 +106,33 @@ def is_video_path(path: str, video_exts: frozenset[str]) -> bool:
     return bool((suf := PurePosixPath(normalize_posix_path(path)).suffix.lower()) and suf in video_exts)
 
 
-def check_path_gone(path: str, *, expected_dev: Optional[int] = None) -> Literal["present", "gone", "unreadable"]:
-    """文件不存在且往上第一个还在的文件夹读得到，并且非空或设备号一致算不在了；否则当作掉盘。"""
+def has_valid_size(size: Optional[int]) -> bool:
+    return size is not None and size > 0
+
+
+def sizes_match(a: Optional[int], b: Optional[int]) -> bool:
+    """两边都有有效字节大小时才比对大小，缺任一侧即放行。"""
+    return not (has_valid_size(a) and has_valid_size(b)) or a == b
+
+
+def _probe_dir(path: str) -> Literal["nonempty", "empty", "missing", "unreadable"]:
+    try:
+        st = os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return "missing"
+    except OSError:
+        return "unreadable"
+    if not stat.S_ISDIR(st.st_mode):
+        return "unreadable"
+    try:
+        with os.scandir(path) as it:
+            return "empty" if next(it, None) is None else "nonempty"
+    except OSError:
+        return "unreadable"
+
+
+def check_path_gone(path: str, *, roots: Sequence[str] = ()) -> Literal["present", "gone", "unreadable"]:
+    """文件不存在且所在的下载目录或媒体库根目录可读且非空算不在了；中间文件夹空了不算掉盘。"""
     if not (norm := normalize_posix_path(path)):
         return "unreadable"
     try:
@@ -118,41 +143,36 @@ def check_path_gone(path: str, *, expected_dev: Optional[int] = None) -> Literal
     except OSError:
         return "unreadable"
 
-    immediate_parent = cur = PurePosixPath(norm).parent
+    matched_roots = [
+        r for raw in roots
+        if (r := normalize_posix_path(raw)) and r != "/" and norm != r and is_relative_to(norm, r)
+    ]
+    if matched_roots:
+        root = max(matched_roots, key=lambda r: len(path_parts(r)))
+        return "gone" if _probe_dir(root) == "nonempty" else "unreadable"
+
+    cur = PurePosixPath(norm).parent
     while (cur_str := cur.as_posix()) and cur_str != "/":
-        try:
-            st = os.stat(cur_str)
-        except (FileNotFoundError, NotADirectoryError):
-            if cur.parent == cur:
-                break
-            cur = cur.parent
-            continue
-        except OSError:
-            return "unreadable"
-        if not stat.S_ISDIR(st.st_mode):
-            return "unreadable"
-        try:
-            with os.scandir(cur_str) as it:
-                is_empty = next(it, None) is None
-        except OSError:
-            return "unreadable"
-        if not is_empty:
+        state = _probe_dir(cur_str)
+        if state == "nonempty":
             return "gone"
-        if expected_dev is not None:
-            return "gone" if st.st_dev == expected_dev else "unreadable"
-        return "gone" if cur == immediate_parent else "unreadable"
+        if state == "unreadable":
+            return "unreadable"
+        if cur.parent == cur:
+            break
+        cur = cur.parent
     return "unreadable"
 
 
-def check_torrent_guard(torrent: TorrentSnapshot, *, protected_tags_folded: frozenset[str], hourly_retry_seconds: float = HOURLY_RETRY_SECONDS) -> None:
+def check_torrent_guard(torrent: TorrentSnapshot, *, protected_tags_folded: frozenset[str], retry_interval_seconds: float = RETRY_INTERVAL_SECONDS) -> None:
     """单一种子准入守卫：核对保护标签与是否从未下完过。"""
     loc = torrent.mapped_content_path or torrent.mapped_save_path
     if protected_tags_folded:
         for tag in torrent.tags:
             if (cleaned := tag.strip()) and cleaned.casefold() in protected_tags_folded:
-                raise RetryableStepError(f"种子「{torrent.name}」带有保护标签「{cleaned}」，暂时不删，每小时会自动重查，如需清理请先去掉这个标签", retry_delay_seconds=hourly_retry_seconds, location=loc, size=torrent.total_size)
+                raise RetryableStepError(f"种子「{torrent.name}」带有保护标签「{cleaned}」，暂时不删，每 10 分钟会自动重查，如需清理请先去掉这个标签", retry_delay_seconds=retry_interval_seconds, location=loc, size=torrent.total_size)
     if torrent.is_never_completed:
-        raise RetryableStepError(f"种子「{torrent.name}」还没有下载完成，暂时不删，每小时会自动重查，下完后会自动继续", retry_delay_seconds=hourly_retry_seconds, location=loc, size=torrent.total_size)
+        raise RetryableStepError(f"种子「{torrent.name}」还没有下载完成，暂时不删，每 10 分钟会自动重查，下完后会自动继续", retry_delay_seconds=retry_interval_seconds, location=loc, size=torrent.total_size)
 
 
 def build_history_snapshot(record: Any, *, fallback_dest_size: Optional[int] = None) -> TaskHistoryItem:
@@ -219,12 +239,12 @@ class CleanupExecutor:
         save_processed_events: Callable[[list[str]], None] = lambda _: None,
         save_state_log: Callable[[dict[str, Any]], None] = lambda _: None,
         clock: Callable[[], float] = time.time,
-        hourly_retry_seconds: float = HOURLY_RETRY_SECONDS,
+        retry_interval_seconds: float = RETRY_INTERVAL_SECONDS,
     ) -> None:
         self._downloaders, self._get_history_fn = downloader_bridge, get_history_fn
         self._transfer_history_factory, self._download_history_factory = transfer_history_factory, download_history_factory
         self._save_tasks, self._save_processed_events, self._save_state_log = save_tasks, save_processed_events, save_state_log
-        self._clock, self._hourly = clock, max(1.0, float(hourly_retry_seconds))
+        self._clock, self._retry_interval = clock, max(1.0, float(retry_interval_seconds))
         self._lock = threading.RLock()
         self._protected_tags: list[str] = list(DEFAULT_PROTECTED_TAGS)
         self._protected_tags_folded: frozenset[str] = frozenset(t.casefold() for t in DEFAULT_PROTECTED_TAGS)
@@ -335,6 +355,75 @@ class CleanupExecutor:
             self._recent.append(activity)
         self._persist_log()
 
+    def record_unmatched_recent(self, task: CleanupTask) -> None:
+        """没有整理记录的删除记入最近动态，同一次删除请求（同 request_id）合成一条。"""
+        group_key = (
+            f"unmatched:{task.server_key or ''}:{task.request_id}"
+            if task.request_id
+            else f"unmatched:{task.event_key or task.task_id}"
+        )
+        now = self._clock()
+        with self._lock:
+            existing: Optional[RecentCleanupActivity] = None
+            kept: list[RecentCleanupActivity] = []
+            for item in self._recent:
+                if item.activity_id == group_key:
+                    existing = item
+                else:
+                    kept.append(item)
+            if existing is not None:
+                count = existing.item_count + 1
+                merged = RecentCleanupActivity(
+                    activity_id=group_key,
+                    kind=task.kind,
+                    title=existing.title,
+                    summary=f"共 {count} 个文件没有找到对应的整理记录，未改动源文件和种子",
+                    item_count=count,
+                    completed_at=now,
+                )
+            else:
+                merged = RecentCleanupActivity(
+                    activity_id=group_key,
+                    kind=task.kind,
+                    title=task.title,
+                    summary="没有找到对应的整理记录，未改动源文件和种子",
+                    item_count=1,
+                    completed_at=now,
+                )
+            kept.append(merged)
+            self._recent = deque(kept[-_MAX_LOG_ITEMS:], maxlen=_MAX_LOG_ITEMS)
+        self._persist_log()
+
+    def retry_task_now(self, task_id: str) -> bool:
+        """把指定待重试任务的下次执行时间清零，供立即重试动作调用。"""
+        tid = task_id.strip().removeprefix("task:")
+        if not tid:
+            return False
+        with self._lock:
+            task = self._tasks.get(tid)
+        if task is None:
+            return False
+        self.save_task(task.model_copy(update={"retry_after": 0.0}))
+        return True
+
+    def ignore_task(self, task_id: str) -> bool:
+        """忽略指定待处理任务（标记事件已处理并移出）或清除对应提示事项。"""
+        raw = task_id.strip()
+        if not raw:
+            return False
+        tid = raw.removeprefix("task:")
+        with self._lock:
+            task = self._tasks.get(tid)
+        if task is not None:
+            self.finish_task(task)
+            return True
+        with self._lock:
+            has_notice = raw in self._notices
+        if has_notice:
+            self.clear_attention(raw)
+            return True
+        return False
+
     def mark_event_processed(self, event_key: Optional[str]) -> None:
         if not event_key:
             return
@@ -400,7 +489,7 @@ class CleanupExecutor:
                 logger.warning(f"Cirvel 检查待删文件「{entry.path}」失败：{exc}")
                 self.defer_task(task, "读取待删本地文件失败，稍后会自动重试，请检查磁盘连接", location=entry.path)
                 return "paused"
-            if role == "source" and (not stat.S_ISREG(st.st_mode) or (entry.size is not None and st.st_size != entry.size)):
+            if role == "source" and (not stat.S_ISREG(st.st_mode) or (has_valid_size(entry.size) and st.st_size != entry.size)):
                 self.finish_task(task, notice=AttentionItem(item_id=f"invalid:{task.task_id}", title=task.title, reason="源文件大小已变化，可能是重新下载过的文件，已取消本次清理，请手动核对", location=entry.path, size=st.st_size, retryable=False, created_at=self._clock()))
                 return "invalid"
             if stat.S_ISREG(st.st_mode):
