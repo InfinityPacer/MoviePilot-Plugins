@@ -458,3 +458,134 @@ def test_new_plex_protects_before_probe_finishes_directories_error_protects_and_
         )
     )
     assert called["exec"] is False
+
+
+def test_linked_cleanup_toggle_cursor_lifecycle_dedup_and_async_callbacks() -> None:
+    """联动清理默认关；开启后从最新游标起步，重启续读且不重复消费同一 event_id，主动关闭再开从最新起步。"""
+    assert inspect.iscoroutinefunction(Cirvel.on_history_deleted)
+    assert inspect.iscoroutinefunction(Cirvel.on_download_deleted)
+
+    state = {"latest_cursor": 10, "events": []}
+    events_queries: list[dict[str, Any]] = []
+
+    def handler(_host: str, path: str, _headers: dict[str, str], query: dict[str, Any]):
+        if path == "/cirvel/api/runtime/integration/v1/info":
+            return 200, {
+                "api_version": 1,
+                "server_id": "srv-lc",
+                "version": "0.1.55",
+                "boot_id": "boot-1",
+                "latest_cursor": state["latest_cursor"],
+                "features": ["media.deleted"],
+            }
+        if path == "/cirvel/api/runtime/integration/v1/events":
+            events_queries.append(dict(query))
+            return 200, {
+                "boot_id": "boot-1",
+                "latest_cursor": state["latest_cursor"],
+                "truncated": False,
+                "events": list(state["events"]),
+            }
+        if path == "/library/sections":
+            return 200, {"MediaContainer": {"Directory": []}}
+        return 404, {}
+
+    shared_store: dict[str, Any] = {}
+    ms_configs = {
+        "MainCirvel": MediaServerConf(
+            name="MainCirvel", type="plex", enabled=True, config={"host": "http://127.0.0.1:32400", "token": "tok"}
+        )
+    }
+
+    with patch("app.plugins.cirvel.MediaServerHelper") as mock_ms:
+        mock_ms.return_value.get_configs.return_value = ms_configs
+
+        # 1. 默认配置：联动清理关闭，不拉事件
+        p0, _, _ = _make_plugin(handler, store=shared_store)
+        p0.systemconfig = MagicMock()
+        p0.systemconfig.get.return_value = []
+        p0.init_plugin({"enabled": True})
+        try:
+            assert p0.get_status().linked_cleanup.enabled is False
+            assert p0.get_status().event_polling.enabled is False
+            assert p0.get_status().linked_cleanup.protected_tags == ["H&R"]
+        finally:
+            p0.stop_service()
+
+        # 2. 打开联动清理：从最新游标 10 开始，不补做旧删除
+        p1, _, _ = _make_plugin(handler, store=shared_store)
+        p1.systemconfig = MagicMock()
+        p1.systemconfig.get.return_value = []
+        p1.init_plugin({"enabled": True, "linked_cleanup_enabled": True, "protected_tags": "H&R, keep"})
+        try:
+            assert _wait_until(
+                lambda: shared_store.get("event_cursors", {}).get("id:srv-lc", {}).get("cursor") == 10,
+                timeout=5.0,
+            )
+            assert p1.get_status().linked_cleanup.protected_tags == ["H&R", "keep"]
+        finally:
+            p1.stop_service()
+
+        # 3. 模拟重启后收到同一事件两次（例如崩溃未落盘游标）：只处理一次
+        processed_calls: list[str] = []
+        state["latest_cursor"] = 11
+        state["events"] = [
+            {
+                "cursor": 11,
+                "event_id": "ev-once-11",
+                "type": "media.deleted",
+                "time": 1766700000,
+                "item": {"type": "movie", "title": "Once"},
+                "deleted_parts": [{"path": "/plex/Once (2020)/Once (2020).strm", "kind": "strm", "size": 100}],
+                "remaining_parts": [],
+            }
+        ]
+        p2, _, _ = _make_plugin(handler, store=shared_store)
+        p2.systemconfig = MagicMock()
+        p2.systemconfig.get.return_value = []
+        orig_proc = p2._linked_cleanup._process_plex_delete_event
+
+        def spy_proc(skey, ev, **kwargs):
+            processed_calls.append(ev.event_id)
+            return orig_proc(skey, ev, **kwargs)
+
+        p2._linked_cleanup._process_plex_delete_event = spy_proc  # type: ignore[method-assign]
+        p2.init_plugin({"enabled": True, "linked_cleanup_enabled": True})
+        try:
+            assert _wait_until(
+                lambda: shared_store.get("event_cursors", {}).get("id:srv-lc", {}).get("cursor") == 11,
+                timeout=5.0,
+            )
+            assert processed_calls == ["ev-once-11"]
+            # 重放同一条 event_id 不得二次处理
+            p2._linked_cleanup.handle_events("id:srv-lc", [p2._poller._client.fetch_integration_events(p2._endpoints["MainCirvel"], after=10).events[0]])
+            assert processed_calls == ["ev-once-11"]
+        finally:
+            p2.stop_service()
+
+        # 4. 主动关闭联动清理：清空已存游标，再次打开时从最新 25 起步
+        state["latest_cursor"] = 25
+        state["events"] = []
+        p3, _, _ = _make_plugin(handler, store=shared_store)
+        p3.systemconfig = MagicMock()
+        p3.systemconfig.get.return_value = []
+        p3.init_plugin({"enabled": True, "linked_cleanup_enabled": False})
+        try:
+            assert shared_store.get("event_cursors") == {}
+        finally:
+            p3.stop_service()
+
+        p4, _, _ = _make_plugin(handler, store=shared_store)
+        p4.systemconfig = MagicMock()
+        p4.systemconfig.get.return_value = []
+        p4.init_plugin({"enabled": True, "linked_cleanup_enabled": True})
+        try:
+            assert _wait_until(
+                lambda: shared_store.get("event_cursors", {}).get("id:srv-lc", {}).get("cursor") == 25,
+                timeout=5.0,
+            )
+            page_text = "\n".join(el["props"]["text"] for el in p4.get_page())
+            assert "；" not in page_text and ";" not in page_text
+        finally:
+            p4.stop_service()
+

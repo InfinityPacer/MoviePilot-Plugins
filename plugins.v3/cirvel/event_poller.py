@@ -18,6 +18,10 @@ from .schemas import EventCursorStatus, EventPollingStatus, IntegrationEvent
 EventConsumer = Callable[[str, list[IntegrationEvent]], None]
 
 
+class PollInterruptedError(RuntimeError):
+    """消费事件中途收到插件停机或重载信号时抛出，使游标停在安全位置且不记错误。"""
+
+
 class IntegrationEventPoller:
     DEFAULT_INTERVAL_SECONDS = 10
     DEFAULT_LIMIT = 100
@@ -213,6 +217,8 @@ class IntegrationEventPoller:
                         consumers = list(self._consumers)
                     for consumer in consumers:
                         consumer(key, events)
+                except PollInterruptedError:
+                    return collected
                 except Exception as exc:  # noqa: BLE001
                     self._set_cursor_error(key, endpoint.name, f"处理删除事件时出错：{exc}")
                     return collected
