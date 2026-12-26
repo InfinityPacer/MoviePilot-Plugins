@@ -1,7 +1,8 @@
 """
 Cirvel integration/v1 事件拉取骨架。
 
-默认不启动；每次启用都从最新游标开始，首次取游标失败不落盘，boot_id 变化时从 0 重拉。
+默认不启动；首次取游标失败不落盘，重启保留已存游标，主动关闭后再启用从最新位置开始，
+boot_id 变化时从 0 重拉。
 """
 
 from __future__ import annotations
@@ -18,8 +19,6 @@ EventConsumer = Callable[[str, list[IntegrationEvent]], None]
 
 
 class IntegrationEventPoller:
-    """管理 Cirvel 0.1.55+ 事件流拉取与游标持久化。"""
-
     DEFAULT_INTERVAL_SECONDS = 10
     DEFAULT_LIMIT = 100
     MAX_PAGES_PER_POLL = 50
@@ -51,22 +50,29 @@ class IntegrationEventPoller:
         return self._interval_seconds
 
     def start(self) -> None:
-        """从停用切到启用时清空旧游标，确保每次启用都从最新位置开始。"""
-        need_clear = False
+        """启动或恢复事件拉取，保留已加载的持久化游标；无游标时再从最新位置起步。"""
         with self._lock:
-            if self._enabled:
-                return
             self._enabled = True
+
+    def stop(self) -> None:
+        """进程停机或重载时暂停拉取，不清空持久化游标。"""
+        with self._lock:
+            self._enabled = False
+
+    def disable(self) -> None:
+        """用户主动关闭事件拉取并清空已保存游标，下次重新启用时从最新位置开始。"""
+        with self._lock:
+            self._enabled = False
             need_clear = bool(self._cursors)
             self._cursors.clear()
             self._init_errors.clear()
         if need_clear:
             self._persist({})
 
-    def stop(self) -> None:
-        """停止事件拉取；关停进程时保留磁盘游标，下次主动启用由 start() 重置。"""
+    def prune_servers(self, active_names: set[str]) -> None:
         with self._lock:
-            self._enabled = False
+            for stale in [name for name in self._init_errors if name not in active_names]:
+                del self._init_errors[stale]
 
     def register_consumer(self, consumer: EventConsumer) -> None:
         with self._lock:
@@ -100,9 +106,18 @@ class IntegrationEventPoller:
 
     @staticmethod
     def cursor_key(server_name: str, server_id: Optional[str]) -> str:
-        if server_id and server_id.strip():
-            return f"id:{server_id.strip()}"
-        return f"name:{server_name}"
+        return f"id:{server_id.strip()}" if server_id and server_id.strip() else f"name:{server_name}"
+
+    def _find_state_locked(self, server_name: str, server_id: Optional[str]) -> tuple[str, Optional[EventCursorStatus]]:
+        key = self.cursor_key(server_name, server_id)
+        if key in self._cursors:
+            return key, self._cursors[key]
+        # 未传入 server_id 时按 server_name 找回先前按 id 存下的游标，避免反复重取 /info。
+        if not (server_id and server_id.strip()):
+            for existing_key, existing in self._cursors.items():
+                if existing.server_name == server_name:
+                    return existing_key, existing
+        return key, None
 
     def _persist(self, snapshot: Optional[dict[str, dict]] = None) -> None:
         with self._persist_lock:
@@ -114,11 +129,12 @@ class IntegrationEventPoller:
             except Exception as exc:  # noqa: BLE001
                 logger.warning(f"Cirvel 保存事件游标失败：{exc}")
 
-    def _dispatch(self, server_key: str, events: list[IntegrationEvent]) -> None:
+    def _set_cursor_error(self, key: str, server_name: str, error: str) -> None:
         with self._lock:
-            consumers = list(self._consumers)
-        for consumer in consumers:
-            consumer(server_key, events)
+            if key in self._cursors:
+                self._cursors[key] = self._cursors[key].model_copy(
+                    update={"server_name": server_name, "last_error": error}
+                )
 
     def poll_server(
         self,
@@ -127,10 +143,9 @@ class IntegrationEventPoller:
         server_id: Optional[str] = None,
         limit: int = DEFAULT_LIMIT,
     ) -> list[IntegrationEvent]:
-        """对单个 Cirvel 服务器拉取一次事件；取初始游标失败不落盘，稍后重试。"""
-        key = self.cursor_key(endpoint.name, server_id)
+        """对单个 Cirvel 服务器拉取一次事件；首次取游标失败不落盘，稍后重试。"""
         with self._lock:
-            state = self._cursors.get(key)
+            key, state = self._find_state_locked(endpoint.name, server_id)
 
         if state is None:
             try:
@@ -141,31 +156,25 @@ class IntegrationEventPoller:
                 return []
             resolved_id = info.server_id or server_id
             resolved_key = self.cursor_key(endpoint.name, resolved_id)
-            initial = EventCursorStatus(
-                server_key=resolved_key,
-                server_name=endpoint.name,
-                server_id=resolved_id,
-                boot_id=info.boot_id,
-                cursor=info.latest_cursor,
-            )
             with self._lock:
-                self._cursors[resolved_key] = initial
+                self._cursors[resolved_key] = EventCursorStatus(
+                    server_key=resolved_key,
+                    server_name=endpoint.name,
+                    server_id=resolved_id,
+                    boot_id=info.boot_id,
+                    cursor=info.latest_cursor,
+                )
                 self._init_errors.pop(endpoint.name, None)
             self._persist()
             return []
 
         collected: list[IntegrationEvent] = []
         boot_resets = 0
-
         for _ in range(self.MAX_PAGES_PER_POLL):
             try:
                 page = self._client.fetch_integration_events(endpoint, after=state.cursor, limit=limit)
             except PlexClientError as exc:
-                with self._lock:
-                    if key in self._cursors:
-                        self._cursors[key] = self._cursors[key].model_copy(
-                            update={"server_name": endpoint.name, "last_error": str(exc)}
-                        )
+                self._set_cursor_error(key, endpoint.name, str(exc))
                 return collected
 
             if state.boot_id and page.boot_id != state.boot_id:
@@ -183,7 +192,6 @@ class IntegrationEventPoller:
                 with self._lock:
                     self._cursors[key] = state
                 self._persist()
-                # 首次重启立即从 0 重拉；单轮连续重启则退出，绝不落穿消费旧游标页。
                 if boot_resets == 0:
                     boot_resets += 1
                     continue
@@ -192,13 +200,12 @@ class IntegrationEventPoller:
             events = list(page.events)
             if events:
                 try:
-                    self._dispatch(key, events)
-                except Exception as exc:  # noqa: BLE001
                     with self._lock:
-                        if key in self._cursors:
-                            self._cursors[key] = self._cursors[key].model_copy(
-                                update={"server_name": endpoint.name, "last_error": f"处理删除事件时出错：{exc}"}
-                            )
+                        consumers = list(self._consumers)
+                    for consumer in consumers:
+                        consumer(key, events)
+                except Exception as exc:  # noqa: BLE001
+                    self._set_cursor_error(key, endpoint.name, f"处理删除事件时出错：{exc}")
                     return collected
                 collected.extend(events)
                 new_cursor = max(ev.cursor for ev in events)
@@ -210,12 +217,8 @@ class IntegrationEventPoller:
                 if page.truncated
                 else state.notice
             )
-            changed = (
-                new_cursor != state.cursor
-                or page.boot_id != state.boot_id
-                or page.truncated != state.truncated
-                or new_notice != state.notice
-                or state.server_name != endpoint.name
+            changed = (new_cursor, page.boot_id, page.truncated, new_notice, endpoint.name) != (
+                state.cursor, state.boot_id, state.truncated, state.notice, state.server_name
             )
             state = state.model_copy(
                 update={
@@ -231,7 +234,6 @@ class IntegrationEventPoller:
                 self._cursors[key] = state
             if changed:
                 self._persist()
-
             if len(events) < limit or new_cursor >= page.latest_cursor:
                 break
 

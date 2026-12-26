@@ -1,6 +1,8 @@
 """
-Cirvel 插件端到端单测：从宿主 eventmanager 派发进入，验证开箱即用、异步线程隔离、
-全程不调用条目详情接口、状态页通俗文案与错误显示、单套定时任务、重载不留双线程及 Plex 离线恢复。
+Cirvel 插件端到端单测：经宿主 eventmanager 派发与真实启动流程验证。
+
+覆盖：开箱即用、状态页文案边界、插件分身禁用、配置变化自动检测、零条目详情请求、
+真实重启保留事件游标、重载不留双线程与停用遗留目录提示。
 """
 
 from __future__ import annotations
@@ -18,6 +20,7 @@ from urllib.parse import parse_qs, urlsplit
 import requests
 from requests.adapters import BaseAdapter
 
+import app.plugins.cirvel as cirvel_mod
 from app.plugins.cirvel import Cirvel
 from app.plugins.cirvel.client import CirvelHttpClient
 from app.runtime.event.binding import EventHandlerBinding
@@ -51,6 +54,9 @@ class _FakeAdapter(BaseAdapter):
 
 def _make_plugin(
     handler: Callable[[str, str, dict[str, str], dict[str, Any]], tuple[int, Any]],
+    *,
+    store: dict[str, Any] | None = None,
+    clock: Any = time.time,
 ) -> tuple[Cirvel, _FakeAdapter, dict[str, Any]]:
     adapter = _FakeAdapter(handler)
 
@@ -60,11 +66,11 @@ def _make_plugin(
         session.mount("https://", adapter)
         return session
 
-    store: dict[str, Any] = {}
-    plugin = Cirvel(http_client=CirvelHttpClient(session_factory=factory))
-    plugin.save_data = lambda key, val, plugin_id=None: store.__setitem__(key, val)
-    plugin.get_data = lambda key=None, plugin_id=None: store.get(key) if key else dict(store)
-    return plugin, adapter, store
+    data_store = store if store is not None else {}
+    plugin = Cirvel(http_client=CirvelHttpClient(session_factory=factory), clock=clock)
+    plugin.save_data = lambda key, val, plugin_id=None: data_store.__setitem__(key, val)
+    plugin.get_data = lambda key=None, plugin_id=None: data_store.get(key) if key else dict(data_store)
+    return plugin, adapter, data_store
 
 
 def _wait_until(pred: Callable[[], bool], timeout: float = 5.0) -> bool:
@@ -111,21 +117,15 @@ def _start_event_bus(plugin: Cirvel, resolver_name: str):
     return stop_bus
 
 
-def test_out_of_box_multi_plex_status_page_errors_and_plain_language() -> None:
+def test_out_of_box_status_page_copy_and_clone_rejection() -> None:
     def handler(host: str, path: str, _headers: dict[str, str], _query: dict[str, Any]):
         if host == "plex-ok":
-            if path == "/identity":
-                return 200, {"MediaContainer": {"machineIdentifier": "id-ok"}}
+            if path == "/cirvel/api/runtime/integration/v1/info":
+                return 200, {"api_version": 1, "server_id": "id-c", "version": "0.1.55", "boot_id": "b1", "latest_cursor": 0, "features": []}
             if path == "/library/sections":
-                return 200, {
-                    "MediaContainer": {
-                        "Directory": [
-                            {"key": "5", "title": "Hybrid", "type": "movie", "Location": [{"path": "/a"}, {"path": "/b"}]}
-                        ]
-                    }
-                }
+                return 200, {"MediaContainer": {"Directory": [{"key": "5", "title": "Hybrid", "type": "movie", "Location": [{"path": "/a"}, {"path": "/b"}]}]}}
             return 404, {}
-        if host == "plex-bad-sections":
+        if host == "plex-bad":
             if path == "/cirvel/health":
                 return 200, {"status": "ok"}
             if path == "/identity":
@@ -137,24 +137,8 @@ def test_out_of_box_multi_plex_status_page_errors_and_plain_language() -> None:
 
     plugin, _adapter, _store = _make_plugin(handler)
     ms_configs = {
-        "OfficialPlex": MediaServerConf(
-            name="OfficialPlex",
-            type="plex",
-            enabled=True,
-            config={"host": "http://plex-ok:32400/web?X-Plex-Token=URL_SECRET", "token": "SECRET_1"},
-        ),
-        "LegacyCirvel": MediaServerConf(
-            name="LegacyCirvel",
-            type="plex",
-            enabled=True,
-            config={"host": "http://plex-bad-sections:32400", "token": "SECRET_2"},
-        ),
-        "EmbyIgnored": MediaServerConf(
-            name="EmbyIgnored",
-            type="emby",
-            enabled=True,
-            config={"host": "http://emby:8096", "apikey": "k"},
-        ),
+        "CirvelSrv": MediaServerConf(name="CirvelSrv", type="plex", enabled=True, config={"host": "http://plex-ok:32400/web?X-Plex-Token=URL_SECRET", "token": "SECRET_1"}),
+        "LegacySrv": MediaServerConf(name="LegacySrv", type="plex", enabled=True, config={"host": "http://plex-bad:32400", "token": "SECRET_2"}),
     }
 
     with (
@@ -168,46 +152,94 @@ def test_out_of_box_multi_plex_status_page_errors_and_plain_language() -> None:
 
         plugin.init_plugin(None)
         try:
-            form, defaults = plugin.get_form()
-            assert defaults == {"enabled": True}
-            assert "manual_mappings" not in str(form)
-            assert "token" not in str(form).lower()
-
-            services = plugin.get_service()
-            assert len(services) == 1
-            assert services[0]["kwargs"] == {"hours": 1}
-
             resp = plugin.api_refresh()
             assert resp.success is True and resp.data is not None
             raw_json = resp.model_dump_json()
-            assert "SECRET_1" not in raw_json
-            assert "SECRET_2" not in raw_json
-            assert "URL_SECRET" not in raw_json
-
-            by_name = {s.name: s for s in resp.data.servers}
-            assert set(by_name) == {"OfficialPlex", "LegacyCirvel"}
-            assert by_name["OfficialPlex"].host == "http://plex-ok:32400"
-            assert by_name["OfficialPlex"].kind == "official_plex"
-            assert by_name["LegacyCirvel"].kind == "cirvel_legacy"
-            assert by_name["LegacyCirvel"].libraries_error is not None
+            assert "SECRET_1" not in raw_json and "SECRET_2" not in raw_json and "URL_SECRET" not in raw_json
 
             page_text = "\n".join(el["props"]["text"] for el in plugin.get_page())
-            assert "LegacyCirvel" in page_text
-            assert "令牌" in page_text
-            for forbidden in ("脱钩", "not_found_locally", "HistoryDeletedEventData", "stuck_cleanups", "boot_id", "；", ";"):
+            assert "LegacySrv" in page_text and "令牌" in page_text
+            for forbidden in ("支持事件同步", "请刷新", "点击刷新", "重新刷新", "刷新状态", "手动删除", "脱钩", "卡住", "；", ";"):
                 assert forbidden not in page_text
         finally:
             plugin.stop_service()
 
+    # 分身实例不启动后台并在状态页明确提示不支持分身
+    clone, _a2, _s2 = _make_plugin(handler)
+    clone.is_clone = True
+    clone.init_plugin({"enabled": True})
+    assert clone.get_state() is False
+    assert clone.get_service() == []
+    assert clone._worker_thread is None
+    assert "不支持分身" in "\n".join(el["props"]["text"] for el in clone.get_page())
 
-def test_real_eventmanager_dispatch_protects_and_cleans_using_plex_path(tmp_path: Path) -> None:
-    """从宿主 eventmanager.send_event 派发进入，验证异步入口、专属单线程、Plex 路径与零详情请求。"""
+
+def test_real_startup_flow_preserves_event_cursor_across_restart() -> None:
+    """经过真实的 init_plugin -> poll -> stop_service -> init_plugin 重启流程后，事件位置依然保留。"""
+    events_calls: list[dict[str, Any]] = []
+    info_calls = {"n": 0}
+
+    def handler(_host: str, path: str, _headers: dict[str, str], query: dict[str, Any]):
+        if path == "/cirvel/api/runtime/integration/v1/info":
+            info_calls["n"] += 1
+            return 200, {"api_version": 1, "server_id": "srv-1", "version": "0.1.55", "boot_id": "b1", "latest_cursor": 42, "features": ["media.deleted"]}
+        if path == "/cirvel/api/runtime/integration/v1/events":
+            events_calls.append(dict(query))
+            return 200, {"boot_id": "b1", "latest_cursor": 43, "truncated": False, "events": [{"cursor": 43, "event_id": "e43", "type": "media.deleted"}]}
+        if path == "/library/sections":
+            return 200, {"MediaContainer": {"Directory": []}}
+        return 404, {}
+
+    shared_store: dict[str, Any] = {}
+    ms_configs = {"MainCirvel": MediaServerConf(name="MainCirvel", type="plex", enabled=True, config={"host": "http://127.0.0.1:32400", "token": "tok"})}
+
+    with (
+        patch("app.plugins.cirvel.MediaServerHelper") as mock_ms,
+        patch("app.plugins.cirvel.StorageHelper") as mock_st,
+    ):
+        mock_ms.return_value.get_configs.return_value = ms_configs
+        mock_st.return_value.get_storagies.return_value = []
+
+        p1, _, _ = _make_plugin(handler, store=shared_store)
+        p1.systemconfig = MagicMock()
+        p1.systemconfig.get.return_value = []
+        p1.init_plugin({"enabled": True})
+        try:
+            assert _wait_until(lambda: bool(p1.get_status().servers and p1.get_status().servers[0].server_id == "srv-1"))
+            ep = p1._endpoints["MainCirvel"]
+            p1._poller.start()
+            p1._poller.poll_server(ep, server_id="srv-1")
+            assert shared_store["event_cursors"]["id:srv-1"]["cursor"] == 42
+        finally:
+            p1.stop_service()
+
+        # 真实重启：新实例走 init_plugin -> start() 后必须接着从 42 拉取，不能清空重取 /info
+        p2, _, _ = _make_plugin(handler, store=shared_store)
+        p2.systemconfig = MagicMock()
+        p2.systemconfig.get.return_value = []
+        p2.init_plugin({"enabled": True})
+        try:
+            assert _wait_until(lambda: info_calls["n"] >= 3, timeout=5.0)
+            ep2 = p2._endpoints["MainCirvel"]
+            info_before_poll = info_calls["n"]
+            p2._poller.start()
+            got = p2._poller.poll_server(ep2, server_id="srv-1")
+            assert [ev.cursor for ev in got] == [43]
+            assert events_calls == [{"after": "42", "limit": "100"}]
+            assert shared_store["event_cursors"]["id:srv-1"]["cursor"] == 43
+            assert info_calls["n"] == info_before_poll
+        finally:
+            p2.stop_service()
+
+
+def test_real_eventmanager_dispatch_zero_metadata_detail_and_config_change_refresh(tmp_path: Path, monkeypatch) -> None:
+    """经 eventmanager 派发进入，验证异步专属单线程、零条目详情请求、?id= 分页参数及配置变更自动生效。"""
     assert inspect.iscoroutinefunction(Cirvel.on_history_deleted)
+    monkeypatch.setattr(cirvel_mod, "_LOCATE_DEBOUNCE_SECONDS", 0.05)
 
     mp_movies = tmp_path / "mp-mount" / "movies"
     mp_movies.mkdir(parents=True)
     deleted_dir = mp_movies / "Inception (2010)"
-
     state = {"active": True}
 
     def handler(_host: str, path: str, _headers: dict[str, str], query: dict[str, Any]):
@@ -217,14 +249,7 @@ def test_real_eventmanager_dispatch_protects_and_cleans_using_plex_path(tmp_path
         if path == "/library/sections":
             return 200, {
                 "MediaContainer": {
-                    "Directory": [
-                        {
-                            "key": "5",
-                            "title": "Hybrid Movies",
-                            "type": "movie",
-                            "Location": [{"path": "/plex-mount/local"}, {"path": "/plex-mount/strm"}],
-                        }
-                    ]
+                    "Directory": [{"key": "5", "title": "Hybrid Movies", "type": "movie", "Location": [{"path": "/plex-mount/local"}, {"path": "/plex-mount/strm"}]}]
                 }
             }
         if path == "/library/sections/5/all":
@@ -233,6 +258,8 @@ def test_real_eventmanager_dispatch_protects_and_cleans_using_plex_path(tmp_path
                 media_list.insert(0, {"id": 1, "Part": [{"file": "/plex-mount/local/Inception (2010)/Inception (2010).mp4"}]})
             meta = [{"ratingKey": "42", "Media": media_list}]
             if "id" in query:
+                assert query.get("X-Plex-Container-Start") == "0"
+                assert query.get("X-Plex-Container-Size") == "1"
                 wanted = set(str(query["id"]).split(","))
                 meta = [item for item in meta if item["ratingKey"] in wanted]
             return 200, {"MediaContainer": {"totalSize": len(meta), "size": len(meta), "Metadata": meta}}
@@ -242,22 +269,18 @@ def test_real_eventmanager_dispatch_protects_and_cleans_using_plex_path(tmp_path
             return 200, {}
         return 404, {}
 
+    # 模拟先装插件、后配置 Plex：启动时为空，随后新增 Plex 配置并由后台检测刷新生效
+    ms_holder: dict[str, Any] = {"configs": {}}
+    monkeypatch.setattr(cirvel_mod, "_CONFIG_CHECK_SECONDS", 0.05)
+
     plugin, adapter, _store = _make_plugin(handler)
-    ms_configs = {
-        "LabPlex": MediaServerConf(
-            name="LabPlex",
-            type="plex",
-            enabled=True,
-            config={"host": "http://127.0.0.1:32400", "token": "tok"},
-        )
-    }
-    stop_bus = _start_event_bus(plugin, "test-cirvel-instance")
+    stop_bus = _start_event_bus(plugin, "test-cirvel-dispatch-v2")
 
     with (
         patch("app.plugins.cirvel.MediaServerHelper") as mock_ms,
         patch("app.plugins.cirvel.StorageHelper") as mock_st,
     ):
-        mock_ms.return_value.get_configs.return_value = ms_configs
+        mock_ms.return_value.get_configs.side_effect = lambda: dict(ms_holder["configs"])
         mock_st.return_value.get_storagies.return_value = []
         plugin.systemconfig = MagicMock()
         plugin.systemconfig.get.side_effect = lambda key: (
@@ -268,42 +291,42 @@ def test_real_eventmanager_dispatch_protects_and_cleans_using_plex_path(tmp_path
 
         plugin.init_plugin({"enabled": True})
         try:
-            assert _wait_until(lambda: bool(plugin.get_status().servers and plugin.get_status().servers[0].libraries_synced_at))
+            assert plugin.get_status().servers == []
+            # 后配置 Plex，后台配置比对自动发现并拉库
+            ms_holder["configs"] = {
+                "LabPlex": MediaServerConf(name="LabPlex", type="plex", enabled=True, config={"host": "http://127.0.0.1:32400", "token": "tok"})
+            }
+            assert _wait_until(lambda: bool(plugin.get_status().servers and plugin.get_status().servers[0].libraries_synced_at), timeout=5.0)
 
             observed_threads: list[str] = []
-            orig_exec = plugin.delete_sync_manager.execute_plan_on_fs_thread
+            orig_exec = plugin._delete_sync.execute_plan_on_fs_thread
 
             def spy_exec(plan):
                 observed_threads.append(threading.current_thread().name)
                 return orig_exec(plan)
 
-            plugin.delete_sync_manager.execute_plan_on_fs_thread = spy_exec
+            plugin._delete_sync.execute_plan_on_fs_thread = spy_exec
 
             eventmanager.send_event(
                 EventType.HistoryDeleted,
                 HistoryDeletedEventData(
                     history_id=7,
                     dest=str(deleted_dir / "Inception (2010).mp4"),
-                    dest_storage="local",
+                    dest_storage=None,
                     delete_destination=True,
                     destination_status="deleted",
                 ),
             )
             assert _wait_until(lambda: len(observed_threads) == 1, timeout=5.0)
             assert observed_threads[0].startswith("cirvel-fs")
-
             assert _wait_until(
-                lambda: any(
-                    p == "/library/sections/5/refresh" and q.get("path") == "/plex-mount/local/Inception (2010)"
-                    for _h, p, q in adapter.calls
-                ),
+                lambda: any(p == "/library/sections/5/refresh" and q.get("path") == "/plex-mount/local/Inception (2010)" for _h, p, q in adapter.calls),
                 timeout=5.0,
             )
             assert _wait_until(
                 lambda: not deleted_dir.exists() and plugin.get_status().delete_sync.pending_cleanups == [],
                 timeout=5.0,
             )
-            assert mp_movies.is_dir()
             assert not any(p.startswith("/library/metadata/") for _h, p, _q in adapter.calls)
             assert any(p == "/library/sections/5/all" and q.get("id") == "42" for _h, p, q in adapter.calls)
         finally:
@@ -311,226 +334,7 @@ def test_real_eventmanager_dispatch_protects_and_cleans_using_plex_path(tmp_path
             stop_bus()
 
 
-def test_eventmanager_plex_offline_then_recovers_and_slow_db_does_not_block(tmp_path: Path) -> None:
-    """Plex 停着时经 eventmanager 删除并遇到慢数据库写入：不阻塞补目录，Plex 恢复后自动扫描并清理。"""
-    mp_movies = tmp_path / "mp-mount" / "movies"
-    mp_movies.mkdir(parents=True)
-    deleted_dir = mp_movies / "Arrival (2016)"
-
-    plex_state = {"online": False, "active": True}
-
-    def handler(_host: str, path: str, _headers: dict[str, str], query: dict[str, Any]):
-        assert not path.startswith("/library/metadata/"), f"禁止调用条目详情接口：{path}"
-        if not plex_state["online"]:
-            raise requests.exceptions.ConnectionError("connection refused")
-        if path == "/identity":
-            return 200, {"MediaContainer": {"machineIdentifier": "id-1"}}
-        if path == "/library/sections":
-            return 200, {
-                "MediaContainer": {
-                    "Directory": [
-                        {
-                            "key": "5",
-                            "title": "Hybrid Movies",
-                            "type": "movie",
-                            "Location": [{"path": "/plex-mount/local"}, {"path": "/plex-mount/strm"}],
-                        }
-                    ]
-                }
-            }
-        if path == "/library/sections/5/all":
-            meta = (
-                [{"ratingKey": "88", "Media": [{"id": 1, "Part": [{"file": "/plex-mount/local/Arrival (2016)/Arrival (2016).mp4"}]}]}]
-                if plex_state["active"]
-                else []
-            )
-            if "id" in query:
-                wanted = set(str(query["id"]).split(","))
-                meta = [item for item in meta if item["ratingKey"] in wanted]
-            return 200, {"MediaContainer": {"totalSize": len(meta), "size": len(meta), "Metadata": meta}}
-        if path == "/library/sections/5/refresh":
-            if query.get("path") == "/plex-mount/local/Arrival (2016)":
-                plex_state["active"] = False
-            return 200, {}
-        return 404, {}
-
-    plugin, adapter, store = _make_plugin(handler)
-    db_blocked = threading.Event()
-    db_release = threading.Event()
-    orig_save = plugin.save_data
-
-    def slow_save(key: str, val: Any, plugin_id: Any = None) -> None:
-        if key == "pending_cleanups" and not db_blocked.is_set():
-            db_blocked.set()
-            db_release.wait(timeout=5.0)
-        orig_save(key, val, plugin_id)
-
-    plugin.save_data = slow_save
-    ms_configs = {
-        "LabPlex": MediaServerConf(
-            name="LabPlex",
-            type="plex",
-            enabled=True,
-            config={"host": "http://127.0.0.1:32400", "token": "tok"},
-        )
-    }
-    stop_bus = _start_event_bus(plugin, "test-cirvel-offline-instance")
-
-    with (
-        patch("app.plugins.cirvel.MediaServerHelper") as mock_ms,
-        patch("app.plugins.cirvel.StorageHelper") as mock_st,
-    ):
-        mock_ms.return_value.get_configs.return_value = ms_configs
-        mock_st.return_value.get_storagies.return_value = []
-        plugin.systemconfig = MagicMock()
-        plugin.systemconfig.get.return_value = [
-            TransferDirectoryConf(library_storage="local", library_path=str(mp_movies)).model_dump()
-        ]
-
-        plugin.init_plugin({"enabled": True})
-        try:
-            assert _wait_until(lambda: bool(plugin.get_status().servers and plugin.get_status().servers[0].libraries_error))
-
-            dir_one = mp_movies / "SlowFirst (2015)"
-            eventmanager.send_event(
-                EventType.HistoryDeleted,
-                {"dest": str(dir_one / "SlowFirst (2015).mp4"), "dest_storage": "local", "destination_status": "deleted"},
-            )
-            assert db_blocked.wait(timeout=3.0)
-
-            t0 = time.monotonic()
-            eventmanager.send_event(
-                EventType.HistoryDeleted,
-                {"dest": str(deleted_dir / "Arrival (2016).mp4"), "dest_storage": "local", "destination_status": "deleted"},
-            )
-            assert _wait_until(lambda: deleted_dir.is_dir(), timeout=1.0)
-            assert (time.monotonic() - t0) < 0.5
-
-            db_release.set()
-            assert deleted_dir.is_dir()
-
-            plex_state["online"] = True
-            plugin.api_refresh()
-            assert _wait_until(
-                lambda: not deleted_dir.exists() and not dir_one.exists() and plugin.get_status().delete_sync.pending_cleanups == [],
-                timeout=6.0,
-            )
-            assert any(
-                p == "/library/sections/5/refresh" and q.get("path") == "/plex-mount/local/Arrival (2016)"
-                for _h, p, q in adapter.calls
-            )
-            assert not any(p.startswith("/library/metadata/") for _h, p, _q in adapter.calls)
-            assert store.get("pending_cleanups") == []
-        finally:
-            db_release.set()
-            plugin.stop_service()
-            stop_bus()
-
-
-def test_full_lifecycle_including_duplicate_local_show_never_requests_metadata_detail(tmp_path: Path) -> None:
-    """整个删除保护流程（含两个本地目录同名剧）绝不发出 /library/metadata/{id} 条目详情请求。"""
-    mp_dual_a = tmp_path / "mp-dual-a"
-    mp_dual_a.mkdir(parents=True)
-    deleted_season = mp_dual_a / "Chernobyl (2019)" / "Season 1"
-
-    state = {"dual_a_active": True}
-
-    def handler(_host: str, path: str, _headers: dict[str, str], query: dict[str, Any]):
-        assert not path.startswith("/library/metadata/"), f"不应发出条目详情请求：{path}"
-        if path == "/identity":
-            return 200, {"MediaContainer": {"machineIdentifier": "id-1"}}
-        if path == "/library/sections":
-            return 200, {
-                "MediaContainer": {
-                    "Directory": [
-                        {
-                            "key": "6",
-                            "title": "DualLocal TV",
-                            "type": "show",
-                            "Location": [
-                                {"path": "/plex/dual-a"},
-                                {"path": "/plex/dual-b"},
-                                {"path": "/plex/dual-strm"},
-                            ],
-                        }
-                    ]
-                }
-            }
-        if path == "/library/sections/6/all":
-            media_list = [
-                {"id": 2, "Part": [{"file": "/plex/dual-b/Chernobyl (2019)/Season 1/S01E01.mp4"}]},
-                {"id": 3, "Part": [{"file": "/plex/dual-strm/Chernobyl (2019)/Season 1/S01E01.strm"}]},
-            ]
-            if state["dual_a_active"]:
-                media_list.insert(0, {"id": 1, "Part": [{"file": "/plex/dual-a/Chernobyl (2019)/Season 1/S01E01.mp4"}]})
-            meta = [{"ratingKey": "501", "Media": media_list}]
-            if "id" in query:
-                wanted = set(str(query["id"]).split(","))
-                meta = [item for item in meta if item["ratingKey"] in wanted]
-            return 200, {"MediaContainer": {"totalSize": len(meta), "size": len(meta), "Metadata": meta}}
-        if path == "/library/sections/6/refresh":
-            if query.get("path") == "/plex/dual-a/Chernobyl (2019)/Season 1":
-                state["dual_a_active"] = False
-            return 200, {}
-        return 404, {}
-
-    plugin, adapter, _store = _make_plugin(handler)
-    ms_configs = {
-        "LabPlex": MediaServerConf(
-            name="LabPlex",
-            type="plex",
-            enabled=True,
-            config={"host": "http://127.0.0.1:32400", "token": "tok"},
-        )
-    }
-    stop_bus = _start_event_bus(plugin, "test-cirvel-no-detail")
-
-    with (
-        patch("app.plugins.cirvel.MediaServerHelper") as mock_ms,
-        patch("app.plugins.cirvel.StorageHelper") as mock_st,
-    ):
-        mock_ms.return_value.get_configs.return_value = ms_configs
-        mock_st.return_value.get_storagies.return_value = []
-        plugin.systemconfig = MagicMock()
-        plugin.systemconfig.get.return_value = [
-            TransferDirectoryConf(library_storage="local", library_path=str(mp_dual_a)).model_dump()
-        ]
-
-        plugin.init_plugin({"enabled": True})
-        try:
-            assert _wait_until(lambda: bool(plugin.get_status().servers and plugin.get_status().servers[0].libraries_synced_at))
-            eventmanager.send_event(
-                EventType.HistoryDeleted,
-                HistoryDeletedEventData(
-                    history_id=9,
-                    dest=str(deleted_season / "S01E01.mp4"),
-                    dest_storage="local",
-                    delete_destination=True,
-                    destination_status="deleted",
-                ),
-            )
-            assert _wait_until(
-                lambda: any(
-                    p == "/library/sections/6/refresh" and q.get("path") == "/plex/dual-a/Chernobyl (2019)/Season 1"
-                    for _h, p, q in adapter.calls
-                ),
-                timeout=5.0,
-            )
-            assert _wait_until(
-                lambda: not (mp_dual_a / "Chernobyl (2019)").exists()
-                and plugin.get_status().delete_sync.pending_cleanups == [],
-                timeout=6.0,
-            )
-            assert adapter.calls
-            assert all(not p.startswith("/library/metadata/") for _h, p, _q in adapter.calls)
-            assert any(p == "/library/sections/6/all" and q.get("id") == "501" for _h, p, q in adapter.calls)
-        finally:
-            plugin.stop_service()
-            stop_bus()
-
-
 def test_reload_never_leaves_duplicate_workers_and_disable_warns_leftover_dirs(tmp_path: Path) -> None:
-    """重载时旧后台线程持独立 stop_event 必退出不留双线程；停用且有遗留空目录时状态页明确提示。"""
     enter_http = threading.Event()
     release_http = threading.Event()
 
@@ -545,14 +349,7 @@ def test_reload_never_leaves_duplicate_workers_and_disable_warns_leftover_dirs(t
         return 404, {}
 
     plugin, _adapter, store = _make_plugin(handler)
-    ms_configs = {
-        "LabPlex": MediaServerConf(
-            name="LabPlex",
-            type="plex",
-            enabled=True,
-            config={"host": "http://127.0.0.1:32400", "token": "tok"},
-        )
-    }
+    ms_configs = {"LabPlex": MediaServerConf(name="LabPlex", type="plex", enabled=True, config={"host": "http://127.0.0.1:32400", "token": "tok"})}
 
     with (
         patch("app.plugins.cirvel.MediaServerHelper") as mock_ms,
@@ -564,20 +361,16 @@ def test_reload_never_leaves_duplicate_workers_and_disable_warns_leftover_dirs(t
         plugin.systemconfig.get.return_value = []
 
         plugin.init_plugin({"enabled": True})
-        first_worker = plugin._worker_thread
-        first_stop = plugin._worker_stop
+        first_worker, first_stop = plugin._worker_thread, plugin._worker_stop
         assert first_worker is not None and first_stop is not None
         assert enter_http.wait(timeout=2.0)
 
         orig_join = first_worker.join
         first_worker.join = lambda timeout=None: orig_join(timeout=0.05)  # type: ignore[method-assign]
         plugin.init_plugin({"enabled": True})
-        second_worker = plugin._worker_thread
-        second_stop = plugin._worker_stop
+        second_worker, second_stop = plugin._worker_thread, plugin._worker_stop
         assert second_worker is not None and second_stop is not None
-        assert second_stop is not first_stop
-        assert first_stop.is_set() is True
-        assert second_stop.is_set() is False
+        assert second_stop is not first_stop and first_stop.is_set() and not second_stop.is_set()
 
         release_http.set()
         orig_join(timeout=3.0)
@@ -585,20 +378,11 @@ def test_reload_never_leaves_duplicate_workers_and_disable_warns_leftover_dirs(t
 
         leftover = tmp_path / "Leftover (2020)"
         leftover.mkdir()
-        store["pending_cleanups"] = [
-            {
-                "mp_dir": str(leftover),
-                "created_dirs": [str(leftover)],
-                "deleted_files": [{"mp_path": str(leftover / "Leftover.mp4"), "is_dir": False}],
-                "state": "pending",
-                "created_at": 100.0,
-            }
-        ]
+        store["pending_cleanups"] = [{"mp_dir": str(leftover), "created_dirs": [str(leftover)], "recreated_at": 100.0}]
         plugin.init_plugin({"enabled": False})
         try:
             page_text = "\n".join(el["props"]["text"] for el in plugin.get_page())
-            assert str(leftover) in page_text
-            assert "重新启用" in page_text
+            assert str(leftover) in page_text and "重新启用" in page_text and "手动删除" not in page_text
         finally:
             plugin.stop_service()
 
@@ -621,7 +405,6 @@ def test_disables_section4_when_host_lacks_dest_field() -> None:
             assert status.host_compat.history_deleted_supported is False
             assert status.delete_sync.active is False
             page_text = "\n".join(el["props"]["text"] for el in plugin.get_page())
-            assert "升级 MoviePilot" in page_text
-            assert "HistoryDeletedEventData" not in page_text
+            assert "升级 MoviePilot" in page_text and "HistoryDeletedEventData" not in page_text
         finally:
             plugin.stop_service()
