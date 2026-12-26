@@ -131,6 +131,12 @@ def _is_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def _pos_int(raw: Any) -> Optional[int]:
+    if _is_int(raw) and raw > 0:
+        return int(raw)
+    return int(raw) if isinstance(raw, str) and raw.isdigit() and int(raw) > 0 else None
+
+
 def _is_truthy_flag(value: Any) -> bool:
     if isinstance(value, bool):
         return value
@@ -179,6 +185,7 @@ class PlexPartInfo:
     plex_dir: str
     size: Optional[int]
     is_strm: bool
+    media_id: Optional[int] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -237,31 +244,27 @@ class CirvelHttpClient:
             if custom is not None:
                 custom.close()
 
-    def _get(
+    def _send(
         self,
         endpoint: PlexServerEndpoint,
+        method: Literal["get", "delete"],
         path: str,
         *,
         params: Optional[dict[str, Any]] = None,
+        extra_headers: Optional[dict[str, str]] = None,
         http: Optional[RequestUtils] = None,
     ) -> requests.Response:
         if not endpoint.host:
             raise PlexClientError("媒体服务器地址为空或格式无效")
         if http is None:
             with self._http_scope(use_session=False) as scoped:
-                return self._get(endpoint, path, params=params, http=scoped)
-        headers = {"Accept": "application/json", "X-Plex-Client-Identifier": self._client_identifier}
+                return self._send(endpoint, method, path, params=params, extra_headers=extra_headers, http=scoped)
+        headers = {"Accept": "application/json", "X-Plex-Client-Identifier": self._client_identifier, **(extra_headers or {})}
         if endpoint.token:
             headers["X-Plex-Token"] = endpoint.token
+        fn = http.get_res if method == "get" else http.delete_res
         try:
-            response = http.get_res(
-                f"{endpoint.host}{path}",
-                params=params,
-                headers=headers,
-                allow_redirects=False,
-                raise_exception=True,
-                timeout=self._timeout,
-            )
+            response = fn(f"{endpoint.host}{path}", params=params, headers=headers, allow_redirects=False, raise_exception=True, timeout=self._timeout)
         except requests.exceptions.Timeout as exc:
             raise PlexClientError("连接超时，请检查服务是否在线") from exc
         except requests.exceptions.RequestException as exc:
@@ -269,6 +272,24 @@ class CirvelHttpClient:
         if response is None:
             raise PlexClientError("请求未收到有效应答")
         return response
+
+    def _get(self, endpoint: PlexServerEndpoint, path: str, *, params: Optional[dict[str, Any]] = None, http: Optional[RequestUtils] = None) -> requests.Response:
+        return self._send(endpoint, "get", path, params=params, http=http)
+
+    def delete_media_version(
+        self,
+        endpoint: PlexServerEndpoint,
+        rating_key: str,
+        media_id: int,
+    ) -> Literal["deleted", "not_found", "forbidden", "bad_request"]:
+        """请 Plex 移除单个媒体版本，附带 X-Cirvel-Skip-Hook 避免 Cirvel 回推 media.deleted。"""
+        resp = self._send(endpoint, "delete", f"/library/metadata/{rating_key}/media/{media_id}", extra_headers={"X-Cirvel-Skip-Hook": "1"})
+        outcomes: dict[int, Literal["deleted", "not_found", "forbidden", "bad_request"]] = {
+            200: "deleted", 204: "deleted", 404: "not_found", 403: "forbidden", 400: "bad_request",
+        }
+        if (result := outcomes.get(resp.status_code)) is not None:
+            return result
+        raise self._http_error(resp, "从 Plex 移除 STRM 版本")
 
     @staticmethod
     def _json_dict(response: requests.Response) -> Optional[dict[str, Any]]:
@@ -588,25 +609,20 @@ class CirvelHttpClient:
                 for media in media_list:
                     if not isinstance(media, dict) or media.get("deletedAt"):
                         continue
-                    part_list = media.get("Part")
+                    mid, part_list = _pos_int(media.get("id")), media.get("Part")
                     if not isinstance(part_list, list):
                         continue
                     for part in part_list:
-                        if not isinstance(part, dict):
+                        if not isinstance(part, dict) or not (pfile := normalize_posix_path(str(part.get("file") or ""))):
                             continue
-                        pfile = normalize_posix_path(str(part.get("file") or ""))
-                        if not pfile:
-                            continue
-                        raw_pid = part.get("id")
-                        pid = int(raw_pid) if (_is_int(raw_pid) and raw_pid > 0) or (isinstance(raw_pid, str) and raw_pid.isdigit() and int(raw_pid) > 0) else None
                         raw_sz = part.get("size")
-                        psz = int(raw_sz) if _is_int(raw_sz) and raw_sz >= 0 else None
                         parts.append(PlexPartInfo(
-                            part_id=pid,
+                            part_id=_pos_int(part.get("id")),
                             part_file=pfile,
                             plex_dir=normalize_posix_path(PurePosixPath(pfile).parent.as_posix()),
-                            size=psz,
+                            size=int(raw_sz) if _is_int(raw_sz) and raw_sz >= 0 else None,
                             is_strm=pfile.lower().endswith(".strm"),
+                            media_id=mid,
                         ))
             if not parts:
                 continue
