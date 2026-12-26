@@ -100,6 +100,13 @@ _STATUS_REFRESH_TIMEOUT_SECONDS = 6.0
 _CONN_PERSIST_MIN_INTERVAL = 5.0
 _MAX_SEEN_HOOK_EVENTS = 512
 
+# Cirvel 标志的单色矢量路径，由品牌图形的圆弧与圆点按 24×24 画布换算。宿主图标组件以 `svg:` 前缀直接绘制路径，颜色随主题。
+_NAV_ICON = (
+    "svg:M19.12 5.08A9.69 9.69 0 1 0 19.12 18.92A1.71 1.71 0 0 0 16.73 16.48"
+    "A6.27 6.27 0 1 1 16.73 7.52A1.71 1.71 0 0 0 19.12 5.08Z"
+    "M16.79 12a2.28 2.28 0 1 0 4.56 0a2.28 2.28 0 1 0 -4.56 0Z"
+)
+
 
 def require_admin(payload=Depends(verify_token)):
     """插件状态、密钥与任务管理接口仅允许管理员调用。"""
@@ -648,7 +655,7 @@ class Cirvel(_PluginBase):
             {
                 "nav_key": "main",
                 "title": "Cirvel",
-                "icon": "mdi-play-network",
+                "icon": _NAV_ICON,
                 "section": "start",
                 "permission": "admin",
                 "order": 20,
