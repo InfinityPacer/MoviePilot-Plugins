@@ -347,15 +347,15 @@ def test_notification_types_declaration_and_single_test_send_path():
         plugin.systemconfig.get.return_value = []
         plugin.init_plugin({"enabled": True, "ingest_notify_enabled": False, "send_test_notify": True})
         try:
-            assert any(c.get("send_test_notify") is False for c in saved_cfgs)
-            assert len(sent) == 1 and sent[0]["title"] == "星际穿越 (2014)"
+            # 配置开关 send_test_notify 已移除，不触发发送；仅通过管理员接口 /notify/test 发送
+            assert sent == []
 
             user_client = _mount_plugin(plugin, token_user=SimpleNamespace(super_user=False))
             admin_client = _mount_plugin(plugin, token_user=SimpleNamespace(super_user=True))
             assert user_client.post("/api/v1/plugin/Cirvel/notify/test").status_code == 403
             r_ok = admin_client.post("/api/v1/plugin/Cirvel/notify/test")
             assert r_ok.status_code == 200 and r_ok.json()["success"] is True
-            assert len(sent) == 2 and sent[-1]["title"] == "星际穿越 (2014)"
+            assert len(sent) == 1 and sent[-1]["title"] == "星际穿越 (2014)"
         finally:
             plugin.stop_service()
 
@@ -528,12 +528,13 @@ def test_play_alert_notifications_and_shared_library_new_v1_fixture_contract():
             sb_acts = st_final.subscribe_backfill.recent_activities
             assert len(sb_acts) == 1 and sb_acts[0].title == "神探夏洛克 · 第 1 季" and sb_acts[0].poster == "https://image.tmdb.org/t/p/w500/sherlock-poster.jpg"
 
-            # stats：单条按类型/片名/年份/季去重（movie + season = 2），汇总直接加 movie_count + show_count（+3），共 5 部；同片再推不增
-            assert st_final.stats.week_added_titles == 5
+            # stats：仅单条入库按「类型/片名/年份/季」去重计数（movie + season = 2），汇总不再重复加数；同片再推不增
+            assert st_final.stats.week_added_titles == 2
             dup_movie_new_eid = copy.deepcopy(shared["samples"]["movie"])
             dup_movie_new_eid["Extra"]["event_id"] = "dup-movie-other-id"
             assert _post_hook_multipart(client, dup_movie_new_eid, headers=auth).status_code == 200
-            assert plugin.get_status().stats.week_added_titles == 5
+            assert plugin.get_status().stats.week_added_titles == 2
+            assert all("added_extra" not in d for d in store["cleanup_state_log"]["stats"]["daily"].values())
             assert st_final.stats.week_cleaned_count == 0 and st_final.stats.total_cleaned_count == 0
             assert st_final.stats.since == clock_box[0]
         finally:

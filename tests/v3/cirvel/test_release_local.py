@@ -634,7 +634,7 @@ def test_release_pauses_and_recovers_when_strm_vanishes_midway_and_drops_before_
     helper = _FakeDownloaderHelper()
     helper.register("qb", "qbittorrent", qb)
 
-    state: dict[str, Any] = {"local_ok": True, "strm_ok": True, "strm_size": None}
+    state: dict[str, Any] = {"local_ok": True, "strm_ok": True, "strm_size": None, "local_size": 4000}
 
     def plex_handler(_h: str, path: str, query: dict[str, Any]):
         if path == "/identity":
@@ -646,7 +646,7 @@ def test_release_pauses_and_recovers_when_strm_vanishes_midway_and_drops_before_
         if path == "/library/sections/1/all":
             media = []
             if state["local_ok"]:
-                media.append({"id": 1, "Part": [{"id": 11, "file": "/plex/l/VanishStrm (2024)/VanishStrm (2024).mp4", "size": 4000}]})
+                media.append({"id": 1, "Part": [{"id": 11, "file": "/plex/l/VanishStrm (2024)/VanishStrm (2024).mp4", "size": state["local_size"]}]})
             if state["strm_ok"]:
                 part: dict[str, Any] = {"id": 21, "file": "/plex/s/VanishStrm (2024)/VanishStrm (2024).strm"}
                 if state["strm_size"] is not None:
@@ -736,6 +736,38 @@ def test_release_pauses_and_recovers_when_strm_vanishes_midway_and_drops_before_
     assert r_chg.status_code == 200 and r_chg.json()["success"] is True
     assert "条件已变化" in r_chg.json()["message"] and r_chg.json()["data"]["active_jobs"] == []
     qb.torrents["h-vs"]["tags"] = ""
+
+    # 确认记录绑定当时的本地大小：本地文件换过（洗版成 6000 字节的新文件覆盖同一目标路径）必须重新询问；没换过（4000 字节）不再多问直接接受
+    src_upg = dl_root / "qb" / "VanishStrm.4K" / "VanishStrm.4K.mp4"
+    _write_file(src_upg, b"U" * 6000)
+    dest.unlink()
+    os.link(src_upg, dest)
+    hid_upg = _seed_dated_history(src=src_upg, dest=dest, date_ts=now_box[0] - eight_days, title="VanishStrm", downloader="qb", download_hash="h-vs-4k")
+    qb.add_torrent(thash="h-vs-4k", name="VanishStrm.4K", save_path=(dl_root / "qb").as_posix(), files=[{"id": 0, "name": "VanishStrm.4K/VanishStrm.4K.mp4", "size": 6000, "priority": 1}], completion_on=int(now_box[0] - eight_days))
+    qb.torrents["h-vs-4k"]["seeding_time"] = int(eight_days)
+    state["local_size"] = 6000
+    gid_upg = client.post("/api/v1/plugin/Cirvel/release/list", json={"server_uuid": known_uuid}, headers=auth).json()["groups"][0]["group_id"]
+    r_reask = client.post(
+        "/api/v1/plugin/Cirvel/release/result",
+        json={"server_uuid": known_uuid, "group_id": gid_upg, "checked_at": int(now_box[0]), "files": [{"strm_part_id": 21, "status": "ok", "size": 1500}]},
+        headers=auth,
+    )
+    assert r_reask.status_code == 200 and r_reask.json()["status"] == "needs_confirmation"
+    plugin._release_local._small_confirm_items.pop(gid_upg, None)
+    TransferHistoryOper().delete(hid_upg)
+    qb.torrents.pop("h-vs-4k", None)
+
+    dest.unlink()
+    os.link(src, dest)
+    state["local_size"] = 4000
+    assert client.post("/api/v1/plugin/Cirvel/release/list", json={"server_uuid": known_uuid}, headers=auth).status_code == 200
+    r_no_reask = client.post(
+        "/api/v1/plugin/Cirvel/release/result",
+        json={"server_uuid": known_uuid, "group_id": gid, "checked_at": int(now_box[0]), "files": [{"strm_part_id": 21, "status": "ok", "size": 1500}]},
+        headers=auth,
+    )
+    assert r_no_reask.status_code == 200 and r_no_reask.json()["status"] == "accepted"
+    plugin._release_local._active_jobs.clear()
     plugin._release_local._confirmed_small_groups.clear()
 
     # B. 恢复后正常动手：Step 1 删完本地视频进入 wait_plex，此时 STRM 暂时消失 -> 停在 wait_plex 每 10 分钟重查，绝不放弃也不删源文件

@@ -35,10 +35,12 @@ from .cleanup_executor import (
     host_video_extensions,
     is_local_storage,
     is_record_newer_than,
+    media_stem,
     parse_optional_int,
     query_transfer_history,
     query_transfer_history_by_text,
     split_title_year,
+    strip_strm_suffix,
 )
 from .client import (
     SUPPORTED_SECTION_TYPES,
@@ -106,10 +108,6 @@ class CloudRateLimitError(RetryableStepError):
 def _mapping_id(server_id: Optional[str], plex_prefix: str, storage: str, cloud_prefix: str) -> str:
     raw = f"{server_id or ''}|{plex_prefix}|{storage}|{cloud_prefix}"
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:12]
-
-
-def _strip_strm_suffix(name: str) -> str:
-    return name[:-5] if name.lower().endswith(".strm") else name
 
 
 def _cloud_video_extensions() -> frozenset[str]:
@@ -674,7 +672,7 @@ class CloudDeleteManager:
         """把 STRM 绝对路径按目录对应换算为网盘路径（去掉末尾 .strm，不发请求）。"""
         norm = normalize_posix_path(strm_path)
         rel = PurePosixPath(norm).relative_to(PurePosixPath(mapping.plex_prefix)).as_posix()
-        return _join_posix(mapping.cloud_prefix, _strip_strm_suffix(rel))
+        return _join_posix(mapping.cloud_prefix, strip_strm_suffix(rel))
 
     def match_reverse_mappings(
         self,
@@ -904,7 +902,7 @@ class CloudDeleteManager:
         if len(dest_segs) < depth:
             return
         dest_folder = fold_parts(dest_segs[-depth:-1])
-        dest_stem = fold_name(_video_stem(dest_segs[-1], video_exts) or dest_segs[-1])
+        dest_stem = fold_name(media_stem(dest_segs[-1], video_exts))
         expected_sizes = [sz for sz in (*history_sizes, task.part_size) if has_valid_size(sz)]
 
         for rem in task.remaining_strms:
@@ -913,9 +911,7 @@ class CloudDeleteManager:
             r_segs = path_parts(rem.path)
             if len(r_segs) < depth or fold_parts(r_segs[-depth:-1]) != dest_folder:
                 continue
-            r_stripped = _strip_strm_suffix(r_segs[-1])
-            r_stem = fold_name(_video_stem(r_stripped, video_exts) or r_stripped)
-            if r_stem != dest_stem:
+            if fold_name(media_stem(r_segs[-1], video_exts)) != dest_stem:
                 continue
             if has_valid_size(rem.size) and expected_sizes and rem.size not in expected_sizes:
                 continue
@@ -935,7 +931,7 @@ class CloudDeleteManager:
         part_segs = path_parts(task.part_path or "")
         if len(part_segs) < depth:
             return []
-        leaf_stripped = _strip_strm_suffix(part_segs[-1])
+        leaf_stripped = strip_strm_suffix(part_segs[-1])
         if not leaf_stripped:
             return []
         has_explicit_ext = _video_stem(leaf_stripped, video_exts) is not None
@@ -1174,15 +1170,51 @@ class CloudDeleteManager:
         )
 
     @staticmethod
-    def _overlapping_libs(srv: PlexServerStatus, srv_maps: Sequence[CloudPathMapping]) -> list[Any]:
+    def _overlapping_libs(srv: PlexServerStatus, candidates: Sequence[str]) -> list[Any]:
+        """仅返回包含反算出的 STRM 候选路径的媒体库，避免宽前缀映射扫无关库。"""
         return [
             lib for lib in srv.libraries
             if lib.type in SUPPORTED_SECTION_TYPES and any(
                 (nl := normalize_posix_path(loc)) and not is_vlib_path(nl)
-                and any(is_relative_to(m.plex_prefix, nl) or is_relative_to(nl, m.plex_prefix) for m in srv_maps)
+                and any(is_relative_to(cand, nl, strict=True) for cand in candidates)
                 for loc in lib.locations
             )
         ]
+
+    def _strm_still_backed_by_cloud(
+        self,
+        strm_path: str,
+        *,
+        server_id: Optional[str],
+        deleted_storage: str,
+        deleted_cloud_path: str,
+        video_exts: frozenset[str],
+        batch: CloudDeleteBatchState,
+    ) -> bool:
+        """移除前复用正向解析确认该 STRM 不属于其他映射且没有另一个仍在的网盘视频；网盘读不到时按可重试错误抛出。"""
+        try:
+            fwd_map = self.match_mapping(strm_path, server_id=server_id)
+        except PermanentBlockError:
+            return True
+        if fwd_map is None or fwd_map.storage != deleted_storage:
+            return True
+        fwd_mapped = self.mapped_cloud_path(fwd_map, strm_path)
+        del_parent = fold_parts(path_parts(PurePosixPath(deleted_cloud_path).parent.as_posix()))
+        fwd_parent = fold_parts(path_parts(PurePosixPath(fwd_mapped).parent.as_posix()))
+        if fwd_parent != del_parent:
+            return True
+        fwd_leaf = PurePosixPath(fwd_mapped).name
+        if _video_stem(fwd_leaf, video_exts) is not None:
+            if fold_name(fwd_leaf) != fold_name(PurePosixPath(deleted_cloud_path).name):
+                return True
+            return not batch.cloud_file_gone.get((deleted_storage, deleted_cloud_path), False)
+        if fold_name(fwd_leaf) != fold_name(media_stem(PurePosixPath(deleted_cloud_path).name, video_exts)):
+            return True
+        try:
+            status, _ = self._resolve_by_mapping(fwd_map, strm_path, video_exts=video_exts, batch=batch, track_cooldown=True)
+        except PermanentBlockError:
+            return True
+        return status == "found"
 
     def prepare_reverse_batch(self, tasks: Sequence[CleanupTask], *, batch: CloudDeleteBatchState) -> None:
         """批次开始前汇总所有到期反向清 STRM 任务的候选路径，使每个相关库在本批只读一遍。"""
@@ -1198,8 +1230,9 @@ class CloudDeleteManager:
                 srv_maps = [m for m in mappings if not m.server_id or m.server_id == srv.server_id]
                 if not srv_maps:
                     continue
-                folded = {fold_parts(path_parts(c)) for m in srv_maps for c in self.reverse_strm_candidates(m, cloud_path, video_exts=video_exts)}
-                for lib in self._overlapping_libs(srv, srv_maps):
+                candidates = [c for m in srv_maps for c in self.reverse_strm_candidates(m, cloud_path, video_exts=video_exts)]
+                folded = {fold_parts(path_parts(c)) for c in candidates}
+                for lib in self._overlapping_libs(srv, candidates):
                     batch.reverse_wanted.setdefault((srv.name, lib.id), set()).update(folded)
 
     def execute_reverse_strm_task(
@@ -1240,9 +1273,10 @@ class CloudDeleteManager:
             ep = endpoints.get(srv.name)
             if ep is None or srv.libraries_synced_at is None or srv.libraries_error:
                 raise RetryableStepError(f"暂时读不到 Plex「{srv.name}」的媒体库，恢复后会自动继续", category="disk_offline")
-            folded = {fold_parts(path_parts(c)) for m in srv_maps for c in self.reverse_strm_candidates(m, cloud_path, video_exts=video_exts)}
+            candidates = [c for m in srv_maps for c in self.reverse_strm_candidates(m, cloud_path, video_exts=video_exts)]
+            folded = {fold_parts(path_parts(c)) for c in candidates}
             matches: dict[tuple[str, str, int], tuple[Any, Any]] = {}
-            for lib in self._overlapping_libs(srv, srv_maps):
+            for lib in self._overlapping_libs(srv, candidates):
                 sec_key = (srv.name, lib.id)
                 if sec_key not in batch.plex_strm_cache:
                     wanted = batch.reverse_wanted.get(sec_key, set()) | folded
@@ -1266,32 +1300,50 @@ class CloudDeleteManager:
 
             if not matches:
                 continue
-            if len(matches) > 1:
-                locs = "、".join(m[1].part_file for m in list(matches.values())[:4])
+            by_path: dict[tuple[str, ...], list[tuple[Any, Any]]] = {}
+            for item, part in matches.values():
+                by_path.setdefault(fold_parts(path_parts(part.part_file)), []).append((item, part))
+            if len(by_path) > 1:
+                locs = "、".join(entries[0][1].part_file for entries in list(by_path.values())[:4])
                 raise PermanentBlockError(
-                    f"在 Plex「{srv.name}」里找到 {len(matches)} 个匹配的 STRM 版本（{locs}），无法确定移除哪一个，未改动，请手动核对",
+                    f"在 Plex「{srv.name}」里找到 {len(by_path)} 个匹配的 STRM 版本（{locs}），无法确定移除哪一个，未改动，请手动核对",
                     category="cloud_ambiguous", location=locs,
                 )
 
-            item, part = next(iter(matches.values()))
-            if should_stop() or not is_task_active(task.task_id):
-                return False, None
-            try:
-                outcome = self._http_client.delete_media_version(ep, item.rating_key, part.media_id)
-            except PlexClientError as exc:
-                raise RetryableStepError(f"从 Plex「{srv.name}」移除 STRM 版本失败，稍后会自动继续（{exc}）", category="disk_offline", location=part.part_file) from exc
-
-            manual_msgs = {
-                "forbidden": f"MoviePilot 已删掉网盘文件，但 Plex「{srv.name}」没开「允许删除媒体」，对应的 STRM 要手动删，或打开后点重试",
-                "bad_request": f"MoviePilot 已删掉网盘文件，但 STRM 目录对 Plex「{srv.name}」只读，对应的 STRM 要手动删，或调整写权限后点重试",
-            }
-            if (msg := manual_msgs.get(outcome)) is not None:
-                task.server_key, task.part_path = (f"id:{srv.server_id}" if srv.server_id else f"name:{srv.name}"), part.part_file
-                raise RetryableStepError(msg, category="manual_check", location=part.part_file, manual_retry_only=True)
-            batch.deleted_plex_medias.add((srv.name, item.rating_key, part.media_id))
-            if outcome == "not_found":
+            path_entries = next(iter(by_path.values()))
+            if self._strm_still_backed_by_cloud(
+                path_entries[0][1].part_file,
+                server_id=srv.server_id,
+                deleted_storage=storage,
+                deleted_cloud_path=cloud_path,
+                video_exts=video_exts,
+                batch=batch,
+            ):
                 continue
 
+            removed_entry: Optional[tuple[Any, Any]] = None
+            for item, part in path_entries:
+                if should_stop() or not is_task_active(task.task_id):
+                    return False, None
+                try:
+                    outcome = self._http_client.delete_media_version(ep, item.rating_key, part.media_id)
+                except PlexClientError as exc:
+                    raise RetryableStepError(f"从 Plex「{srv.name}」移除 STRM 版本失败，稍后会自动继续（{exc}）", category="disk_offline", location=part.part_file) from exc
+
+                manual_msgs = {
+                    "forbidden": f"MoviePilot 已删掉网盘文件，但 Plex「{srv.name}」没开「允许删除媒体」，对应的 STRM 要手动删，或打开后点重试",
+                    "bad_request": f"MoviePilot 已删掉网盘文件，但 STRM 目录对 Plex「{srv.name}」只读，对应的 STRM 要手动删，或调整写权限后点重试",
+                }
+                if (msg := manual_msgs.get(outcome)) is not None:
+                    task.server_key, task.part_path = (f"id:{srv.server_id}" if srv.server_id else f"name:{srv.name}"), part.part_file
+                    raise RetryableStepError(msg, category="manual_check", location=part.part_file, manual_retry_only=True)
+                batch.deleted_plex_medias.add((srv.name, item.rating_key, part.media_id))
+                if outcome != "not_found" and removed_entry is None:
+                    removed_entry = (item, part)
+
+            if removed_entry is None:
+                continue
+            item, part = removed_entry
             others = [p for p in item.parts if p.media_id != part.media_id and (srv.name, item.rating_key, p.media_id) not in batch.deleted_plex_medias]
             other_strms = sum(1 for p in others if p.is_strm)
             kept = (["本地版本"] if any(not p.is_strm for p in others) else []) + ([f"其余 {other_strms} 个 STRM 版本"] if other_strms else [])

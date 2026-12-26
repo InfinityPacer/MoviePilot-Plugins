@@ -592,14 +592,18 @@ def test_reverse_strm_two_plex_servers_identical_paths_independent_and_no_repeat
         CloudPathMappingInput(plex_prefix="/strm/movies", storage="u115-1", cloud_prefix="/115/movies", server_id="srv-2"),
     ])
 
-    # 1. SamePath：两台相同路径各自唯一移除，同批只查 1 次网盘严格查询
+    # 1. SamePath：两台相同路径各自唯一移除，同批删除文件严查与父目录正向复核各只发 1 次（跨两台共享批次缓存）
     before_strict = len(chain.strict_calls)
     assert plugin._linked_cleanup.enqueue_history_deleted(
         {"history_id": 501, "dest_storage": "u115-1", "dest": "/115/movies/SamePath (2024)/SamePath (2024).mkv", "destination_status": "deleted"}
     ) is True
     plugin._linked_cleanup.process_pending()
     assert deleted == [("plex1", "10", 1001), ("plex2", "20", 2001)]
-    assert len(chain.strict_calls) - before_strict == 1
+    new_strict = chain.strict_calls[before_strict:]
+    assert new_strict == [
+        ("u115-1", "/115/movies/SamePath (2024)/SamePath (2024).mkv"),
+        ("u115-1", "/115/movies/SamePath (2024)"),
+    ]
     assert plugin.get_status().linked_cleanup.attention_items == []
 
     # 2. OneDup：HomePlex 2 个匹配阻断并写明 HomePlex，RemotePlex 照常移除
@@ -631,3 +635,148 @@ def test_reverse_strm_two_plex_servers_identical_paths_independent_and_no_repeat
     plugin._linked_cleanup.process_pending()
     assert deleted == [("plex1", "12", 1021), ("plex2", "22", 2021)]
     assert plugin.get_status().linked_cleanup.tasks == []
+
+
+def test_reverse_strm_live_cloud_guard_nested_mapping_dual_episode_and_targeted_libs() -> None:
+    """
+    终审边界：
+    1) 旧 第 1 集.mp4 与新 第 1 集.mkv 共用 第 1 集.strm 时保留 STRM（含 already_missing）；网盘不可读时重试不误删；
+    2) /strm 与 /strm/anime 对应不同网盘时，删 /strm 旧盘不影响 /strm/anime 下的 STRM，删 /strm/anime 对应盘照常移除；
+    3) 双集合一（S01E01-E02.strm 两集同路径）不算歧义，逐集移除且第二集 404 略过；
+    4) 宽前缀映射 /strm 覆盖多库时，只扫描候选路径落入的那个库，不扫无关库。
+    """
+    chain = _FakeCloudChain()
+    chain.add_file("u115-1", "/115/tv/UpgradeShow (2024)/Season 01/第 1 集.mkv", size=4000)
+    chain.add_file("openlist-1", "/ol/anime/Eva (1995)/Eva (1995).mkv", size=3000)
+    clock_box = [1_767_000_000.0]
+
+    srv = PlexServerStatus(
+        name="HomePlex", host="http://plex1:32400", server_id="srv-1",
+        libraries=[
+            PlexLibraryInfo(id="1", title="Movies", type="movie", locations=["/strm/movies"], is_multi_root=False),
+            PlexLibraryInfo(id="2", title="Anime", type="movie", locations=["/strm/anime"], is_multi_root=False),
+            PlexLibraryInfo(id="3", title="TV", type="show", locations=["/strm/tv"], is_multi_root=False),
+        ],
+        libraries_synced_at=clock_box[0],
+    )
+    endpoints = {"HomePlex": PlexServerEndpoint("HomePlex", "http://plex1:32400", "tok1")}
+    plex_items: dict[str, list[dict[str, Any]]] = {
+        "1": [
+            {"ratingKey": "101", "title": "OnlyMovie", "year": 2024, "Media": [
+                {"id": 1001, "Part": [{"id": 1001, "file": "/strm/movies/OnlyMovie (2024)/OnlyMovie (2024).strm"}]},
+            ]},
+        ],
+        "2": [
+            {"ratingKey": "201", "title": "Eva", "year": 1995, "Media": [
+                {"id": 2001, "Part": [{"id": 2001, "file": "/strm/anime/Eva (1995)/Eva (1995).strm"}]},
+            ]},
+        ],
+        "3": [
+            {"ratingKey": "301", "title": "Ep1", "grandparentTitle": "UpgradeShow", "parentIndex": 1, "index": 1, "Media": [
+                {"id": 3001, "Part": [{"id": 3001, "file": "/strm/tv/UpgradeShow (2024)/Season 01/第 1 集.strm"}]},
+            ]},
+            # 双集合一：两集指向同一个 .strm 文件路径
+            {"ratingKey": "302", "title": "Ep1", "grandparentTitle": "DualEpShow", "parentIndex": 1, "index": 1, "Media": [
+                {"id": 3002, "Part": [{"id": 3002, "file": "/strm/tv/DualEpShow (2024)/Season 01/DualEpShow - S01E01-E02.strm"}]},
+            ]},
+            {"ratingKey": "303", "title": "Ep2", "grandparentTitle": "DualEpShow", "parentIndex": 1, "index": 2, "Media": [
+                {"id": 3003, "Part": [{"id": 3003, "file": "/strm/tv/DualEpShow (2024)/Season 01/DualEpShow - S01E01-E02.strm"}]},
+            ]},
+        ],
+    }
+    list_counts = {"1": 0, "2": 0, "3": 0}
+    deleted: list[tuple[str, int]] = []
+
+    def plex_handler(method: str, _host: str, path: str, _q: dict[str, Any], hdrs: dict[str, str]):
+        if method == "GET" and path.startswith("/library/sections/") and path.endswith("/all"):
+            sec_id = path.split("/")[3]
+            list_counts[sec_id] = list_counts.get(sec_id, 0) + 1
+            meta = plex_items.get(sec_id, [])
+            return 200, {"MediaContainer": {"totalSize": len(meta), "size": len(meta), "Metadata": meta}}
+        if method == "DELETE" and "/media/" in path:
+            assert hdrs.get("X-Cirvel-Skip-Hook") == "1"
+            p = path.strip("/").split("/")
+            rk, mid = p[2], int(p[4])
+            deleted.append((rk, mid))
+            # 双集合一：移除第一集后，第二集返回 404（已随文件一起移除）
+            if rk == "303":
+                return 404, ""
+            return 200, ""
+        return 404, {}
+
+    plugin, _, _ = _make_reverse_plugin(plex_handler, chain, servers=[srv], endpoints=endpoints, clock_box=clock_box)
+    plugin._linked_cleanup.cloud_delete.save_mappings([
+        CloudPathMappingInput(plex_prefix="/strm", storage="u115-1", cloud_prefix="/115", server_id="srv-1"),
+        CloudPathMappingInput(plex_prefix="/strm/anime", storage="openlist-1", cloud_prefix="/ol/anime", server_id="srv-1"),
+    ])
+
+    # 1. 旧 第 1 集.mp4 删除（含 already_missing），目录里还有新 第 1 集.mkv -> 保留 第 1 集.strm，任务正常结束无待办
+    for hid, st in ((1, "deleted"), (2, "already_missing")):
+        assert plugin._linked_cleanup.enqueue_history_deleted({
+            "history_id": hid, "dest_storage": "u115-1",
+            "dest": "/115/tv/UpgradeShow (2024)/Season 01/第 1 集.mp4",
+            "destination_status": st,
+        }) is True
+    plugin._linked_cleanup.process_pending()
+    assert deleted == [] and plugin.get_status().linked_cleanup.tasks == [] and plugin.get_status().linked_cleanup.attention_items == []
+    # 只扫描了 TV 库，Movies/Anime 未读
+    assert list_counts == {"1": 0, "2": 0, "3": 1}
+
+    # 2. 网盘暂时读不到目录 -> 按可重试错误留在任务表，绝不误删 STRM；恢复且新文件也已删后正常移除
+    chain.list_none_dirs.add(("u115-1", "/115/tv/UpgradeShow (2024)/Season 01"))
+    assert plugin._linked_cleanup.enqueue_history_deleted({
+        "history_id": 3, "dest_storage": "u115-1",
+        "dest": "/115/tv/UpgradeShow (2024)/Season 01/第 1 集.mp4",
+        "destination_status": "deleted",
+    }) is True
+    plugin._linked_cleanup.process_pending()
+    assert deleted == [] and len(plugin.get_status().linked_cleanup.tasks) == 1
+
+    chain.list_none_dirs.clear()
+    chain.files.pop(("u115-1", "/115/tv/UpgradeShow (2024)/Season 01/第 1 集.mkv"), None)
+    clock_box[0] += 60.0
+    plugin._linked_cleanup.process_pending()
+    assert deleted == [("301", 3001)] and plugin.get_status().linked_cleanup.tasks == []
+
+    # 3. 嵌套映射：删 u115:/115/anime/Eva -> 命中更深映射 /strm/anime -> openlist-1，保留 STRM；删 openlist-1:/ol/anime/Eva -> 移除 STRM
+    deleted.clear()
+    assert plugin._linked_cleanup.enqueue_history_deleted({
+        "history_id": 4, "dest_storage": "u115-1",
+        "dest": "/115/anime/Eva (1995)/Eva (1995).mkv",
+        "destination_status": "deleted",
+    }) is True
+    plugin._linked_cleanup.process_pending()
+    assert deleted == [] and plugin.get_status().linked_cleanup.attention_items == []
+
+    chain.files.pop(("openlist-1", "/ol/anime/Eva (1995)/Eva (1995).mkv"), None)
+    assert plugin._linked_cleanup.enqueue_history_deleted({
+        "history_id": 5, "dest_storage": "openlist-1",
+        "dest": "/ol/anime/Eva (1995)/Eva (1995).mkv",
+        "destination_status": "deleted",
+    }) is True
+    plugin._linked_cleanup.process_pending()
+    assert deleted == [("201", 2001)]
+
+    # 4. 双集合一（两集指向同一 S01E01-E02.strm）不算歧义，逐集移除且第二集 404 略过；宽前缀只读目标库 Movies 不读无关库
+    deleted.clear()
+    list_counts = {"1": 0, "2": 0, "3": 0}
+    assert plugin._linked_cleanup.enqueue_history_deleted({
+        "history_id": 6, "dest_storage": "u115-1",
+        "dest": "/115/tv/DualEpShow (2024)/Season 01/DualEpShow - S01E01-E02.mkv",
+        "year": "2024", "destination_status": "deleted",
+    }) is True
+    plugin._linked_cleanup.process_pending()
+    assert deleted == [("302", 3002), ("303", 3003)]
+    assert list_counts == {"1": 0, "2": 0, "3": 1}
+    assert plugin.get_status().linked_cleanup.attention_items == []
+
+    deleted.clear()
+    list_counts = {"1": 0, "2": 0, "3": 0}
+    assert plugin._linked_cleanup.enqueue_history_deleted({
+        "history_id": 7, "dest_storage": "u115-1",
+        "dest": "/115/movies/OnlyMovie (2024)/OnlyMovie (2024).mkv",
+        "destination_status": "deleted",
+    }) is True
+    plugin._linked_cleanup.process_pending()
+    assert deleted == [("101", 1001)]
+    assert list_counts == {"1": 1, "2": 0, "3": 0}

@@ -150,22 +150,20 @@ def card_to_notification(
     )
 
 
-def extract_library_new_stat_items(payload: Mapping[str, Any]) -> tuple[list[str], int]:
-    """单条入库按「类型、片名、年份、季」生成去重键，汇总直接累加 movie_count + show_count。"""
+def extract_library_new_stat_key(payload: Mapping[str, Any]) -> Optional[str]:
+    """单条入库按「类型、片名、年份、季」生成去重键；汇总不再重复计数。"""
     extra = payload.get("Extra") if isinstance(payload.get("Extra"), Mapping) else {}
     meta = payload.get("Metadata") if isinstance(payload.get("Metadata"), Mapping) else {}
     card = extra.get("card") if isinstance(extra.get("card"), Mapping) else {}
     kind = str(extra.get("kind") or meta.get("type") or card.get("kind") or "").strip().lower()
-    if kind == "summary":
-        return [], max(0, (parse_optional_int(extra.get("movie_count")) or 0) + (parse_optional_int(extra.get("show_count")) or 0))
     if kind == "movie":
         title, year = split_title_year(str(meta.get("title") or card.get("title") or ""), parse_optional_int(meta.get("year")))
-        return ([f"movie:{title.casefold()}:{year or ''}"] if title else []), 0
+        return f"movie:{title.casefold()}:{year or ''}" if title else None
     if kind in {"episode", "season", "show"}:
         title, year = split_title_year(str(meta.get("grandparentTitle") or meta.get("title") or card.get("title") or ""), parse_optional_int(meta.get("year")))
         season = parse_optional_int(extra.get("season") if extra.get("season") is not None else meta.get("parentIndex"))
-        return ([f"show:{title.casefold()}:{year or ''}:{'' if season is None else season}"] if title else []), 0
-    return [], 0
+        return f"show:{title.casefold()}:{year or ''}:{'' if season is None else season}" if title else None
+    return None
 
 
 def build_card_activity(
