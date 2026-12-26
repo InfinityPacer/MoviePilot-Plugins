@@ -147,7 +147,7 @@ class CleanupTask(BaseModel):
     """联动清理统一任务：一个待清理文件一张任务，覆盖等待、重试、续做与作废全过程。"""
 
     task_id: str = Field(description="任务唯一标识")
-    kind: Literal["plex_delete", "history_source_cleanup", "cloud_delete", "release_source"] = Field(default="plex_delete", description="任务来源")
+    kind: Literal["plex_delete", "history_source_cleanup", "cloud_delete", "cloud_strm_delete", "release_source"] = Field(default="plex_delete", description="任务来源")
     phase: Literal["waiting", "executing"] = Field(default="waiting", description="当前阶段：waiting 等待规划，executing 执行中")
     title: str = Field(description="展示用片名或文件名")
     media_title: Optional[str] = Field(default=None, description="作品片名或剧名")
@@ -192,6 +192,7 @@ class CleanupTask(BaseModel):
     last_location: Optional[str] = Field(default=None, description="相关路径")
     last_size: Optional[int] = Field(default=None, description="相关字节大小")
     retry_after: float = Field(default=0.0, description="下次自动重试时间戳")
+    manual_retry_only: bool = Field(default=False, description="仅用户手动点重试时再次执行，不自动定时重试")
     attempts: int = Field(default=0, ge=0, description="已重试次数")
 
 

@@ -659,6 +659,27 @@ class CloudDeleteManager:
         rel = PurePosixPath(norm).relative_to(PurePosixPath(mapping.plex_prefix)).as_posix()
         return _join_posix(mapping.cloud_prefix, _strip_strm_suffix(rel))
 
+    def match_reverse_mappings(self, storage: str, cloud_path: str) -> list[CloudPathMapping]:
+        """按网盘存储与最长网盘目录前缀反查命中的目录对应（每台 Plex 取最深前缀）。"""
+        sid, norm = self.resolve_storage_id(storage), normalize_posix_path(cloud_path)
+        if is_local_storage(sid) or not norm or norm.lower().endswith(".strm"):
+            return []
+        by_srv: dict[str, list[tuple[int, CloudPathMapping]]] = {}
+        with self._lock:
+            for m in self._mappings:
+                if m.storage == sid and is_relative_to(norm, m.cloud_prefix, strict=True):
+                    by_srv.setdefault(m.server_id or "", []).append((len(path_parts(m.cloud_prefix)), m))
+        return [m.model_copy(deep=True) for entries in by_srv.values() for top in (max(d for d, _ in entries),) for d, m in entries if d == top]
+
+    @staticmethod
+    def reverse_strm_candidates(mapping: CloudPathMapping, cloud_path: str, *, video_exts: frozenset[str]) -> tuple[str, ...]:
+        """由网盘路径反算出两种 STRM 命名候选（片.mp4.strm 与 片.strm）。"""
+        rel = PurePosixPath(normalize_posix_path(cloud_path)).relative_to(PurePosixPath(mapping.cloud_prefix)).as_posix()
+        mapped = _join_posix(mapping.plex_prefix, rel)
+        mp = PurePosixPath(mapped)
+        alt = mp.with_suffix(".strm").as_posix() if _video_stem(mp.name, video_exts) is not None else None
+        return (f"{mapped}.strm", alt) if (alt and alt != f"{mapped}.strm") else (f"{mapped}.strm",)
+
     def _list_dir_cached(
         self,
         storage: str,
@@ -1111,3 +1132,82 @@ class CloudDeleteManager:
             ],
             kept_notes=[source_note],
         )
+
+    def execute_reverse_strm_task(
+        self,
+        task: CleanupTask,
+        *,
+        should_stop: Callable[[], bool],
+        is_task_active: Callable[[str], bool],
+    ) -> tuple[bool, Optional[RecentCleanupActivity]]:
+        """网盘文件在历史页删掉后，先确认网盘已不在，再用列表接口精确定位并请 Plex 移除单个 STRM 版本。"""
+        storage, cloud_path = (task.cloud_storage or "").strip(), normalize_posix_path(task.cloud_path or "")
+        mappings = self.match_reverse_mappings(storage, cloud_path)
+        if not mappings or self._get_strict_file(storage, cloud_path, track_cooldown=True) is not None:
+            return True, None
+        if should_stop() or not is_task_active(task.task_id):
+            return False, None
+
+        video_exts, servers, endpoints = _cloud_video_extensions(), list(self._servers_provider()), self._endpoints_provider()
+        matches: dict[tuple[str, str, int], tuple[PlexServerStatus, PlexServerEndpoint, Any, Any]] = {}
+        scanned = False
+        for srv in servers:
+            srv_maps = [m for m in mappings if not m.server_id or m.server_id == srv.server_id]
+            if not srv_maps:
+                continue
+            scanned = True
+            ep = endpoints.get(srv.name)
+            if ep is None or srv.libraries_synced_at is None or srv.libraries_error:
+                raise RetryableStepError(f"暂时读不到 Plex「{srv.name}」的媒体库，恢复后会自动继续", category="disk_offline")
+            folded = {fold_parts(path_parts(c)) for m in srv_maps for c in self.reverse_strm_candidates(m, cloud_path, video_exts=video_exts)}
+            for lib in srv.libraries:
+                if lib.type not in SUPPORTED_SECTION_TYPES or not any(
+                    (nl := normalize_posix_path(loc)) and not is_vlib_path(nl) and any(is_relative_to(m.plex_prefix, nl) or is_relative_to(nl, m.plex_prefix) for m in srv_maps)
+                    for loc in lib.locations
+                ):
+                    continue
+                try:
+                    for item in self._http_client.iter_section_media_items(ep, lib.id, lib.type, include_guids=False):
+                        for part in item.parts:
+                            if part.is_strm and part.media_id is not None and not is_vlib_path(part.part_file) and fold_parts(path_parts(part.part_file)) in folded:
+                                matches[(srv.name, item.rating_key, part.media_id)] = (srv, ep, item, part)
+                except PlexClientError as exc:
+                    raise RetryableStepError(f"读取 Plex「{srv.name}」媒体库「{lib.title}」失败，稍后会自动继续（{exc}）", category="disk_offline") from exc
+
+        if not scanned and (not servers or any(s.server_id is None for s in servers)):
+            raise RetryableStepError("暂时读不到 Plex 服务器信息，恢复后会自动继续", category="disk_offline")
+        if not matches:
+            return True, None
+        if len(matches) > 1:
+            locs = "、".join(m[3].part_file for m in list(matches.values())[:4])
+            raise PermanentBlockError(f"在 Plex 里找到 {len(matches)} 个匹配的 STRM 版本（{locs}），无法确定移除哪一个，未改动，请手动核对", category="cloud_ambiguous", location=locs)
+
+        srv, ep, item, part = next(iter(matches.values()))
+        if should_stop() or not is_task_active(task.task_id):
+            return False, None
+        try:
+            outcome = self._http_client.delete_media_version(ep, item.rating_key, part.media_id)
+        except PlexClientError as exc:
+            raise RetryableStepError(f"从 Plex「{srv.name}」移除 STRM 版本失败，稍后会自动继续（{exc}）", category="disk_offline", location=part.part_file) from exc
+
+        manual_msgs = {
+            "forbidden": f"MoviePilot 已删掉网盘文件，但 Plex「{srv.name}」没开「允许删除媒体」，对应的 STRM 要手动删，或打开后点重试",
+            "bad_request": f"MoviePilot 已删掉网盘文件，但 STRM 目录对 Plex「{srv.name}」只读，对应的 STRM 要手动删，或调整写权限后点重试",
+        }
+        if (msg := manual_msgs.get(outcome)) is not None:
+            task.server_key, task.part_path = (f"id:{srv.server_id}" if srv.server_id else f"name:{srv.name}"), part.part_file
+            raise RetryableStepError(msg, category="manual_check", location=part.part_file, manual_retry_only=True)
+        if outcome == "not_found":
+            return True, None
+
+        others = [p for p in item.parts if p.media_id != part.media_id]
+        other_strms = sum(1 for p in others if p.is_strm)
+        kept = (["本地版本"] if any(not p.is_strm for p in others) else []) + ([f"其余 {other_strms} 个 STRM 版本"] if other_strms else [])
+        note = f"已从 Plex 移除 STRM 版本，保留{'与'.join(kept)}" if kept else "已从 Plex 移除 STRM 版本"
+        task.media_title = (
+            f"{item.show_title} S{item.season:02d}E{item.episode:02d}"
+            if (item.section_type == "show" and item.show_title and item.season is not None and item.episode is not None)
+            else (item.title or task.title)
+        )
+        task.year, task.media_type = (item.year if item.year is not None else task.year), ("tv" if item.section_type == "show" else "movie")
+        return True, build_task_activity(task, now=self._clock(), kept_notes=[note])

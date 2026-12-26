@@ -320,7 +320,7 @@ class LinkedCleanupManager:
             if self._enabled:
                 kinds.update({"plex_delete", "history_source_cleanup"})
             if self._cloud_delete_enabled:
-                kinds.add("cloud_delete")
+                kinds.update({"cloud_delete", "cloud_strm_delete"})
             return frozenset(kinds)
 
     def configure(
@@ -369,7 +369,7 @@ class LinkedCleanupManager:
         with self._lock:
             if self._dd_dirty:
                 return True
-        return bool(kinds) and self._executor.has_tasks(kinds=kinds)
+        return bool(kinds) and self._executor.has_tasks(kinds=kinds, auto_only=True)
 
     def next_retry_wait_seconds(self) -> Optional[float]:
         with self._lock:
@@ -387,12 +387,15 @@ class LinkedCleanupManager:
         return ok
 
     def cancel_pending_cloud_tasks(self) -> int:
-        """用户关掉「删除网盘文件」开关时作废全部未删完的网盘任务并记入最近动态。"""
-        removed = self._executor.cancel_tasks(lambda t: t.kind == "cloud_delete")
+        """用户关掉「删除网盘文件」开关时作废全部未删完的网盘与反向清 STRM 任务并记入最近动态。"""
+        removed = self._executor.cancel_tasks(lambda t: t.kind in {"cloud_delete", "cloud_strm_delete"})
         if not removed:
             return 0
         now = self._clock()
-        note = f"已停止，还有 {len(removed)} 个网盘文件未删除"
+        cloud_cnt = sum(1 for t in removed if t.kind == "cloud_delete")
+        strm_cnt = len(removed) - cloud_cnt
+        parts = ([f"{cloud_cnt} 个网盘文件未删除"] if cloud_cnt else []) + ([f"{strm_cnt} 个 STRM 版本未移除"] if strm_cnt else [])
+        note = f"已停止，还有 {'、'.join(parts)}"
         group_keys = {
             (f"req:{t.server_key or ''}:{t.request_id}" if t.request_id else None)
             for t in removed
@@ -423,9 +426,10 @@ class LinkedCleanupManager:
         return len(removed)
 
     def invalidate_mapping_cloud_tasks(self) -> int:
-        """目录对应变化后，作废当前命中对应与建单时不一致的未完成删网盘待办，无关对应不受影响。"""
+        """目录对应变化后，作废不再匹配当前目录对应的未完成删网盘与反向清 STRM 待办。"""
         removed = self._executor.cancel_tasks(
-            lambda t: t.kind == "cloud_delete" and not self._cloud_delete.current_mapping_for_task(t)[0]
+            lambda t: (t.kind == "cloud_delete" and not self._cloud_delete.current_mapping_for_task(t)[0])
+            or (t.kind == "cloud_strm_delete" and not self._cloud_delete.match_reverse_mappings(t.cloud_storage or "", t.cloud_path or ""))
         )
         now = self._clock()
         for t in removed:
@@ -476,24 +480,34 @@ class LinkedCleanupManager:
             logger.warning(f"Cirvel 保存下载任务删除快照失败：{exc}")
 
     def enqueue_history_deleted(self, event_data: Any) -> bool:
-        """历史页删源成功后立即建任务并持久化，保留主种哈希、大小与文件编号供查硬链接与另存辅种。"""
-        if not self.enabled:
-            return False
+        """历史页删源成功后建本地收尾任务，删网盘文件且命中目录对应时建反向移 Plex STRM 任务。"""
         data = as_mapping(event_data)
-        if str(data.get("source_status") or "").strip().lower() != "deleted":
-            return False
-        src = normalize_posix_path(str(data.get("src") or ""))
-        if not src or not is_local_storage(str(data.get("src_storage") or "").strip() or None):
-            return False
         now, hid = self._clock(), parse_optional_int(data.get("history_id"))
-        src_sz, src_dev, src_ino = extract_fileitem_meta(data.get("src_fileitem"))
-        raw_hash = str(data.get("download_hash") or "").strip().lower() or None
-        suffix = hashlib.sha1(src.encode("utf-8")).hexdigest()[:8]
-        self._executor.accept_tasks([CleanupTask(
-            task_id=f"hist:{hid or 0}:{int(now * 1000)}:{suffix}", kind="history_source_cleanup", phase="waiting",
-            title=PurePosixPath(src).name or src, created_at=now, history_src=src,
-            history_src_dev=src_dev, history_src_ino=src_ino, history_src_size=src_sz, history_hash=raw_hash, history_id=hid,
-        )])
+        new_tasks: list[CleanupTask] = []
+        if self.enabled and str(data.get("source_status") or "").strip().lower() == "deleted":
+            src = normalize_posix_path(str(data.get("src") or ""))
+            if src and is_local_storage(str(data.get("src_storage") or "").strip() or None):
+                src_sz, src_dev, src_ino = extract_fileitem_meta(data.get("src_fileitem"))
+                raw_hash = str(data.get("download_hash") or "").strip().lower() or None
+                suffix = hashlib.sha1(src.encode("utf-8")).hexdigest()[:8]
+                new_tasks.append(CleanupTask(
+                    task_id=f"hist:{hid or 0}:{int(now * 1000)}:{suffix}", kind="history_source_cleanup", phase="waiting",
+                    title=PurePosixPath(src).name or src, created_at=now, history_src=src,
+                    history_src_dev=src_dev, history_src_ino=src_ino, history_src_size=src_sz, history_hash=raw_hash, history_id=hid,
+                ))
+        if self.cloud_delete_enabled and str(data.get("destination_status") or "").strip().lower() in {"deleted", "already_missing"}:
+            dest = normalize_posix_path(str(data.get("dest") or ""))
+            dest_storage = str(data.get("dest_storage") or "").strip()
+            if dest and dest_storage and not is_local_storage(dest_storage) and self._cloud_delete.match_reverse_mappings(dest_storage, dest):
+                suffix = hashlib.sha1(f"{dest_storage}:{dest}".encode("utf-8")).hexdigest()[:8]
+                new_tasks.append(CleanupTask(
+                    task_id=f"revstrm:{hid or 0}:{int(now * 1000)}:{suffix}", kind="cloud_strm_delete", phase="waiting",
+                    title=PurePosixPath(dest).stem or PurePosixPath(dest).name or dest, created_at=now,
+                    cloud_storage=self._cloud_delete.resolve_storage_id(dest_storage), cloud_path=dest, history_id=hid,
+                ))
+        if not new_tasks:
+            return False
+        self._executor.accept_tasks(new_tasks)
         self._wake_worker()
         return True
 
@@ -633,19 +647,22 @@ class LinkedCleanupManager:
         task = self._executor.get_task(task_id)
         if task is None or should_stop() or task.kind not in self._active_task_kinds():
             return
-        if task.kind == "cloud_delete":
+        if task.kind in {"cloud_delete", "cloud_strm_delete"}:
             try:
-                depth = max(2, self._plex_tail_depth(task.server_key, task.item_type, task.library_id, task.part_path or ""))
-                activity = self._cloud_delete.execute_cloud_task(
-                    task,
-                    depth=depth,
-                    batch=cloud_batch,
-                    on_task_bound=self._executor.save_task,
-                    should_stop=should_stop,
-                    is_task_active=self._executor.is_task_active,
-                )
-                if activity is not None:
-                    self._executor.finish_task(task, activity=activity)
+                if task.kind == "cloud_delete":
+                    depth = max(2, self._plex_tail_depth(task.server_key, task.item_type, task.library_id, task.part_path or ""))
+                    activity = self._cloud_delete.execute_cloud_task(
+                        task, depth=depth, batch=cloud_batch, on_task_bound=self._executor.save_task,
+                        should_stop=should_stop, is_task_active=self._executor.is_task_active,
+                    )
+                    if activity is not None:
+                        self._executor.finish_task(task, activity=activity)
+                else:
+                    finished, activity = self._cloud_delete.execute_reverse_strm_task(
+                        task, should_stop=should_stop, is_task_active=self._executor.is_task_active,
+                    )
+                    if finished:
+                        self._executor.finish_task(task, activity=activity)
             except TaskInvalidatedError as exc:
                 self._executor.finish_task(task, activity=build_task_activity(task, now=self._clock(), kept_notes=[str(exc)]))
             except CloudRateLimitError as exc:
@@ -654,15 +671,18 @@ class LinkedCleanupManager:
                     location=exc.location, increment_attempts=not exc.paused_skip,
                 )
             except RetryableStepError as exc:
-                self._executor.defer_task(task, str(exc), category=exc.category, retry_delay_seconds=exc.retry_delay_seconds, location=exc.location, size=exc.size)
+                self._executor.defer_task(
+                    task, str(exc), category=exc.category, retry_delay_seconds=exc.retry_delay_seconds,
+                    location=exc.location, size=exc.size, manual_retry_only=exc.manual_retry_only,
+                )
             except PermanentBlockError as exc:
                 self._executor.finish_task(task, notice=AttentionItem(
                     item_id=task_notice_id(task, str(exc)), title=task.title, category=exc.category, reason=str(exc),
-                    location=exc.location or task.part_path, size=exc.size if exc.size is not None else task.part_size, retryable=False, created_at=self._clock(),
+                    location=exc.location or task.part_path or task.cloud_path, size=exc.size if exc.size is not None else task.part_size, retryable=False, created_at=self._clock(),
                 ))
             except Exception as exc:  # noqa: BLE001
-                logger.warning(f"Cirvel 处理删网盘任务「{task.task_id}」出错：{type(exc).__name__}")
-                self._executor.defer_task(task, "删除网盘文件时发生异常，稍后会自动重试，请检查网盘连接", category="disk_offline", location=task.part_path)
+                logger.warning(f"Cirvel 处理网盘清理任务「{task.task_id}」出错：{type(exc).__name__}")
+                self._executor.defer_task(task, "处理网盘清理时发生异常，稍后会自动重试，请检查网盘与 Plex 连接", category="disk_offline", location=task.part_path or task.cloud_path)
             return
 
         if task.phase == "executing":

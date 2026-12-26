@@ -1520,7 +1520,7 @@ class Cirvel(_PluginBase):
                     )
                 except RuntimeError:
                     return
-        if self._linked_cleanup.enabled:
+        if self._linked_cleanup.any_delete_enabled:
             await asyncio.to_thread(self._linked_cleanup.enqueue_history_deleted, event.event_data)
 
     def _snapshot_host_config(

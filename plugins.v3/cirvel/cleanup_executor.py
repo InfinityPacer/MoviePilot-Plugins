@@ -116,10 +116,12 @@ class _TaskError(RuntimeError):
         retry_delay_seconds: Optional[float] = None,
         location: Optional[str] = None,
         size: Optional[int] = None,
+        manual_retry_only: bool = False,
     ) -> None:
         super().__init__(message)
         self.category = category
         self.retry_delay_seconds, self.location, self.size = retry_delay_seconds, location, size
+        self.manual_retry_only = manual_retry_only
 
 
 class RetryableStepError(_TaskError):
@@ -452,6 +454,8 @@ def _task_group_key(task: CleanupTask) -> Optional[str]:
 
 
 def _attention_group_key(task: CleanupTask) -> Optional[str]:
+    if task.kind == "cloud_strm_delete" and task.manual_retry_only and task.server_key:
+        return f"plex_strm:{task.server_key}"
     if task.request_id:
         return f"req:{task.server_key or ''}:{task.request_id}"
     if task.event_key:
@@ -618,9 +622,10 @@ def build_task_activity(
         item_key = f"rel:{task.request_id}:0"
     else:
         item_key = f"ev:{task.event_key}" if task.event_key else f"task:{task.task_id}"
+    act_kind = "release_local" if task.kind == "release_source" else ("cloud_delete" if task.kind == "cloud_strm_delete" else task.kind)
     act = RecentCleanupActivity(
         activity_id=act_id,
-        kind="release_local" if task.kind == "release_source" else task.kind,
+        kind=act_kind,
         title=task.media_title or task.title,
         year=task.year,
         media_type=task.media_type,
@@ -720,14 +725,15 @@ class CleanupExecutor:
 
     def due_task_ids(self, *, kinds: Optional[frozenset[str]] = None) -> list[str]:
         now = self._clock()
+        cloud_kinds = {"cloud_delete", "cloud_strm_delete"}
         with self._lock:
-            # 删网盘任务先于本地清理执行，且网盘任务按已尝试次数少的优先，避免反复失败的任务挡在前面。
+            # 删网盘与反向清 STRM 先于本地清理执行，按尝试次数少者优先，跳过仅手动重试项。
             return [
                 t.task_id for t in sorted(
                     self._tasks.values(),
-                    key=lambda x: (0 if x.kind == "cloud_delete" else 1, x.attempts if x.kind == "cloud_delete" else 0, x.created_at),
+                    key=lambda x: (0 if x.kind in cloud_kinds else 1, x.attempts if x.kind in cloud_kinds else 0, x.created_at),
                 )
-                if t.retry_after <= now and (kinds is None or t.kind in kinds)
+                if not t.manual_retry_only and t.retry_after <= now and (kinds is None or t.kind in kinds)
             ]
 
     def get_task(self, task_id: str) -> Optional[CleanupTask]:
@@ -737,11 +743,14 @@ class CleanupExecutor:
     def next_wait_seconds(self, *, kinds: Optional[frozenset[str]] = None) -> Optional[float]:
         now = self._clock()
         with self._lock:
-            return min((max(0.0, t.retry_after - now) for t in self._tasks.values() if kinds is None or t.kind in kinds), default=None)
+            return min(
+                (max(0.0, t.retry_after - now) for t in self._tasks.values() if not t.manual_retry_only and (kinds is None or t.kind in kinds)),
+                default=None,
+            )
 
-    def has_tasks(self, *, kinds: Optional[frozenset[str]] = None) -> bool:
+    def has_tasks(self, *, kinds: Optional[frozenset[str]] = None, auto_only: bool = False) -> bool:
         with self._lock:
-            return any(kinds is None or t.kind in kinds for t in self._tasks.values())
+            return any((not auto_only or not t.manual_retry_only) and (kinds is None or t.kind in kinds) for t in self._tasks.values())
 
     def snapshot_state(self) -> tuple[list[CleanupTask], list[AttentionItem], list[RecentCleanupActivity]]:
         with self._lock:
@@ -858,6 +867,7 @@ class CleanupExecutor:
         location: Optional[str] = None,
         size: Optional[int] = None,
         increment_attempts: bool = True,
+        manual_retry_only: bool = False,
     ) -> bool:
         attempts = task.attempts + 1 if increment_attempts else task.attempts
         delay = retry_delay_seconds if retry_delay_seconds is not None else _RETRY_BACKOFF[min(max(0, attempts - 1), len(_RETRY_BACKOFF) - 1)]
@@ -865,7 +875,9 @@ class CleanupExecutor:
             "last_category": category, "last_reason": reason,
             "last_location": location if location is not None else task.last_location,
             "last_size": size if size is not None else task.last_size,
-            "attempts": attempts, "retry_after": self._clock() + delay,
+            "attempts": attempts,
+            "manual_retry_only": manual_retry_only,
+            "retry_after": 0.0 if manual_retry_only else self._clock() + delay,
         }))
 
     def _remove_tasks(self, select: Callable[[dict[str, CleanupTask]], list[CleanupTask]]) -> list[CleanupTask]:
@@ -920,7 +932,7 @@ class CleanupExecutor:
                 return False
             for t in list(d.values()):
                 if _same_attention_group(t, target):
-                    d[t.task_id] = t.model_copy(update={"retry_after": 0.0})
+                    d[t.task_id] = t.model_copy(update={"retry_after": 0.0, "manual_retry_only": False})
             return True
 
         return self._commit_tasks(_retry)
