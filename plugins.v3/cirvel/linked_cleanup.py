@@ -629,7 +629,11 @@ class LinkedCleanupManager:
                 return
             get_inv, peek_inv = self._new_batch_loader()
             cloud_batch = CloudDeleteBatchState()
-            for tid in self._executor.due_task_ids(kinds=kinds):
+            due_ids = self._executor.due_task_ids(kinds=kinds)
+            rev_tasks = [t for tid in due_ids if (t := self._executor.get_task(tid)) is not None and t.kind == "cloud_strm_delete"]
+            if rev_tasks:
+                self._cloud_delete.prepare_reverse_batch(rev_tasks, batch=cloud_batch)
+            for tid in due_ids:
                 if should_stop() or not self._active_task_kinds():
                     return
                 self._run_task(tid, get_inv=get_inv, peek_inv=peek_inv, cloud_batch=cloud_batch, should_stop=should_stop)
@@ -659,7 +663,7 @@ class LinkedCleanupManager:
                         self._executor.finish_task(task, activity=activity)
                 else:
                     finished, activity = self._cloud_delete.execute_reverse_strm_task(
-                        task, should_stop=should_stop, is_task_active=self._executor.is_task_active,
+                        task, batch=cloud_batch, should_stop=should_stop, is_task_active=self._executor.is_task_active,
                     )
                     if finished:
                         self._executor.finish_task(task, activity=activity)
