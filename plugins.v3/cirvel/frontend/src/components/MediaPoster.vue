@@ -9,7 +9,7 @@ const props = withDefaults(
     alt: string
     mediaType?: 'movie' | 'tv'
     batchCount?: number
-    size?: 'sm' | 'md'
+    size?: 'sm' | 'md' | 'lg'
   }>(),
   {
     src: undefined,
@@ -36,9 +36,12 @@ function handleImageLoad(event: Event) {
   isLandscape.value = img.naturalWidth > img.naturalHeight * 1.15
 }
 
-const showRealPoster = computed(() => Boolean(props.src) && !imageFailed.value && props.kind !== 'missing')
+const showRealPoster = computed(
+  () => Boolean(props.src) && !imageFailed.value && props.kind !== 'missing' && props.kind !== 'alert',
+)
 const isStackedMulti = computed(() => Boolean(props.batchCount && props.batchCount > 1))
 const fallbackIcon = computed(() => {
+  if (props.kind === 'alert') return 'mdi-alert-circle-outline'
   if (props.kind === 'batch') return 'mdi-filmstrip-box-multiple'
   if (props.kind === 'release') return 'mdi-harddisk'
   return props.mediaType === 'tv' ? 'mdi-television-classic' : 'mdi-filmstrip'
@@ -50,7 +53,13 @@ const fallbackIcon = computed(() => {
     <div v-if="isStackedMulti" class="cv-poster-back" aria-hidden="true" />
     <div
       class="cv-poster"
-      :class="[`cv-poster--${size}`, { 'cv-poster--tinted': kind === 'batch' || kind === 'release' }]"
+      :class="[
+        `cv-poster--${size}`,
+        {
+          'cv-poster--tinted': kind === 'batch',
+          'cv-poster--alert': kind === 'alert',
+        },
+      ]"
       :aria-label="alt"
     >
       <img
@@ -64,7 +73,7 @@ const fallbackIcon = computed(() => {
         @error="imageFailed = true"
       />
       <div v-else class="cv-poster__placeholder" aria-hidden="true">
-        <VIcon :icon="fallbackIcon" :size="size === 'sm' ? 16 : 20" />
+        <VIcon :icon="fallbackIcon" :size="size === 'sm' ? 16 : size === 'lg' ? 22 : 20" />
       </div>
 
       <span v-if="isStackedMulti && batchCount" class="cv-poster__badge cv-num">
@@ -78,6 +87,11 @@ const fallbackIcon = computed(() => {
 .cv-poster-wrap {
   position: relative;
   flex: 0 0 auto;
+}
+
+.cv-poster-wrap--lg {
+  inline-size: 3.25rem;
+  block-size: 4.875rem;
 }
 
 .cv-poster-wrap--md {
@@ -97,7 +111,7 @@ const fallbackIcon = computed(() => {
   inline-size: calc(100% - 2px);
   block-size: calc(100% - 2px);
   border: 1px solid var(--mp-border, rgba(var(--v-theme-on-surface), 0.1));
-  border-radius: 0.375rem;
+  border-radius: 0.4375rem;
   background: var(--mp-muted, rgba(var(--v-theme-on-surface), 0.05));
 }
 
@@ -108,7 +122,7 @@ const fallbackIcon = computed(() => {
   block-size: 100%;
   overflow: hidden;
   border: 1px solid var(--mp-border, rgba(var(--v-theme-on-surface), 0.1));
-  border-radius: 0.375rem;
+  border-radius: 0.4375rem;
   background: var(--mp-muted, rgba(var(--v-theme-on-surface), 0.06));
 }
 
@@ -120,7 +134,6 @@ const fallbackIcon = computed(() => {
   object-position: center;
 }
 
-/* 横向剧照/背景图裁进 2:3 竖格时略微偏上聚焦主体区域，避免裁掉人物上半身。 */
 .cv-poster__img--landscape {
   object-position: center 24%;
 }
@@ -136,6 +149,11 @@ const fallbackIcon = computed(() => {
 .cv-poster--tinted .cv-poster__placeholder {
   background: var(--mp-primary-soft, rgba(var(--v-theme-primary), 0.12));
   color: var(--mp-primary-fg, rgb(var(--v-theme-primary)));
+}
+
+.cv-poster--alert .cv-poster__placeholder {
+  background: var(--mp-warning-soft, rgba(var(--v-theme-warning), 0.14));
+  color: var(--mp-warning-fg, rgb(var(--v-theme-warning)));
 }
 
 .cv-poster__badge {

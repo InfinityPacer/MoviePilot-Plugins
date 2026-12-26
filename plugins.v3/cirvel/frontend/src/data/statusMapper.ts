@@ -19,6 +19,7 @@ import type {
   PendingGroup,
   PendingSource,
   PendingViewItem,
+  PlexServerNotice,
   RecentCleanupActivity,
   ReleaseSmallConfirmItem,
   SubscribeBackfillActivity,
@@ -30,8 +31,6 @@ const WAITING_CATEGORIES: ReadonlySet<AttentionCategory> = new Set([
   'cloud_rate_limit',
   'torrent_active',
 ])
-
-const SEVEN_DAYS_SEC = 7 * 86400
 
 function resolvePendingGroup(source: PendingSource, item: AttentionItem): PendingGroup {
   if (source === 'transfer_refresh' || source === 'plexmatch') return 'decision'
@@ -51,21 +50,35 @@ function stripPlexmatchTitleSuffix(title: string): string {
   return title
 }
 
-/** 剥离入库动态标题末尾常见的 `(2014)` 年份，统一由 year 字段展示。 */
-function splitTrailingYear(rawTitle: string, existingYear: number | null): { title: string; year?: number } {
+/** 统一季号写法：将「剧名 第 1 季」规整为「剧名 · 第 1 季」。 */
+function normalizeSeasonSeparator(title: string): string {
+  const idx = title.lastIndexOf(' 第 ')
+  if (idx <= 0 || !title.endsWith(' 季')) return title
+  const left = title.slice(0, idx).trimEnd()
+  if (!left || left.endsWith('·')) return title
+  return `${left} · ${title.slice(idx + 1)}`
+}
+
+/** 剥离标题末尾常见的 `(2014)` 年份，统一由 year 字段展示。 */
+function splitTrailingYear(rawTitle: string, existingYear?: number | null): { title: string; year?: number } {
   const trimmed = rawTitle.trim()
-  if (existingYear) return { title: trimmed, year: existingYear }
+  if (existingYear) return { title: normalizeSeasonSeparator(trimmed), year: existingYear }
   if (trimmed.length > 7 && trimmed.endsWith(')')) {
     const openIdx = trimmed.lastIndexOf('(')
     if (openIdx > 0) {
       const candidate = trimmed.slice(openIdx + 1, -1).trim()
       if (/^(19|20)\d{2}$/.test(candidate)) {
         const cleanTitle = trimmed.slice(0, openIdx).trim()
-        if (cleanTitle) return { title: cleanTitle, year: Number(candidate) }
+        if (cleanTitle) return { title: normalizeSeasonSeparator(cleanTitle), year: Number(candidate) }
       }
     }
   }
-  return { title: trimmed }
+  return { title: normalizeSeasonSeparator(trimmed) }
+}
+
+/** 将后端摘要或说明里的两位尾零容量（如 4.20 GB）对齐为一位小数展示。 */
+function normalizeInlineBytePrecision(text: string): string {
+  return text.replace(/\b(\d{1,6})\.(\d)0 (KB|MB|GB)\b/g, '$1.$2 $3').replace(/\b(\d{1,6})\.00 (KB|MB|GB)\b/g, '$1 $2')
 }
 
 /** 从入库动态摘要里提炼简洁的一行规格，例如「4K · 杜比视界 · HEVC」或「第 1 至 3 集 · 1080p」。 */
@@ -159,15 +172,17 @@ function mapAttentionItem(
   }
 
   const { meta, metaIsPath } = buildPendingMeta(item, small)
+  const stripped = stripPlexmatchTitleSuffix(item.title)
+  const { title, year } = splitTrailingYear(stripped, item.year ?? small?.year ?? null)
 
   return {
     id: item.item_id,
     source: effectiveSource,
     category: item.category,
     group: resolvePendingGroup(effectiveSource, item),
-    title: stripPlexmatchTitleSuffix(item.title),
-    subtitle: small?.year ? String(small.year) : undefined,
-    reason: item.reason,
+    title,
+    subtitle: year ? String(year) : undefined,
+    reason: normalizeInlineBytePrecision(item.reason),
     meta,
     metaIsPath,
     timeLabel: formatRelativeTime(item.created_at, nowMs),
@@ -180,10 +195,21 @@ function mapAttentionItem(
 }
 
 function resolveActivityVisualKind(act: RecentCleanupActivity): ActivityVisualKind {
-  if (act.kind === 'release_local') return 'release'
+  if (act.kind === 'server_alert') return 'alert'
   if (act.poster) return 'poster'
   if (act.item_count > 1) return 'batch'
+  if (act.kind === 'release_local') return 'release'
   return 'missing'
+}
+
+/** 判断保留说明是否仅仅复述了动态摘要（如释放本地默认的「保持原样」提示），避免展开区重复堆砌。 */
+function isRedundantKeptNote(note: string, summary: string, act: RecentCleanupActivity): boolean {
+  if (act.kept_torrents.length > 0) return false
+  if (summary.includes(note)) return true
+  if (act.kind === 'release_local' && note.includes('保持原样') && summary.includes('播放记录')) {
+    return true
+  }
+  return false
 }
 
 function mapCleanupActivity(act: RecentCleanupActivity, nowMs: number): ActivityViewItem {
@@ -226,6 +252,7 @@ function mapCleanupActivity(act: RecentCleanupActivity, nowMs: number): Activity
     })
   }
 
+  const summary = normalizeInlineBytePrecision(act.summary)
   const kept: ActivityDetailEntry[] = []
   for (const torrent of act.kept_torrents) {
     kept.push({
@@ -235,10 +262,11 @@ function mapCleanupActivity(act: RecentCleanupActivity, nowMs: number): Activity
     })
   }
   for (const note of act.kept_notes) {
-    if (note.trim()) {
+    const cleanNote = note.trim()
+    if (cleanNote && !isRedundantKeptNote(cleanNote, summary, act)) {
       kept.push({
         kind: 'kept',
-        label: note.trim(),
+        label: cleanNote,
       })
     }
   }
@@ -247,8 +275,10 @@ function mapCleanupActivity(act: RecentCleanupActivity, nowMs: number): Activity
   if (act.kind === 'library_new') detailHeading = '入库详情'
   else if (act.kind === 'cloud_delete') detailHeading = '已删除网盘文件'
   else if (act.kind === 'release_local') detailHeading = '已释放本地'
+  else if (act.kind === 'server_alert') detailHeading = '故障说明'
 
   const { title, year } = splitTrailingYear(act.title, act.year)
+  const showBatchCount = act.item_count > 1 && (act.kind === 'library_new' || act.media_type === 'tv' || !act.poster)
 
   return {
     id: act.activity_id,
@@ -261,10 +291,10 @@ function mapCleanupActivity(act: RecentCleanupActivity, nowMs: number): Activity
     mediaType: act.media_type ?? undefined,
     visualKind: resolveActivityVisualKind(act),
     posterUrl: optimizePosterUrl(act.poster),
-    backdropUrl: act.backdrop ?? (act.kind === 'library_new' ? (act.poster ?? undefined) : undefined),
-    batchCount: act.item_count > 1 ? act.item_count : undefined,
+    backdropUrl: act.backdrop ?? undefined,
+    batchCount: showBatchCount ? act.item_count : undefined,
     freedLabel: act.freed_bytes > 0 ? formatBytes(act.freed_bytes) : undefined,
-    summary: act.summary,
+    summary,
     removed,
     kept,
     detailHeading,
@@ -281,15 +311,20 @@ function mapSubscribeActivity(act: SubscribeBackfillActivity, nowMs: number): Ac
     })
   }
 
+  const { title, year } = splitTrailingYear(act.title, act.year ?? null)
+  const posterUrl = optimizePosterUrl(act.poster)
+
   return {
     id: act.activity_id,
     kind: 'subscribe_backfill',
     dayGroup: formatDayGroup(act.completed_at, nowMs),
     timeLabel: formatClockTime(act.completed_at),
     completedAt: act.completed_at,
-    title: act.title,
+    title,
+    year,
     mediaType: 'tv',
-    visualKind: 'missing',
+    visualKind: posterUrl ? 'poster' : 'missing',
+    posterUrl,
     summary: act.summary,
     removed,
     kept: [],
@@ -302,7 +337,7 @@ function mapNewArrivals(activities: RecentCleanupActivity[], nowMs: number): New
   for (const act of activities) {
     if (act.kind !== 'library_new') continue
     const { title, year } = splitTrailingYear(act.title, act.year)
-    const rawBackdrop = act.backdrop || act.poster
+    const rawBackdrop = act.backdrop ?? undefined
     const stageMedia = formatProxiedMediaUrl(rawBackdrop, 'stage')
     const cardMedia = formatProxiedMediaUrl(rawBackdrop, 'card')
     items.push({
@@ -325,50 +360,57 @@ function mapNewArrivals(activities: RecentCleanupActivity[], nowMs: number): New
   return items
 }
 
-/** 优先使用后端下发的 status.stats；若后端尚未补充 stats 字段，仅按现有动态真实累加，不编造数字。 */
-function resolveHeroStats(status: CirvelStatusData, nowMs: number): CirvelHeroStats {
-  if (status.stats) {
+/** 直接消费后端按天累加的真实 status.stats，不再由前端从有限列表自行求和。 */
+function resolveHeroStats(status: CirvelStatusData): CirvelHeroStats {
+  const raw = status.stats
+  if (!raw) {
     return {
-      weekAddedTitles: Math.max(0, status.stats.week_added_titles),
-      weekFreedBytes: Math.max(0, status.stats.week_freed_bytes),
-      weekCleanedCount: Math.max(0, status.stats.week_cleaned_count),
-      totalFreedBytes: Math.max(0, status.stats.total_freed_bytes),
-      totalCleanedCount: Math.max(0, status.stats.total_cleaned_count),
-      since: status.stats.since ?? null,
+      weekAddedTitles: 0,
+      weekFreedBytes: 0,
+      weekCleanedCount: 0,
+      totalFreedBytes: 0,
+      totalCleanedCount: 0,
+      since: null,
     }
   }
-
-  const cutoff = nowMs / 1000 - SEVEN_DAYS_SEC
-  let weekAddedTitles = 0
-  let weekFreedBytes = 0
-  let weekCleanedCount = 0
-  let totalFreedBytes = 0
-  let totalCleanedCount = 0
-  let earliest: number | null = null
-
-  for (const act of status.linked_cleanup.recent_activities) {
-    if (earliest === null || act.completed_at < earliest) earliest = act.completed_at
-    const isRecent = act.completed_at >= cutoff
-    if (act.kind === 'library_new') {
-      if (isRecent) weekAddedTitles += Math.max(1, act.item_count)
-    } else {
-      totalCleanedCount += 1
-      totalFreedBytes += Math.max(0, act.freed_bytes)
-      if (isRecent) {
-        weekCleanedCount += 1
-        weekFreedBytes += Math.max(0, act.freed_bytes)
-      }
-    }
-  }
-
   return {
-    weekAddedTitles,
-    weekFreedBytes,
-    weekCleanedCount,
-    totalFreedBytes,
-    totalCleanedCount,
-    since: earliest,
+    weekAddedTitles: Math.max(0, raw.week_added_titles),
+    weekFreedBytes: Math.max(0, raw.week_freed_bytes),
+    weekCleanedCount: Math.max(0, raw.week_cleaned_count),
+    totalFreedBytes: Math.max(0, raw.total_freed_bytes),
+    totalCleanedCount: Math.max(0, raw.total_cleaned_count),
+    since: raw.since && raw.since > 0 ? raw.since : null,
   }
+}
+
+/** 将后端返回的 Plex 服务器配置与连接诊断转为面向用户的清晰提醒。 */
+function buildServerNotices(status: CirvelStatusData): PlexServerNotice[] {
+  if (!status.servers || status.servers.length === 0) {
+    return [
+      {
+        id: 'plex-not-configured',
+        tone: 'warning',
+        message: 'MoviePilot 尚未配置 Plex 媒体服务器，请先到系统设置添加 Plex，再配合 Cirvel 同步与清理',
+      },
+    ]
+  }
+  const notices: PlexServerNotice[] = []
+  for (const srv of status.servers) {
+    if (srv.error) {
+      notices.push({
+        id: `plex-err:${srv.name}`,
+        tone: 'warning',
+        message: `Plex 服务器「${srv.name}」无法连接或令牌无效，${srv.error}`,
+      })
+    } else if (srv.libraries_error) {
+      notices.push({
+        id: `plex-lib:${srv.name}`,
+        tone: 'warning',
+        message: `Plex 服务器「${srv.name}」媒体库读取失败，${srv.libraries_error}`,
+      })
+    }
+  }
+  return notices
 }
 
 /** 将后端 GET /status 返回的 CirvelStatusData 映射为前端统一展示快照。 */
@@ -413,13 +455,15 @@ export function mapCirvelStatusToViewModel(status: CirvelStatusData, nowMs = Dat
       !status.host_compat.history_deleted_supported && status.host_compat.message
         ? status.host_compat.message
         : undefined,
+    serverNotices: buildServerNotices(status),
     connection: {
       connected: status.connection.connected,
       lastMessageRelative,
       serverName,
       pluginKey: status.connection.plugin_key,
     },
-    stats: resolveHeroStats(status, nowMs),
+    stats: resolveHeroStats(status),
+    keptLocalCount: Math.max(0, status.release_local.kept_local_count ?? 0),
     newArrivals: mapNewArrivals(status.linked_cleanup.recent_activities, nowMs),
     pendingItems: mergedPending,
     activities: mergedActivities,
@@ -430,6 +474,7 @@ export function mapCirvelStatusToViewModel(status: CirvelStatusData, nowMs = Dat
 export function createEmptyStatusViewModel(): CirvelStatusViewModel {
   return {
     enabled: true,
+    serverNotices: [],
     connection: {
       connected: false,
       pluginKey: '',
@@ -442,6 +487,7 @@ export function createEmptyStatusViewModel(): CirvelStatusViewModel {
       totalCleanedCount: 0,
       since: null,
     },
+    keptLocalCount: 0,
     newArrivals: [],
     pendingItems: [],
     activities: [],

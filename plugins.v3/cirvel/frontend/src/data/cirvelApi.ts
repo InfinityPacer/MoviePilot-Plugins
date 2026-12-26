@@ -145,6 +145,9 @@ export function createCirvelApi(getApi: () => HostPluginApi | null, getPluginId:
         '提交处理决定失败，请稍后重试',
       ),
 
+    restoreKeptReleaseLocal: () =>
+      callPost<ReleaseLocalStatus>(`${basePath()}/release/restore-kept`, {}, '恢复保留本地项失败，请稍后重试'),
+
     backfillPlexmatch: () =>
       callPost<PlexMatchBackfillSummary>(`${basePath()}/plexmatch/backfill`, {}, '补全 .plexmatch 失败，请稍后重试'),
 

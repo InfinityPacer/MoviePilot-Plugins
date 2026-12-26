@@ -32,7 +32,8 @@ const emit = defineEmits<{
   layout: [{ maxWidth: string }]
 }>()
 
-emit('layout', { maxWidth: '50rem' })
+// 与状态弹窗统一 58rem，切换状态与设置时不跳宽，网盘目录对应列宽更充裕。
+emit('layout', { maxWidth: '58rem' })
 
 const panelRef = ref<InstanceType<typeof SettingsPanel> | null>(null)
 const isDirty = ref(false)
@@ -58,8 +59,8 @@ async function handleSubmit() {
           <div class="cv-dialog-head__brand">
             <CirvelMark :size="28" />
             <CirvelWordmark :height="15" />
-            <span class="text-medium-emphasis">·</span>
-            <span class="text-body-2 text-medium-emphasis">设置</span>
+            <span class="text-medium-emphasis cv-hide-xs">·</span>
+            <span class="text-body-2 text-medium-emphasis cv-hide-xs">设置</span>
           </div>
 
           <div class="cv-dialog-head__actions">
@@ -70,18 +71,32 @@ async function handleSubmit() {
               size="small"
               target="_blank"
               variant="text"
-              class="cv-docs-link"
+              class="cv-docs-link cv-hide-xs"
             >
               <VIcon icon="mdi-book-open-page-variant-outline" size="16" start />
               教程
             </VBtn>
 
-            <VBtn color="default" size="small" variant="text" @click="handleLeave('switch')">
-              <VIcon icon="mdi-pulse" size="17" start />
+            <VBtn
+              aria-label="打开 Cirvel 教程"
+              color="default"
+              href="https://cirvel.tidewren.com"
+              rel="noopener noreferrer"
+              icon
+              size="small"
+              target="_blank"
+              variant="text"
+              class="cv-docs-link cv-show-xs"
+            >
+              <VIcon icon="mdi-book-open-page-variant-outline" size="18" />
+            </VBtn>
+
+            <VBtn color="default" size="small" variant="text" class="cv-compact-btn" @click="handleLeave('switch')">
+              <VIcon icon="mdi-pulse" size="17" start class="cv-hide-xs" />
               状态
             </VBtn>
 
-            <VChip v-if="isDirty" color="primary" size="x-small" variant="tonal">未保存</VChip>
+            <VChip v-if="isDirty" color="primary" size="x-small" variant="tonal" class="cv-hide-xs">未保存</VChip>
 
             <VBtn
               :color="isDirty ? 'primary' : 'default'"
@@ -89,6 +104,7 @@ async function handleSubmit() {
               size="small"
               type="submit"
               :variant="isDirty ? 'flat' : 'tonal'"
+              class="cv-compact-btn"
             >
               保存
             </VBtn>
@@ -99,8 +115,6 @@ async function handleSubmit() {
           </div>
         </div>
       </header>
-
-      <VDivider />
 
       <div class="cv-dialog-body">
         <SettingsPanel
@@ -124,9 +138,18 @@ async function handleSubmit() {
   min-inline-size: 0;
 }
 
+/* 弹窗顶栏吸顶，长设置页滚动时保存与关闭始终可见 */
+.cv-dialog-head {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 10;
+  border-block-end: 1px solid var(--mp-border, rgba(var(--v-theme-on-surface), 0.12));
+  background: rgb(var(--v-theme-surface));
+}
+
 .cv-dialog-head__inner,
 .cv-dialog-body {
-  max-inline-size: 46rem;
+  max-inline-size: 54rem;
   margin-inline: auto;
   padding-inline: 1.5rem;
 }
@@ -135,16 +158,18 @@ async function handleSubmit() {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 0.75rem;
+  gap: 0.5rem;
   min-block-size: 3.75rem;
-  padding-block: 0.625rem;
+  padding-block: 0.5rem;
 }
 
 .cv-dialog-head__brand,
 .cv-dialog-head__actions {
   display: flex;
   align-items: center;
-  gap: 0.5rem;
+  gap: 0.375rem;
+  min-inline-size: 0;
+  flex-shrink: 0;
 }
 
 .cv-docs-link {
@@ -155,6 +180,10 @@ async function handleSubmit() {
   opacity: 1;
 }
 
+.cv-show-xs {
+  display: none;
+}
+
 .cv-dialog-body {
   padding-block: 1.25rem 1.75rem;
 }
@@ -162,7 +191,24 @@ async function handleSubmit() {
 @container (width <= 600px) {
   .cv-dialog-head__inner,
   .cv-dialog-body {
-    padding-inline: 0.875rem;
+    padding-inline: 0.75rem;
+  }
+
+  .cv-dialog-head__actions {
+    gap: 0.15rem;
+  }
+
+  .cv-compact-btn {
+    min-inline-size: auto;
+    padding-inline: 0.55rem;
+  }
+
+  .cv-hide-xs {
+    display: none;
+  }
+
+  .cv-show-xs {
+    display: inline-flex;
   }
 }
 </style>

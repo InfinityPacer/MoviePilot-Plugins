@@ -1,15 +1,20 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, watch } from 'vue'
-import { useTheme } from 'vuetify'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 
-import MediaPoster from '@/components/MediaPoster.vue'
 import CirvelMark from '@/components/brand/CirvelMark.vue'
 import CirvelWordmark from '@/components/brand/CirvelWordmark.vue'
+import { formatBytes } from '@/data/formatters'
 import { useHostBridge } from '@/data/hostBridge'
 import { useCirvelStatus } from '@/data/useCirvelState'
 import type { HostPluginApi, HostPluginSdk } from '@/types/cirvel'
 
 import '@/styles/layout.css'
+
+interface HeadlineSegment {
+  prefix?: string
+  accent?: string
+  suffix?: string
+}
 
 const props = withDefaults(
   defineProps<{
@@ -32,19 +37,73 @@ const props = withDefaults(
   },
 )
 
-const theme = useTheme()
-const isDark = computed(() => Boolean(theme.current.value.dark))
 const bridge = useHostBridge(props)
 
-const { snapshot, decisionItems, activeDecisionCount, isLoading, isError, refreshing, refresh, silentPoll } =
-  useCirvelStatus(bridge.getApi, bridge.getPluginId, bridge.getToast)
+const { snapshot, activeDecisionCount, isLoading, isError, refreshing, refresh, silentPoll } = useCirvelStatus(
+  bridge.getApi,
+  bridge.getPluginId,
+  bridge.getToast,
+)
 
-const firstDecisionTitle = computed(() => decisionItems.value[0]?.title ?? '')
+const backdropFailed = ref(false)
 
-// 有待决定项时展示 2 条最近动态，没有时展示 3 条，保证小尺寸卡片也不拥挤。
-const visibleActivities = computed(() => {
-  const limit = activeDecisionCount.value > 0 ? 2 : 3
-  return snapshot.value.activities.slice(0, limit)
+const latestArrival = computed(() => snapshot.value.newArrivals[0] ?? null)
+const stageBackdropSrc = computed(() => {
+  if (backdropFailed.value || !snapshot.value.connection.connected || isError.value) return undefined
+  return latestArrival.value?.cardBackdropUrl || latestArrival.value?.stageBackdropUrl
+})
+
+watch(latestArrival, () => {
+  backdropFailed.value = false
+})
+
+/** 与整页首屏同源的大字口径：纯白文字 + 品牌青数字强调。 */
+const widgetHeadline = computed<{ line1: HeadlineSegment; line2: HeadlineSegment }>(() => {
+  if (!snapshot.value.connection.connected) {
+    return {
+      line1: { prefix: '连上 ', accent: 'Cirvel' },
+      line2: { prefix: '入库与删片自动同步' },
+    }
+  }
+  const { weekAddedTitles, weekFreedBytes, totalFreedBytes } = snapshot.value.stats
+  if (weekAddedTitles > 0 && weekFreedBytes > 0) {
+    return {
+      line1: { prefix: '新增 ', accent: String(weekAddedTitles), suffix: ' 部影片' },
+      line2: { prefix: '腾出 ', accent: formatBytes(weekFreedBytes) },
+    }
+  }
+  if (weekAddedTitles > 0) {
+    return {
+      line1: { prefix: '新增 ', accent: String(weekAddedTitles), suffix: ' 部影片' },
+      line2: { prefix: 'Plex 里随时能看' },
+    }
+  }
+  if (weekFreedBytes > 0) {
+    return {
+      line1: { prefix: '本地更轻了' },
+      line2: { prefix: '腾出 ', accent: formatBytes(weekFreedBytes) },
+    }
+  }
+  if (totalFreedBytes > 0) {
+    return {
+      line1: { prefix: '媒体库一切就绪' },
+      line2: { prefix: '累计腾出 ', accent: formatBytes(totalFreedBytes) },
+    }
+  }
+  return {
+    line1: { prefix: '媒体库一切就绪' },
+    line2: { prefix: '有新片会出现在这里' },
+  }
+})
+
+const widgetSubline = computed<string>(() => {
+  if (!snapshot.value.connection.connected) {
+    return '复制插件密钥并在 Cirvel 完成连接'
+  }
+  if (snapshot.value.stats.totalFreedBytes > 0) {
+    return `近 7 天 · 累计已腾出 ${formatBytes(snapshot.value.stats.totalFreedBytes)}`
+  }
+  return snapshot.value.connection.serverName ? `近 7 天 · ${snapshot.value.connection.serverName}` : '近 7 天'
 })
 
 // 遵循宿主传入的 allowRefresh 与 attrs.refresh 周期。
@@ -78,258 +137,431 @@ function openFullPage() {
 </script>
 
 <template>
-  <VCard class="cv-dashboard dashboard-work-card dashboard-grid-fill">
-    <VCardItem class="pb-2">
-      <div class="cv-dash-brand">
-        <CirvelMark :size="22" />
-        <CirvelWordmark :height="12" />
-      </div>
+  <VCard class="cv-dash-stage dashboard-work-card dashboard-grid-fill">
+    <!-- 缩小版影院舞台背景：底层模糊剧照环境光 + 右侧清晰剧照，无剧照时静谧 Cirvel 环形图形 -->
+    <div class="cv-dash-stage__bg" aria-hidden="true">
+      <img v-if="stageBackdropSrc" :src="stageBackdropSrc" alt="" class="cv-dash-stage__ambient" />
+      <img
+        v-if="stageBackdropSrc"
+        :src="stageBackdropSrc"
+        alt=""
+        class="cv-dash-stage__backdrop"
+        @error="backdropFailed = true"
+      />
+      <svg v-else viewBox="0 0 64 64" class="cv-dash-stage__emblem" aria-hidden="true">
+        <path d="M44 22a14 14 0 1 0 0 20" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" />
+        <circle cx="46" cy="32" r="2.2" fill="#7fd6c8" />
+      </svg>
+      <div class="cv-dash-stage__scrim" />
+    </div>
 
-      <template #append>
-        <div class="cv-dash-head-right">
-          <span v-if="!isLoading && !isError && snapshot.connection.connected" class="cv-dash-status text-caption">
-            <span class="cv-conn-dot" :class="{ 'cv-conn-dot--dark': isDark }" aria-hidden="true" />
-            <span class="text-medium-emphasis">已连接</span>
+    <div class="cv-dash-stage__inner" data-layout-size-source>
+      <!-- 顶部栏：品牌 + 连接圆点 + 进入整页入口 -->
+      <header class="cv-dash-stage__head">
+        <div class="cv-dash-stage__brand">
+          <CirvelMark :size="24" />
+          <CirvelWordmark :height="13" tone="light" />
+        </div>
+
+        <div class="cv-dash-stage__head-right">
+          <span v-if="!isLoading && !isError" class="cv-dash-stage__conn">
+            <span
+              class="cv-dash-stage__dot"
+              :class="{ 'cv-dash-stage__dot--idle': !snapshot.connection.connected }"
+              aria-hidden="true"
+            />
+            <span>{{ snapshot.connection.connected ? '已连接' : '未连接' }}</span>
           </span>
-          <span v-else-if="!isLoading && !isError" class="text-caption text-medium-emphasis">未连接</span>
 
-          <VBtn
-            aria-label="打开 Cirvel 页面"
-            color="default"
-            size="x-small"
-            variant="text"
-            class="px-1"
-            @click="openFullPage"
-          >
-            查看
+          <button type="button" class="cv-dash-stage__open" aria-label="打开 Cirvel 页面" @click="openFullPage">
+            <span>进入</span>
             <VIcon icon="mdi-chevron-right" size="15" />
-          </VBtn>
+          </button>
         </div>
-      </template>
-    </VCardItem>
+      </header>
 
-    <VCardText class="cv-dash-body pt-1">
-      <!-- 加载中 -->
-      <div v-if="isLoading" data-layout-size-source aria-busy="true">
-        <VSkeletonLoader v-for="idx in 3" :key="idx" type="list-item-avatar-two-line" />
+      <!-- 主体：加载 / 失败 / 缩小版大字与待办胶囊 -->
+      <div v-if="isLoading" class="cv-dash-stage__skeleton" aria-busy="true" aria-label="正在读取 Cirvel 状态">
+        <div class="cv-dash-skel cv-dash-skel--h1" />
+        <div class="cv-dash-skel cv-dash-skel--h2" />
+        <div class="cv-dash-skel cv-dash-skel--sub" />
       </div>
 
-      <!-- 读取失败 -->
-      <div v-else-if="isError" data-layout-size-source class="cv-dash-empty" role="alert">
-        <VIcon icon="mdi-server-network-off" size="24" color="error" />
-        <div class="cv-item-title">暂时无法读取状态</div>
-        <VBtn
-          v-if="props.allowRefresh"
-          color="primary"
-          size="small"
-          variant="tonal"
-          :loading="refreshing"
-          @click="refresh"
-        >
-          重试
-        </VBtn>
+      <div v-else-if="isError" class="cv-dash-stage__body" role="alert">
+        <div class="cv-dash-stage__headline">
+          <span class="cv-dash-stage__line-1">暂时连不上插件</span>
+        </div>
+        <div class="cv-dash-stage__sub">刷新后再试一次</div>
+        <div class="cv-dash-stage__foot">
+          <button
+            v-if="props.allowRefresh"
+            type="button"
+            class="cv-dash-stage__pill"
+            :disabled="refreshing"
+            @click="refresh"
+          >
+            <VIcon icon="mdi-refresh" size="15" :class="{ 'cv-spin': refreshing }" />
+            <span>重试</span>
+          </button>
+        </div>
       </div>
 
-      <!-- 首次安装 -->
-      <div v-else-if="!snapshot.connection.connected" data-layout-size-source class="cv-dash-empty">
-        <VAvatar color="primary" variant="tonal" size="38" rounded="lg">
-          <VIcon icon="mdi-link-variant" size="20" />
-        </VAvatar>
-        <div class="cv-item-title">还没收到 Cirvel 的消息</div>
-        <div class="cv-meta">复制插件密钥并在 Cirvel 完成连接</div>
-        <VBtn color="primary" size="small" variant="tonal" @click="openFullPage">查看步骤</VBtn>
-      </div>
-
-      <!-- 已连接 -->
-      <div v-else data-layout-size-source class="cv-dash-content">
-        <button v-if="activeDecisionCount > 0" type="button" class="cv-dash-pending" @click="openFullPage">
-          <div class="cv-dash-pending__left">
-            <VIcon icon="mdi-alert-circle-outline" size="17" class="cv-no-shrink" />
-            <span class="cv-dash-pending__title cv-num cv-no-shrink">要你决定 {{ activeDecisionCount }} 项</span>
-            <span v-if="firstDecisionTitle" class="text-caption cv-dash-pending__preview">
-              {{ firstDecisionTitle }}{{ activeDecisionCount > 1 ? ' 等' : '' }}
-            </span>
-          </div>
-          <VIcon icon="mdi-chevron-right" size="16" class="cv-no-shrink" />
-        </button>
-
-        <div v-if="visibleActivities.length > 0" class="cv-dash-list">
-          <template v-for="(item, idx) in visibleActivities" :key="item.id">
-            <VDivider v-if="idx > 0" />
-            <button type="button" class="cv-dash-row" @click="openFullPage">
-              <MediaPoster
-                :kind="item.visualKind"
-                :src="item.posterUrl"
-                :alt="item.title"
-                :media-type="item.mediaType"
-                :batch-count="item.batchCount"
-                size="sm"
-              />
-              <div class="cv-dash-row__copy">
-                <div class="cv-dash-row__title-line">
-                  <span class="cv-item-title cv-dash-row__title">{{ item.title }}</span>
-                  <VChip
-                    v-if="item.freedLabel"
-                    size="x-small"
-                    variant="tonal"
-                    color="primary"
-                    class="cv-num cv-no-shrink"
-                  >
-                    {{ item.freedLabel }}
-                  </VChip>
-                </div>
-                <div class="cv-desc cv-dash-row__summary">{{ item.summary }}</div>
-              </div>
-              <span class="cv-meta cv-num cv-dash-row__time">{{ item.timeLabel }}</span>
-            </button>
-          </template>
+      <div
+        v-else
+        class="cv-dash-stage__body"
+        role="button"
+        tabindex="0"
+        @click="openFullPage"
+        @keydown.enter="openFullPage"
+      >
+        <div class="cv-dash-stage__headline cv-num">
+          <span class="cv-dash-stage__line-1">
+            <template v-if="widgetHeadline.line1.prefix">{{ widgetHeadline.line1.prefix }}</template><span
+              v-if="widgetHeadline.line1.accent"
+              class="cv-dash-stage__accent"
+              >{{ widgetHeadline.line1.accent }}</span
+            ><template v-if="widgetHeadline.line1.suffix">{{ widgetHeadline.line1.suffix }}</template>
+          </span>
+          <br />
+          <span class="cv-dash-stage__line-2">
+            <template v-if="widgetHeadline.line2.prefix">{{ widgetHeadline.line2.prefix }}</template><span
+              v-if="widgetHeadline.line2.accent"
+              class="cv-dash-stage__accent"
+              >{{ widgetHeadline.line2.accent }}</span
+            ><template v-if="widgetHeadline.line2.suffix">{{ widgetHeadline.line2.suffix }}</template>
+          </span>
         </div>
 
-        <div v-else class="cv-dash-empty cv-desc">最近还没有入库、清理或释放记录</div>
+        <div class="cv-dash-stage__sub cv-num">{{ widgetSubline }}</div>
+
+        <div class="cv-dash-stage__foot">
+          <button
+            v-if="snapshot.connection.connected && activeDecisionCount > 0"
+            type="button"
+            class="cv-dash-stage__pill"
+            @click.stop="openFullPage"
+          >
+            <span class="cv-dash-stage__pill-dot" aria-hidden="true" />
+            <span class="cv-num">{{ activeDecisionCount }} 件事等你决定</span>
+            <VIcon icon="mdi-chevron-right" size="15" />
+          </button>
+
+          <button
+            v-else-if="!snapshot.connection.connected"
+            type="button"
+            class="cv-dash-stage__pill cv-dash-stage__pill--tide"
+            @click.stop="openFullPage"
+          >
+            <span>查看连接步骤</span>
+            <VIcon icon="mdi-chevron-right" size="15" />
+          </button>
+
+          <span v-else-if="latestArrival" class="cv-dash-stage__latest">
+            <VIcon icon="mdi-filmstrip" size="13" />
+            <span class="cv-dash-stage__latest-title">最新入库 · {{ latestArrival.title }}</span>
+          </span>
+        </div>
       </div>
-    </VCardText>
+    </div>
   </VCard>
 </template>
 
 <style scoped>
-.cv-dashboard {
+.cv-dash-stage {
+  --cv-w-bg: oklch(0.155 0.012 220);
+  --cv-w-fg: #ffffff;
+  --cv-w-muted: rgba(235, 242, 242, 0.8);
+  --cv-w-tide: #7fd6c8;
+
   container-type: inline-size;
+  position: relative;
   display: flex;
   flex-direction: column;
   block-size: 100%;
+  min-block-size: 12.5rem;
+  overflow: hidden;
+  border: 1px solid oklch(1 0 0 / 10%);
+  background: var(--cv-w-bg) !important;
+  color: var(--cv-w-fg) !important;
+  color-scheme: dark;
+  isolation: isolate;
 }
 
-.cv-dash-brand,
-.cv-dash-head-right,
-.cv-dash-status,
-.cv-dash-pending__left {
+.cv-dash-stage__bg {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+}
+
+.cv-dash-stage__ambient {
+  position: absolute;
+  inset: -16%;
+  inline-size: 132%;
+  block-size: 132%;
+  object-fit: cover;
+  object-position: center;
+  opacity: 0.72;
+  filter: blur(42px) saturate(1.45) brightness(0.72);
+}
+
+.cv-dash-stage__backdrop {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-end: 0;
+  inline-size: 72%;
+  block-size: 100%;
+  object-fit: cover;
+  object-position: center 22%;
+  opacity: 0.96;
+  filter: contrast(1.04) saturate(1.04);
+  mask-image: linear-gradient(90deg, transparent 0%, rgba(0, 0, 0, 0.48) 20%, black 46%);
+}
+
+.cv-dash-stage__emblem {
+  position: absolute;
+  inset-block-start: 50%;
+  inset-inline-end: -1.5rem;
+  inline-size: 12rem;
+  block-size: 12rem;
+  transform: translateY(-50%);
+  color: rgba(230, 240, 239, 0.14);
+}
+
+.cv-dash-stage__scrim {
+  position: absolute;
+  inset: 0;
+  background:
+    radial-gradient(ellipse 62% 84% at 18% 58%, rgba(8, 12, 15, 0.68), transparent 74%),
+    linear-gradient(
+      90deg,
+      rgba(9, 13, 16, 0.76) 0%,
+      rgba(9, 13, 16, 0.56) 28%,
+      rgba(9, 13, 16, 0.14) 52%,
+      transparent 72%
+    ),
+    linear-gradient(180deg, rgba(9, 13, 16, 0.5) 0%, transparent 32%, rgba(9, 13, 16, 0.64) 100%);
+}
+
+.cv-dash-stage__inner {
+  position: relative;
+  z-index: 1;
   display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 1rem 1.125rem;
+  min-block-size: 0;
+}
+
+.cv-dash-stage__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  min-inline-size: 0;
+}
+
+.cv-dash-stage__brand,
+.cv-dash-stage__head-right,
+.cv-dash-stage__conn {
+  display: inline-flex;
   align-items: center;
   gap: 0.45rem;
   min-inline-size: 0;
 }
 
-.cv-dash-body {
+.cv-dash-stage__conn {
+  gap: 0.35rem;
+  padding: 0.16rem 0.5rem;
+  border: 1px solid oklch(1 0 0 / 14%);
+  border-radius: 999px;
+  background: rgba(11, 15, 19, 0.58);
+  backdrop-filter: blur(10px);
+  color: rgba(242, 247, 247, 0.9);
+  font-size: 0.72rem;
+  white-space: nowrap;
+}
+
+.cv-dash-stage__dot {
+  inline-size: 0.4rem;
+  block-size: 0.4rem;
+  border-radius: 999px;
+  background: #7fd6c8;
+  box-shadow: 0 0 8px rgba(127, 214, 200, 0.65);
+}
+
+.cv-dash-stage__dot--idle {
+  background: oklch(0.65 0.02 210);
+  box-shadow: none;
+}
+
+.cv-dash-stage__open {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.1rem;
+  padding: 0.18rem 0.45rem 0.18rem 0.55rem;
+  border: 1px solid oklch(1 0 0 / 14%);
+  border-radius: 0.5rem;
+  background: rgba(11, 15, 19, 0.56);
+  backdrop-filter: blur(10px);
+  color: rgba(242, 247, 247, 0.92);
+  font-size: 0.74rem;
+  cursor: pointer;
+  transition:
+    border-color 140ms ease,
+    background-color 140ms ease;
+}
+
+.cv-dash-stage__open:hover {
+  border-color: rgba(127, 214, 200, 0.55);
+  background: rgba(22, 28, 34, 0.78);
+  color: #ffffff;
+}
+
+.cv-dash-stage__body {
   display: flex;
-  overflow: hidden auto;
   flex: 1 1 auto;
   flex-direction: column;
-  min-block-size: 0;
-  scrollbar-width: none;
-}
-
-.cv-dash-content {
-  display: flex;
-  flex-direction: column;
-  gap: 0.625rem;
-}
-
-.cv-dash-pending {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.5rem;
-  inline-size: 100%;
-  padding: 0.5rem 0.75rem;
-  border: 1px solid var(--mp-warning-border, rgba(var(--v-theme-warning), 0.3));
-  border-radius: var(--app-control-radius, 0.75rem);
-  background: var(--mp-warning-soft, rgba(var(--v-theme-warning), 0.14));
-  color: var(--mp-warning-fg, rgb(var(--v-theme-warning)));
-  text-align: start;
+  justify-content: flex-end;
+  gap: 0.45rem;
+  min-inline-size: 0;
   cursor: pointer;
 }
 
-.cv-dash-pending__title {
-  font-size: var(--mp-text-subbody, 0.8125rem);
+.cv-dash-stage__body:focus-visible {
+  outline: 2px solid rgba(127, 214, 200, 0.72);
+  outline-offset: 4px;
+  border-radius: 0.5rem;
+}
+
+.cv-dash-stage__headline {
+  font-size: clamp(1.375rem, 6.4cqi, 1.85rem);
   font-weight: 600;
+  line-height: 1.15;
+  letter-spacing: -0.025em;
+  text-shadow: 0 2px 16px rgba(0, 0, 0, 0.5);
 }
 
-.cv-dash-pending__preview {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  opacity: 0.85;
+.cv-dash-stage__line-1 {
+  color: #ffffff;
 }
 
-.cv-dash-row {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
-  align-items: start;
-  gap: 0.6875rem;
-  inline-size: 100%;
-  padding: 0.5rem 0.25rem;
-  border: 0;
-  background: transparent;
-  color: inherit;
-  text-align: start;
+.cv-dash-stage__line-2 {
+  color: rgba(255, 255, 255, 0.9);
+}
+
+.cv-dash-stage__accent {
+  color: var(--cv-w-tide);
+}
+
+.cv-dash-stage__sub {
+  color: var(--cv-w-muted);
+  font-size: 0.78rem;
+  line-height: 1.4;
+  text-shadow: 0 1px 10px rgba(0, 0, 0, 0.55);
+}
+
+.cv-dash-stage__foot {
+  display: flex;
+  align-items: center;
+  min-block-size: 1.85rem;
+  margin-block-start: 0.2rem;
+}
+
+.cv-dash-stage__pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.3rem 0.68rem;
+  border: 1px solid oklch(1 0 0 / 18%);
+  border-radius: 999px;
+  background: rgba(11, 15, 19, 0.62);
+  backdrop-filter: blur(12px);
+  color: #ffffff;
+  font-size: 0.75rem;
+  font-weight: 500;
   cursor: pointer;
+  transition:
+    border-color 140ms ease,
+    background-color 140ms ease;
 }
 
-.cv-dash-row:hover {
-  background: var(--mp-list-row-hover, rgba(var(--v-theme-on-surface), 0.04));
+.cv-dash-stage__pill--tide {
+  border-color: rgba(127, 214, 200, 0.42);
+  background: rgba(127, 214, 200, 0.16);
+  color: var(--cv-w-tide);
 }
 
-.cv-dash-row__copy {
-  min-inline-size: 0;
+.cv-dash-stage__pill:hover {
+  border-color: rgba(127, 214, 200, 0.58);
+  background: rgba(22, 28, 34, 0.8);
 }
 
-.cv-dash-row__title-line {
-  display: flex;
+.cv-dash-stage__pill-dot {
+  inline-size: 0.4rem;
+  block-size: 0.4rem;
+  border-radius: 999px;
+  background: #f5b342;
+  box-shadow: 0 0 8px rgba(245, 179, 66, 0.75);
+}
+
+.cv-dash-stage__latest {
+  display: inline-flex;
   align-items: center;
-  gap: 0.375rem;
-  min-inline-size: 0;
+  gap: 0.35rem;
+  max-inline-size: 100%;
+  color: rgba(235, 242, 242, 0.86);
+  font-size: 0.74rem;
+  text-shadow: 0 1px 8px rgba(0, 0, 0, 0.55);
 }
 
-.cv-dash-row__title {
-  flex: 0 1 auto;
-  min-inline-size: 0;
+.cv-dash-stage__latest-title {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.cv-dash-row__summary {
-  display: -webkit-box;
-  overflow: hidden;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-  margin-block-start: 0.15rem;
-}
-
-.cv-dash-row__time,
-.cv-no-shrink {
-  flex: 0 0 auto;
-  white-space: nowrap;
-}
-
-.cv-dash-empty {
+.cv-dash-stage__skeleton {
   display: flex;
-  flex: 1 1 auto;
   flex-direction: column;
-  align-items: center;
-  justify-content: center;
   gap: 0.5rem;
-  padding-block: 1rem;
-  text-align: center;
+  margin-block-start: auto;
 }
 
-@container (width <= 360px) {
-  .cv-dash-pending__title {
-    font-size: var(--mp-text-subbody, 0.8125rem);
-    font-weight: 600;
-  }
+.cv-dash-skel {
+  border-radius: 0.375rem;
+  background: oklch(1 0 0 / 9%);
+}
 
-  .cv-dash-pending__preview {
-    display: none;
+.cv-dash-skel--h1 {
+  inline-size: 62%;
+  block-size: 1.5rem;
+}
+
+.cv-dash-skel--h2 {
+  inline-size: 48%;
+  block-size: 1.5rem;
+}
+
+.cv-dash-skel--sub {
+  inline-size: 56%;
+  block-size: 0.85rem;
+}
+
+@keyframes cv-spin {
+  to {
+    transform: rotate(360deg);
   }
 }
 
-@container (width <= 255px) {
-  .cv-dash-row {
-    grid-template-columns: auto minmax(0, 1fr);
-  }
+.cv-spin {
+  animation: cv-spin 760ms linear infinite;
+}
 
-  .cv-dash-row__time {
+@container (width <= 280px) {
+  .cv-dash-stage__open span {
     display: none;
   }
 }

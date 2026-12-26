@@ -1,6 +1,6 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
-import { S as SettingsPanel } from './SettingsPanel-xcTVqwoK.js';
-import { C as CirvelMark, a as CirvelWordmark, _ as _export_sfc } from './layout-CqIp_R-v.js';
+import { S as SettingsPanel } from './SettingsPanel-CNnd6GCo.js';
+import { C as CirvelMark, g as CirvelWordmark, _ as _export_sfc } from './layout-CjVcP_H6.js';
 
 const {defineComponent:_defineComponent} = await importShared('vue');
 
@@ -27,7 +27,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
   setup(__props, { emit: __emit }) {
     const props = __props;
     const emit = __emit;
-    emit("layout", { maxWidth: "50rem" });
+    emit("layout", { maxWidth: "58rem" });
     const panelRef = ref(null);
     const isDirty = ref(false);
     async function handleLeave(action) {
@@ -44,7 +44,6 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
       const _component_VIcon = _resolveComponent("VIcon");
       const _component_VBtn = _resolveComponent("VBtn");
       const _component_VChip = _resolveComponent("VChip");
-      const _component_VDivider = _resolveComponent("VDivider");
       return _openBlock(), _createElementBlock("section", _hoisted_1, [
         _createElementVNode("form", {
           onSubmit: _withModifiers(handleSubmit, ["prevent"])
@@ -54,8 +53,8 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
               _createElementVNode("div", _hoisted_4, [
                 _createVNode(CirvelMark, { size: 28 }),
                 _createVNode(CirvelWordmark, { height: 15 }),
-                _cache[4] || (_cache[4] = _createElementVNode("span", { class: "text-medium-emphasis" }, "·", -1)),
-                _cache[5] || (_cache[5] = _createElementVNode("span", { class: "text-body-2 text-medium-emphasis" }, "设置", -1))
+                _cache[4] || (_cache[4] = _createElementVNode("span", { class: "text-medium-emphasis cv-hide-xs" }, "·", -1)),
+                _cache[5] || (_cache[5] = _createElementVNode("span", { class: "text-body-2 text-medium-emphasis cv-hide-xs" }, "设置", -1))
               ]),
               _createElementVNode("div", _hoisted_5, [
                 _createVNode(_component_VBtn, {
@@ -65,7 +64,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                   size: "small",
                   target: "_blank",
                   variant: "text",
-                  class: "cv-docs-link"
+                  class: "cv-docs-link cv-hide-xs"
                 }, {
                   default: _withCtx(() => [
                     _createVNode(_component_VIcon, {
@@ -78,16 +77,37 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                   _: 1
                 }),
                 _createVNode(_component_VBtn, {
+                  "aria-label": "打开 Cirvel 教程",
+                  color: "default",
+                  href: "https://cirvel.tidewren.com",
+                  rel: "noopener noreferrer",
+                  icon: "",
+                  size: "small",
+                  target: "_blank",
+                  variant: "text",
+                  class: "cv-docs-link cv-show-xs"
+                }, {
+                  default: _withCtx(() => [
+                    _createVNode(_component_VIcon, {
+                      icon: "mdi-book-open-page-variant-outline",
+                      size: "18"
+                    })
+                  ]),
+                  _: 1
+                }),
+                _createVNode(_component_VBtn, {
                   color: "default",
                   size: "small",
                   variant: "text",
+                  class: "cv-compact-btn",
                   onClick: _cache[0] || (_cache[0] = ($event) => handleLeave("switch"))
                 }, {
                   default: _withCtx(() => [
                     _createVNode(_component_VIcon, {
                       icon: "mdi-pulse",
                       size: "17",
-                      start: ""
+                      start: "",
+                      class: "cv-hide-xs"
                     }),
                     _cache[7] || (_cache[7] = _createTextVNode(" 状态 ", -1))
                   ]),
@@ -97,7 +117,8 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                   key: 0,
                   color: "primary",
                   size: "x-small",
-                  variant: "tonal"
+                  variant: "tonal",
+                  class: "cv-hide-xs"
                 }, {
                   default: _withCtx(() => [..._cache[8] || (_cache[8] = [
                     _createTextVNode("未保存", -1)
@@ -109,7 +130,8 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                   disabled: !isDirty.value,
                   size: "small",
                   type: "submit",
-                  variant: isDirty.value ? "flat" : "tonal"
+                  variant: isDirty.value ? "flat" : "tonal",
+                  class: "cv-compact-btn"
                 }, {
                   default: _withCtx(() => [..._cache[9] || (_cache[9] = [
                     _createTextVNode(" 保存 ", -1)
@@ -135,7 +157,6 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
               ])
             ])
           ]),
-          _createVNode(_component_VDivider),
           _createElementVNode("div", _hoisted_6, [
             _createVNode(SettingsPanel, {
               ref_key: "panelRef",
@@ -155,6 +176,6 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
   }
 });
 
-const Config = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-300c1e58"]]);
+const Config = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-e6683188"]]);
 
 export { Config as default };

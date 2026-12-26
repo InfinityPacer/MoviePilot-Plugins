@@ -1,6 +1,6 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
-import { S as StatusPanel } from './StatusPanel-DgEwN3Fp.js';
-import { C as CirvelMark, a as CirvelWordmark, _ as _export_sfc } from './layout-CqIp_R-v.js';
+import { S as StatusPanel } from './StatusPanel-DKx-33PN.js';
+import { C as CirvelMark, g as CirvelWordmark, _ as _export_sfc } from './layout-CjVcP_H6.js';
 
 const {defineComponent:_defineComponent} = await importShared('vue');
 
@@ -35,7 +35,6 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
     return (_ctx, _cache) => {
       const _component_VIcon = _resolveComponent("VIcon");
       const _component_VBtn = _resolveComponent("VBtn");
-      const _component_VDivider = _resolveComponent("VDivider");
       return _openBlock(), _createElementBlock("section", _hoisted_1, [
         _createElementVNode("header", _hoisted_2, [
           _createElementVNode("div", _hoisted_3, [
@@ -51,7 +50,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                 size: "small",
                 target: "_blank",
                 variant: "text",
-                class: "cv-docs-link"
+                class: "cv-docs-link cv-hide-xs"
               }, {
                 default: _withCtx(() => [
                   _createVNode(_component_VIcon, {
@@ -60,6 +59,25 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                     start: ""
                   }),
                   _cache[4] || (_cache[4] = _createTextVNode(" 教程 ", -1))
+                ]),
+                _: 1
+              }),
+              _createVNode(_component_VBtn, {
+                "aria-label": "打开 Cirvel 教程",
+                color: "default",
+                href: "https://cirvel.tidewren.com",
+                rel: "noopener noreferrer",
+                icon: "",
+                size: "small",
+                target: "_blank",
+                variant: "text",
+                class: "cv-docs-link cv-show-xs"
+              }, {
+                default: _withCtx(() => [
+                  _createVNode(_component_VIcon, {
+                    icon: "mdi-book-open-page-variant-outline",
+                    size: "18"
+                  })
                 ]),
                 _: 1
               }),
@@ -116,7 +134,6 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
             ])
           ])
         ]),
-        _createVNode(_component_VDivider),
         _createElementVNode("div", _hoisted_6, [
           _createVNode(StatusPanel, {
             ref_key: "panelRef",
@@ -135,6 +152,6 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
   }
 });
 
-const Page = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-beb1e3bd"]]);
+const Page = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-4d05d901"]]);
 
 export { Page as default };

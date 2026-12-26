@@ -5,7 +5,7 @@ export function formatTrimmedNumber(value: number, decimals: number): string {
   return Number(value.toFixed(decimals)).toString()
 }
 
-/** 将字节数格式化为简洁可读的大小文本，如 42.6 GB、1.28 TB。 */
+/** 将字节数格式化为简洁可读的大小文本：GB/MB 统一一位小数（满百取整），TB 保留两位以区分精度。 */
 export function formatBytes(bytes: number | null | undefined): string {
   if (bytes === null || bytes === undefined || !Number.isFinite(bytes) || bytes < 0) return ''
   if (bytes < 1024) return `${Math.round(bytes)} B`
@@ -16,7 +16,7 @@ export function formatBytes(bytes: number | null | undefined): string {
     value /= 1024
     idx += 1
   }
-  const decimals = value >= 100 ? 0 : value >= 10 ? 1 : 2
+  const decimals = value >= 100 ? 0 : idx >= 3 ? 2 : 1
   const fixed = formatTrimmedNumber(value, decimals)
   return `${fixed} ${units[idx]}`
 }

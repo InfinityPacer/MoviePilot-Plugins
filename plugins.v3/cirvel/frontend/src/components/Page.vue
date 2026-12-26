@@ -32,6 +32,7 @@ const emit = defineEmits<{
   layout: [{ maxWidth: string }]
 }>()
 
+// 弹窗状态页与设置页统一 58rem，避免切页时外框宽度跳变。
 emit('layout', { maxWidth: '58rem' })
 
 const panelRef = ref<InstanceType<typeof StatusPanel> | null>(null)
@@ -58,10 +59,24 @@ function handleRefresh() {
             size="small"
             target="_blank"
             variant="text"
-            class="cv-docs-link"
+            class="cv-docs-link cv-hide-xs"
           >
             <VIcon icon="mdi-book-open-page-variant-outline" size="16" start />
             教程
+          </VBtn>
+
+          <VBtn
+            aria-label="打开 Cirvel 教程"
+            color="default"
+            href="https://cirvel.tidewren.com"
+            rel="noopener noreferrer"
+            icon
+            size="small"
+            target="_blank"
+            variant="text"
+            class="cv-docs-link cv-show-xs"
+          >
+            <VIcon icon="mdi-book-open-page-variant-outline" size="18" />
           </VBtn>
 
           <VBtn
@@ -88,8 +103,6 @@ function handleRefresh() {
       </div>
     </header>
 
-    <VDivider />
-
     <div class="cv-dialog-body">
       <StatusPanel
         ref="panelRef"
@@ -111,6 +124,15 @@ function handleRefresh() {
   min-inline-size: 0;
 }
 
+/* 弹窗顶栏吸顶，长列表滚动时操作与关闭始终可见 */
+.cv-dialog-head {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 10;
+  border-block-end: 1px solid var(--mp-border, rgba(var(--v-theme-on-surface), 0.12));
+  background: rgb(var(--v-theme-surface));
+}
+
 .cv-dialog-head__inner,
 .cv-dialog-body {
   max-inline-size: 54rem;
@@ -122,16 +144,17 @@ function handleRefresh() {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 0.75rem;
+  gap: 0.5rem;
   min-block-size: 3.75rem;
-  padding-block: 0.625rem;
+  padding-block: 0.5rem;
 }
 
 .cv-dialog-head__brand,
 .cv-dialog-head__actions {
   display: flex;
   align-items: center;
-  gap: 0.5rem;
+  gap: 0.375rem;
+  min-inline-size: 0;
 }
 
 .cv-docs-link {
@@ -142,6 +165,10 @@ function handleRefresh() {
   opacity: 1;
 }
 
+.cv-show-xs {
+  display: none;
+}
+
 .cv-dialog-body {
   padding-block: 1.25rem 1.75rem;
 }
@@ -149,7 +176,15 @@ function handleRefresh() {
 @container (width <= 600px) {
   .cv-dialog-head__inner,
   .cv-dialog-body {
-    padding-inline: 0.875rem;
+    padding-inline: 0.75rem;
+  }
+
+  .cv-hide-xs {
+    display: none;
+  }
+
+  .cv-show-xs {
+    display: inline-flex;
   }
 }
 </style>
