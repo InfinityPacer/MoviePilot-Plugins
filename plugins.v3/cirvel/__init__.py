@@ -16,7 +16,7 @@ import threading
 import time
 from typing import Any, Dict, List, Literal, Optional, Tuple
 
-from fastapi import Depends, HTTPException, Request
+from fastapi import Body, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from app import schemas as host_schemas
@@ -53,6 +53,7 @@ from .schemas import (
     HostCompatStatus,
     IntegrationEvent,
     PlexServerStatus,
+    ReleaseConfirmRequest,
     ReleaseLocalStatus,
     ReleasePreviewData,
     ReleaseSmallDecisionRequest,
@@ -210,8 +211,8 @@ class Cirvel(_PluginBase):
             download_roots_provider=self._get_cleanup_roots,
             exclude_words_provider=self._get_transfer_exclude_words,
             is_non_main_feature_fn=self._linked_cleanup.is_non_main_feature,
-            find_related_torrents_fn=self._linked_cleanup.find_related_torrents,
-            has_peer_in_folder_fn=self._linked_cleanup.has_peer_in_folder,
+            resolve_source_and_torrents_fn=self._linked_cleanup.resolve_source_and_torrents,
+            build_cleanup_plan_parts_fn=self._linked_cleanup.build_cleanup_plan_parts,
             save_state=lambda payload: self.save_data(_DATA_KEY_RELEASE_STATE, payload),
             wake_worker=self._wake_worker,
             clock=self._clock,
@@ -302,11 +303,7 @@ class Cirvel(_PluginBase):
         cloud_active = self._enabled and self._cloud_delete_enabled
         release_active = self._enabled and self._release_local_enabled
         self._linked_cleanup.configure(enabled=linked_active, protected_tags=self._protected_tags, cloud_delete_enabled=cloud_active)
-        self._release_local.configure(
-            enabled=release_active,
-            min_seeding_days=self._release_local_min_days,
-            confirmed_from_config=bool(cfg.get("release_local_confirmed", False)) or None,
-        )
+        self._release_local.configure(enabled=release_active, min_seeding_days=self._release_local_min_days)
         self._sync_configured_servers()
         self._publish_context()
 
@@ -1078,9 +1075,9 @@ class Cirvel(_PluginBase):
         return host_schemas.Response(success=True, message="已生成新密钥，旧密钥立即失效", data=self.get_status())
 
     def api_retry_task(self, request: CleanupTaskActionRequest) -> host_schemas.Response[CirvelStatusData]:
-        if self.is_clone or not self._enabled or not self._linked_cleanup.any_delete_enabled:
-            return host_schemas.Response(success=False, message="联动清理与删网盘文件均未启用，无法重试", data=self.get_status())
-        ok = self._linked_cleanup.retry_task_now(request.task_id)
+        if self.is_clone or not self._enabled or not (self._linked_cleanup.any_delete_enabled or self._release_local.enabled):
+            return host_schemas.Response(success=False, message="联动清理、删网盘文件与释放本地均未启用，无法重试", data=self.get_status())
+        ok = self._release_local.retry_item_now(request.task_id) or self._linked_cleanup.retry_task_now(request.task_id)
         return host_schemas.Response(
             success=ok,
             message="已安排立即重试" if ok else "未找到对应的待处理任务",
@@ -1090,7 +1087,7 @@ class Cirvel(_PluginBase):
     def api_ignore_task(self, request: CleanupTaskActionRequest) -> host_schemas.Response[CirvelStatusData]:
         if self.is_clone:
             return host_schemas.Response(success=False, message="不支持分身操作", data=self.get_status())
-        ok = self._linked_cleanup.ignore_task(request.task_id) or self._release_local.ignore_item(request.task_id)
+        ok = self._release_local.ignore_item(request.task_id) or self._linked_cleanup.ignore_task(request.task_id)
         return host_schemas.Response(
             success=ok,
             message="已忽略该项" if ok else "未找到对应的待处理项",
@@ -1103,10 +1100,14 @@ class Cirvel(_PluginBase):
         data = await asyncio.to_thread(self._release_local.preview_candidates)
         return host_schemas.Response(success=True, message="", data=data)
 
-    async def api_release_confirm(self) -> host_schemas.Response[ReleaseLocalStatus]:
+    async def api_release_confirm(
+        self,
+        request: Optional[ReleaseConfirmRequest] = Body(default=None),
+    ) -> host_schemas.Response[ReleaseLocalStatus]:
         if self.is_clone:
             return host_schemas.Response(success=False, message="不支持分身操作")
-        status = await asyncio.to_thread(self._release_local.confirm_initial_list)
+        keep_ids = request.keep_local_group_ids if request is not None else ()
+        status = await asyncio.to_thread(self._release_local.confirm_initial_list, keep_ids)
         return host_schemas.Response(success=True, message="已确认释放本地清单", data=status)
 
     async def api_release_confirm_small(

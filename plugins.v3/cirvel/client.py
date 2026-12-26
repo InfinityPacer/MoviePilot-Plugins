@@ -571,18 +571,18 @@ class CirvelHttpClient:
             ))
         return items
 
-    def fetch_section_media_index(
+    def iter_section_media_items(
         self,
         endpoint: PlexServerEndpoint,
         section_id: str,
         section_type: str,
         *,
         page_size: int = 500,
-    ) -> list[PlexMediaItemInfo]:
-        """用列表接口读取库内全部电影/剧集的外部编号与 Part 明细（含 Part.id），绝不调用条目详情接口。"""
+    ) -> Iterator[PlexMediaItemInfo]:
+        """流式分页读取电影/剧集列表（含外部编号与 Part.id），逐条产出以免把整库条目囤在内存。"""
         media_type = SUPPORTED_SECTION_TYPES.get(section_type)
         if media_type is None:
-            return []
+            return
         show_guids_by_key: dict[str, tuple[str, ...]] = {}
         with self._http_scope(use_session=True) as http:
             if section_type == "show":
@@ -608,12 +608,12 @@ class CirvelHttpClient:
                     for sh in raw_shows:
                         if isinstance(sh, dict) and (sk := str(sh.get("ratingKey") or "").strip()) and sk not in seen_shows:
                             seen_shows.add(sk)
-                            show_guids_by_key[sk] = self._extract_guids(sh)
+                            if g := self._extract_guids(sh):
+                                show_guids_by_key[sk] = g
                     start += len(raw_shows)
                     if start >= total:
                         break
 
-            items: list[PlexMediaItemInfo] = []
             seen_keys: set[str] = set()
             start = 0
             while True:
@@ -633,14 +633,14 @@ class CirvelHttpClient:
                 total, raw_meta = self._parse_media_container(resp, "媒体库内容", start=start)
                 if total == 0 or not raw_meta:
                     break
-                items.extend(self._extract_media_items(
+                for item in self._extract_media_items(
                     raw_meta, section_id=section_id, section_type=section_type,
                     show_guids_by_key=show_guids_by_key, seen_keys=seen_keys,
-                ))
+                ):
+                    yield item
                 start += len(raw_meta)
                 if start >= total:
                     break
-        return items
 
     def fetch_section_items_media_info(
         self,

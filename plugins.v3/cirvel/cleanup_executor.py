@@ -410,7 +410,7 @@ def build_task_activity(
     files = list(deleted_files)
     act = RecentCleanupActivity(
         activity_id=act_id,
-        kind=task.kind,
+        kind="release_local" if task.kind == "release_source" else task.kind,
         title=task.media_title or task.title,
         year=task.year,
         media_type=task.media_type,

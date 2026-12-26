@@ -630,8 +630,8 @@ def test_release_small_cloud_confirm_stale_dedup_and_four_step_restart_recovery(
     assert by_t["MoveRel"].freed_bytes >= 4000
 
 
-def test_release_aborts_immediately_when_strm_disappears_midway(tmp_path: Path) -> None:
-    """媒体库本地视频删完后，若 STRM 版本从 Plex 消失，立刻中止并报错，后面第 3、4 步全部不做！"""
+def test_release_pauses_and_recovers_when_strm_vanishes_midway_and_drops_before_start(tmp_path: Path) -> None:
+    """#2 & #3 & #6：动手前 STRM 不见静默取消不打扰；本地删完后 STRM 暂时消失则停步每 10 分钟重查，回来后（即使 Plex STRM 大小变化）继续完成。"""
     now_box = [1_766_700_000.0]
     eight_days = 8 * 86400.0
     known_uuid = _FIXTURE["status"]["request"]["server_uuid"]
@@ -653,7 +653,7 @@ def test_release_aborts_immediately_when_strm_disappears_midway(tmp_path: Path) 
     helper = _FakeDownloaderHelper()
     helper.register("qb", "qbittorrent", qb)
 
-    state = {"local_ok": True, "strm_ok": True}
+    state: dict[str, Any] = {"local_ok": True, "strm_ok": True, "strm_size": None}
 
     def plex_handler(_h: str, path: str, query: dict[str, Any]):
         if path == "/identity":
@@ -667,7 +667,10 @@ def test_release_aborts_immediately_when_strm_disappears_midway(tmp_path: Path) 
             if state["local_ok"]:
                 media.append({"id": 1, "Part": [{"id": 11, "file": "/plex/l/VanishStrm (2024)/VanishStrm (2024).mp4", "size": 4000}]})
             if state["strm_ok"]:
-                media.append({"id": 2, "Part": [{"id": 21, "file": "/plex/s/VanishStrm (2024)/VanishStrm (2024).strm", "size": 4000}]})
+                part: dict[str, Any] = {"id": 21, "file": "/plex/s/VanishStrm (2024)/VanishStrm (2024).strm"}
+                if state["strm_size"] is not None:
+                    part["size"] = state["strm_size"]
+                media.append({"id": 2, "Part": [part]})
             meta = [{"ratingKey": "55", "title": "VanishStrm", "year": 2024, "Media": media}] if media else []
             return 200, {"MediaContainer": {"totalSize": len(meta), "size": len(meta), "Metadata": meta}}
         return 404, {}
@@ -678,7 +681,8 @@ def test_release_aborts_immediately_when_strm_disappears_midway(tmp_path: Path) 
     plugin._enabled = True
     plugin._ready = True
     plugin._plugin_key = "k" * 48
-    plugin._release_local.configure(enabled=True, min_seeding_days=7, confirmed_from_config=True)
+    plugin._release_local.configure(enabled=True, min_seeding_days=7)
+    plugin._release_local.confirm_initial_list()
     with patch("app.plugins.cirvel.MediaServerHelper") as mock_ms:
         mock_ms.return_value.get_configs.return_value = {"HomePlex": MediaServerConf(name="HomePlex", type="plex", enabled=True, config={"host": "http://plex:32400", "token": "tok"})}
         plugin.refresh_servers_and_libraries()
@@ -687,27 +691,75 @@ def test_release_aborts_immediately_when_strm_disappears_midway(tmp_path: Path) 
 
     client = _mount_plugin(plugin)
     auth = {_FIXTURE["header"]: "k" * 48}
+    # A0. 无 STRM 时评估直接跳过，完全不巡检下载器（#5）
+    dl_calls = {"n": 0}
+    orig_inspect = plugin._release_local._downloaders.inspect_all
+
+    def spy_inspect():
+        dl_calls["n"] += 1
+        return orig_inspect()
+
+    plugin._release_local._downloaders.inspect_all = spy_inspect  # type: ignore[method-assign]
+    state["strm_ok"] = False
+    assert client.post("/api/v1/plugin/Cirvel/release/list", json={"server_uuid": known_uuid}, headers=auth).json()["groups"] == []
+    assert dl_calls["n"] == 0
+    state["strm_ok"] = True
+
+    gid = client.post("/api/v1/plugin/Cirvel/release/list", json={"server_uuid": known_uuid}, headers=auth).json()["groups"][0]["group_id"]
+
+    # A. 动手前 STRM 不见 / 校验结果过期 -> 静默取消，不删任何文件，不进需要处理（#2 + #6）
+    assert client.post(
+        "/api/v1/plugin/Cirvel/release/result",
+        json={"server_uuid": known_uuid, "group_id": gid, "checked_at": int(now_box[0]), "files": [{"strm_part_id": 21, "status": "ok", "size": 4000}]},
+        headers=auth,
+    ).status_code == 200
+    state["strm_ok"] = False
+    plugin._release_local.process_active_jobs()
+    assert dest.exists() and src.exists() and plugin._release_local.get_status().active_jobs == []
+    assert plugin.get_status().linked_cleanup.attention_items == []
+
+    # 校验结果超 2 小时过期同样静默取消不打扰
+    state["strm_ok"] = True
     gid = client.post("/api/v1/plugin/Cirvel/release/list", json={"server_uuid": known_uuid}, headers=auth).json()["groups"][0]["group_id"]
     assert client.post(
         "/api/v1/plugin/Cirvel/release/result",
         json={"server_uuid": known_uuid, "group_id": gid, "checked_at": int(now_box[0]), "files": [{"strm_part_id": 21, "status": "ok", "size": 4000}]},
         headers=auth,
     ).status_code == 200
+    now_box[0] += 7300.0
+    plugin._release_local.process_active_jobs()
+    assert dest.exists() and src.exists() and plugin._release_local.get_status().active_jobs == []
+    assert plugin.get_status().linked_cleanup.attention_items == []
 
-    # Step 1 删完媒体库视频进入 wait_plex
+    # B. 恢复后正常动手：Step 1 删完本地视频进入 wait_plex，此时 STRM 暂时消失 -> 停在 wait_plex 每 10 分钟重查，绝不放弃也不删源文件
+    state["strm_ok"] = True
+    gid = client.post("/api/v1/plugin/Cirvel/release/list", json={"server_uuid": known_uuid}, headers=auth).json()["groups"][0]["group_id"]
+    assert client.post(
+        "/api/v1/plugin/Cirvel/release/result",
+        json={"server_uuid": known_uuid, "group_id": gid, "checked_at": int(now_box[0]), "files": [{"strm_part_id": 21, "status": "ok", "size": 4000}]},
+        headers=auth,
+    ).status_code == 200
     plugin._release_local.process_active_jobs()
     assert not dest.exists() and src.exists()
 
-    # 模拟 STRM 突然从 Plex 消失！
     state["local_ok"] = False
     state["strm_ok"] = False
     now_box[0] += 10.0
     plugin._release_local.process_active_jobs()
-
-    # 必须立刻中止：源文件、种子、整理记录、海报文件夹全部原封不动，并写明报错进需要处理！
     assert src.exists() and "h-vs" in qb.torrents and TransferHistoryOper().get(hid) is not None
-    assert (mdir / "poster.jpg").exists() and plugin._release_local.get_status().active_jobs == []
-    assert any("STRM" in a.reason and "中止" in a.reason for a in plugin.get_status().linked_cleanup.attention_items)
+    assert (mdir / "poster.jpg").exists() and len(plugin._release_local.get_status().active_jobs) == 1
+    assert any("STRM" in a.reason and "10 分钟" in a.reason for a in plugin.get_status().linked_cleanup.attention_items)
+
+    # 未满 10 分钟不提前重查；满 10 分钟后 STRM 回到 Plex 且 Plex 分析出了新大小（#3 不比 Plex STRM 大小）-> 顺利完成释放！
+    state["strm_ok"] = True
+    state["strm_size"] = 987654
+    now_box[0] += 300.0
+    plugin._release_local.process_active_jobs()
+    assert src.exists()
+    now_box[0] += 310.0
+    plugin._release_local.process_active_jobs()
+    assert not src.exists() and not mdir.exists() and qb.torrents == {} and TransferHistoryOper().get(hid) is None
+    assert plugin._release_local.get_status().active_jobs == []
 
 
 def test_plex_delete_companion_cleanup_movie_season_and_hybrid_strm(tmp_path: Path) -> None:
@@ -819,6 +871,31 @@ def test_plex_delete_companion_cleanup_movie_season_and_hybrid_strm(tmp_path: Pa
     assert h_strm.exists() and (h_dir / "poster.jpg").exists() and not (h_dir / "HybFilm (2024).zh.srt").exists()
     assert not any(p.mp_dir == h_dir.as_posix() for p in plugin._delete_sync.get_status().pending_cleanups)
 
+    # 4. #4 目录树检查：剧名/第一集.mp4 与 剧名/Season 2/S02E01.mp4 并存，删掉第一集绝不能清掉整剧海报与 .plexmatch
+    s_flat = dl_root / "tv" / "FlatEp1.mp4"
+    mix_show = lib_root / "tv" / "MixedLayoutShow (2024)"
+    d_flat = mix_show / "MixedLayoutShow - S01E01.mp4"
+    d_s2 = mix_show / "Season 2" / "MixedLayoutShow - S02E01.mp4"
+    _write_file(s_flat, b"flat-ep1")
+    _write_file(d_flat, b"flat-ep1")
+    _write_file(d_s2, b"s2-ep1")
+    _write_file(mix_show / "MixedLayoutShow - S01E01.nfo", b"<ep1/>")
+    _write_file(mix_show / "poster.jpg", b"show-poster")
+    _write_file(mix_show / ".plexmatch", b"title: MixedLayoutShow\n")
+    _seed_history(src=s_flat, dest=d_flat, mtype="电视剧", title="MixedLayoutShow", seasons="S01", episodes="E01", downloader=None, download_hash=None)
+    d_flat.unlink()
+
+    plugin._linked_cleanup.accept_events("id:srv1", [
+        IntegrationEvent(
+            event_id="ev-comp-tree", type="media.deleted", time=1766700004,
+            item=IntegrationEventItem(type="episode", title="E01", show_title="MixedLayoutShow", season=1, episode=1),
+            deleted_parts=[IntegrationEventPart(path="/plex/tv/MixedLayoutShow (2024)/MixedLayoutShow - S01E01.mp4", kind="local", size=len(b"flat-ep1"))],
+        )
+    ])
+    plugin._linked_cleanup.process_pending()
+    assert not (mix_show / "MixedLayoutShow - S01E01.nfo").exists()
+    assert (mix_show / "poster.jpg").exists() and (mix_show / ".plexmatch").exists() and d_s2.exists()
+
 
 def test_release_fixture_contract_auth_404_503_and_all_samples() -> None:
     """直接消费双仓共享样本 fixtures/moviepilot-hook-v1.json 的 release 节校验全部接口与状态码契约。"""
@@ -835,7 +912,8 @@ def test_release_fixture_contract_auth_404_503_and_all_samples() -> None:
     plugin._enabled = True
     plugin._ready = True
     plugin._plugin_key = "k" * 48
-    plugin._release_local.configure(enabled=True, min_seeding_days=7, confirmed_from_config=True)
+    plugin._release_local.configure(enabled=True, min_seeding_days=7)
+    plugin._release_local.confirm_initial_list()
 
     # 预置两个与样本对应的缓存释放组，直接喂全部 4 个样本
     from app.plugins.cirvel.release_local import _CandidateGroup
@@ -894,9 +972,179 @@ def test_release_fixture_contract_auth_404_503_and_all_samples() -> None:
     r_ok = client.post(res_path, json=samples["all_ok"], headers=auth)
     assert r_ok.status_code == 200 and r_ok.json()["status"] == "accepted"
     assert len(plugin._release_local.get_status().active_jobs) == 1
+    # #6 检查通过后应自动清除该组旧的 release_unavail 提示
+    assert not any(a.item_id == f"release_unavail:{samples['all_ok']['group_id']}" for a in plugin.get_status().linked_cleanup.attention_items)
+
+    # #6 用户忽略 release_unsafe 提示 -> 记入保留本地，不再重复出现
+    assert plugin.api_ignore_task(SimpleNamespace(task_id=f"release_unsafe:{samples['unsafe']['group_id']}")).success is True  # type: ignore[arg-type]
+    assert samples["unsafe"]["group_id"] in plugin._release_local._kept_local_groups
 
     # 3. 停用插件 -> 404
     plugin._enabled = False
     assert client.post(list_path, json=rel["list"]["request"], headers=auth).status_code == 404
     assert client.post(res_path, json=samples["all_ok"], headers=auth).status_code == rel["result"]["responses"]["plugin_disabled_or_uninstalled"]
+
+
+def test_both_switches_step4_retry_isolation_companion_history_ignore_and_confirm_keep_local(tmp_path: Path) -> None:
+    """#1 #5 #8 #12：双开时 Step 4 失败一次不被联动清理抢删，恢复后连同附带字幕记录全清；忽略按已停止收尾；/release/confirm 支持 keep_local_group_ids。"""
+    now_box = [1_766_700_000.0]
+    eight_days = 8 * 86400.0
+    known_uuid = _FIXTURE["status"]["request"]["server_uuid"]
+    dl_root, lib_root = tmp_path / "dl", tmp_path / "media" / "movies"
+    lib_root.mkdir(parents=True)
+
+    # 电影 A：含附带字幕整理记录，用于测双开 + Step 4 临时失败 + 恢复全清
+    sa_dir = dl_root / "qb" / "DualFilmA"
+    sa, sa_srt = sa_dir / "DualFilmA.mp4", sa_dir / "DualFilmA.zh.srt"
+    da_dir = lib_root / "DualFilmA (2024)"
+    da, da_srt = da_dir / "DualFilmA (2024).mp4", da_dir / "DualFilmA (2024).zh.srt"
+    _write_file(sa, b"A" * 4000)
+    _write_file(sa_srt, b"1\n00:00:00,000 --> 00:00:01,000\nhi\n")
+    da_dir.mkdir(parents=True)
+    os.link(sa, da)
+    os.link(sa_srt, da_srt)
+    hid_a = _seed_dated_history(src=sa, dest=da, date_ts=now_box[0] - eight_days, title="DualFilmA", downloader="qb", download_hash="h-da")
+    hid_a_srt = _seed_dated_history(src=sa_srt, dest=da_srt, date_ts=now_box[0] - eight_days, title="DualFilmA", downloader="qb", download_hash="h-da")
+
+    # 电影 B：用于测 Step 4 忽略后按「已停止」收尾，不报「已释放」
+    sb_dir = dl_root / "qb" / "DualFilmB"
+    sb = sb_dir / "DualFilmB.mp4"
+    db_dir = lib_root / "DualFilmB (2024)"
+    db = db_dir / "DualFilmB (2024).mp4"
+    _write_file(sb, b"B" * 4000)
+    db_dir.mkdir(parents=True)
+    os.link(sb, db)
+    hid_b = _seed_dated_history(src=sb, dest=db, date_ts=now_box[0] - eight_days, title="DualFilmB", downloader="qb", download_hash="h-db")
+
+    # 电影 C：在 /release/confirm 里通过 keep_local_group_ids 排除
+    sc_dir = dl_root / "qb" / "KeepFilmC"
+    sc = sc_dir / "KeepFilmC.mp4"
+    dc_dir = lib_root / "KeepFilmC (2024)"
+    dc = dc_dir / "KeepFilmC (2024).mp4"
+    _write_file(sc, b"C" * 4000)
+    dc_dir.mkdir(parents=True)
+    os.link(sc, dc)
+    _seed_dated_history(src=sc, dest=dc, date_ts=now_box[0] - eight_days, title="KeepFilmC", downloader="qb", download_hash="h-dc")
+
+    # 电影 D：无 STRM -> 评估时直接跳过不找种子
+    sd = dl_root / "qb" / "NoStrmD" / "NoStrmD.mp4"
+    dd = lib_root / "NoStrmD (2024)" / "NoStrmD (2024).mp4"
+    _write_file(sd, b"D" * 4000)
+    dd.parent.mkdir(parents=True)
+    os.link(sd, dd)
+    _seed_dated_history(src=sd, dest=dd, date_ts=now_box[0] - eight_days, title="NoStrmD", downloader="qb", download_hash="h-dd")
+
+    qb = _FakeQbClient()
+    for th, name, files in [
+        ("h-da", "DualFilmA", [{"id": 0, "name": "DualFilmA/DualFilmA.mp4", "size": 4000, "priority": 1}, {"id": 1, "name": "DualFilmA/DualFilmA.zh.srt", "size": sa_srt.stat().st_size, "priority": 1}]),
+        ("h-db", "DualFilmB", [{"id": 0, "name": "DualFilmB/DualFilmB.mp4", "size": 4000, "priority": 1}]),
+        ("h-dc", "KeepFilmC", [{"id": 0, "name": "KeepFilmC/KeepFilmC.mp4", "size": 4000, "priority": 1}]),
+    ]:
+        qb.add_torrent(thash=th, name=name, save_path=(dl_root / "qb").as_posix(), files=files, completion_on=int(now_box[0] - eight_days))
+        qb.torrents[th]["seeding_time"] = int(eight_days)
+    helper = _FakeDownloaderHelper()
+    helper.register("qb", "qbittorrent", qb)
+
+    pstate = {"local_a": True, "local_b": True}
+
+    def plex_handler(_h: str, path: str, query: dict[str, Any]):
+        if path == "/identity":
+            return 200, {"MediaContainer": {"machineIdentifier": known_uuid}}
+        if path == "/library/sections":
+            return 200, {"MediaContainer": {"Directory": [{"key": "1", "title": "Hybrid", "type": "movie", "Location": [{"path": "/plex/l"}, {"path": "/plex/s"}]}]}}
+        if path == "/library/sections/1/refresh":
+            return 200, {}
+        if path == "/library/sections/1/all":
+            meta = [
+                {"ratingKey": "1", "title": "DualFilmA", "year": 2024, "Media": ([{"id": 1, "Part": [{"id": 11, "file": "/plex/l/DualFilmA (2024)/DualFilmA (2024).mp4", "size": 4000}]}] if pstate["local_a"] else []) + [{"id": 2, "Part": [{"id": 21, "file": "/plex/s/DualFilmA (2024)/DualFilmA (2024).strm"}]}]},
+                {"ratingKey": "2", "title": "DualFilmB", "year": 2024, "Media": ([{"id": 3, "Part": [{"id": 12, "file": "/plex/l/DualFilmB (2024)/DualFilmB (2024).mp4", "size": 4000}]}] if pstate["local_b"] else []) + [{"id": 4, "Part": [{"id": 22, "file": "/plex/s/DualFilmB (2024)/DualFilmB (2024).strm"}]}]},
+                {"ratingKey": "3", "title": "KeepFilmC", "year": 2024, "Media": [{"id": 5, "Part": [{"id": 13, "file": "/plex/l/KeepFilmC (2024)/KeepFilmC (2024).mp4", "size": 4000}]}, {"id": 6, "Part": [{"id": 23, "file": "/plex/s/KeepFilmC (2024)/KeepFilmC (2024).strm"}]}]},
+                {"ratingKey": "4", "title": "NoStrmD", "year": 2024, "Media": [{"id": 7, "Part": [{"id": 14, "file": "/plex/l/NoStrmD (2024)/NoStrmD (2024).mp4", "size": 4000}]}]},
+            ]
+            if "id" in query:
+                wanted = set(str(query["id"]).split(","))
+                meta = [m for m in meta if m["ratingKey"] in wanted]
+            return 200, {"MediaContainer": {"totalSize": len(meta), "size": len(meta), "Metadata": meta}}
+        return 404, {}
+
+    plugin, _, _ = _make_release_plugin(plex_handler, helper, clock_box=now_box)
+    plugin.systemconfig = MagicMock()
+    plugin.systemconfig.get.return_value = []
+    plugin._enabled = True
+    plugin._ready = True
+    plugin._plugin_key = "k" * 48
+    plugin._linked_cleanup.configure(enabled=True, protected_tags=["H&R"])
+    plugin._release_local.configure(enabled=True, min_seeding_days=7)
+    with patch("app.plugins.cirvel.MediaServerHelper") as mock_ms:
+        mock_ms.return_value.get_configs.return_value = {"HomePlex": MediaServerConf(name="HomePlex", type="plex", enabled=True, config={"host": "http://plex:32400", "token": "tok"})}
+        plugin.refresh_servers_and_libraries()
+    plugin._configured_roots = (lib_root.as_posix(),)
+    plugin._download_roots = (dl_root.as_posix(),)
+
+    admin_client = _mount_plugin(plugin, token_user=SimpleNamespace(super_user=True))
+    auth = {_FIXTURE["header"]: "k" * 48}
+
+    # #12 首次清单确认：不传 body 与空列表照旧确认；传 keep_local_group_ids 把指定组记入 _kept_local_groups
+    prev = admin_client.get("/api/v1/plugin/Cirvel/release/preview").json()["data"]
+    gid_c = next(g["group_id"] for g in prev["groups"] if g["title"] == "KeepFilmC")
+    assert admin_client.post("/api/v1/plugin/Cirvel/release/confirm").status_code == 200
+    assert admin_client.post("/api/v1/plugin/Cirvel/release/confirm", json={}).status_code == 200
+    assert len(admin_client.post("/api/v1/plugin/Cirvel/release/list", json={"server_uuid": known_uuid}, headers=auth).json()["groups"]) == 3
+    assert admin_client.post("/api/v1/plugin/Cirvel/release/confirm", json={"keep_local_group_ids": [gid_c]}).status_code == 200
+    assert gid_c in plugin._release_local._kept_local_groups
+    groups = admin_client.post("/api/v1/plugin/Cirvel/release/list", json={"server_uuid": known_uuid}, headers=auth).json()["groups"]
+    assert all(g["group_id"] != gid_c for g in groups) and len(groups) == 2
+
+    gid_a = next(g["group_id"] for g in groups if g["files"][0]["strm_part_id"] == 21)
+    gid_b = next(g["group_id"] for g in groups if g["files"][0]["strm_part_id"] == 22)
+    for gid, pid in ((gid_a, 21), (gid_b, 22)):
+        assert admin_client.post(
+            "/api/v1/plugin/Cirvel/release/result",
+            json={"server_uuid": known_uuid, "group_id": gid, "checked_at": int(now_box[0]), "files": [{"strm_part_id": pid, "status": "ok", "size": 4000}]},
+            headers=auth,
+        ).status_code == 200
+
+    # #5 批次共用一份下载器快照：2 个释放任务在 Step 1 共用同一次 inspect_all
+    inspect_calls = {"n": 0}
+    orig_inspect = plugin._release_local._downloaders.inspect_all
+
+    def spy_inspect():
+        inspect_calls["n"] += 1
+        return orig_inspect()
+
+    plugin._release_local._downloaders.inspect_all = spy_inspect  # type: ignore[method-assign]
+    plugin._release_local.process_active_jobs()
+    assert inspect_calls["n"] == 1
+
+    # Step 2 放行 -> Step 3 -> Step 4：让 qB 删除种子先失败一次（触发任务留在 cleanup_tasks）
+    pstate["local_a"] = False
+    pstate["local_b"] = False
+    qb.fail_delete = True
+    now_box[0] += 10.0
+    plugin._release_local.process_active_jobs()
+
+    # #1 回归：任务 kind="release_source"，联动清理绝不认领或清空它！
+    tasks_mid = plugin.get_status().linked_cleanup.tasks
+    assert len(tasks_mid) == 2 and all(t.kind == "release_source" for t in tasks_mid)
+    plugin._linked_cleanup.process_pending()
+    assert len(plugin.get_status().linked_cleanup.tasks) == 2
+    assert len(plugin._release_local.get_status().active_jobs) == 2
+
+    # 对 DualFilmB 的 release_source 任务点忽略 -> 推进后按「已停止」收尾，不写「已释放」，种子与记录保留
+    tid_b = next(t.task_id for t in tasks_mid if t.title == "DualFilmB")
+    assert plugin._linked_cleanup.ignore_task(tid_b) is True
+
+    # qB 恢复 -> 通过重试接口立即唤醒 DualFilmA（不等 10 分钟），连同附带字幕整理记录一起清净；DualFilmB 到点按「已停止」收尾
+    tid_a = next(t.task_id for t in tasks_mid if t.title == "DualFilmA")
+    qb.fail_delete = False
+    assert plugin.api_retry_task(SimpleNamespace(task_id=tid_a)).success is True  # type: ignore[arg-type]
+    plugin._release_local.process_active_jobs()
+    assert not sa.exists() and not sa_srt.exists() and "h-da" not in qb.torrents
+    assert TransferHistoryOper().get(hid_a) is None and TransferHistoryOper().get(hid_a_srt) is None
+    now_box[0] += 610.0
+    plugin._release_local.process_active_jobs()
+    assert "h-db" in qb.torrents and TransferHistoryOper().get(hid_b) is not None
+    acts_by_t = {a.title: a for a in plugin.get_status().linked_cleanup.recent_activities}
+    assert "已释放" in acts_by_t["DualFilmA"].summary
+    assert "已停止" in acts_by_t["DualFilmB"].summary and "已释放" not in acts_by_t["DualFilmB"].summary
 
