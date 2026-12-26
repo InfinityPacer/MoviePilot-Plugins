@@ -655,13 +655,15 @@ def test_db_error_backoff_no_chinese_full_scan_and_page_copy(tmp_path: Path) -> 
     _dispatch(mgr_zh, "id:srv1", [_make_event(event_id="ev-zh", plex_path="/plex/不存在的片 (2025)/不存在的片.mp4", size=500)])
     assert full_scan["called"] is False
 
-    # 3. 超过 10 条提示未显示数量，且无分号
+    # 3. 超过 10 条待办全部通过状态接口暴露，且 get_page 已交由 Vue 渲染（无旧 VAlert 页）
     plugin = Cirvel()
     plugin._enabled = True
     for i in range(13):
-        plugin._linked_cleanup.executor.add_attention(item_id=f"att-{i}", title=f"Item {i}", reason="测试原因，请手动核对", retryable=False)
-    page_text = "\n".join(el["props"]["text"] for el in plugin.get_page())
-    assert "还有 3 条" in page_text and "；" not in page_text and ";" not in page_text
+        plugin._linked_cleanup.executor.add_attention(item_id=f"att-{i}", title=f"Item {i} (2024)", reason="测试原因，请手动核对", retryable=False)
+    assert plugin.get_page() is None
+    atts = plugin.get_status().linked_cleanup.attention_items
+    assert len(atts) == 13
+    assert all("(2024)" not in a.title and a.year == 2024 and "；" not in a.reason and ";" not in a.reason for a in atts)
 
 
 @pytest.mark.parametrize("with_hardlink", [False, True])

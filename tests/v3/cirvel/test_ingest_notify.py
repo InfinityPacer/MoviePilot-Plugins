@@ -22,8 +22,10 @@ from unittest.mock import MagicMock, patch
 from app.application.messaging.template.plugin import plugin_notice_variables
 from app.plugins.cirvel import Cirvel
 from app.plugins.cirvel.ingest_notify import (
+    NOTICE_TYPE_ALERT,
     NOTICE_TYPE_INGEST,
     NOTICE_TYPE_INGEST_SUMMARY,
+    NOTICE_TYPE_PLAY,
     build_card_activity,
     card_to_notification,
     extract_card,
@@ -44,6 +46,7 @@ from tests.v3.cirvel.test_hook_receiver import (
 from tests.v3.cirvel.test_subscribe_backfill import _InMemorySubscribeRepo, _make_real_subscribe_chain, _sub
 
 _LIBRARY_NEW_SAMPLES_PATH = Path(__file__).parent / "fixtures" / "library-new-samples.json"
+_SHARED_LIBRARY_NEW_V1_PATH = Path(__file__).parent / "fixtures" / "moviepilot-library-new-v1.json"
 
 _MOVIE_CARD: dict[str, Any] = {
     "kind": "movie",
@@ -164,30 +167,38 @@ def test_card_to_notification_and_activity_only_use_extra_card():
     )
     assert heading_only.content.blocks[0].title is None and heading_only.content.blocks[0].text == "电影 5 部"
 
-    # 4. 动态只看 card（标题、副行、画质行），完全不读 Metadata
+    # 4. 动态只看 card（标题剥离年份、横图进 backdrop 不放 poster、汇总写真实部数且无单片图）
     mv_act = build_card_activity(_MOVIE_CARD, event_id="e1", completed_at=1000.0)
-    assert mv_act.title == "星际穿越 (2014)" and mv_act.media_type == "movie"
+    assert mv_act.title == "星际穿越" and mv_act.year == 2014 and mv_act.media_type == "movie"
+    assert mv_act.backdrop == "https://image.tmdb.org/t/p/w1280/xJHokMbljvjADYdit5fK5VQsXEG.jpg" and mv_act.poster is None
     assert mv_act.summary == "新增科幻电影 · 评分 8.5 · 2 小时 49 分（4K · 杜比视界 · HEVC）"
     sum_act = build_card_activity(_SUMMARY_CARD, event_id="e2", completed_at=1001.0)
-    assert sum_act.title == "新增 126 部影视" and sum_act.summary == "电影 84 部，电视剧 42 部 · 913 集"
+    assert sum_act.title == "新增 126 部影视" and sum_act.item_count == 126 and sum_act.backdrop is None and sum_act.poster is None
+    assert sum_act.summary == "电影 84 部，电视剧 42 部 · 913 集"
     assert extract_card({"Extra": {"event_id": "x"}}) is None
 
 
 def test_subscribe_activity_season_zero_displays_as_special():
-    """订阅补集动态里第 0 季写「特别篇」，不出现「第 0 季」。"""
+    """订阅补集动态统一「剧名 · 特别篇」格式，带上订阅已有海报与年份，不出现「第 0 季」。"""
     samples = json.loads(_LIBRARY_NEW_SAMPLES_PATH.read_text(encoding="utf-8"))
     sp_payload = copy.deepcopy(samples["library_new_episode"])
     sp_payload["Extra"]["season"] = 0
     sp_payload["Extra"]["episodes"] = [1]
-    repo = _InMemorySubscribeRepo(
-        [_sub(77, name="神探夏洛克", year="2010", season=0, total_episode=2, note=[], media_source=MediaSource.TMDB, media_id="19885")]
+    from dataclasses import replace as dc_replace
+
+    sub_obj = dc_replace(
+        _sub(77, name="神探夏洛克", year="2010", season=0, total_episode=2, note=[], media_source=MediaSource.TMDB, media_id="19885"),
+        poster="https://image.tmdb.org/t/p/w500/sherlock.jpg",
     )
+    repo = _InMemorySubscribeRepo([sub_obj])
     client, _ = make_test_client(lambda *_: (200, {}))
     sb = SubscribeBackfillManager(client=client, subscribe_chain_factory=lambda: _make_real_subscribe_chain(repo))
     assert sb.enqueue_library_new(sp_payload) is True
     sb.process_pending(servers=[], endpoints_by_name={})
     sb_acts = sb.get_status().recent_activities
-    assert len(sb_acts) == 1 and sb_acts[0].title == "神探夏洛克 特别篇" and "第 0 季" not in sb_acts[0].title
+    assert len(sb_acts) == 1
+    assert sb_acts[0].title == "神探夏洛克 · 特别篇" and "第 0 季" not in sb_acts[0].title
+    assert sb_acts[0].year == 2010 and sb_acts[0].poster == "https://image.tmdb.org/t/p/w500/sherlock.jpg"
 
 
 def test_hook_extra_card_gating_shared_dedup_nonblocking_and_no_retry():
@@ -311,7 +322,7 @@ def test_notification_types_declaration_and_single_test_send_path():
     assert not hasattr(plugin._ingest_notify, "enqueue_test")
 
     declared = plugin.get_notification_types()
-    assert [t.type for t in declared] == [NOTICE_TYPE_INGEST, NOTICE_TYPE_INGEST_SUMMARY]
+    assert [t.type for t in declared] == [NOTICE_TYPE_INGEST, NOTICE_TYPE_INGEST_SUMMARY, NOTICE_TYPE_PLAY, NOTICE_TYPE_ALERT]
     for item in declared:
         assert item.sample is not None and isinstance(item.sample.content, NotificationContent)
         msg = Message(
@@ -347,3 +358,255 @@ def test_notification_types_declaration_and_single_test_send_path():
             assert len(sent) == 2 and sent[-1]["title"] == "星际穿越 (2014)"
         finally:
             plugin.stop_service()
+
+
+def test_play_alert_notifications_and_shared_library_new_v1_fixture_contract():
+    """
+    覆盖：
+    1) 播放与故障通知开关（默认关回 200 ignored；开后按 Extra.card 走既有路径发通知；播放不写动态、故障写动态；status.features 上报）；
+    2) Cirvel 共用样本 moviepilot-library-new-v1.json（movie/season/summary）完整契约、backdrop/poster 分离、汇总 item_count 与 stats 去重累加。
+    """
+    shared = json.loads(_SHARED_LIBRARY_NEW_V1_PATH.read_text(encoding="utf-8"))
+    assert shared["schema"] == 1 and set(shared["samples"].keys()) == {"movie", "season", "summary"}
+    known_uuid = shared["samples"]["movie"]["Server"]["uuid"]
+    header_name = _FIXTURE["header"]
+
+    from dataclasses import replace as dc_replace
+    sub = dc_replace(
+        _sub(91, name="神探夏洛克", year="2010", season=1, total_episode=5, note=[], media_source=MediaSource.TMDB, media_id="19885"),
+        poster="https://image.tmdb.org/t/p/w500/sherlock-poster.jpg",
+    )
+    repo = _InMemorySubscribeRepo([sub])
+
+    def plex_handler(_h: str, path: str) -> tuple[int, Any]:
+        if path == "/identity":
+            return 200, {"MediaContainer": {"machineIdentifier": known_uuid}}
+        if path == "/library/sections":
+            return 200, {"MediaContainer": {"Directory": []}}
+        return 404, {}
+
+    clock_box = [1_790_000_000.0]
+    plugin, store, _ = _make_runtime_plugin(
+        plex_handler,
+        subscribe_chain_factory=lambda: _make_real_subscribe_chain(repo),
+        clock=lambda: clock_box[0],
+    )
+    sent: list[dict[str, Any]] = []
+    plugin.post_message = lambda **kw: sent.append(kw)  # type: ignore[method-assign]
+    plugin._ingest_notify._post_message_fn = plugin.post_message
+
+    play_ev = {
+        "event": "media.play",
+        "Server": {"title": "客厅 Plex", "uuid": known_uuid},
+        "Extra": {
+            "event_id": "play-ev-1",
+            "time": int(clock_box[0]),
+            "card": {
+                "kind": "play",
+                "title": "星际穿越 (2014)",
+                "subtitle": "小明开始播放",
+                "rows": [{"label": "方式", "value": "直接播放 · 4K"}],
+                "quotes": [],
+                "footer": "客厅 Plex",
+            },
+        },
+    }
+    stop_ev = {
+        "event": "media.stop",
+        "Server": {"title": "客厅 Plex", "uuid": known_uuid},
+        "Extra": {
+            "event_id": "stop-ev-1",
+            "time": int(clock_box[0] + 60),
+            "card": {
+                "kind": "play",
+                "title": "星际穿越 (2014)",
+                "subtitle": "小明停止播放",
+                "rows": [],
+                "quotes": [],
+                "footer": "客厅 Plex",
+            },
+        },
+    }
+    alert_ev = {
+        "event": "server.alert",
+        "Server": {"title": "客厅 Plex", "uuid": known_uuid},
+        "Extra": {
+            "event_id": "alert-ev-1",
+            "time": int(clock_box[0] + 120),
+            "card": {
+                "kind": "alert",
+                "title": "网盘触发限流",
+                "subtitle": "已暂停播放，预计 18:30 恢复",
+                "rows": [{"label": "范围", "value": "影响 STRM 播放"}],
+                "quotes": [],
+                "footer": "客厅 Plex",
+            },
+        },
+    }
+
+    ms_confs = {"客厅 Plex": MediaServerConf(name="客厅 Plex", type="plex", enabled=True, config={"host": "http://plex:32400", "token": "t"})}
+    with patch("app.plugins.cirvel.MediaServerHelper") as mock_ms:
+        mock_ms.return_value.get_configs.return_value = ms_confs
+        plugin.systemconfig = MagicMock()
+        plugin.systemconfig.get.return_value = []
+
+        # 1. 默认关：status.features 与 GET /status 均为 False，推送全部回 200 ignored 且不发不写动态
+        plugin.init_plugin({"enabled": True})
+        try:
+            assert _wait_until(lambda: plugin._initial_sync_done)
+            client = _mount_plugin(plugin)
+            auth = {header_name: plugin.get_status().connection.plugin_key}
+            st_post = client.post(_FIXTURE["status"]["path"], json={"server_uuid": known_uuid}, headers=auth).json()
+            assert st_post["features"]["play_notify"] is False and st_post["features"]["alert_notify"] is False
+            st_get = plugin.get_status()
+            assert st_get.ingest_notify.play_enabled is False and st_get.ingest_notify.alert_enabled is False
+            assert st_get.stats.since == clock_box[0]
+
+            r_p = _post_hook_multipart(client, play_ev, headers=auth)
+            r_s = _post_hook_multipart(client, stop_ev, headers=auth)
+            r_a = _post_hook_multipart(client, alert_ev, headers=auth)
+            assert r_p.status_code == 200 and r_p.json() == {"status": "ignored", "reason": "play_notify_disabled"}
+            assert r_s.status_code == 200 and r_s.json() == {"status": "ignored", "reason": "play_notify_disabled"}
+            assert r_a.status_code == 200 and r_a.json() == {"status": "ignored", "reason": "alert_notify_disabled"}
+            assert sent == [] and plugin.get_status().linked_cleanup.recent_activities == []
+        finally:
+            plugin.stop_service()
+
+        # 2. 开启三项通知：验证播放/故障路由、最近动态规则与共享样本 moviepilot-library-new-v1.json 契约
+        plugin.init_plugin({
+            "enabled": True,
+            "ingest_notify_enabled": True,
+            "play_notify_enabled": True,
+            "alert_notify_enabled": True,
+            "subscribe_backfill_enabled": True,
+        })
+        try:
+            assert _wait_until(lambda: plugin._initial_sync_done)
+            client = _mount_plugin(plugin)
+            auth = {header_name: plugin.get_status().connection.plugin_key}
+            st_post = client.post(_FIXTURE["status"]["path"], json={"server_uuid": known_uuid}, headers=auth).json()
+            assert st_post["features"]["play_notify"] is True and st_post["features"]["alert_notify"] is True
+            assert plugin.get_status().ingest_notify.play_enabled is True and plugin.get_status().ingest_notify.alert_enabled is True
+
+            # 播放开始与停止（含重复 event_id 去重与无 card 忽略）：发通知、绝不写最近动态
+            assert _post_hook_multipart(client, play_ev, headers=auth).status_code == 200
+            assert _post_hook_multipart(client, play_ev, headers=auth).status_code == 200
+            assert _post_hook_multipart(client, stop_ev, headers=auth).status_code == 200
+            play_no_card = {"event": "media.play", "Server": {"title": "客厅 Plex", "uuid": known_uuid}, "Extra": {"event_id": "play-nocard"}}
+            r_nc = _post_hook_multipart(client, play_no_card, headers=auth)
+            assert r_nc.status_code == 200 and r_nc.json() == {"status": "ignored", "reason": "no_card"}
+
+            # 故障（含重复 event_id 去重）：发通知并写 kind=server_alert 动态
+            assert _post_hook_multipart(client, alert_ev, headers=auth).status_code == 200
+            assert _post_hook_multipart(client, alert_ev, headers=auth).status_code == 200
+
+            assert _wait_until(lambda: len(sent) == 3)
+            assert [s["notice_type"] for s in sent] == [NOTICE_TYPE_PLAY, NOTICE_TYPE_PLAY, NOTICE_TYPE_ALERT]
+            acts_now = plugin.get_status().linked_cleanup.recent_activities
+            assert len(acts_now) == 1 and acts_now[0].kind == "server_alert" and acts_now[0].title == "网盘触发限流"
+
+            # 共享样本 movie + season + summary 全部经 /hook
+            for sample_key in ("movie", "season", "summary"):
+                resp = _post_hook_multipart(client, shared["samples"][sample_key], headers=auth)
+                assert resp.status_code == 200 and resp.json()["status"] == "accepted"
+
+            assert _wait_until(lambda: len(sent) == 6 and repo.get(91).note == [1, 2, 3])
+            assert [s["notice_type"] for s in sent[3:]] == [NOTICE_TYPE_INGEST, NOTICE_TYPE_INGEST, NOTICE_TYPE_INGEST_SUMMARY]
+
+            st_final = plugin.get_status()
+            ingest_by_title = {a.title: a for a in st_final.linked_cleanup.recent_activities if a.kind == "library_new"}
+            assert ingest_by_title["星际穿越"].year == 2014
+            assert ingest_by_title["星际穿越"].backdrop == "https://image.tmdb.org/t/p/w1280/xJHokMbljvjADYdit5fK5VQsXEG.jpg"
+            assert ingest_by_title["星际穿越"].poster is None
+            assert ingest_by_title["神探夏洛克 · 第 1 季"].year == 2010
+            assert ingest_by_title["神探夏洛克 · 第 1 季"].backdrop == "https://image.tmdb.org/t/p/w1280/8rvLEmdI4gLrMO1rLqbNdnNcPFE.jpg"
+            assert ingest_by_title["神探夏洛克 · 第 1 季"].poster is None
+            assert ingest_by_title["新增 3 部影视"].item_count == 3
+            assert ingest_by_title["新增 3 部影视"].backdrop is None and ingest_by_title["新增 3 部影视"].poster is None
+
+            # 补订阅动态：统一中点与竖版海报
+            sb_acts = st_final.subscribe_backfill.recent_activities
+            assert len(sb_acts) == 1 and sb_acts[0].title == "神探夏洛克 · 第 1 季" and sb_acts[0].poster == "https://image.tmdb.org/t/p/w500/sherlock-poster.jpg"
+
+            # stats：movie(星际穿越) + season(神探夏洛克 S1) + summary(星际穿越+千与千寻+神探夏洛克 S1) 去重后共 3 部
+            assert st_final.stats.week_added_titles == 3
+            assert st_final.stats.week_cleaned_count == 0 and st_final.stats.total_cleaned_count == 0
+            assert st_final.stats.since == clock_box[0]
+        finally:
+            plugin.stop_service()
+
+
+def test_stats_upgrade_no_backfill_daily_dedup_7d_window_and_30d_retention():
+    """status.stats：升级不回填旧动态、since 稳定、一季算一部且跨天同片去重、合并清理不重复计数、7 天滚动与 30 天裁剪。"""
+    from app.plugins.cirvel.cleanup_executor import CleanupExecutor
+    from app.plugins.cirvel.downloader_bridge import DownloaderBridge
+    from app.plugins.cirvel.schemas import CleanupFileRecord, RecentCleanupActivity
+
+    clock_box = [1_790_000_000.0]
+    saved_logs: list[dict[str, Any]] = []
+    ex = CleanupExecutor(
+        downloader_bridge=DownloaderBridge(),
+        save_state_log=saved_logs.append,
+        clock=lambda: clock_box[0],
+    )
+
+    # 1. 模拟升级前已有 2 条旧清理动态但无 stats -> 不回填，since 记当前时间
+    legacy_log = {
+        "attention_items": [],
+        "recent_activities": [
+            RecentCleanupActivity(
+                activity_id="req:old:1", kind="plex_delete", title="OldMovie", summary="旧记录",
+                deleted_files=[CleanupFileRecord(name="a.mkv", path="/a.mkv", size=9999, freed_size=9999)],
+                freed_bytes=9999, completed_at=clock_box[0] - 3600.0,
+            ).model_dump(mode="json")
+        ],
+    }
+    ex.load_persisted(raw_state_log=legacy_log)
+    ex.ensure_stats_since_persisted()
+    s0 = ex.get_stats()
+    assert s0.total_freed_bytes == 0 and s0.total_cleaned_count == 0 and s0.week_added_titles == 0 and s0.since == clock_box[0]
+
+    # 2. Day 0：入库电影 A、剧集 S1，清理一次分两集同 req 合并（释放 1000 + 2000 = 3000），另加一条未命中不计清理次数
+    ex.record_added_titles(event_id="ev-1", title_keys=["movie:tmdb://1", "show:tmdb://2:s1"])
+    ex.add_recent(RecentCleanupActivity(
+        activity_id="req:srv:r1", kind="plex_delete", title="ShowA", summary="删1",
+        deleted_files=[CleanupFileRecord(name="e1.mkv", path="/e1.mkv", size=1000, freed_size=1000)],
+        freed_bytes=1000, completed_at=clock_box[0],
+    ))
+    ex.add_recent(RecentCleanupActivity(
+        activity_id="req:srv:r1", kind="plex_delete", title="ShowA", summary="删2",
+        deleted_files=[CleanupFileRecord(name="e2.mkv", path="/e2.mkv", size=2000, freed_size=2000)],
+        freed_bytes=2000, completed_at=clock_box[0] + 1.0,
+    ))
+    ex.add_recent(RecentCleanupActivity(
+        activity_id="done:noop", kind="plex_delete", title="NoMatch", summary="没有找到对应的整理记录，未改动源文件和种子",
+        kept_notes=["没有找到对应的整理记录，未改动源文件和种子"], completed_at=clock_box[0] + 2.0,
+    ))
+    s1 = ex.get_stats()
+    assert s1.week_added_titles == 2 and s1.week_freed_bytes == 3000 and s1.week_cleaned_count == 1
+    assert s1.total_freed_bytes == 3000 and s1.total_cleaned_count == 1
+
+    # 3. Day 2：同一部电影重复推送 + 同一季新集不增加部数；第 2 季才 +1
+    clock_box[0] += 2 * 86400.0
+    ex.record_added_titles(event_id="ev-2", title_keys=["movie:tmdb://1", "show:tmdb://2:s1"])
+    assert ex.get_stats().week_added_titles == 2
+    ex.record_added_titles(event_id="ev-3", title_keys=["show:tmdb://2:s2"])
+    assert ex.get_stats().week_added_titles == 3
+
+    # 4. Day 10（超过 7 天）：近 7 天归零，累计值不变
+    clock_box[0] += 8 * 86400.0
+    s_old = ex.get_stats()
+    assert s_old.week_added_titles == 0 and s_old.week_freed_bytes == 0 and s_old.week_cleaned_count == 0
+    assert s_old.total_freed_bytes == 3000 and s_old.total_cleaned_count == 1
+
+    # 5. Day 45（超过 30 天）：新写一条后按天字典裁剪到 30 天内，重启读回保留 since 与累计值
+    clock_box[0] += 35 * 86400.0
+    ex.record_added_titles(event_id="ev-4", title_keys=["movie:tmdb://99"])
+    persisted = saved_logs[-1]
+    assert len(persisted["stats"]["daily"]) == 1
+
+    ex2 = CleanupExecutor(downloader_bridge=DownloaderBridge(), clock=lambda: clock_box[0])
+    ex2.load_persisted(raw_state_log=persisted)
+    s_reloaded = ex2.get_stats()
+    assert s_reloaded.since == 1_790_000_000.0
+    assert s_reloaded.total_freed_bytes == 3000 and s_reloaded.total_cleaned_count == 1 and s_reloaded.week_added_titles == 1

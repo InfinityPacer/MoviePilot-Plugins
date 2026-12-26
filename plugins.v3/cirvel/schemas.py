@@ -213,6 +213,7 @@ class AttentionItem(BaseModel):
 
     item_id: str = Field(description="条目去重标识")
     title: str = Field(description="片名或种子名称")
+    year: Optional[int] = Field(default=None, description="发行年份")
     category: AttentionCategory = Field(default="manual_check", description="原因分类")
     reason: str = Field(description="原因与处理建议")
     location: Optional[str] = Field(default=None, description="相关文件或目录位置")
@@ -244,12 +245,13 @@ class RecentCleanupActivity(BaseModel):
     """面向用户的「最近做了什么」条目，覆盖入库、联动清理与释放本地。"""
 
     activity_id: str = Field(description="动态唯一标识")
-    kind: Literal["plex_delete", "history_source_cleanup", "cloud_delete", "release_local", "library_new"] = Field(description="动作来源")
+    kind: Literal["plex_delete", "history_source_cleanup", "cloud_delete", "release_local", "library_new", "server_alert"] = Field(description="动作来源")
     title: str = Field(description="片名或文件摘要")
     year: Optional[int] = Field(default=None, description="发行年份")
     media_type: Optional[MediaTypeKind] = Field(default=None, description="电影或剧集")
-    poster: Optional[str] = Field(default=None, description="整理记录里已有的海报地址")
-    item_count: int = Field(default=1, ge=1, description="同一次删除合并的条目数")
+    poster: Optional[str] = Field(default=None, description="竖版海报地址")
+    backdrop: Optional[str] = Field(default=None, description="横版剧照或背景图地址")
+    item_count: int = Field(default=1, ge=1, description="同一次删除或入库汇总合并的条目数")
     counted_item_keys: list[str] = Field(default_factory=list, description="已计入合并条数的去重条目键")
     summary: str = Field(description="简明中文结果说明")
     deleted_files: list[CleanupFileRecord] = Field(default_factory=list, description="已删除的本地文件列表")
@@ -442,6 +444,7 @@ class ReleaseSmallConfirmItem(BaseModel):
     year: Optional[int] = Field(default=None, description="年份")
     media_type: Optional[MediaTypeKind] = Field(default=None, description="电影或剧集")
     poster: Optional[str] = Field(default=None, description="整理记录已有海报")
+    server_id: Optional[str] = Field(default=None, description="所属 Plex 服务器标识")
     local_size: int = Field(ge=0, description="本地文件总字节大小")
     cloud_size: int = Field(ge=0, description="网盘文件总字节大小")
     checked_at: int = Field(description="Cirvel 检查时间戳")
@@ -497,6 +500,7 @@ class ReleaseLocalStatus(BaseModel):
     enabled: bool = Field(default=False, description="释放本地开关状态")
     confirmed: bool = Field(default=False, description="首次清单是否已确认")
     min_seeding_days: int = Field(default=7, ge=0, description="做种/整理满天数门槛")
+    kept_local_count: int = Field(default=0, ge=0, description="已保留本地不再自动释放的部数")
     active_jobs: list[ReleaseJob] = Field(default_factory=list, description="执行中的释放本地任务")
     small_confirm_items: list[ReleaseSmallConfirmItem] = Field(default_factory=list, description="等待确认网盘较小的条目")
 
@@ -521,6 +525,8 @@ class SubscribeBackfillActivity(BaseModel):
     kind: Literal["subscribe_backfill"] = Field(default="subscribe_backfill", description="动作来源")
     subscribe_id: int = Field(description="订阅编号")
     title: str = Field(description="订阅剧集名称与季")
+    year: Optional[int] = Field(default=None, description="发行年份")
+    poster: Optional[str] = Field(default=None, description="订阅已有的竖版海报地址")
     season: Optional[int] = Field(default=None, description="季号")
     episodes: list[int] = Field(default_factory=list, description="本次新补进订阅的集号列表")
     summary: str = Field(description="简明中文结果说明")
@@ -555,9 +561,22 @@ class PlexMatchStatus(BaseModel):
 
 
 class IngestNotifyStatus(BaseModel):
-    """经 MoviePilot 渠道发送入库通知的开关状态。"""
+    """经 MoviePilot 渠道发送入库、播放与故障通知的开关状态。"""
 
     enabled: bool = Field(default=False, description="入库通知开关状态")
+    play_enabled: bool = Field(default=False, description="播放通知开关状态")
+    alert_enabled: bool = Field(default=False, description="故障通知开关状态")
+
+
+class CirvelStatsStatus(BaseModel):
+    """首屏与首页小组件用的近 7 天与累计统计（按天累加，保留最近 30 天）。"""
+
+    week_added_titles: int = Field(default=0, ge=0, description="近 7 天新入库部数（一季算一部，同片去重）")
+    week_freed_bytes: int = Field(default=0, ge=0, description="近 7 天释放字节数")
+    week_cleaned_count: int = Field(default=0, ge=0, description="近 7 天清理与释放完成次数")
+    total_freed_bytes: int = Field(default=0, ge=0, description="累计释放字节数")
+    total_cleaned_count: int = Field(default=0, ge=0, description="累计清理与释放次数")
+    since: float = Field(default=0.0, ge=0.0, description="开始统计的 Unix 秒级时间戳")
 
 
 class CirvelStatusData(BaseModel):
@@ -565,6 +584,7 @@ class CirvelStatusData(BaseModel):
     enabled: bool = Field(description="插件是否启用")
     host_compat: HostCompatStatus = Field(description="宿主兼容性状态")
     connection: CirvelConnectionStatus = Field(default_factory=CirvelConnectionStatus, description="与 Cirvel 的连接概况")
+    stats: CirvelStatsStatus = Field(default_factory=CirvelStatsStatus, description="近 7 天与累计统计")
     servers: list[PlexServerStatus] = Field(default_factory=list, description="已配置的 Plex 服务器状态")
     delete_sync: DeleteSyncStatus = Field(default_factory=DeleteSyncStatus, description="整理历史删除保护状态")
     linked_cleanup: LinkedCleanupStatus = Field(default_factory=LinkedCleanupStatus, description="联动清理状态")

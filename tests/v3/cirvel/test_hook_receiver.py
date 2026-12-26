@@ -180,11 +180,14 @@ def test_status_auth_known_unknown_rotate_disabled_and_no_key_in_logs() -> None:
             assert client.post(status_path, json={"server_uuid": known_uuid}, headers={header_name: ""}).status_code == 401
             assert client.post(status_path, json={"server_uuid": known_uuid}, headers={header_name: "wrong-key"}).status_code == _FIXTURE["auth"]["wrong_key_status"]
 
-            # 2. 正确密钥 + 已知 Plex -> 200，结构与共享样例完全一致
+            # 2. 正确密钥 + 已知 Plex -> 200，结构与共享样例兼容且包含 play_notify/alert_notify 默认关
             r_ok = client.post(status_path, json={"server_uuid": known_uuid}, headers={header_name: key1})
             assert r_ok.status_code == _FIXTURE["status"]["responses"]["ok"]["status"]
             body_ok = r_ok.json()
-            assert body_ok == _FIXTURE["status"]["responses"]["ok"]["body"]
+            expected_ok = copy.deepcopy(_FIXTURE["status"]["responses"]["ok"]["body"])
+            expected_ok["features"]["play_notify"] = False
+            expected_ok["features"]["alert_notify"] = False
+            assert body_ok == expected_ok
             assert plugin.get_status().connection.connected is True
             assert plugin.get_status().connection.last_server_name == "HomePlex"
 
@@ -484,8 +487,7 @@ def test_structured_ui_data_all_five_attention_categories_and_merged_recent_acti
         assert {f.name: f.size for f in a2.deleted_files} == {"E01.mkv": 1200, "E02.mkv": 1800, "tvshow.nfo": len(b"<tvshow/>")}
         assert [(t.name, t.downloader) for t in a2.removed_torrents] == [("Office.S01", "qb")]
         assert a2.kept_torrents == []
-        page_text = "\n".join(el["props"]["text"] for el in plugin.get_page())
-        assert "h-pack" not in page_text  # 页面不暴露种子编号
+        assert "h-pack" not in a2.summary and plugin.get_page() is None
 
         # B. 触发全部 5 种待处理类别：protected_tag, torrent_active, disk_offline, manual_check, downloader_offline
         def _ev(eid: str, title: str, sz: int) -> IntegrationEvent:
@@ -545,12 +547,12 @@ def test_structured_ui_data_all_five_attention_categories_and_merged_recent_acti
         )
         plugin._linked_cleanup.process_pending()
 
-        by_title = {item.title: item.category for item in plugin.get_status().linked_cleanup.attention_items}
-        assert by_title["TagM (2024)"] == "protected_tag"
-        assert by_title["ActM (2024)"] == "torrent_active"
-        assert by_title["DiskM (2024)"] == "disk_offline"
-        assert by_title["ManM (2024)"] == "manual_check"
-        assert by_title["DlOffM (2024)"] == "downloader_offline"
+        items_by_title = {item.title: item for item in plugin.get_status().linked_cleanup.attention_items}
+        assert items_by_title["TagM"].category == "protected_tag" and items_by_title["TagM"].year == 2024
+        assert items_by_title["ActM"].category == "torrent_active" and items_by_title["ActM"].year == 2024
+        assert items_by_title["DiskM"].category == "disk_offline" and items_by_title["DiskM"].year == 2024
+        assert items_by_title["ManM"].category == "manual_check" and items_by_title["ManM"].year == 2024
+        assert items_by_title["DlOffM"].category == "downloader_offline" and items_by_title["DlOffM"].year == 2024
 
 
 def test_admin_only_routes_reject_regular_user_and_allow_admin() -> None:
@@ -796,8 +798,7 @@ def test_same_name_torrents_counted_separately_and_hardlink_freed_bytes_once(tmp
     act_done = plugin.get_status().linked_cleanup.recent_activities[0]
     assert len(act_done.removed_torrents) == 2 and act_done.kept_torrents == []
     assert "移除 2 个种子" in act_done.summary
-    page_text = "\n".join(el["props"]["text"] for el in plugin.get_page())
-    assert "h-site-a" not in page_text and "h-site-b" not in page_text
+    assert "h-site-a" not in act_done.summary and "h-site-b" not in act_done.summary
 
     # B. 硬链接空间释放：2 份硬链接全删 -> 只计 1 份（2048 字节）；若有第 3 份未删 -> 计 0 字节
     payload = b"H" * 2048
@@ -979,9 +980,9 @@ def test_hook_library_new_enqueues_backfill_and_records_ingest_activity() -> Non
             ingest_acts = [a for a in recent if a.kind == "library_new"]
             assert len(ingest_acts) == 2
             by_title = {a.title: a for a in ingest_acts}
-            assert "星际穿越 (2014)" in by_title and by_title["星际穿越 (2014)"].media_type == "movie"
-            assert "新增科幻电影" in by_title["星际穿越 (2014)"].summary and "4K · 杜比视界 · HEVC" in by_title["星际穿越 (2014)"].summary
-            assert "神探夏洛克 · 第 1 季" in by_title and by_title["神探夏洛克 · 第 1 季"].media_type == "tv"
+            assert "星际穿越" in by_title and by_title["星际穿越"].year == 2014 and by_title["星际穿越"].media_type == "movie"
+            assert "新增科幻电影" in by_title["星际穿越"].summary and "4K · 杜比视界 · HEVC" in by_title["星际穿越"].summary
+            assert "神探夏洛克 · 第 1 季" in by_title and by_title["神探夏洛克 · 第 1 季"].year == 2010 and by_title["神探夏洛克 · 第 1 季"].media_type == "tv"
             assert "新增第 1 至 3 集" in by_title["神探夏洛克 · 第 1 季"].summary
         finally:
             plugin.stop_service()

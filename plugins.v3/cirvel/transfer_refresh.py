@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import os
+import re
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -21,7 +22,7 @@ from typing import Any, Optional
 from app.schemas.types import MediaSource, MediaType
 from app.sdk.logging import logger
 
-from .cleanup_executor import AttentionStore, as_mapping, is_local_storage, parse_positive_int
+from .cleanup_executor import AttentionStore, as_mapping, is_local_storage, parse_positive_int, split_title_year
 from .client import (
     SUPPORTED_SECTION_TYPES,
     ActivePlexPart,
@@ -35,12 +36,14 @@ from .client import (
 )
 from .delete_sync import _SEASON_DIR_RE, MediaKind, _infer_media_kind, _parent
 from .schemas import AttentionItem, PlexLibraryInfo, PlexServerStatus, TransferRefreshStatus
+from .subscribe_backfill import format_season_label
 
 DEFAULT_DEBOUNCE_SECONDS = 5.0
 DEFAULT_MAX_DEBOUNCE_SECONDS = 20.0
 DEFAULT_VERIFY_DELAY_SECONDS = 300.0
 RECENT_PAGE_LIMIT = 100
 MAX_RECENT_PAGE_LIMIT = 500
+_SEASON_NUM_RE = re.compile(r"(\d+)")
 
 
 def field_of(obj: Any, name: str, default: Any = None) -> Any:
@@ -60,6 +63,7 @@ class ParsedTransferTarget:
     media_kind: Optional[MediaKind]
     tmdb_id: Optional[int]
     title: str
+    year: Optional[int] = None
     category: Optional[str] = None
 
 
@@ -92,16 +96,23 @@ def _extract_tmdb_id(mediainfo: Any) -> Optional[int]:
     return None
 
 
-def _display_title(mediainfo: Any, mp_dir: str) -> str:
-    if title_year := str(field_of(mediainfo, "title_year") or "").strip():
-        return title_year
+def _display_title_and_year(mediainfo: Any, mp_dir: str) -> tuple[str, Optional[int]]:
+    explicit_year = parse_positive_int(field_of(mediainfo, "year"))
     if title := str(field_of(mediainfo, "title") or "").strip():
-        year = str(field_of(mediainfo, "year") or "").strip()
-        return f"{title} ({year})" if year else title
+        return split_title_year(title, explicit_year)
+    if title_year := str(field_of(mediainfo, "title_year") or "").strip():
+        return split_title_year(title_year, explicit_year)
     segs = path_parts(mp_dir)
     if len(segs) >= 2 and _SEASON_DIR_RE.match(segs[-1]):
-        return f"{segs[-2]} / {segs[-1]}"
-    return segs[-1] if segs else mp_dir
+        show_name, year = split_title_year(segs[-2], explicit_year)
+        if m := _SEASON_NUM_RE.search(segs[-1]):
+            label = format_season_label(int(m.group(1))) or segs[-1]
+        elif segs[-1].strip().casefold() in {"specials", "sps", "特别篇"}:
+            label = "特别篇"
+        else:
+            label = segs[-1]
+        return f"{show_name} · {label}", year
+    return split_title_year(segs[-1] if segs else mp_dir, explicit_year)
 
 
 def parse_transfer_complete(
@@ -140,9 +151,10 @@ def parse_transfer_complete(
     # 原盘目录按目录核对，不把目录内全部附属文件加入逐文件清单。
     mp_files = (target_path,) if (not is_dir and target_path) else ()
     category = str(field_of(mediainfo, "category") or "").strip() or None
+    title, year = _display_title_and_year(mediainfo, mp_dir)
     return ParsedTransferTarget(
         mp_dir=mp_dir, target_path=target_path, is_dir=is_dir, mp_files=mp_files,
-        media_kind=media_kind, tmdb_id=_extract_tmdb_id(mediainfo), title=_display_title(mediainfo, mp_dir), category=category,
+        media_kind=media_kind, tmdb_id=_extract_tmdb_id(mediainfo), title=title, year=year, category=category,
     )
 
 
@@ -173,6 +185,16 @@ def _candidate_root_ancestors(mp_dir: str, media_kind: Optional[MediaKind], conf
             break
         cur = nxt
     return [a for a in ancestors if a in configured] + [a for a in ancestors if a not in configured]
+
+
+def _target_root_for(mp_dir: str, media_kind: Optional[MediaKind], configured_local_roots: Sequence[str]) -> str:
+    """求整理目录所属的目标根目录；优先最长命中的已配置本地库根，否则取影片/剧集上级目录。"""
+    norm = normalize_posix_path(mp_dir)
+    matched = [r for raw in configured_local_roots if (r := normalize_posix_path(raw)) and r != "/" and is_relative_to(norm, r)]
+    if matched:
+        return max(matched, key=lambda r: len(path_parts(r)))
+    ancestors = _candidate_root_ancestors(norm, media_kind, ())
+    return ancestors[0] if ancestors else norm
 
 
 def _relative_item_parts(local_parts: Sequence[ActivePlexPart], location: str, section_type: str) -> dict[str, list[ActivePlexPart]]:
@@ -246,6 +268,7 @@ class _PendingRefresh:
     mp_files: set[str]
     first_at: float
     ready_at: float
+    year: Optional[int] = None
 
 
 @dataclass(slots=True)
@@ -258,6 +281,7 @@ class _PendingVerify:
     title: str
     file_pairs: dict[str, str] = field(default_factory=dict)
     check_at: float = 0.0
+    year: Optional[int] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -285,7 +309,8 @@ class TransferRefreshManager:
         recent_page_limit: int = RECENT_PAGE_LIMIT,
     ) -> None:
         self._client = client
-        self._attention = AttentionStore(save_log=save_log, log_label="整理刷新提示")
+        self._save_log = save_log
+        self._attention = AttentionStore(save_log=None, log_label="整理刷新提示")
         self._wake_worker, self._clock = wake_worker, clock
         self._debounce_seconds = max(0.0, float(debounce_seconds))
         self._max_debounce_seconds = max(self._debounce_seconds, float(max_debounce_seconds))
@@ -295,7 +320,9 @@ class TransferRefreshManager:
         self._enabled = True
         self._pending_refreshes: dict[str, _PendingRefresh] = {}
         self._pending_verifies: dict[tuple[str, str, str], _PendingVerify] = {}
-        self._reported_unmatched_dirs: set[str] = set()
+        self._reported_unmatched_roots: set[str] = set()
+        self._ignored_unmatched_roots: set[str] = set()
+        self._unmatched_last_dir: dict[str, str] = {}
         self._root_cache: dict[tuple[str, str, Optional[MediaKind]], tuple[tuple[Any, ...], list[tuple[str, str, str]]]] = {}
 
     @property
@@ -311,33 +338,84 @@ class TransferRefreshManager:
                 self._pending_verifies.clear()
                 self._root_cache.clear()
 
+    def _persist_log(self) -> None:
+        with self._lock:
+            payload = {
+                "attention_items": self._attention.dump_items(),
+                "ignored_unmatched_roots": sorted(self._ignored_unmatched_roots),
+            }
+        try:
+            self._save_log(payload)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"Cirvel 保存整理刷新提示记录失败：{exc}")
+
     def load_persisted(self, raw: Any) -> None:
         items = self._attention.load(raw)
+        raw_ignored = raw.get("ignored_unmatched_roots") if isinstance(raw, dict) else ()
+        ignored = {
+            norm for r in (raw_ignored if isinstance(raw_ignored, list) else ())
+            if isinstance(r, str) and (norm := normalize_posix_path(r))
+        }
         with self._lock:
-            self._reported_unmatched_dirs = {a.location for a in items if a.item_id.startswith("refresh_unmatched:") and a.location}
+            self._ignored_unmatched_roots = ignored
+            self._reported_unmatched_roots = {
+                norm for a in items
+                if a.item_id.startswith("refresh_unmatched:") and a.location and (norm := normalize_posix_path(a.location))
+            } | ignored
 
     def ignore_attention(self, item_id: str) -> bool:
-        return self._attention.ignore(item_id)
+        raw = item_id.strip()
+        att = self._attention.get(raw)
+        if not self._attention.ignore(raw):
+            return False
+        if raw.startswith("refresh_unmatched:"):
+            root = normalize_posix_path(raw.removeprefix("refresh_unmatched:")) or (
+                normalize_posix_path(att.location) if att and att.location else ""
+            )
+            if root:
+                with self._lock:
+                    self._ignored_unmatched_roots.add(root)
+                    self._reported_unmatched_roots.add(root)
+                    self._unmatched_last_dir.pop(root, None)
+        self._persist_log()
+        return True
 
-    def _add_notice(self, item_id: str, title: str, reason: str, location: str) -> None:
+    def _add_notice(self, item_id: str, title: str, reason: str, location: str, *, year: Optional[int] = None) -> None:
+        clean_title, att_year = split_title_year(title, year)
         self._attention.add(
-            AttentionItem(item_id=item_id, title=title, reason=reason, location=location, retryable=True, created_at=self._clock())
+            AttentionItem(item_id=item_id, title=clean_title, year=att_year, reason=reason, location=location, retryable=True, created_at=self._clock())
         )
+        self._persist_log()
+
+    def _clear_notice(self, *item_ids: str) -> None:
+        if self._attention.clear(*item_ids):
+            self._persist_log()
 
     def retry_attention(self, item_id: str) -> bool:
         """用户点击「重新检查」时将该目录重新放回待刷新队列，走同一条扫描与核对流程。"""
         if not self.enabled:
             return False
-        att = self._attention.get(item_id)
+        raw = item_id.strip()
+        att = self._attention.get(raw)
         if att is None or not att.retryable or not att.location:
             return False
-        mp_dir = normalize_posix_path(att.location)
-        if not mp_dir or mp_dir == "/":
+        loc = normalize_posix_path(att.location)
+        if not loc or loc == "/":
             return False
         now = self._clock()
+        persist = False
         with self._lock:
-            self._reported_unmatched_dirs.discard(mp_dir)
-            self._pending_refreshes[mp_dir] = _PendingRefresh(mp_dir, None, att.title, set(), now, now)
+            if raw.startswith("refresh_unmatched:"):
+                self._reported_unmatched_roots.discard(loc)
+                if loc in self._ignored_unmatched_roots:
+                    self._ignored_unmatched_roots.discard(loc)
+                    persist = True
+                mp_dir = self._unmatched_last_dir.get(loc) or loc
+            else:
+                mp_dir = loc
+            self._pending_refreshes[mp_dir] = _PendingRefresh(mp_dir, None, att.title, set(), now, now, year=att.year)
+        if persist:
+            self._persist_log()
         self._wake_worker()
         return True
 
@@ -367,7 +445,7 @@ class TransferRefreshManager:
             existing = self._pending_refreshes.get(target.mp_dir)
             if existing is None:
                 self._pending_refreshes[target.mp_dir] = _PendingRefresh(
-                    target.mp_dir, target.media_kind, target.title, set(target.mp_files), now, now + self._debounce_seconds
+                    target.mp_dir, target.media_kind, target.title, set(target.mp_files), now, now + self._debounce_seconds, year=target.year
                 )
             else:
                 existing.mp_files.update(target.mp_files)
@@ -584,8 +662,12 @@ class TransferRefreshManager:
         full_cache: dict[tuple[str, str], list[ActivePlexPart]],
         should_stop: Callable[[], bool],
     ) -> None:
+        target_root = _target_root_for(entry.mp_dir, entry.media_kind, configured_local_roots)
         if not synced:
-            self._report_unmatched_once(entry, f"暂未读取到 Plex 媒体库列表，未对目录「{entry.mp_dir}」发起扫描，请核对 Plex 连接状态与媒体库目录配置")
+            self._report_unmatched_once(
+                entry, target_root,
+                f"暂未读取到 Plex 媒体库列表，未对目录「{target_root}」下的整理发起扫描，请核对 Plex 连接状态与媒体库目录配置",
+            )
             return
         targets: list[_ResolvedScanTarget] = []
         for srv in synced:
@@ -599,14 +681,21 @@ class TransferRefreshManager:
             )
         if not targets:
             self._report_unmatched_once(
-                entry,
-                f"无法自动对应整理目录「{entry.mp_dir}」与 Plex 媒体库目录，未触发整库扫描，请核对 MoviePilot 目标目录与 Plex 媒体库挂载路径及目录命名是否一致",
+                entry, target_root,
+                f"目标目录「{target_root}」未对应任何 Plex 媒体库，未触发整库扫描，若非 Plex 使用可直接忽略",
             )
             return
 
+        changed_ignored = False
         with self._lock:
-            self._reported_unmatched_dirs.discard(entry.mp_dir)
-        self._attention.clear(f"refresh_unmatched:{entry.mp_dir}")
+            self._reported_unmatched_roots.discard(target_root)
+            self._unmatched_last_dir.pop(target_root, None)
+            if target_root in self._ignored_unmatched_roots:
+                self._ignored_unmatched_roots.discard(target_root)
+                changed_ignored = True
+        self._clear_notice(f"refresh_unmatched:{target_root}")
+        if changed_ignored:
+            self._persist_log()
         now = self._clock()
         for target in targets:
             if should_stop() or (ep := endpoints_by_name.get(target.server_name)) is None:
@@ -616,30 +705,32 @@ class TransferRefreshManager:
                 self._client.refresh_section_path(ep, target.section_id, target.plex_dir)
             except PlexClientError as exc:
                 logger.warning(f"Cirvel 通知 Plex「{target.server_name}」扫描「{target.plex_dir}」失败：{exc}")
-                self._add_notice(scan_att_id, entry.title, f"通知 Plex「{target.server_name}」局部扫描失败（{exc}），请核对 Plex 服务状态", entry.mp_dir)
+                self._add_notice(scan_att_id, entry.title, f"通知 Plex「{target.server_name}」局部扫描失败（{exc}），请核对 Plex 服务状态", entry.mp_dir, year=entry.year)
                 continue
 
-            self._attention.clear(scan_att_id)
+            self._clear_notice(scan_att_id)
             logger.info(f"Cirvel 已通知 Plex「{target.server_name}」局部扫描：{target.plex_dir}（来源目录 {entry.mp_dir}，共 {len(target.file_pairs)} 个文件）")
             vkey = (target.server_name, target.section_id, target.plex_dir)
             with self._lock:
                 if (ev := self._pending_verifies.get(vkey)) is None:
                     self._pending_verifies[vkey] = _PendingVerify(
                         target.server_name, target.section_id, target.section_type, entry.mp_dir, target.plex_dir,
-                        entry.title, dict(target.file_pairs), now + self._verify_delay_seconds,
+                        entry.title, dict(target.file_pairs), now + self._verify_delay_seconds, year=entry.year,
                     )
                 else:
                     if target.file_pairs:
                         ev.file_pairs.update(target.file_pairs)
                     ev.check_at = now + self._verify_delay_seconds
 
-    def _report_unmatched_once(self, entry: _PendingRefresh, reason: str) -> None:
+    def _report_unmatched_once(self, entry: _PendingRefresh, target_root: str, reason: str) -> None:
         with self._lock:
-            if entry.mp_dir in self._reported_unmatched_dirs:
+            if target_root in self._ignored_unmatched_roots or target_root in self._reported_unmatched_roots:
                 return
-            self._reported_unmatched_dirs.add(entry.mp_dir)
-        logger.warning(f"Cirvel 整理后刷新跳过未对应目录：{entry.mp_dir}")
-        self._add_notice(f"refresh_unmatched:{entry.mp_dir}", entry.title, reason, entry.mp_dir)
+            self._reported_unmatched_roots.add(target_root)
+            self._unmatched_last_dir[target_root] = entry.mp_dir
+        logger.warning(f"Cirvel 整理后刷新跳过未对应目录：{entry.mp_dir}（根目录 {target_root}）")
+        root_title = PurePosixPath(target_root).name or target_root
+        self._add_notice(f"refresh_unmatched:{target_root}", root_title, reason, target_root)
 
     def _filter_missing(self, srv_name: str, items: Sequence[_PendingVerify], parts: Sequence[ActivePlexPart]) -> list[tuple[_PendingVerify, list[str]]]:
         seen = {fold_parts(path_parts(p.part_file)) for p in parts}
@@ -651,7 +742,7 @@ class TransferRefreshManager:
             else:
                 missing, entered = [], any(is_relative_to(p.part_file, item.plex_dir) for p in parts)
             if entered:
-                self._attention.clear(f"refresh_missing:{srv_name}:{item.mp_dir}")
+                self._clear_notice(f"refresh_missing:{srv_name}:{item.mp_dir}")
             else:
                 unconfirmed.append((item, missing))
         return unconfirmed
@@ -679,7 +770,7 @@ class TransferRefreshManager:
                 # 核对前去掉本地磁盘上已不在的文件（例如洗版换掉的旧文件）。
                 item.file_pairs = {mp: pf for mp, pf in item.file_pairs.items() if os.path.lexists(mp)}
                 if not item.file_pairs:
-                    self._attention.clear(f"refresh_missing:{item.server_name}:{item.mp_dir}")
+                    self._clear_notice(f"refresh_missing:{item.server_name}:{item.mp_dir}")
                     continue
             grouped.setdefault((item.server_name, item.section_id, item.section_type), []).append(item)
 
@@ -696,6 +787,7 @@ class TransferRefreshManager:
                     self._add_notice(
                         f"refresh_missing:{srv_name}:{item.mp_dir}", item.title,
                         f"已发起扫描但无法向 Plex「{srv_name}」核对入库结果（{exc}），请核对目录「{item.mp_dir}」", item.mp_dir,
+                        year=item.year,
                     )
                 continue
             except Exception as exc:  # noqa: BLE001
@@ -727,4 +819,5 @@ class TransferRefreshManager:
                 self._add_notice(
                     f"refresh_missing:{srv_name}:{item.mp_dir}", item.title,
                     f"已通知 Plex「{srv_name}」局部扫描，但{detail}，请核对文件夹「{item.mp_dir}」的命名、挂载路径或权限", item.mp_dir,
+                    year=item.year,
                 )

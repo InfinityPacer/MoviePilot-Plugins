@@ -357,30 +357,31 @@ def test_no_ext_strm_batch_cache_over_500_empty_dir_one_by_one_and_list_none_err
     assert ("openlist-1", "/cloud/movies/BigDir/Item_0619.mkv") in chain.files
     assert ("openlist-1", "/cloud/movies/BigDir/Item_0621.mkv") in chain.files
     att_by_title = {a.title: a for a in plugin.get_status().linked_cleanup.attention_items}
-    assert att_by_title["Twin (2024)"].category == "cloud_ambiguous"
-    assert "文件夹" in att_by_title["OnlyDir (2024)"].reason
-    assert "Missing (2024)" not in att_by_title
+    assert att_by_title["Twin"].category == "cloud_ambiguous" and att_by_title["Twin"].year == 2024
+    assert "文件夹" in att_by_title["OnlyDir"].reason and att_by_title["OnlyDir"].year == 2024
+    assert "Missing" not in att_by_title
     assert any("Missing" in a.title and "已不存在" in a.summary for a in plugin.get_status().linked_cleanup.recent_activities)
 
-    # F. 空目录固定 10 分钟重查且不计入连续失败：恢复前不误弃，60 秒未到不重查，满 10 分钟恢复后删掉
+    # F. 空目录 1 分钟后复查一次、第一次不进「要你决定」且不计入连续失败：30 秒未到不重查，满 1 分钟恢复后删掉
     chain.add_file("openlist-1", "/cloud/movies/EmptyRetry/EmptyRetry.mkv", size=1234)
     chain.empty_list_dirs.add(("openlist-1", "/cloud/movies/EmptyRetry"))
     plugin._linked_cleanup.accept_events("id:srv1", [_strm_event("ev-empty", "/plex/strm/movies/EmptyRetry/EmptyRetry.strm", title="EmptyRetry")])
     plugin._linked_cleanup.process_pending()
     assert ("openlist-1", "/cloud/movies/EmptyRetry/EmptyRetry.mkv") in chain.files
     assert len(plugin.get_status().linked_cleanup.tasks) == 1
+    assert not any("EmptyRetry" in a.title for a in plugin.get_status().linked_cleanup.attention_items)
     assert plugin._linked_cleanup.cloud_delete.storage_paused_remaining("openlist-1") is None
 
     chain.empty_list_dirs.clear()
-    clock_box[0] += 60.0  # 未满 10 分钟不到重查时间
+    clock_box[0] += 30.0  # 未满 1 分钟不到复查时间
     plugin._linked_cleanup.process_pending()
     assert ("openlist-1", "/cloud/movies/EmptyRetry/EmptyRetry.mkv") in chain.files
-    clock_box[0] += 550.0  # 满 10 分钟后恢复删除
+    clock_box[0] += 35.0  # 满 1 分钟后恢复删除
     plugin._linked_cleanup.process_pending()
     assert ("openlist-1", "/cloud/movies/EmptyRetry/EmptyRetry.mkv") not in chain.files
 
-    # G. 真实逐条推送（一集一次推送）删空目录整季：不触发整盘停 10 分钟（同盘其他电影立刻可删），
-    #    后续同一批第 3 轮只列 1 次目录，连续 3 轮（间隔各 10 分钟）后收敛为 1 条动态
+    # G. 真实逐条推送（一集一次推送）删空目录整季：第一次不进「要你决定」也不停整盘（同盘其他电影立刻可删），
+    #    1 分钟后复查一次（整季同目录只列 1 次）仍为空直接当文件已不在并收敛为 1 条动态
     chain.add_dir("openlist-1", "/cloud/tv/GoneShow/Season 01")
     chain.add_file("openlist-1", "/cloud/movies/NormalNow/NormalNow.mkv", size=2000)
     for i in (1, 2, 3):
@@ -390,23 +391,18 @@ def test_no_ext_strm_batch_cache_over_500_empty_dir_one_by_one_and_list_none_err
         plugin._linked_cleanup.process_pending()
     assert plugin._linked_cleanup.cloud_delete.storage_paused_remaining("openlist-1") is None
     assert len(plugin.get_status().linked_cleanup.tasks) == 3
+    assert not any("GoneShow" in a.title for a in plugin.get_status().linked_cleanup.attention_items)
 
     # 同存储上的正常电影不受空目录影响，立刻删掉
     plugin._linked_cleanup.accept_events("id:srv1", [_strm_event("ev-norm-now", "/plex/strm/movies/NormalNow/NormalNow.mkv.strm", title="NormalNow")])
     plugin._linked_cleanup.process_pending()
     assert ("openlist-1", "/cloud/movies/NormalNow/NormalNow.mkv") not in chain.files
 
-    # 第 2 轮（+610s）与第 3 轮（+610s）：每轮整季同目录只列 1 次，第 3 轮全部收敛合并为 1 条动态
-    clock_box[0] += 610.0
+    # 1 分钟后复查一次：整季同目录只列 1 次，仍为空直接收敛合并为 1 条动态
+    clock_box[0] += 65.0
     before_r2 = len([c for c in chain.list_calls if c[1] == "/cloud/tv/GoneShow/Season 01"])
     plugin._linked_cleanup.process_pending()
     assert len([c for c in chain.list_calls if c[1] == "/cloud/tv/GoneShow/Season 01"]) == before_r2 + 1
-    assert len(plugin.get_status().linked_cleanup.tasks) == 3
-
-    clock_box[0] += 610.0
-    before_r3 = len([c for c in chain.list_calls if c[1] == "/cloud/tv/GoneShow/Season 01"])
-    plugin._linked_cleanup.process_pending()
-    assert len([c for c in chain.list_calls if c[1] == "/cloud/tv/GoneShow/Season 01"]) == before_r3 + 1
     assert plugin.get_status().linked_cleanup.tasks == []
     emp3_acts = [a for a in plugin.get_status().linked_cleanup.recent_activities if a.title == "GoneShow"]
     assert len(emp3_acts) == 1 and emp3_acts[0].item_count == 3 and "已不存在" in emp3_acts[0].summary

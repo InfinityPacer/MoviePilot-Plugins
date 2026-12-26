@@ -31,6 +31,7 @@ from .cleanup_executor import (
     is_local_storage,
     parse_positive_int,
     query_transfer_history,
+    split_title_year,
 )
 from .client import fold_name, is_relative_to, normalize_posix_path
 from .delete_sync import _SEASON_DIR_RE, _parent
@@ -169,15 +170,17 @@ class PlexMatchManager:
                 return
             self._reported_error_keys.add(key)
         reason = (
-            f"媒体库所在存储为只读，无法写入 .plexmatch（目录：{show_root}），请检查挂载权限"
+            "媒体库所在存储为只读，无法写入 .plexmatch，请检查挂载权限"
             if exc.errno == errno.EROFS
-            else f"没有权限在目录「{show_root}」写入 .plexmatch，请检查目录读写权限"
+            else "没有目录写入权限，无法写入 .plexmatch，请检查目录读写权限"
         )
+        clean_name, show_year = split_title_year(PurePosixPath(show_root).name)
         logger.warning(f"Cirvel 写入 .plexmatch 受限（{show_root}）：{exc}")
         self._attention.add(
             AttentionItem(
                 item_id=key,
-                title=f"{PurePosixPath(show_root).name}（.plexmatch）",
+                title=f"{clean_name}（.plexmatch）",
+                year=show_year,
                 reason=reason,
                 location=show_root,
                 retryable=False,

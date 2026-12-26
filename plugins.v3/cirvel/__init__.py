@@ -39,6 +39,7 @@ from .client import (
     normalize_host,
     normalize_posix_path,
 )
+from .cleanup_executor import parse_optional_int
 from .cloud_delete import CloudStorageAdapter
 from .delete_sync import CachedLibraryContext, DeleteSyncManager, supports_history_deleted_dest
 from .downloader_bridge import DownloaderBridge
@@ -47,8 +48,9 @@ from .ingest_notify import (
     build_card_activity,
     build_plugin_notification_types,
     extract_card,
+    extract_library_new_stat_items,
 )
-from .linked_cleanup import DEFAULT_PROTECTED_TAGS, LinkedCleanupManager, format_size, parse_protected_tags
+from .linked_cleanup import DEFAULT_PROTECTED_TAGS, LinkedCleanupManager, parse_protected_tags
 from .plexmatch import PlexMatchManager
 from .release_local import DEFAULT_RELEASE_MIN_DAYS, ReleaseLocalManager
 from .schemas import (
@@ -82,7 +84,6 @@ _DATA_KEY_LIBRARY_CACHE = "library_cache"
 _DATA_KEY_PENDING_CLEANUPS = "pending_cleanups"
 _DATA_KEY_CLEANUP_TASKS = "cleanup_tasks"
 _DATA_KEY_PROCESSED_EVENT_IDS = "processed_event_ids"
-_DATA_KEY_DOWNLOAD_DELETED = "download_deleted_snapshots"
 _DATA_KEY_CLEANUP_LOG = "cleanup_state_log"
 _DATA_KEY_CONNECTION = "cirvel_connection"
 _DATA_KEY_CLOUD_MAPPINGS = "cloud_mappings"
@@ -97,7 +98,6 @@ _CONFIG_CHECK_SECONDS = 60.0
 _PENDING_LIB_REFRESH_COOLDOWN_SECONDS = 15.0
 _STATUS_REFRESH_TIMEOUT_SECONDS = 6.0
 _CONN_PERSIST_MIN_INTERVAL = 5.0
-_PAGE_MAX_ITEMS = 10
 
 
 def require_admin(payload=Depends(verify_token)):
@@ -147,7 +147,7 @@ class Cirvel(_PluginBase):
     """Cirvel 联动插件：配合 Cirvel 使用，复用现有 Plex 配置，无需填写任何目录。"""
 
     plugin_name = "Cirvel"
-    plugin_desc = "为 Plex 提供入库追踪、富文本通知与媒体库联动。"
+    plugin_desc = "删片联动清理、释放本地空间、入库同步与通知"
     plugin_icon = "https://raw.githubusercontent.com/InfinityPacer/MoviePilot-Plugins/main/icons/Plex_A.png"
     plugin_version = "0.1.0"
     plugin_author = "InfinityPacer"
@@ -184,6 +184,8 @@ class Cirvel(_PluginBase):
         self._subscribe_backfill_enabled = True
         self._plexmatch_enabled = False
         self._ingest_notify_enabled = False
+        self._play_notify_enabled = False
+        self._alert_notify_enabled = False
         self._protected_tags: list[str] = list(DEFAULT_PROTECTED_TAGS)
         self._plugin_key = ""
         self._raw_config: dict[str, Any] = {}
@@ -223,7 +225,6 @@ class Cirvel(_PluginBase):
             exclude_words_provider=self._get_transfer_exclude_words,
             save_tasks=lambda payload: self.save_data(_DATA_KEY_CLEANUP_TASKS, payload),
             save_processed_events=lambda payload: self.save_data(_DATA_KEY_PROCESSED_EVENT_IDS, payload),
-            save_download_deleted=lambda payload: self.save_data(_DATA_KEY_DOWNLOAD_DELETED, payload),
             save_state_log=lambda payload: self.save_data(_DATA_KEY_CLEANUP_LOG, payload),
             save_cloud_mappings=lambda payload: self.save_data(_DATA_KEY_CLOUD_MAPPINGS, payload),
             wake_worker=self._wake_worker,
@@ -292,13 +293,15 @@ class Cirvel(_PluginBase):
             self._subscribe_backfill_enabled = False
             self._plexmatch_enabled = False
             self._ingest_notify_enabled = False
+            self._play_notify_enabled = False
+            self._alert_notify_enabled = False
             self._plugin_key = ""
             self._linked_cleanup.configure(enabled=False, protected_tags=DEFAULT_PROTECTED_TAGS, cloud_delete_enabled=False, plugin_enabled=False)
             self._release_local.configure(enabled=False, min_seeding_days=DEFAULT_RELEASE_MIN_DAYS)
             self._transfer_refresh.configure(enabled=False)
             self._subscribe_backfill.configure(enabled=False)
             self._plexmatch.configure(enabled=False)
-            self._ingest_notify.configure(enabled=False)
+            self._ingest_notify.configure(enabled=False, play_enabled=False, alert_enabled=False)
             logger.warning("Cirvel 插件不支持分身，已停止当前分身实例，请在主插件中使用")
             return
 
@@ -311,6 +314,8 @@ class Cirvel(_PluginBase):
         self._subscribe_backfill_enabled = bool(cfg.get("subscribe_backfill_enabled", True))
         self._plexmatch_enabled = bool(cfg.get("plexmatch_enabled", False))
         self._ingest_notify_enabled = bool(cfg.get("ingest_notify_enabled", False))
+        self._play_notify_enabled = bool(cfg.get("play_notify_enabled", False))
+        self._alert_notify_enabled = bool(cfg.get("alert_notify_enabled", False))
         want_test_notify = bool(cfg.get("send_test_notify", False))
         raw_days = cfg.get("release_local_min_days", DEFAULT_RELEASE_MIN_DAYS)
         try:
@@ -334,6 +339,8 @@ class Cirvel(_PluginBase):
             "subscribe_backfill_enabled": self._subscribe_backfill_enabled,
             "plexmatch_enabled": self._plexmatch_enabled,
             "ingest_notify_enabled": self._ingest_notify_enabled,
+            "play_notify_enabled": self._play_notify_enabled,
+            "alert_notify_enabled": self._alert_notify_enabled,
             "send_test_notify": False,
             "protected_tags": cfg.get("protected_tags", "H&R"),
             "plugin_key": candidate_key,
@@ -364,7 +371,6 @@ class Cirvel(_PluginBase):
         self._linked_cleanup.load_persisted(
             raw_tasks=self.get_data(_DATA_KEY_CLEANUP_TASKS),
             raw_processed_events=self.get_data(_DATA_KEY_PROCESSED_EVENT_IDS),
-            raw_download_deleted=self.get_data(_DATA_KEY_DOWNLOAD_DELETED),
             raw_state_log=self.get_data(_DATA_KEY_CLEANUP_LOG),
             raw_cloud_mappings=self.get_data(_DATA_KEY_CLOUD_MAPPINGS),
         )
@@ -380,6 +386,8 @@ class Cirvel(_PluginBase):
         backfill_active = self._enabled and self._subscribe_backfill_enabled
         plexmatch_active = self._enabled and self._plexmatch_enabled
         ingest_notify_active = self._enabled and self._ingest_notify_enabled
+        play_notify_active = self._enabled and self._play_notify_enabled
+        alert_notify_active = self._enabled and self._alert_notify_enabled
         was_backfill_active = bool(self.get_data(_DATA_KEY_SUBSCRIBE_BACKFILL_ACTIVE))
         self._linked_cleanup.configure(
             enabled=linked_active,
@@ -391,7 +399,11 @@ class Cirvel(_PluginBase):
         self._transfer_refresh.configure(enabled=refresh_active)
         self._subscribe_backfill.configure(enabled=backfill_active)
         self._plexmatch.configure(enabled=plexmatch_active)
-        self._ingest_notify.configure(enabled=ingest_notify_active)
+        self._ingest_notify.configure(
+            enabled=ingest_notify_active,
+            play_enabled=play_notify_active,
+            alert_enabled=alert_notify_active,
+        )
         if backfill_active and not was_backfill_active:
             # 真正跑完一轮补集后才持久化已执行标记，避免先装插件后配 Plex 时漏补。
             self._subscribe_backfill.request_full_backfill()
@@ -406,6 +418,8 @@ class Cirvel(_PluginBase):
             if leftovers := self._delete_sync.pending_dirs():
                 logger.warning(f"Cirvel 插件已停用，磁盘上仍有 {len(leftovers)} 个待清理空文件夹：{leftovers}")
             return
+
+        self._linked_cleanup.executor.ensure_stats_since_persisted()
 
         if want_test_notify:
             try:
@@ -575,6 +589,15 @@ class Cirvel(_PluginBase):
                 "response_model": host_schemas.Response[ReleaseLocalStatus],
             },
             {
+                "path": "/release/restore-kept",
+                "endpoint": self.api_release_restore_kept,
+                "methods": ["POST"],
+                "auth": "bear",
+                "dependencies": list(admin),
+                "summary": "恢复全部保留本地的条目，使其重新进入释放候选清单",
+                "response_model": host_schemas.Response[ReleaseLocalStatus],
+            },
+            {
                 "path": "/plexmatch/backfill",
                 "endpoint": self.api_backfill_plexmatch,
                 "methods": ["POST"],
@@ -611,242 +634,9 @@ class Cirvel(_PluginBase):
             }
         ]
 
-    def get_form(self) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
-        return [
-            {
-                "component": "VForm",
-                "content": [
-                    {
-                        "component": "VRow",
-                        "content": [
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 6},
-                                "content": [
-                                    {
-                                        "component": "VSwitch",
-                                        "props": {
-                                            "model": "enabled",
-                                            "label": "启用插件",
-                                            "hint": "自动读取 MoviePilot 中已启用的全部 Plex，无需填写地址、令牌或目录",
-                                            "persistent-hint": True,
-                                        },
-                                    }
-                                ],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 6},
-                                "content": [
-                                    {
-                                        "component": "VSwitch",
-                                        "props": {
-                                            "model": "linked_cleanup_enabled",
-                                            "label": "联动清理",
-                                            "hint": "在 Plex 删除本地版本或唯一 STRM 后清理整理记录、源文件与主辅种，在历史页删源文件时同步收尾相关辅种",
-                                            "persistent-hint": True,
-                                        },
-                                    }
-                                ],
-                            },
-                        ],
-                    },
-                    {
-                        "component": "VRow",
-                        "content": [
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 8},
-                                "content": [
-                                    {
-                                        "component": "VTextField",
-                                        "props": {
-                                            "model": "plugin_key",
-                                            "label": "插件密钥",
-                                            "readonly": True,
-                                            "hint": "首次启用时自动生成，请双击全选复制后填到 Cirvel 侧边栏「集成」下的 MoviePilot 页",
-                                            "persistent-hint": True,
-                                        },
-                                    }
-                                ],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 4},
-                                "content": [
-                                    {
-                                        "component": "VSwitch",
-                                        "props": {
-                                            "model": "regenerate_key",
-                                            "label": "重新生成密钥",
-                                            "hint": "开启并保存后立即更换新密钥，旧密钥会立刻失效",
-                                            "persistent-hint": True,
-                                        },
-                                    }
-                                ],
-                            },
-                        ],
-                    },
-                    {
-                        "component": "VRow",
-                        "content": [
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 6},
-                                "content": [
-                                    {
-                                        "component": "VSwitch",
-                                        "props": {
-                                            "model": "cloud_delete_enabled",
-                                            "label": "同步删除网盘文件",
-                                            "hint": "在 Plex 删除 STRM 后按整理记录或已确认的目录对应删除网盘里的单个视频文件，默认关闭",
-                                            "persistent-hint": True,
-                                        },
-                                    }
-                                ],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 6},
-                                "content": [
-                                    {
-                                        "component": "VTextField",
-                                        "props": {
-                                            "model": "protected_tags",
-                                            "label": "保护标签",
-                                            "placeholder": "H&R",
-                                            "hint": "带有这些标签的种子及其文件不会被联动清理删除，多个标签用逗号分隔",
-                                            "persistent-hint": True,
-                                        },
-                                    }
-                                ],
-                            },
-                        ],
-                    },
-                    {
-                        "component": "VRow",
-                        "content": [
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 6},
-                                "content": [
-                                    {
-                                        "component": "VSwitch",
-                                        "props": {
-                                            "model": "release_local_enabled",
-                                            "label": "释放本地（只留 STRM）",
-                                            "hint": "本地视频做种满设定天数且网盘 STRM 可用时自动释放本地腾出空间，首次开启需先确认清单",
-                                            "persistent-hint": True,
-                                        },
-                                    }
-                                ],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 6},
-                                "content": [
-                                    {
-                                        "component": "VTextField",
-                                        "props": {
-                                            "model": "release_local_min_days",
-                                            "label": "释放本地做种天数",
-                                            "type": "number",
-                                            "hint": "种子做种满或无种子整理满多少天后纳入释放清单，默认 7 天",
-                                            "persistent-hint": True,
-                                        },
-                                    }
-                                ],
-                            },
-                        ],
-                    },
-                    {
-                        "component": "VRow",
-                        "content": [
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 4},
-                                "content": [
-                                    {
-                                        "component": "VSwitch",
-                                        "props": {
-                                            "model": "transfer_refresh_enabled",
-                                            "label": "整理后刷新 Plex",
-                                            "hint": "本地整理完成后按目录触发 Plex 局部扫描并核对一次入库，开启后可停用「媒体库服务器刷新」",
-                                            "persistent-hint": True,
-                                        },
-                                    }
-                                ],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 4},
-                                "content": [
-                                    {
-                                        "component": "VSwitch",
-                                        "props": {
-                                            "model": "subscribe_backfill_enabled",
-                                            "label": "已有集数补进订阅",
-                                            "hint": "自动将 Plex 里已有的剧集补进订阅记录，避免重复下载",
-                                            "persistent-hint": True,
-                                        },
-                                    }
-                                ],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 4},
-                                "content": [
-                                    {
-                                        "component": "VSwitch",
-                                        "props": {
-                                            "model": "plexmatch_enabled",
-                                            "label": "生成 .plexmatch",
-                                            "hint": "剧集整理完成后在剧根目录写入 TMDB 编号辅助 Plex 识别，默认关闭",
-                                            "persistent-hint": True,
-                                        },
-                                    }
-                                ],
-                            },
-                        ],
-                    },
-                    {
-                        "component": "VRow",
-                        "content": [
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 6},
-                                "content": [
-                                    {
-                                        "component": "VSwitch",
-                                        "props": {
-                                            "model": "ingest_notify_enabled",
-                                            "label": "入库通知",
-                                            "hint": "电影和剧集入库就绪时经 MoviePilot 通知渠道发送，同一季多集自动合并。与 Cirvel 面板里的 Telegram、Webhook 各自独立，两边都开会收到两条。打开后可关掉「媒体库服务器通知」",
-                                            "persistent-hint": True,
-                                        },
-                                    }
-                                ],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 6},
-                                "content": [
-                                    {
-                                        "component": "VSwitch",
-                                        "props": {
-                                            "model": "send_test_notify",
-                                            "label": "发一条测试",
-                                            "hint": "开启并保存后立即经 MoviePilot 通知渠道发送一条入库通知样例，发送后自动复位",
-                                            "persistent-hint": True,
-                                        },
-                                    }
-                                ],
-                            },
-                        ],
-                    },
-                ],
-            }
-        ], {
+    def get_form(self) -> Tuple[Optional[List[Dict[str, Any]]], Dict[str, Any]]:
+        """配置页由 Vue 联邦组件 ./Config 渲染，仅向宿主返回默认配置模型。"""
+        return None, {
             "enabled": True,
             "linked_cleanup_enabled": False,
             "cloud_delete_enabled": False,
@@ -856,95 +646,15 @@ class Cirvel(_PluginBase):
             "subscribe_backfill_enabled": True,
             "plexmatch_enabled": False,
             "ingest_notify_enabled": False,
-            "send_test_notify": False,
+            "play_notify_enabled": False,
+            "alert_notify_enabled": False,
             "plugin_key": self._plugin_key,
-            "regenerate_key": False,
             "protected_tags": "H&R",
         }
 
-    def get_page(self) -> List[Dict[str, Any]]:
-        alerts: List[Dict[str, Any]] = []
-
-        def add(kind: str, text: str) -> None:
-            alerts.append({"component": "VAlert", "props": {"type": kind, "variant": "tonal", "class": "mb-3", "text": text}})
-
-        if self.is_clone:
-            add("warning", "本插件不支持分身，请删除此分身并在主插件中使用。")
-            return alerts
-
-        status = self.get_status()
-        if not status.host_compat.history_deleted_supported:
-            add("warning", status.host_compat.message or "当前 MoviePilot 版本较旧，请升级 MoviePilot。")
-
-        if not status.enabled:
-            leftovers = [i.mp_dir for i in status.delete_sync.pending_cleanups]
-            if leftovers:
-                add("warning", f"插件已停用，磁盘上还有 {len(leftovers)} 个临时保留的空文件夹：{'、'.join(leftovers)}。重新启用插件后会自动清理。")
-            else:
-                add("info", "插件当前已停用，需要时可在配置页重新开启。")
-            return alerts
-
-        conn = status.connection
-        if conn.last_message_at is not None:
-            ts_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(conn.last_message_at))
-            srv_hint = f"（{conn.last_server_name}）" if conn.last_server_name else ""
-            add("success", f"已收到 Cirvel 消息{srv_hint}，最近一次时间：{ts_str}。")
-        else:
-            add("info", "尚未收到 Cirvel 消息。请复制插件配置页里的「插件密钥」，打开 Cirvel 侧边栏「集成」下的 MoviePilot 页填写地址和密钥并测试连接。")
-
-        if not status.servers:
-            if self._config_read_error:
-                add("warning", "暂时未能读取 MoviePilot 的媒体服务器配置，稍后会自动重试，期间删除本地文件会先保留空文件夹以保护 STRM。")
-            else:
-                add("info", "尚未检测到启用的 Plex 服务器。请先在 MoviePilot 的「媒体服务器」设置里添加并启用 Plex，插件会自动识别。")
-        else:
-            for srv in status.servers:
-                multi = sum(1 for lib in srv.libraries if lib.is_multi_root and lib.type in SUPPORTED_SECTION_TYPES)
-                lib_text = (
-                    f"共 {len(srv.libraries)} 个媒体库，其中 {multi} 个包含多个目录"
-                    if srv.libraries_synced_at is not None and not srv.libraries_error
-                    else "媒体库列表暂未获取成功"
-                )
-                add("info", f"{srv.name}：{lib_text}。")
-                if srv.error:
-                    add("warning", f"读取服务器「{srv.name}」的身份标识失败：{srv.error}。请确认服务正常运行且配置无误，插件会自动重试。")
-                if srv.libraries_error and srv.libraries_error != srv.error:
-                    add("warning", f"读取服务器「{srv.name}」的媒体库失败：{srv.libraries_error}。恢复连接前删除本地文件时会保留空文件夹以防误删 STRM。")
-
-        if pending := status.delete_sync.pending_cleanups:
-            first_err = next((i.last_error for i in pending if i.last_error), None)
-            if first_err:
-                add("warning", f"有 {len(pending)} 个临时空文件夹正在等待确认：{first_err}。恢复后会自动清理。")
-            else:
-                add("info", f"有 {len(pending)} 个临时空文件夹正在等待 Plex 扫描确认，扫描结束后会自动清理。")
-
-        lc = status.linked_cleanup
-        all_att = sorted(
-            [*lc.attention_items, *status.transfer_refresh.attention_items, *status.plexmatch.attention_items],
-            key=lambda a: a.created_at,
-            reverse=True,
-        )
-        for att in all_att[:_PAGE_MAX_ITEMS]:
-            extra: list[str] = []
-            if att.location:
-                extra.append(f"位置 {att.location}")
-            if att.size is not None:
-                extra.append(f"大小 {format_size(att.size)}")
-            detail = f"（{'，'.join(extra)}）" if extra else ""
-            add("warning", f"需要处理：{att.title}{detail}，{att.reason}。")
-        if len(all_att) > _PAGE_MAX_ITEMS:
-            add("warning", f"还有 {len(all_att) - _PAGE_MAX_ITEMS} 条需要处理的事项未在此页显示，可在状态接口查看全部。")
-        for act in lc.recent_activities[:_PAGE_MAX_ITEMS]:
-            if act.kind == "library_new":
-                add("success", f"最近入库：{act.title}，{act.summary}。")
-            else:
-                count_text = f"（共 {act.item_count} 项）" if act.item_count > 1 else ""
-                add("success", f"最近清理：{act.title}{count_text}，{act.summary}。")
-        if len(lc.recent_activities) > _PAGE_MAX_ITEMS:
-            add("info", f"还有 {len(lc.recent_activities) - _PAGE_MAX_ITEMS} 条较早的动态未在此页显示。")
-        for sb in status.subscribe_backfill.recent_activities[:_PAGE_MAX_ITEMS]:
-            add("success", f"订阅补集：{sb.title}，{sb.summary}。")
-        return alerts
+    def get_page(self) -> Optional[List[Dict[str, Any]]]:
+        """详情页由 Vue 联邦组件 ./Page 渲染；与前端分支合并引入 get_render_mode 后改为 return None 以声明 has_page=True。"""
+        pass
 
     def stop_service(self) -> None:
         self._stop_background()
@@ -1097,6 +807,8 @@ class Cirvel(_PluginBase):
                     "cloud_delete": bool(self._enabled and self._cloud_delete_enabled),
                     "release_local": bool(self._enabled and self._release_local_enabled),
                     "ingest_notify": bool(self._enabled and self._ingest_notify_enabled),
+                    "play_notify": bool(self._enabled and self._play_notify_enabled),
+                    "alert_notify": bool(self._enabled and self._alert_notify_enabled),
                 },
             },
         )
@@ -1130,19 +842,68 @@ class Cirvel(_PluginBase):
             # 补订阅处理每一条逐条入库事件（汇总不进补订阅，也不看是否带 card）。
             if self._subscribe_backfill.enabled:
                 self._subscribe_backfill.enqueue_library_new(payload)
+            stat_keys, stat_extra = extract_library_new_stat_items(payload)
+            if stat_keys or stat_extra > 0:
+                await asyncio.to_thread(
+                    self._linked_cleanup.executor.record_added_titles,
+                    event_id=event_id,
+                    title_keys=stat_keys,
+                    extra_count=stat_extra,
+                )
             # 有 Extra.card 才写「入库」动态并按开关发通知，两处共用最近动态的 event_id 去重。
             if (card := extract_card(payload)) is not None:
                 extra = payload.get("Extra") if isinstance(payload.get("Extra"), Mapping) else {}
+                meta = payload.get("Metadata") if isinstance(payload.get("Metadata"), Mapping) else {}
                 raw_ts = extra.get("time")
                 completed_at = (
                     float(raw_ts)
                     if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) and raw_ts > 0
                     else float(self._clock())
                 )
-                activity = build_card_activity(card, event_id=event_id, completed_at=completed_at)
+                activity = build_card_activity(
+                    card,
+                    event_id=event_id,
+                    completed_at=completed_at,
+                    extra=extra,
+                    year=parse_optional_int(meta.get("year")),
+                )
                 is_new = await asyncio.to_thread(self._linked_cleanup.executor.add_recent, activity)
                 if is_new and self._ingest_notify.enabled:
                     self._ingest_notify.enqueue_card(event_type, card, fallback_server=server_label)
+            return JSONResponse(status_code=200, content={"status": "accepted"})
+        if event_type in {"media.play", "media.stop"}:
+            await self._record_cirvel_contact(server_uuid, server_label)
+            if not self._ingest_notify.play_enabled:
+                return JSONResponse(status_code=200, content={"status": "ignored", "reason": "play_notify_disabled"})
+            with self._state_lock:
+                ready = self._ready
+            if not ready:
+                return JSONResponse(status_code=503, content={"error": "plugin_not_ready"})
+            if (card := extract_card(payload)) is None:
+                return JSONResponse(status_code=200, content={"status": "ignored", "reason": "no_card"})
+            self._ingest_notify.enqueue_card(event_type, card, fallback_server=server_label, event_id=event_id)
+            return JSONResponse(status_code=200, content={"status": "accepted"})
+        if event_type == "server.alert":
+            await self._record_cirvel_contact(server_uuid, server_label)
+            if not self._ingest_notify.alert_enabled:
+                return JSONResponse(status_code=200, content={"status": "ignored", "reason": "alert_notify_disabled"})
+            with self._state_lock:
+                ready = self._ready
+            if not ready:
+                return JSONResponse(status_code=503, content={"error": "plugin_not_ready"})
+            if (card := extract_card(payload)) is None:
+                return JSONResponse(status_code=200, content={"status": "ignored", "reason": "no_card"})
+            extra = payload.get("Extra") if isinstance(payload.get("Extra"), Mapping) else {}
+            raw_ts = extra.get("time")
+            completed_at = (
+                float(raw_ts)
+                if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) and raw_ts > 0
+                else float(self._clock())
+            )
+            activity = build_card_activity(card, event_id=event_id, completed_at=completed_at, kind="server_alert")
+            is_new = await asyncio.to_thread(self._linked_cleanup.executor.add_recent, activity)
+            if is_new:
+                self._ingest_notify.enqueue_card(event_type, card, fallback_server=server_label)
             return JSONResponse(status_code=200, content={"status": "accepted"})
         if event_type != "media.deleted" or parsed_event is None:
             await self._record_cirvel_contact(server_uuid, server_label)
@@ -1288,6 +1049,7 @@ class Cirvel(_PluginBase):
             enabled=enabled,
             host_compat=compat,
             connection=conn,
+            stats=self._linked_cleanup.executor.get_stats(),
             servers=servers,
             delete_sync=self._delete_sync.get_status(),
             linked_cleanup=lc_status,
@@ -1296,7 +1058,11 @@ class Cirvel(_PluginBase):
             transfer_refresh=self._transfer_refresh.get_status(),
             subscribe_backfill=self._subscribe_backfill.get_status(),
             plexmatch=self._plexmatch.get_status(),
-            ingest_notify=IngestNotifyStatus(enabled=self._ingest_notify.enabled),
+            ingest_notify=IngestNotifyStatus(
+                enabled=self._ingest_notify.enabled,
+                play_enabled=self._ingest_notify.play_enabled,
+                alert_enabled=self._ingest_notify.alert_enabled,
+            ),
         )
 
     def api_get_status(self) -> host_schemas.Response[CirvelStatusData]:
@@ -1401,13 +1167,30 @@ class Cirvel(_PluginBase):
     ) -> host_schemas.Response[ReleaseLocalStatus]:
         if self.is_clone:
             return host_schemas.Response(success=False, message="不支持分身操作")
-        ok = await asyncio.to_thread(self._release_local.decide_small_group, request.group_id, request.action)
-        msg = (
-            ("已确认释放，等待下轮校验后执行" if request.action == "force_release" else "已保留本地，不再自动释放")
-            if ok
-            else "未找到对应的待确认项"
+        outcome = await asyncio.to_thread(self._release_local.decide_small_group, request.group_id, request.action)
+        messages = {
+            "started": "已开始释放本地文件",
+            "expired_wait_next": "上次检查已超过 24 小时，将在下轮检查后释放",
+            "changed_wait_next": "当前条件已变化，已确认释放，将在下轮检查后执行",
+            "kept_local": "已保留本地，不再自动释放",
+            "not_found": "未找到对应的待确认项",
+        }
+        return host_schemas.Response(
+            success=outcome != "not_found",
+            message=messages[outcome],
+            data=self._release_local.get_status(),
         )
-        return host_schemas.Response(success=ok, message=msg, data=self._release_local.get_status())
+
+    async def api_release_restore_kept(self) -> host_schemas.Response[ReleaseLocalStatus]:
+        if self.is_clone:
+            return host_schemas.Response(success=False, message="不支持分身操作")
+        restored = await asyncio.to_thread(self._release_local.restore_kept_local)
+        msg = (
+            f"已恢复 {restored} 部保留本地的影视，将在下轮检查时重新进入候选清单"
+            if restored
+            else "当前没有保留本地的影视"
+        )
+        return host_schemas.Response(success=True, message=msg, data=self._release_local.get_status())
 
     def _cloud_mappings_data(self) -> CloudMappingsData:
         cd = self._linked_cleanup.cloud_delete

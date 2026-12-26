@@ -36,6 +36,7 @@ from .downloader_bridge import DownloaderBridge, DownloaderInventory, Downloader
 from .schemas import (
     AttentionCategory,
     AttentionItem,
+    CirvelStatsStatus,
     CleanupFileRecord,
     CleanupTask,
     CleanupTorrentRecord,
@@ -50,10 +51,49 @@ _RETRY_BACKOFF: tuple[float, ...] = (15.0, 30.0, 60.0, 120.0, 300.0, 600.0)
 _HIST_ACTIVITY_MERGE_WINDOW: float = 300.0
 _MAX_PROCESSED_EVENTS = 2048
 _MAX_LOG_ITEMS = 100
+_STATS_WINDOW_DAYS = 7
+_STATS_RETENTION_DAYS = 30
+_STATS_MAX_SEEN_EVENTS = 256
 _TAG_SPLIT_RE = re.compile(r"[,，;；\r\n]+")
 _EP_TITLE_RE = re.compile(r"S\d{1,2}E\d{1,3}", re.IGNORECASE)
+_TRAILING_YEAR_RE = re.compile(r"\s*[\(（](\d{4})[\)）]\s*$")
 _UNMATCHED_NOTE_RE = re.compile(r"^(?:共 (\d+) 个文件)?没有找到对应的整理记录，未改动源文件和种子$")
 _HISTORY_SORT_DESC = QuerySort(field=QuerySortField.ID, direction=QuerySortDirection.DESC)
+
+
+def split_title_year(raw_title: str, explicit_year: Optional[int] = None) -> tuple[str, Optional[int]]:
+    """剥离标题末尾的「(年份)」或「（年份）」，年份统一归入 year 字段。"""
+    text = (raw_title or "").strip()
+    year = explicit_year
+    if match := _TRAILING_YEAR_RE.search(text):
+        parsed = int(match.group(1))
+        if 1800 <= parsed <= 2100:
+            stripped = text[: match.start()].strip()
+            if stripped:
+                text = stripped
+                if year is None:
+                    year = parsed
+    return text, year
+
+
+def _day_key(ts: float) -> str:
+    return time.strftime("%Y-%m-%d", time.localtime(ts))
+
+
+def _recent_day_keys(now: float, days: int) -> set[str]:
+    return {_day_key(now - i * 86400.0) for i in range(days)}
+
+
+def _is_effective_cleanup(act: RecentCleanupActivity) -> bool:
+    """判断动态是否实际执行了文件/种子/记录或 STRM 清理，取消或跳过类动态不计入清理次数。"""
+    return bool(
+        act.deleted_files
+        or act.removed_torrents
+        or act.kept_torrents
+        or act.removed_dirs
+        or act.deleted_history_count > 0
+        or any("已从 Plex 移除 STRM 版本" in note for note in act.kept_notes)
+    )
 
 
 def query_transfer_history(list_history_fn: Callable[..., Any], flt: TransferHistoryFilter) -> list[Any]:
@@ -145,7 +185,20 @@ def parse_protected_tags(raw: Any) -> list[str]:
 
 
 def format_size(size: Optional[int]) -> str:
-    return "未知大小" if (size is None or size < 0) else StringUtils.format_size(int(size))
+    """将字节数格式化为一位小数容量文案，整数不带尾零（如 2.5 GB、4 GB、512 B）。"""
+    if size is None or size < 0:
+        return "未知大小"
+    if size < 1024:
+        return f"{int(size)} B"
+    value = float(int(size))
+    units = ("KB", "MB", "GB", "TB", "PB")
+    for idx, unit in enumerate(units):
+        value /= 1024.0
+        rounded = round(value, 1)
+        if rounded < 1024.0 or idx == len(units) - 1:
+            text = f"{int(rounded)}" if rounded.is_integer() else f"{rounded:.1f}"
+            return f"{text} {unit}"
+    return "0 B"
 
 
 def is_local_storage(storage: Optional[str]) -> bool:
@@ -583,6 +636,7 @@ def _merge_activities(existing: RecentCleanupActivity, incoming: RecentCleanupAc
         year=existing.year if existing.year is not None else incoming.year,
         media_type=existing.media_type or incoming.media_type,
         poster=existing.poster or incoming.poster,
+        backdrop=existing.backdrop or incoming.backdrop,
         item_count=merged_count,
         counted_item_keys=merged_keys,
         summary="",
@@ -619,11 +673,12 @@ def build_task_activity(
     else:
         item_key = f"ev:{task.event_key}" if task.event_key else f"task:{task.task_id}"
     act_kind = "release_local" if task.kind == "release_source" else ("cloud_delete" if task.kind == "cloud_strm_delete" else task.kind)
+    clean_title, act_year = split_title_year(task.media_title or task.title, task.year)
     act = RecentCleanupActivity(
         activity_id=act_id,
         kind=act_kind,
-        title=task.media_title or task.title,
-        year=task.year,
+        title=clean_title,
+        year=act_year,
         media_type=task.media_type,
         poster=task.poster,
         item_count=1,
@@ -671,6 +726,12 @@ class CleanupExecutor:
         self._processed_set: set[str] = set()
         self._attention = AttentionStore(save_log=None, max_items=_MAX_LOG_ITEMS)
         self._recent: deque[RecentCleanupActivity] = deque(maxlen=_MAX_LOG_ITEMS)
+        self._stats_since: float = float(clock())
+        self._stats_loaded: bool = False
+        self._stats_total_freed: int = 0
+        self._stats_total_cleaned: int = 0
+        self._stats_daily: dict[str, dict[str, Any]] = {}
+        self._stats_seen_added: deque[str] = deque(maxlen=_STATS_MAX_SEEN_EVENTS)
 
     @property
     def protected_tags(self) -> list[str]:
@@ -705,11 +766,47 @@ class CleanupExecutor:
                 order.append(key)
                 pset.add(key)
         log = raw_state_log if isinstance(raw_state_log, dict) else {}
+        now = float(self._clock())
+        raw_stats = log.get("stats") if isinstance(log.get("stats"), dict) else None
+        raw_since = raw_stats.get("since") if raw_stats else None
+        if raw_stats is not None and isinstance(raw_since, (int, float)) and not isinstance(raw_since, bool) and raw_since > 0:
+            stats_loaded = True
+            stats_since = float(raw_since)
+            total_freed = max(0, parse_optional_int(raw_stats.get("total_freed_bytes")) or 0)
+            total_cleaned = max(0, parse_optional_int(raw_stats.get("total_cleaned_count")) or 0)
+            keep_days = _recent_day_keys(now, _STATS_RETENTION_DAYS)
+            daily: dict[str, dict[str, Any]] = {}
+            for day, entry in (raw_stats.get("daily") or {}).items() if isinstance(raw_stats.get("daily"), dict) else ():
+                if isinstance(day, str) and day in keep_days and isinstance(entry, dict):
+                    keys = list(dict.fromkeys(str(k) for k in (entry.get("added_keys") or ()) if isinstance(k, str) and k))
+                    daily[day] = {
+                        "freed_bytes": max(0, parse_optional_int(entry.get("freed_bytes")) or 0),
+                        "cleaned_count": max(0, parse_optional_int(entry.get("cleaned_count")) or 0),
+                        "added_keys": keys,
+                        "added_extra": max(0, parse_optional_int(entry.get("added_extra")) or 0),
+                    }
+            seen_added = deque(
+                [str(e) for e in (raw_stats.get("seen_added_events") or ()) if isinstance(e, str) and e][-_STATS_MAX_SEEN_EVENTS:],
+                maxlen=_STATS_MAX_SEEN_EVENTS,
+            )
+        else:
+            # 升级前已有动态不回填，since 记为开始统计的时间。
+            stats_loaded = False
+            stats_since = now
+            total_freed = total_cleaned = 0
+            daily = {}
+            seen_added = deque(maxlen=_STATS_MAX_SEEN_EVENTS)
         with self._task_commit_lock, self._lock:
             self._tasks = {t.task_id: t for t in _valid(CleanupTask, raw_tasks)}
             self._processed_order, self._processed_set = order, pset
             self._attention.load(log)
             self._recent = deque(_valid(RecentCleanupActivity, log.get("recent_activities"))[-_MAX_LOG_ITEMS:], maxlen=_MAX_LOG_ITEMS)
+            self._stats_loaded = stats_loaded
+            self._stats_since = stats_since
+            self._stats_total_freed = total_freed
+            self._stats_total_cleaned = total_cleaned
+            self._stats_daily = daily
+            self._stats_seen_added = seen_added
 
     def is_task_active(self, task_id: str) -> bool:
         with self._lock:
@@ -763,26 +860,104 @@ class CleanupExecutor:
                 reason = head.last_reason or ""
                 if gk := _attention_group_key(head):
                     merged.pop(build_attention_notice_id(gk, reason, fallback_id=head.task_id), None)
+                clean_title, att_year = (
+                    split_title_year(distinct[0].title, head.year) if len(distinct) == 1 else (_group_title(distinct), None)
+                )
                 merged[f"task:{head.task_id}"] = AttentionItem(
-                    item_id=f"task:{head.task_id}", title=_group_title(distinct), category=head.last_category,
+                    item_id=f"task:{head.task_id}", title=clean_title,
+                    year=att_year,
+                    category=head.last_category,
                     reason=reason, location=head.last_location or head.part_path or head.history_src,
                     size=(head.last_size if head.last_size is not None else head.part_size) if len(distinct) == 1 else None,
                     retryable=True, created_at=head.created_at,
                 )
             return tasks, sorted(merged.values(), key=lambda a: a.created_at, reverse=True), list(reversed([a.model_copy(deep=True) for a in self._recent]))
 
+    def _prune_stats_locked(self, now: float) -> None:
+        keep_days = _recent_day_keys(now, _STATS_RETENTION_DAYS)
+        for day in [d for d in self._stats_daily if d not in keep_days]:
+            self._stats_daily.pop(day, None)
+
+    def _day_bucket_locked(self, day: str) -> dict[str, Any]:
+        return self._stats_daily.setdefault(day, {"freed_bytes": 0, "cleaned_count": 0, "added_keys": [], "added_extra": 0})
+
+    def ensure_stats_since_persisted(self) -> None:
+        """首次启用或升级后尚无统计记录时落盘初始 since 时间，避免重启漂移。"""
+        with self._lock:
+            if self._stats_loaded:
+                return
+            self._stats_loaded = True
+        self._persist_log()
+
+    def record_added_titles(self, *, event_id: str, title_keys: Sequence[str], extra_count: int = 0) -> None:
+        """按天记录新入库部数（一季算一部，同片去重），只保留最近 30 天。"""
+        cleaned_keys = [k for k in title_keys if k]
+        extra_inc = max(0, int(extra_count))
+        if not cleaned_keys and extra_inc <= 0:
+            return
+        with self._lock:
+            if event_id and event_id in self._stats_seen_added:
+                return
+            now = float(self._clock())
+            self._prune_stats_locked(now)
+            bucket = self._day_bucket_locked(_day_key(now))
+            existing_set = set(bucket["added_keys"])
+            for k in cleaned_keys:
+                if k not in existing_set:
+                    bucket["added_keys"].append(k)
+                    existing_set.add(k)
+            bucket["added_extra"] += extra_inc
+            if event_id:
+                self._stats_seen_added.append(event_id)
+            self._stats_loaded = True
+        self._persist_log()
+
+    def get_stats(self) -> CirvelStatsStatus:
+        """汇总近 7 天入库部数、释放字节数与清理次数，以及累计值与开始统计时间。"""
+        with self._lock:
+            now = float(self._clock())
+            week_days = _recent_day_keys(now, _STATS_WINDOW_DAYS)
+            seen_keys: set[str] = set()
+            week_extra = week_freed = week_cleaned = 0
+            for day, bucket in self._stats_daily.items():
+                if day in week_days:
+                    seen_keys.update(bucket["added_keys"])
+                    week_extra += bucket["added_extra"]
+                    week_freed += bucket["freed_bytes"]
+                    week_cleaned += bucket["cleaned_count"]
+            return CirvelStatsStatus(
+                week_added_titles=len(seen_keys) + week_extra,
+                week_freed_bytes=week_freed,
+                week_cleaned_count=week_cleaned,
+                total_freed_bytes=self._stats_total_freed,
+                total_cleaned_count=self._stats_total_cleaned,
+                since=self._stats_since,
+            )
+
     def _persist_log(self) -> None:
         with self._lock:
-            payload = {"attention_items": self._attention.dump_items(), "recent_activities": [a.model_dump(mode="json") for a in self._recent]}
+            self._prune_stats_locked(float(self._clock()))
+            payload = {
+                "attention_items": self._attention.dump_items(),
+                "recent_activities": [a.model_dump(mode="json") for a in self._recent],
+                "stats": {
+                    "since": self._stats_since,
+                    "total_freed_bytes": self._stats_total_freed,
+                    "total_cleaned_count": self._stats_total_cleaned,
+                    "daily": {k: dict(v, added_keys=list(v["added_keys"])) for k, v in self._stats_daily.items()},
+                    "seen_added_events": list(self._stats_seen_added),
+                },
+            }
         try:
             self._save_state_log(payload)
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"Cirvel 保存联动清理提示记录失败：{exc}")
 
-    def add_attention(self, *, item_id: str, title: str, reason: str, category: AttentionCategory = "manual_check", location: Optional[str] = None, size: Optional[int] = None, retryable: bool = False) -> None:
+    def add_attention(self, *, item_id: str, title: str, reason: str, category: AttentionCategory = "manual_check", year: Optional[int] = None, location: Optional[str] = None, size: Optional[int] = None, retryable: bool = False) -> None:
+        clean_title, att_year = split_title_year(title, year)
         self._attention.add(
             AttentionItem(
-                item_id=item_id, title=title, category=category, reason=reason,
+                item_id=item_id, title=clean_title, year=att_year, category=category, reason=reason,
                 location=location, size=size, retryable=retryable, created_at=self._clock(),
             )
         )
@@ -793,12 +968,12 @@ class CleanupExecutor:
             self._persist_log()
 
     def add_recent(self, activity: RecentCleanupActivity) -> bool:
-        """按同一次删除合并写入最近动态（Plex 按 request_id，历史页按短时间内的同主种哈希，入库按 event_id 去重）。"""
+        """按同一次删除合并写入最近动态（Plex 按 request_id，历史页按短时间内的同主种哈希，入库与故障按 event_id 去重），并按天累加统计。"""
         mergeable_req = activity.activity_id.startswith("req:")
         mergeable_hash = activity.activity_id.startswith("hash:")
-        dedup_ingest = activity.activity_id.startswith("ingest:")
+        dedup_exact = activity.activity_id.startswith(("ingest:", "alert:"))
         with self._lock:
-            if dedup_ingest and any(item.activity_id == activity.activity_id for item in self._recent):
+            if dedup_exact and any(item.activity_id == activity.activity_id for item in self._recent):
                 return False
             existing: Optional[RecentCleanupActivity] = None
             kept: list[RecentCleanupActivity] = []
@@ -808,8 +983,24 @@ class CleanupExecutor:
                     existing = item
                 else:
                     kept.append(item)
-            kept.append(_merge_activities(existing, activity) if existing is not None else activity)
+            final_act = _merge_activities(existing, activity) if existing is not None else activity
+            kept.append(final_act)
             self._recent = deque(kept[-_MAX_LOG_ITEMS:], maxlen=_MAX_LOG_ITEMS)
+            if final_act.kind in {"plex_delete", "history_source_cleanup", "cloud_delete", "release_local"}:
+                prev_freed = existing.freed_bytes if existing is not None else 0
+                freed_delta = max(0, final_act.freed_bytes - prev_freed)
+                was_real = existing is not None and _is_effective_cleanup(existing)
+                now_real = _is_effective_cleanup(final_act)
+                cleaned_delta = 1 if (now_real and not was_real) else 0
+                if freed_delta > 0 or cleaned_delta > 0:
+                    now = float(self._clock())
+                    self._prune_stats_locked(now)
+                    bucket = self._day_bucket_locked(_day_key(now))
+                    bucket["freed_bytes"] += freed_delta
+                    bucket["cleaned_count"] += cleaned_delta
+                    self._stats_total_freed += freed_delta
+                    self._stats_total_cleaned += cleaned_delta
+                    self._stats_loaded = True
         self._persist_log()
         return True
 
@@ -912,7 +1103,7 @@ class CleanupExecutor:
         if not self._commit_tasks(_pop):
             return False
         if notice is not None:
-            self.add_attention(item_id=notice.item_id, title=notice.title, reason=notice.reason, category=notice.category, location=notice.location, size=notice.size, retryable=notice.retryable)
+            self.add_attention(item_id=notice.item_id, title=notice.title, reason=notice.reason, category=notice.category, year=notice.year, location=notice.location, size=notice.size, retryable=notice.retryable)
         if activity is not None:
             self.add_recent(activity)
         return True
@@ -972,7 +1163,7 @@ class CleanupExecutor:
                 self.defer_task(task, "读取待删本地文件失败，稍后会自动重试，请检查磁盘连接", category="disk_offline", location=entry.path)
                 return "paused"
             if role == "source" and (not stat.S_ISREG(st.st_mode) or (has_valid_size(entry.size) and st.st_size != entry.size)):
-                self.finish_task(task, notice=AttentionItem(item_id=f"invalid:{task.task_id}", title=task.title, category="manual_check", reason="源文件大小已变化，可能是重新下载过的文件，已取消本次清理，请手动核对", location=entry.path, size=st.st_size, retryable=False, created_at=self._clock()))
+                self.finish_task(task, notice=AttentionItem(item_id=f"invalid:{task.task_id}", title=task.title, year=task.year, category="manual_check", reason="源文件大小已变化，可能是重新下载过的文件，已取消本次清理，请手动核对", location=entry.path, size=st.st_size, retryable=False, created_at=self._clock()))
                 return "invalid"
             actual_sz = st.st_size if stat.S_ISREG(st.st_mode) else entry.size
             freed_sz = st.st_size if (stat.S_ISREG(st.st_mode) and st.st_nlink <= 1) else 0

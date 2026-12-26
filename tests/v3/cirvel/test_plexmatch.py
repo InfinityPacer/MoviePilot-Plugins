@@ -155,6 +155,8 @@ def test_readonly_error_reports_once_and_not_retryable(tmp_path: Path):
 
     items = mgr.get_status().attention_items
     assert len(items) == 1 and items[0].retryable is False
+    assert items[0].title == "ReadOnlyShow（.plexmatch）" and items[0].year == 2025
+    assert items[0].location == str(show_dir) and str(show_dir) not in items[0].reason
 
     plugin = Cirvel(http_client=CirvelHttpClient())
     plugin._enabled = True
