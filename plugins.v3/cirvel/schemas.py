@@ -13,6 +13,8 @@ AttentionCategory = Literal[
     "disk_offline",
     "torrent_active",
     "protected_tag",
+    "cloud_ambiguous",
+    "cloud_rate_limit",
     "manual_check",
 ]
 MediaTypeKind = Literal["movie", "tv"]
@@ -144,7 +146,7 @@ class CleanupTask(BaseModel):
     """联动清理统一任务：一个待清理文件一张任务，覆盖等待、重试、续做与作废全过程。"""
 
     task_id: str = Field(description="任务唯一标识")
-    kind: Literal["plex_delete", "history_source_cleanup"] = Field(default="plex_delete", description="任务来源")
+    kind: Literal["plex_delete", "history_source_cleanup", "cloud_delete"] = Field(default="plex_delete", description="任务来源")
     phase: Literal["waiting", "executing"] = Field(default="waiting", description="当前阶段：waiting 等待规划，executing 执行中")
     title: str = Field(description="展示用片名或文件名")
     media_title: Optional[str] = Field(default=None, description="作品片名或剧名")
@@ -160,6 +162,10 @@ class CleanupTask(BaseModel):
     part_size: Optional[int] = Field(default=None, description="Plex 被删文件大小")
     item_type: Optional[str] = Field(default=None, description="媒体条目类型，如 movie 或 episode")
     library_id: Optional[str] = Field(default=None, description="所属 Plex 媒体库编号")
+    mapping_revision: Optional[str] = Field(default=None, description="创建删网盘任务时的目录对应版本")
+    cloud_source: Optional[Literal["history", "mapping"]] = Field(default=None, description="网盘目标来源：整理记录或目录对应")
+    cloud_storage: Optional[str] = Field(default=None, description="目标网盘存储标识")
+    cloud_path: Optional[str] = Field(default=None, description="目标网盘文件路径")
     history_src: Optional[str] = Field(default=None, description="历史页删除的源文件路径")
     history_src_dev: Optional[int] = Field(default=None, description="历史页源文件设备号")
     history_src_ino: Optional[int] = Field(default=None, description="历史页源文件编号")
@@ -213,7 +219,8 @@ class CleanupFileRecord(BaseModel):
     """最近动态中的单个已删文件记录。"""
 
     name: str = Field(description="文件名")
-    path: str = Field(description="本地文件路径")
+    path: str = Field(description="文件路径")
+    storage: str = Field(default="local", description="所属存储标识，本地为 local")
     size: Optional[int] = Field(default=None, ge=0, description="文件字节大小")
     freed_size: int = Field(default=0, ge=0, description="实际释放的字节数")
 
@@ -231,7 +238,7 @@ class RecentCleanupActivity(BaseModel):
     """面向用户的「最近做了什么」条目，同一次删除合成一条。"""
 
     activity_id: str = Field(description="动态唯一标识")
-    kind: Literal["plex_delete", "history_source_cleanup"] = Field(description="动作来源")
+    kind: Literal["plex_delete", "history_source_cleanup", "cloud_delete"] = Field(description="动作来源")
     title: str = Field(description="片名或文件摘要")
     year: Optional[int] = Field(default=None, description="发行年份")
     media_type: Optional[MediaTypeKind] = Field(default=None, description="电影或剧集")
@@ -265,6 +272,117 @@ class LinkedCleanupStatus(BaseModel):
     recent_activities: list[RecentCleanupActivity] = Field(default_factory=list, description="最近完成的联动清理动态")
 
 
+class CloudPathMapping(BaseModel):
+    """Plex STRM 目录与 MoviePilot 网盘存储目录的对应关系。"""
+
+    mapping_id: str = Field(default="", description="映射稳定标识")
+    plex_prefix: str = Field(description="Plex 视角的 STRM 目录绝对路径")
+    storage: str = Field(description="MoviePilot 非本地存储实例 ID")
+    storage_name: str = Field(default="", description="存储展示名称")
+    cloud_prefix: str = Field(description="网盘存储内的目录绝对路径")
+    server_id: Optional[str] = Field(default=None, description="可选限定所属 Plex 服务器标识")
+
+
+class CloudPathMappingInput(BaseModel):
+    """保存目录对应时的单条输入。"""
+
+    plex_prefix: str = Field(description="Plex 视角的 STRM 目录绝对路径")
+    storage: str = Field(description="MoviePilot 非本地存储实例 ID")
+    cloud_prefix: str = Field(description="网盘存储内的目录绝对路径")
+    server_id: Optional[str] = Field(default=None, description="可选限定所属 Plex 服务器标识")
+
+
+class SaveCloudMappingsRequest(BaseModel):
+    """保存全部目录对应关系的请求体。"""
+
+    mappings: list[CloudPathMappingInput] = Field(default_factory=list, description="完整目录对应列表")
+
+
+class CloudMappingsData(BaseModel):
+    """当前网盘删除开关、目录对应列表与修订号。"""
+
+    enabled: bool = Field(default=False, description="是否启用删网盘文件")
+    revision: str = Field(default="", description="当前目录对应版本号")
+    mappings: list[CloudPathMapping] = Field(default_factory=list, description="当前生效的目录对应列表")
+
+
+class PlexDirectoryCandidate(BaseModel):
+    """可选的 Plex 媒体库根目录项（已排除虚拟库）。"""
+
+    server_name: str = Field(description="媒体服务器名称")
+    server_id: Optional[str] = Field(default=None, description="Plex 服务器标识")
+    library_id: str = Field(description="媒体库编号")
+    library_title: str = Field(description="媒体库名称")
+    library_type: str = Field(description="媒体库类型")
+    path: str = Field(description="目录绝对路径")
+
+
+class CloudStorageInfo(BaseModel):
+    """可选的非本地网盘存储实例。"""
+
+    id: str = Field(description="存储实例 ID")
+    name: str = Field(description="存储展示名称")
+    type: str = Field(description="存储提供方类型")
+
+
+class CloudDirectoryCandidate(BaseModel):
+    """网盘存储下可选择的子目录。"""
+
+    name: str = Field(description="目录名称")
+    path: str = Field(description="目录绝对路径")
+
+
+class CloudMappingCandidatesData(BaseModel):
+    """两边可选目录候选列表。"""
+
+    plex_roots: list[PlexDirectoryCandidate] = Field(default_factory=list, description="Plex 媒体库根目录（已过滤虚拟库）")
+    plex_subdirs: list[str] = Field(default_factory=list, description="指定 Plex 目录下的直接子目录")
+    storages: list[CloudStorageInfo] = Field(default_factory=list, description="已配置的非本地存储列表")
+    cloud_dirs: list[CloudDirectoryCandidate] = Field(default_factory=list, description="指定网盘目录下的直接子目录")
+    cloud_error: Optional[str] = Field(default=None, description="读取网盘目录失败时的中文提示")
+
+
+class CloudMappingPreviewRequest(BaseModel):
+    """保存前试算一条目录对应关系的请求体。"""
+
+    plex_prefix: str = Field(description="Plex 视角的 STRM 目录路径")
+    storage: str = Field(description="MoviePilot 非本地存储实例 ID")
+    cloud_prefix: str = Field(description="网盘存储内的目录路径")
+    server_id: Optional[str] = Field(default=None, description="可选限定所属 Plex 服务器标识")
+    sample_limit: int = Field(default=5, ge=1, le=20, description="抽样 STRM 条数上限")
+
+
+class CloudMappingPreviewItem(BaseModel):
+    """单条现有 STRM 的试算结果。"""
+
+    plex_path: str = Field(description="Plex 中的 STRM 路径")
+    mapped_cloud_path: str = Field(description="按规则换算出的网盘目标路径或查找前缀")
+    status: Literal["matched", "missing", "ambiguous", "is_dir", "error"] = Field(description="试算结论")
+    matched_path: Optional[str] = Field(default=None, description="在网盘上查到的唯一文件路径")
+    matched_size: Optional[int] = Field(default=None, description="查到的网盘文件大小（字节）")
+    message: str = Field(description="中文说明")
+
+
+class CloudMappingPreviewData(BaseModel):
+    """目录对应试算汇总结果。"""
+
+    plex_prefix: str = Field(description="规范化后的 Plex 目录路径")
+    storage: str = Field(description="目标网盘存储 ID")
+    storage_name: str = Field(default="", description="目标网盘存储名称")
+    cloud_prefix: str = Field(description="规范化后的网盘目录路径")
+    sample_count: int = Field(default=0, ge=0, description="实际抽到的 STRM 样本条数")
+    matched_count: int = Field(default=0, ge=0, description="唯一命中网盘文件的条数")
+    items: list[CloudMappingPreviewItem] = Field(default_factory=list, description="逐条试算明细")
+
+
+class CloudDeleteStatus(BaseModel):
+    """删网盘文件功能开关与目录对应状态。"""
+
+    enabled: bool = Field(default=False, description="是否启用删网盘文件")
+    revision: str = Field(default="", description="当前目录对应版本号")
+    mappings: list[CloudPathMapping] = Field(default_factory=list, description="当前生效的目录对应列表")
+
+
 class HostCompatStatus(BaseModel):
     history_deleted_supported: bool = Field(description="宿主整理历史删除事件是否包含目标路径字段")
     message: Optional[str] = Field(default=None, description="不兼容时的升级提示")
@@ -278,3 +396,4 @@ class CirvelStatusData(BaseModel):
     servers: list[PlexServerStatus] = Field(default_factory=list, description="已配置的 Plex 服务器状态")
     delete_sync: DeleteSyncStatus = Field(default_factory=DeleteSyncStatus, description="整理历史删除保护状态")
     linked_cleanup: LinkedCleanupStatus = Field(default_factory=LinkedCleanupStatus, description="联动清理状态")
+    cloud_delete: CloudDeleteStatus = Field(default_factory=CloudDeleteStatus, description="删网盘文件状态")

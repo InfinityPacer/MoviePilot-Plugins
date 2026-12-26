@@ -36,6 +36,7 @@ from .client import (
     normalize_host,
     normalize_posix_path,
 )
+from .cloud_delete import CloudStorageAdapter
 from .delete_sync import CachedLibraryContext, DeleteSyncManager, supports_history_deleted_dest
 from .downloader_bridge import DownloaderBridge
 from .linked_cleanup import DEFAULT_PROTECTED_TAGS, LinkedCleanupManager, format_size, parse_protected_tags
@@ -43,9 +44,15 @@ from .schemas import (
     CirvelConnectionStatus,
     CirvelStatusData,
     CleanupTaskActionRequest,
+    CloudDeleteStatus,
+    CloudMappingCandidatesData,
+    CloudMappingPreviewData,
+    CloudMappingPreviewRequest,
+    CloudMappingsData,
     HostCompatStatus,
     IntegrationEvent,
     PlexServerStatus,
+    SaveCloudMappingsRequest,
 )
 
 _DATA_KEY_LIBRARY_CACHE = "library_cache"
@@ -55,6 +62,7 @@ _DATA_KEY_PROCESSED_EVENT_IDS = "processed_event_ids"
 _DATA_KEY_DOWNLOAD_DELETED = "download_deleted_snapshots"
 _DATA_KEY_CLEANUP_LOG = "cleanup_state_log"
 _DATA_KEY_CONNECTION = "cirvel_connection"
+_DATA_KEY_CLOUD_MAPPINGS = "cloud_mappings"
 
 _LOCATE_DEBOUNCE_SECONDS = 2.0
 _CONFIG_CHECK_SECONDS = 60.0
@@ -125,6 +133,7 @@ class Cirvel(_PluginBase):
         *,
         http_client: Optional[CirvelHttpClient] = None,
         downloader_bridge: Optional[DownloaderBridge] = None,
+        cloud_storage_adapter: Optional[CloudStorageAdapter] = None,
         clock: Any = time.time,
     ) -> None:
         super().__init__()
@@ -137,6 +146,7 @@ class Cirvel(_PluginBase):
         self._ready = False
         self._initial_sync_done = False
         self._linked_cleanup_enabled = False
+        self._cloud_delete_enabled = False
         self._protected_tags: list[str] = list(DEFAULT_PROTECTED_TAGS)
         self._plugin_key = ""
         self._raw_config: dict[str, Any] = {}
@@ -166,13 +176,17 @@ class Cirvel(_PluginBase):
         )
         self._linked_cleanup = LinkedCleanupManager(
             downloader_bridge=downloader_bridge,
+            cloud_storage_adapter=cloud_storage_adapter,
+            http_client=self._client,
             servers_provider=self._get_servers_snapshot,
+            endpoints_provider=self._get_endpoints_snapshot,
             roots_provider=self._get_cleanup_roots,
             exclude_words_provider=self._get_transfer_exclude_words,
             save_tasks=lambda payload: self.save_data(_DATA_KEY_CLEANUP_TASKS, payload),
             save_processed_events=lambda payload: self.save_data(_DATA_KEY_PROCESSED_EVENT_IDS, payload),
             save_download_deleted=lambda payload: self.save_data(_DATA_KEY_DOWNLOAD_DELETED, payload),
             save_state_log=lambda payload: self.save_data(_DATA_KEY_CLEANUP_LOG, payload),
+            save_cloud_mappings=lambda payload: self.save_data(_DATA_KEY_CLOUD_MAPPINGS, payload),
             wake_worker=self._wake_worker,
             clock=self._clock,
         )
@@ -192,14 +206,16 @@ class Cirvel(_PluginBase):
         if self.is_clone:
             self._enabled = False
             self._linked_cleanup_enabled = False
+            self._cloud_delete_enabled = False
             self._plugin_key = ""
-            self._linked_cleanup.configure(enabled=False, protected_tags=DEFAULT_PROTECTED_TAGS)
+            self._linked_cleanup.configure(enabled=False, protected_tags=DEFAULT_PROTECTED_TAGS, cloud_delete_enabled=False)
             logger.warning("Cirvel 插件不支持分身，已停止当前分身实例，请在主插件中使用")
             return
 
         cfg = dict(config) if isinstance(config, dict) else {}
         self._enabled = True if not cfg else bool(cfg.get("enabled", True))
         self._linked_cleanup_enabled = bool(cfg.get("linked_cleanup_enabled", False))
+        self._cloud_delete_enabled = bool(cfg.get("cloud_delete_enabled", cfg.get("delete_cloud_files", False)))
         raw_tags = cfg["protected_tags"] if "protected_tags" in cfg else None
         self._protected_tags = parse_protected_tags(raw_tags)
 
@@ -210,6 +226,7 @@ class Cirvel(_PluginBase):
             **cfg,
             "enabled": self._enabled,
             "linked_cleanup_enabled": self._linked_cleanup_enabled,
+            "cloud_delete_enabled": self._cloud_delete_enabled,
             "protected_tags": cfg.get("protected_tags", "H&R"),
             "plugin_key": candidate_key,
             "regenerate_key": False,
@@ -241,10 +258,12 @@ class Cirvel(_PluginBase):
             raw_processed_events=self.get_data(_DATA_KEY_PROCESSED_EVENT_IDS),
             raw_download_deleted=self.get_data(_DATA_KEY_DOWNLOAD_DELETED),
             raw_state_log=self.get_data(_DATA_KEY_CLEANUP_LOG),
+            raw_cloud_mappings=self.get_data(_DATA_KEY_CLOUD_MAPPINGS),
         )
 
         linked_active = self._enabled and self._linked_cleanup_enabled
-        self._linked_cleanup.configure(enabled=linked_active, protected_tags=self._protected_tags)
+        cloud_active = self._enabled and self._cloud_delete_enabled
+        self._linked_cleanup.configure(enabled=linked_active, protected_tags=self._protected_tags, cloud_delete_enabled=cloud_active)
         self._sync_configured_servers()
         self._publish_context()
 
@@ -337,6 +356,42 @@ class Cirvel(_PluginBase):
                 "dependencies": list(admin),
                 "summary": "忽略指定联动清理任务或待处理事项",
                 "response_model": host_schemas.Response[CirvelStatusData],
+            },
+            {
+                "path": "/cloud-mappings",
+                "endpoint": self.api_get_cloud_mappings,
+                "methods": ["GET"],
+                "auth": "bear",
+                "dependencies": list(admin),
+                "summary": "获取当前网盘目录对应配置",
+                "response_model": host_schemas.Response[CloudMappingsData],
+            },
+            {
+                "path": "/cloud-mappings/candidates",
+                "endpoint": self.api_get_cloud_mapping_candidates,
+                "methods": ["GET"],
+                "auth": "bear",
+                "dependencies": list(admin),
+                "summary": "获取 Plex 与网盘两边的可选目录列表",
+                "response_model": host_schemas.Response[CloudMappingCandidatesData],
+            },
+            {
+                "path": "/cloud-mappings/preview",
+                "endpoint": self.api_preview_cloud_mapping,
+                "methods": ["POST"],
+                "auth": "bear",
+                "dependencies": list(admin),
+                "summary": "用现有 STRM 样本试算网盘目录对应结果",
+                "response_model": host_schemas.Response[CloudMappingPreviewData],
+            },
+            {
+                "path": "/cloud-mappings",
+                "endpoint": self.api_save_cloud_mappings,
+                "methods": ["PUT"],
+                "auth": "bear",
+                "dependencies": list(admin),
+                "summary": "保存网盘目录对应并使旧对应待办作废",
+                "response_model": host_schemas.Response[CloudMappingsData],
             },
         ]
 
@@ -437,6 +492,21 @@ class Cirvel(_PluginBase):
                                 "props": {"cols": 12, "md": 6},
                                 "content": [
                                     {
+                                        "component": "VSwitch",
+                                        "props": {
+                                            "model": "cloud_delete_enabled",
+                                            "label": "同步删除网盘文件",
+                                            "hint": "在 Plex 删除 STRM 后按整理记录或已确认的目录对应删除网盘里的单个视频文件，默认关闭",
+                                            "persistent-hint": True,
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
+                                "content": [
+                                    {
                                         "component": "VTextField",
                                         "props": {
                                             "model": "protected_tags",
@@ -447,7 +517,7 @@ class Cirvel(_PluginBase):
                                         },
                                     }
                                 ],
-                            }
+                            },
                         ],
                     },
                 ],
@@ -455,6 +525,7 @@ class Cirvel(_PluginBase):
         ], {
             "enabled": True,
             "linked_cleanup_enabled": False,
+            "cloud_delete_enabled": False,
             "plugin_key": self._plugin_key,
             "regenerate_key": False,
             "protected_tags": "H&R",
@@ -559,6 +630,10 @@ class Cirvel(_PluginBase):
     def _get_servers_snapshot(self) -> tuple[PlexServerStatus, ...]:
         with self._state_lock:
             return tuple(s.model_copy(deep=True) for s in self._servers.values())
+
+    def _get_endpoints_snapshot(self) -> dict[str, PlexServerEndpoint]:
+        with self._state_lock:
+            return dict(self._endpoints)
 
     def _get_cleanup_roots(self) -> tuple[str, ...]:
         with self._state_lock:
@@ -674,7 +749,7 @@ class Cirvel(_PluginBase):
                 "server_known": matched is not None,
                 "features": {
                     "linked_cleanup": bool(self._enabled and self._linked_cleanup_enabled),
-                    "cloud_delete": False,
+                    "cloud_delete": bool(self._enabled and self._cloud_delete_enabled),
                     "release_local": False,
                     "ingest_notify": False,
                 },
@@ -703,7 +778,7 @@ class Cirvel(_PluginBase):
         if event_type != "media.deleted" or parsed_event is None:
             await self._record_cirvel_contact(server_uuid, matched.name if matched is not None else server_title)
             return JSONResponse(status_code=200, content={"status": "ignored", "reason": "unsupported_event"})
-        if not self._linked_cleanup.enabled:
+        if not self._linked_cleanup.any_delete_enabled:
             await self._record_cirvel_contact(server_uuid, matched.name if matched is not None else server_title)
             return JSONResponse(status_code=200, content={"status": "ignored", "reason": "linked_cleanup_disabled"})
 
@@ -757,6 +832,11 @@ class Cirvel(_PluginBase):
             servers=servers,
             delete_sync=self._delete_sync.get_status(),
             linked_cleanup=self._linked_cleanup.get_status(),
+            cloud_delete=CloudDeleteStatus(
+                enabled=self._linked_cleanup.cloud_delete_enabled,
+                revision=self._linked_cleanup.cloud_delete.revision,
+                mappings=self._linked_cleanup.cloud_delete.mappings,
+            ),
         )
 
     def api_get_status(self) -> host_schemas.Response[CirvelStatusData]:
@@ -781,8 +861,8 @@ class Cirvel(_PluginBase):
         return host_schemas.Response(success=True, message="已生成新密钥，旧密钥立即失效", data=self.get_status())
 
     def api_retry_task(self, request: CleanupTaskActionRequest) -> host_schemas.Response[CirvelStatusData]:
-        if self.is_clone or not self._enabled or not self._linked_cleanup.enabled:
-            return host_schemas.Response(success=False, message="联动清理未启用，无法重试", data=self.get_status())
+        if self.is_clone or not self._enabled or not self._linked_cleanup.any_delete_enabled:
+            return host_schemas.Response(success=False, message="联动清理与删网盘文件均未启用，无法重试", data=self.get_status())
         ok = self._linked_cleanup.retry_task_now(request.task_id)
         return host_schemas.Response(
             success=ok,
@@ -798,6 +878,68 @@ class Cirvel(_PluginBase):
             success=ok,
             message="已忽略该项" if ok else "未找到对应的待处理项",
             data=self.get_status(),
+        )
+
+    def _cloud_mappings_data(self) -> CloudMappingsData:
+        cd = self._linked_cleanup.cloud_delete
+        return CloudMappingsData(enabled=self._linked_cleanup.cloud_delete_enabled, revision=cd.revision, mappings=cd.mappings)
+
+    def api_get_cloud_mappings(self) -> host_schemas.Response[CloudMappingsData]:
+        return host_schemas.Response(success=True, message="", data=self._cloud_mappings_data())
+
+    async def api_get_cloud_mapping_candidates(
+        self,
+        plex_server: Optional[str] = None,
+        plex_section_id: Optional[str] = None,
+        plex_parent: Optional[str] = None,
+        storage: Optional[str] = None,
+        cloud_parent: Optional[str] = None,
+    ) -> host_schemas.Response[CloudMappingCandidatesData]:
+        if self.is_clone:
+            return host_schemas.Response(success=False, message="不支持分身操作")
+        data = await asyncio.to_thread(
+            self._linked_cleanup.cloud_delete.list_candidates,
+            plex_server=plex_server,
+            plex_section_id=plex_section_id,
+            plex_parent=plex_parent,
+            storage=storage,
+            cloud_parent=cloud_parent,
+        )
+        return host_schemas.Response(success=True, message="", data=data)
+
+    async def api_preview_cloud_mapping(
+        self,
+        request: CloudMappingPreviewRequest,
+    ) -> host_schemas.Response[CloudMappingPreviewData]:
+        if self.is_clone:
+            return host_schemas.Response(success=False, message="不支持分身操作")
+        try:
+            data = await asyncio.to_thread(self._linked_cleanup.cloud_delete.preview_mapping, request)
+        except ValueError as exc:
+            return host_schemas.Response(success=False, message=str(exc))
+        return host_schemas.Response(success=True, message="", data=data)
+
+    async def api_save_cloud_mappings(
+        self,
+        request: SaveCloudMappingsRequest,
+    ) -> host_schemas.Response[CloudMappingsData]:
+        if self.is_clone:
+            return host_schemas.Response(success=False, message="不支持分身操作")
+        try:
+            mappings, new_rev, changed = await asyncio.to_thread(
+                self._linked_cleanup.cloud_delete.save_mappings, request.mappings
+            )
+            if changed:
+                await asyncio.to_thread(self._linked_cleanup.invalidate_mapping_cloud_tasks, new_rev)
+        except ValueError as exc:
+            return host_schemas.Response(success=False, message=str(exc), data=self._cloud_mappings_data())
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"Cirvel 保存网盘目录对应失败：{type(exc).__name__}")
+            return host_schemas.Response(success=False, message="保存网盘目录对应失败，请稍后重试", data=self._cloud_mappings_data())
+        return host_schemas.Response(
+            success=True,
+            message="已保存网盘目录对应",
+            data=CloudMappingsData(enabled=self._linked_cleanup.cloud_delete_enabled, revision=new_rev, mappings=mappings),
         )
 
     @eventmanager.register(EventType.DownloadDeleted)
@@ -1073,7 +1215,7 @@ class Cirvel(_PluginBase):
             if stop_event.is_set():
                 break
 
-            if self._linked_cleanup.enabled and self._linked_cleanup.has_pending_work():
+            if self._linked_cleanup.any_delete_enabled and self._linked_cleanup.has_pending_work():
                 try:
                     self._linked_cleanup.process_pending(
                         should_stop=stop_event.is_set,
@@ -1087,7 +1229,7 @@ class Cirvel(_PluginBase):
                 wait_s = min(wait_s, debounce_wait)
             elif summary is not None and summary.next_poll_seconds is not None:
                 wait_s = min(wait_s, max(0.5, summary.next_poll_seconds))
-            if self._linked_cleanup.enabled:
+            if self._linked_cleanup.any_delete_enabled:
                 lc_wait = self._linked_cleanup.next_retry_wait_seconds()
                 if lc_wait is not None:
                     wait_s = min(wait_s, max(0.5, lc_wait))

@@ -316,8 +316,11 @@ def _activity_summary(act: RecentCleanupActivity) -> str:
         kept_text = f"保留 {len(act.kept_torrents)} 个种子（{'，'.join(kept_reasons)}）" if kept_reasons else f"保留 {len(act.kept_torrents)} 个种子"
     else:
         kept_text = ""
+    local_count = sum(1 for f in act.deleted_files if is_local_storage(f.storage))
+    cloud_count = len(act.deleted_files) - local_count
     parts = [p for p in (
-        f"删除 {len(act.deleted_files)} 个本地文件" if act.deleted_files else "",
+        f"删除 {local_count} 个本地文件" if local_count else "",
+        f"删除 {cloud_count} 个网盘文件" if cloud_count else "",
         f"移除 {len(act.removed_torrents)} 个种子" if act.removed_torrents else "",
         kept_text,
         f"清理 {len(act.removed_dirs)} 个空文件夹" if act.removed_dirs else "",
@@ -347,10 +350,10 @@ def _torrent_record_key(t: CleanupTorrentRecord) -> tuple[str, str]:
 
 
 def _merge_activities(existing: RecentCleanupActivity, incoming: RecentCleanupActivity) -> RecentCleanupActivity:
-    files_by_path: dict[str, CleanupFileRecord] = {f.path: f for f in existing.deleted_files}
+    files_by_key: dict[tuple[str, str], CleanupFileRecord] = {(f.storage, f.path): f for f in existing.deleted_files}
     for f in incoming.deleted_files:
-        files_by_path.setdefault(f.path, f)
-    merged_files = list(files_by_path.values())
+        files_by_key.setdefault((f.storage, f.path), f)
+    merged_files = list(files_by_key.values())
 
     rem_by_key: dict[tuple[str, str], CleanupTorrentRecord] = {_torrent_record_key(t): t for t in existing.removed_torrents}
     for t in incoming.removed_torrents:
@@ -496,10 +499,6 @@ class CleanupExecutor:
             self._notices = {a.item_id: a for a in _valid(AttentionItem, log.get("attention_items"))}
             self._recent = deque(_valid(RecentCleanupActivity, log.get("recent_activities"))[-_MAX_LOG_ITEMS:], maxlen=_MAX_LOG_ITEMS)
 
-    def has_tasks(self) -> bool:
-        with self._lock:
-            return bool(self._tasks)
-
     def is_task_active(self, task_id: str) -> bool:
         with self._lock:
             return task_id in self._tasks
@@ -508,19 +507,27 @@ class CleanupExecutor:
         with self._lock:
             return bool(event_key) and (event_key in self._processed_set or any(t.event_key == event_key for t in self._tasks.values()))
 
-    def due_task_ids(self) -> list[str]:
+    def due_task_ids(self, *, kinds: Optional[frozenset[str]] = None) -> list[str]:
         now = self._clock()
         with self._lock:
-            return [t.task_id for t in sorted(self._tasks.values(), key=lambda x: x.created_at) if t.retry_after <= now]
+            # 同一次删除同时存在删网盘与本地清理时，先跑删网盘以读取并绑定整理记录里的网盘路径。
+            return [
+                t.task_id for t in sorted(self._tasks.values(), key=lambda x: (x.created_at, 0 if x.kind == "cloud_delete" else 1))
+                if t.retry_after <= now and (kinds is None or t.kind in kinds)
+            ]
 
     def get_task(self, task_id: str) -> Optional[CleanupTask]:
         with self._lock:
             return t.model_copy(deep=True) if (t := self._tasks.get(task_id)) is not None else None
 
-    def next_wait_seconds(self) -> Optional[float]:
+    def next_wait_seconds(self, *, kinds: Optional[frozenset[str]] = None) -> Optional[float]:
         now = self._clock()
         with self._lock:
-            return min((max(0.0, t.retry_after - now) for t in self._tasks.values()), default=None)
+            return min((max(0.0, t.retry_after - now) for t in self._tasks.values() if kinds is None or t.kind in kinds), default=None)
+
+    def has_tasks(self, *, kinds: Optional[frozenset[str]] = None) -> bool:
+        with self._lock:
+            return any(kinds is None or t.kind in kinds for t in self._tasks.values())
 
     def snapshot_state(self) -> tuple[list[CleanupTask], list[AttentionItem], list[RecentCleanupActivity]]:
         with self._lock:
