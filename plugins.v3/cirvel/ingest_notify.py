@@ -8,10 +8,9 @@
 
 from __future__ import annotations
 
-import re
 import threading
 from collections import deque
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal, Optional
 from urllib.parse import urlsplit
@@ -34,58 +33,46 @@ NOTICE_TYPE_INGEST_SUMMARY = "ingest_summary"
 NOTICE_TYPE_PLAY = "media_play"
 NOTICE_TYPE_ALERT = "server_alert"
 
-_MAX_SEEN_PLAY_EVENTS = 256
-_SUMMARY_COUNT_RE = re.compile(r"新增\s*(\d+)\s*部")
-
+_SAMPLE_IMG = "https://image.tmdb.org/t/p/w1280/xJHokMbljvjADYdit5fK5VQsXEG.jpg"
 _SAMPLE_MOVIE_CARD: dict[str, Any] = {
-    "kind": "movie",
-    "image_url": "https://image.tmdb.org/t/p/w1280/xJHokMbljvjADYdit5fK5VQsXEG.jpg",
-    "title": "星际穿越 (2014)",
-    "subtitle": "新增科幻电影 · 评分 8.5 · 2 小时 49 分",
+    "kind": "movie", "image_url": _SAMPLE_IMG, "title": "星际穿越 (2014)", "subtitle": "新增科幻电影 · 评分 8.5 · 2 小时 49 分",
     "rows": [
-        {"label": "画质", "value": "4K · 杜比视界 · HEVC"},
-        {"label": "音轨", "value": "国语 · 英语 Atmos"},
-        {"label": "字幕", "value": "简体中文"},
-        {"label": "文件", "value": "62.4 GB · 本地 + STRM"},
+        {"label": "画质", "value": "4K · 杜比视界 · HEVC"}, {"label": "音轨", "value": "国语 · 英语 Atmos"},
+        {"label": "字幕", "value": "简体中文"}, {"label": "文件", "value": "62.4 GB · 本地 + STRM"},
     ],
     "quotes": [{"lines": ["近未来的地球已不适合耕种。前宇航员库珀告别女儿，穿过土星旁的虫洞，为人类寻找新的家园。"], "expandable": False}],
     "footer": "客厅 Plex",
 }
-_SAMPLE_SUMMARY_CARD: dict[str, Any] = {
-    "kind": "summary",
-    "image_url": "https://image.tmdb.org/t/p/w1280/xJHokMbljvjADYdit5fK5VQsXEG.jpg",
-    "title": "新增 126 部影视",
-    "rows": [],
-    "quotes": [
-        {"heading": "电影 84 部", "lines": ["星际穿越 · 千与千寻 · 盗梦空间 · 寄生虫 · 让子弹飞 等"], "expandable": False},
-        {"heading": "电视剧 42 部 · 913 集", "lines": ["神探夏洛克 · 绝命毒师 · 琅琊榜 · 漫长的季节 · 黑镜 等"], "expandable": False},
-    ],
-    "footer": "客厅 Plex",
-}
-_SAMPLE_PLAY_CARD: dict[str, Any] = {
-    "kind": "play",
-    "image_url": "https://image.tmdb.org/t/p/w1280/xJHokMbljvjADYdit5fK5VQsXEG.jpg",
-    "title": "星际穿越 (2014)",
-    "subtitle": "小明开始播放",
-    "rows": [
-        {"label": "方式", "value": "直接播放 · 4K"},
-        {"label": "设备", "value": "Apple TV · Infuse"},
-        {"label": "地点", "value": "上海"},
-    ],
-    "quotes": [],
-    "footer": "客厅 Plex",
-}
-_SAMPLE_ALERT_CARD: dict[str, Any] = {
-    "kind": "alert",
-    "title": "网盘触发限流",
-    "subtitle": "已暂停播放，预计 18:30 恢复",
-    "rows": [
-        {"label": "范围", "value": "影响该网盘下的 STRM 播放"},
-        {"label": "建议", "value": "稍等自动恢复，无需重启服务"},
-    ],
-    "quotes": [],
-    "footer": "客厅 Plex",
-}
+_NOTIFICATION_SPECS: tuple[tuple[str, str, str, str, dict[str, Any]], ...] = (
+    (NOTICE_TYPE_INGEST, "入库", "入库通知", "电影或剧集入库就绪时发送，同一季多集自动合并", _SAMPLE_MOVIE_CARD),
+    (
+        NOTICE_TYPE_INGEST_SUMMARY, "入库", "大批入库汇总", "一次入库大量影视时合并发送汇总",
+        {
+            "kind": "summary", "image_url": _SAMPLE_IMG, "title": "新增 126 部影视", "rows": [],
+            "quotes": [
+                {"heading": "电影 84 部", "lines": ["星际穿越 · 千与千寻 · 盗梦空间 · 寄生虫 · 让子弹飞 等"], "expandable": False},
+                {"heading": "电视剧 42 部 · 913 集", "lines": ["神探夏洛克 · 绝命毒师 · 琅琊榜 · 漫长的季节 · 黑镜 等"], "expandable": False},
+            ],
+            "footer": "客厅 Plex",
+        },
+    ),
+    (
+        NOTICE_TYPE_PLAY, "播放", "播放通知", "成员开始或停止播放时发送",
+        {
+            "kind": "play", "image_url": _SAMPLE_IMG, "title": "星际穿越 (2014)", "subtitle": "小明开始播放",
+            "rows": [{"label": "方式", "value": "直接播放 · 4K"}, {"label": "设备", "value": "Apple TV · Infuse"}, {"label": "地点", "value": "上海"}],
+            "quotes": [], "footer": "客厅 Plex",
+        },
+    ),
+    (
+        NOTICE_TYPE_ALERT, "故障", "故障提醒", "网盘限流暂停或媒体库目录不可用时发送",
+        {
+            "kind": "alert", "title": "网盘触发限流", "subtitle": "已暂停播放，预计 18:30 恢复",
+            "rows": [{"label": "范围", "value": "影响该网盘下的 STRM 播放"}, {"label": "建议", "value": "稍等自动恢复，无需重启服务"}],
+            "quotes": [], "footer": "客厅 Plex",
+        },
+    ),
+)
 
 
 def _safe_public_url(raw: Any) -> Optional[str]:
@@ -163,76 +150,22 @@ def card_to_notification(
     )
 
 
-def _preferred_guid(guids: Any) -> Optional[str]:
-    if not isinstance(guids, Sequence) or isinstance(guids, (str, bytes)):
-        return None
-    cleaned = [g.strip().lower() for g in guids if isinstance(g, str) and g.strip()]
-    for prefix in ("tmdb://", "imdb://", "tvdb://"):
-        if hit := next((g for g in cleaned if g.startswith(prefix)), None):
-            return hit
-    return cleaned[0] if cleaned else None
-
-
 def extract_library_new_stat_items(payload: Mapping[str, Any]) -> tuple[list[str], int]:
-    """从 library.new 载荷提取按天去重的规范部键（电影按片、剧集按季）及无明细汇总的回退部数。"""
+    """单条入库按「类型、片名、年份、季」生成去重键，汇总直接累加 movie_count + show_count。"""
     extra = payload.get("Extra") if isinstance(payload.get("Extra"), Mapping) else {}
     meta = payload.get("Metadata") if isinstance(payload.get("Metadata"), Mapping) else {}
     card = extra.get("card") if isinstance(extra.get("card"), Mapping) else {}
     kind = str(extra.get("kind") or meta.get("type") or card.get("kind") or "").strip().lower()
-
-    def _movie_key(guids: Any, title: Any, year: Any) -> Optional[str]:
-        if gid := _preferred_guid(guids):
-            return f"movie:{gid}"
-        t, y = split_title_year(str(title or "").strip(), parse_optional_int(year))
-        return f"movie:{t.casefold()}:{y or ''}" if t else None
-
-    def _show_key(guids: Any, title: Any, year: Any, season: Any) -> Optional[str]:
-        sec = parse_optional_int(season)
-        sec_tag = f":s{sec}" if sec is not None else ""
-        if gid := _preferred_guid(guids):
-            return f"show:{gid}{sec_tag}"
-        t, y = split_title_year(str(title or "").strip(), parse_optional_int(year))
-        return f"show:{t.casefold()}:{y or ''}{sec_tag}" if t else None
-
     if kind == "summary":
-        keys: list[str] = []
-        if isinstance(raw_movies := extra.get("movies"), list):
-            for mv in raw_movies:
-                if isinstance(mv, Mapping) and (k := _movie_key(mv.get("guids"), mv.get("title"), mv.get("year"))):
-                    keys.append(k)
-        if isinstance(raw_shows := extra.get("shows"), list):
-            for sh in raw_shows:
-                if isinstance(sh, Mapping) and (k := _show_key(sh.get("guids"), sh.get("title"), sh.get("year"), sh.get("season"))):
-                    keys.append(k)
-        keys = list(dict.fromkeys(keys))
-        declared = (parse_optional_int(extra.get("movie_count")) or 0) + (parse_optional_int(extra.get("show_count")) or 0)
-        return keys, (max(0, declared - len(keys)) if declared > 0 else 0)
-
-    guids = extra.get("guids") or [g.get("id") for g in (meta.get("Guid") or ()) if isinstance(g, Mapping)]
+        return [], max(0, (parse_optional_int(extra.get("movie_count")) or 0) + (parse_optional_int(extra.get("show_count")) or 0))
     if kind == "movie":
-        k = _movie_key(guids, meta.get("title") or card.get("title"), meta.get("year"))
-        return ([k] if k else []), 0
+        title, year = split_title_year(str(meta.get("title") or card.get("title") or ""), parse_optional_int(meta.get("year")))
+        return ([f"movie:{title.casefold()}:{year or ''}"] if title else []), 0
     if kind in {"episode", "season", "show"}:
-        season = extra.get("season") if extra.get("season") is not None else meta.get("parentIndex")
-        show_title = meta.get("grandparentTitle") or meta.get("title") or card.get("title")
-        k = _show_key(guids, show_title, meta.get("year"), season)
-        return ([k] if k else []), 0
+        title, year = split_title_year(str(meta.get("grandparentTitle") or meta.get("title") or card.get("title") or ""), parse_optional_int(meta.get("year")))
+        season = parse_optional_int(extra.get("season") if extra.get("season") is not None else meta.get("parentIndex"))
+        return ([f"show:{title.casefold()}:{year or ''}:{'' if season is None else season}"] if title else []), 0
     return [], 0
-
-
-def _summary_item_count(card: Mapping[str, Any], extra: Optional[Mapping[str, Any]]) -> int:
-    if isinstance(extra, Mapping):
-        mc = parse_optional_int(extra.get("movie_count")) or 0
-        sc = parse_optional_int(extra.get("show_count")) or 0
-        if mc + sc > 0:
-            return mc + sc
-        movies = extra.get("movies") if isinstance(extra.get("movies"), list) else ()
-        shows = extra.get("shows") if isinstance(extra.get("shows"), list) else ()
-        if len(movies) + len(shows) > 0:
-            return len(movies) + len(shows)
-    if m := _SUMMARY_COUNT_RE.search(str(card.get("title") or "")):
-        return max(1, int(m.group(1)))
-    return 1
 
 
 def build_card_activity(
@@ -246,26 +179,16 @@ def build_card_activity(
 ) -> RecentCleanupActivity:
     """依据 Extra.card 构造面向界面的入库或故障动态：标题剥离年份、横图进 backdrop、汇总写真实部数。"""
     is_alert = kind == "server_alert"
-    raw_title = str(card.get("title") or "").strip() or ("服务故障" if is_alert else "新入库")
-    clean_title, act_year = split_title_year(raw_title, year)
+    clean_title, act_year = split_title_year(str(card.get("title") or "").strip() or ("服务故障" if is_alert else "新入库"), year)
     kind_raw = str(card.get("kind") or "").strip().lower()
     is_summary = (not is_alert) and kind_raw == "summary"
-    media_type: Optional[Literal["movie", "tv"]] = (
-        None
-        if (is_alert or is_summary)
-        else ("movie" if kind_raw == "movie" else ("tv" if kind_raw in {"episode", "season"} else None))
-    )
     subtitle = str(card.get("subtitle") or "").strip()
     rows = card.get("rows") if isinstance(card.get("rows"), list) else ()
     if is_alert:
-        if subtitle:
-            summary = subtitle
-        else:
-            row_vals = [v for row in rows if isinstance(row, Mapping) and (v := str(row.get("value") or "").strip())]
-            summary = "，".join(row_vals[:2]) if row_vals else "收到故障提醒"
+        row_vals = [v for row in rows if isinstance(row, Mapping) and (v := str(row.get("value") or "").strip())]
         return RecentCleanupActivity(
             activity_id=f"alert:{event_id}", kind="server_alert", title=clean_title, year=act_year,
-            media_type=None, summary=summary, completed_at=completed_at,
+            summary=subtitle or ("，".join(row_vals[:2]) if row_vals else "收到故障提醒"), completed_at=completed_at,
         )
     quality = next(
         (str(row.get("value") or "").strip() for row in rows if isinstance(row, Mapping) and str(row.get("label") or "").strip() == "画质"),
@@ -277,41 +200,26 @@ def build_card_activity(
         headings = [h for q in (card.get("quotes") if isinstance(card.get("quotes"), list) else ()) if isinstance(q, Mapping) and (h := str(q.get("heading") or "").strip())]
         base = "，".join(headings) if headings else "已入库"
         summary = f"{base}（{quality}）" if quality else base
-    # 通知卡片的 image_url 为 16:9 横图，仅入 backdrop，不放竖图字段 poster；汇总卡不用单片图冒充。
-    backdrop = None if is_summary else _safe_public_url(card.get("image_url"))
-    item_count = _summary_item_count(card, extra) if is_summary else 1
+    media_type: Optional[Literal["movie", "tv"]] = None if is_summary else ("movie" if kind_raw == "movie" else ("tv" if kind_raw in {"episode", "season"} else None))
+    item_count = max(1, (parse_optional_int(extra.get("movie_count")) or 0) + (parse_optional_int(extra.get("show_count")) or 0)) if (is_summary and isinstance(extra, Mapping)) else 1
     return RecentCleanupActivity(
         activity_id=f"ingest:{event_id}", kind="library_new", title=clean_title, year=None if is_summary else act_year,
-        media_type=media_type, poster=None, backdrop=backdrop, item_count=item_count,
-        summary=summary, completed_at=completed_at,
+        media_type=media_type, poster=None, backdrop=None if is_summary else _safe_public_url(card.get("image_url")),
+        item_count=item_count, summary=summary, completed_at=completed_at,
     )
 
 
 def build_plugin_notification_types() -> list[PluginNotificationType]:
     """静态声明 Cirvel 通知类型及入库、汇总、播放、故障卡片预览样本。"""
-    movie = card_to_notification(_SAMPLE_MOVIE_CARD, notice_type=NOTICE_TYPE_INGEST)
-    summary = card_to_notification(_SAMPLE_SUMMARY_CARD, notice_type=NOTICE_TYPE_INGEST_SUMMARY)
-    play = card_to_notification(_SAMPLE_PLAY_CARD, notice_type=NOTICE_TYPE_PLAY, subtitle_label="播放")
-    alert = card_to_notification(_SAMPLE_ALERT_CARD, notice_type=NOTICE_TYPE_ALERT, subtitle_label="故障")
-    assert movie is not None and summary is not None and play is not None and alert is not None
-    return [
-        PluginNotificationType(
-            type=NOTICE_TYPE_INGEST, name="入库通知", description="电影或剧集入库就绪时发送，同一季多集自动合并",
-            sample=PluginNotificationSample(title=movie.title, text=movie.content.plain_text(), image=movie.image, content=movie.content),
-        ),
-        PluginNotificationType(
-            type=NOTICE_TYPE_INGEST_SUMMARY, name="大批入库汇总", description="一次入库大量影视时合并发送汇总",
-            sample=PluginNotificationSample(title=summary.title, text=summary.content.plain_text(), image=summary.image, content=summary.content),
-        ),
-        PluginNotificationType(
-            type=NOTICE_TYPE_PLAY, name="播放通知", description="成员开始或停止播放时发送",
-            sample=PluginNotificationSample(title=play.title, text=play.content.plain_text(), image=play.image, content=play.content),
-        ),
-        PluginNotificationType(
-            type=NOTICE_TYPE_ALERT, name="故障提醒", description="网盘限流暂停或媒体库目录不可用时发送",
-            sample=PluginNotificationSample(title=alert.title, text=alert.content.plain_text(), image=alert.image, content=alert.content),
-        ),
-    ]
+    out: list[PluginNotificationType] = []
+    for ntype, sub_label, name, desc, sample_card in _NOTIFICATION_SPECS:
+        prep = card_to_notification(sample_card, notice_type=ntype, subtitle_label=sub_label)
+        assert prep is not None
+        out.append(PluginNotificationType(
+            type=ntype, name=name, description=desc,
+            sample=PluginNotificationSample(title=prep.title, text=prep.content.plain_text(), image=prep.image, content=prep.content),
+        ))
+    return out
 
 
 class IngestNotifyManager:
@@ -320,12 +228,8 @@ class IngestNotifyManager:
     def __init__(self, *, post_message_fn: Callable[..., Any], wake_worker: Callable[[], None] = lambda: None) -> None:
         self._post_message_fn, self._wake_worker = post_message_fn, wake_worker
         self._lock = threading.RLock()
-        self._enabled = False
-        self._play_enabled = False
-        self._alert_enabled = False
+        self._enabled = self._play_enabled = self._alert_enabled = False
         self._pending: deque[PreparedNotification] = deque()
-        self._seen_play_order: deque[str] = deque(maxlen=_MAX_SEEN_PLAY_EVENTS)
-        self._seen_play_set: set[str] = set()
 
     @property
     def enabled(self) -> bool:
@@ -344,19 +248,11 @@ class IngestNotifyManager:
 
     def is_event_enabled(self, event_type: str) -> bool:
         with self._lock:
-            if event_type == "library.new":
-                return self._enabled
-            if event_type in {"media.play", "media.stop"}:
-                return self._play_enabled
-            if event_type == "server.alert":
-                return self._alert_enabled
-            return False
+            return {"library.new": self._enabled, "media.play": self._play_enabled, "media.stop": self._play_enabled, "server.alert": self._alert_enabled}.get(event_type, False)
 
     def configure(self, *, enabled: bool, play_enabled: bool = False, alert_enabled: bool = False) -> None:
         with self._lock:
-            self._enabled = bool(enabled)
-            self._play_enabled = bool(play_enabled)
-            self._alert_enabled = bool(alert_enabled)
+            self._enabled, self._play_enabled, self._alert_enabled = bool(enabled), bool(play_enabled), bool(alert_enabled)
             if not (self._enabled or self._play_enabled or self._alert_enabled):
                 self._pending.clear()
 
@@ -364,30 +260,15 @@ class IngestNotifyManager:
         with self._lock:
             return bool(self._pending)
 
-    def enqueue_card(
-        self,
-        event_type: str,
-        card: Mapping[str, Any],
-        *,
-        fallback_server: Optional[str] = None,
-        event_id: Optional[str] = None,
-    ) -> bool:
-        """将卡片转为待发通知并入队，立刻返回；播放事件按 event_id 在内存去重。"""
+    def enqueue_card(self, event_type: str, card: Mapping[str, Any], *, fallback_server: Optional[str] = None) -> bool:
+        """将卡片转为待发通知并入队，立刻返回。"""
         if not self.is_event_enabled(event_type) or (route := _notice_route_for_card(event_type, card)) is None:
             return False
-        prepared = card_to_notification(card, notice_type=route[0], subtitle_label=route[1], fallback_footer=fallback_server)
-        if prepared is None:
+        if (prepared := card_to_notification(card, notice_type=route[0], subtitle_label=route[1], fallback_footer=fallback_server)) is None:
             return False
         with self._lock:
             if not self.is_event_enabled(event_type):
                 return False
-            if event_type in {"media.play", "media.stop"} and event_id:
-                if event_id in self._seen_play_set:
-                    return False
-                if len(self._seen_play_order) == self._seen_play_order.maxlen:
-                    self._seen_play_set.discard(self._seen_play_order.popleft())
-                self._seen_play_order.append(event_id)
-                self._seen_play_set.add(event_id)
             self._pending.append(prepared)
         self._wake_worker()
         return True

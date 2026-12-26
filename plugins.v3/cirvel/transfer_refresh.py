@@ -97,22 +97,16 @@ def _extract_tmdb_id(mediainfo: Any) -> Optional[int]:
 
 
 def _display_title_and_year(mediainfo: Any, mp_dir: str) -> tuple[str, Optional[int]]:
-    explicit_year = parse_positive_int(field_of(mediainfo, "year"))
-    if title := str(field_of(mediainfo, "title") or "").strip():
-        return split_title_year(title, explicit_year)
-    if title_year := str(field_of(mediainfo, "title_year") or "").strip():
-        return split_title_year(title_year, explicit_year)
+    year = parse_positive_int(field_of(mediainfo, "year"))
+    if raw := str(field_of(mediainfo, "title") or field_of(mediainfo, "title_year") or "").strip():
+        return split_title_year(raw, year)
     segs = path_parts(mp_dir)
     if len(segs) >= 2 and _SEASON_DIR_RE.match(segs[-1]):
-        show_name, year = split_title_year(segs[-2], explicit_year)
-        if m := _SEASON_NUM_RE.search(segs[-1]):
-            label = format_season_label(int(m.group(1))) or segs[-1]
-        elif segs[-1].strip().casefold() in {"specials", "sps", "特别篇"}:
-            label = "特别篇"
-        else:
-            label = segs[-1]
-        return f"{show_name} · {label}", year
-    return split_title_year(segs[-1] if segs else mp_dir, explicit_year)
+        show, y = split_title_year(segs[-2], year)
+        m = _SEASON_NUM_RE.search(segs[-1])
+        label = format_season_label(int(m.group(1))) if m else ("特别篇" if segs[-1].strip().casefold() in {"specials", "sps", "特别篇"} else segs[-1])
+        return f"{show} · {label or segs[-1]}", y
+    return split_title_year(segs[-1] if segs else mp_dir, year)
 
 
 def parse_transfer_complete(
@@ -320,7 +314,6 @@ class TransferRefreshManager:
         self._enabled = True
         self._pending_refreshes: dict[str, _PendingRefresh] = {}
         self._pending_verifies: dict[tuple[str, str, str], _PendingVerify] = {}
-        self._reported_unmatched_roots: set[str] = set()
         self._ignored_unmatched_roots: set[str] = set()
         self._unmatched_last_dir: dict[str, str] = {}
         self._root_cache: dict[tuple[str, str, Optional[MediaKind]], tuple[tuple[Any, ...], list[tuple[str, str, str]]]] = {}
@@ -350,33 +343,22 @@ class TransferRefreshManager:
             logger.warning(f"Cirvel 保存整理刷新提示记录失败：{exc}")
 
     def load_persisted(self, raw: Any) -> None:
-        items = self._attention.load(raw)
+        self._attention.load(raw)
         raw_ignored = raw.get("ignored_unmatched_roots") if isinstance(raw, dict) else ()
-        ignored = {
-            norm for r in (raw_ignored if isinstance(raw_ignored, list) else ())
-            if isinstance(r, str) and (norm := normalize_posix_path(r))
-        }
         with self._lock:
-            self._ignored_unmatched_roots = ignored
-            self._reported_unmatched_roots = {
-                norm for a in items
-                if a.item_id.startswith("refresh_unmatched:") and a.location and (norm := normalize_posix_path(a.location))
-            } | ignored
+            self._ignored_unmatched_roots = {
+                norm for r in (raw_ignored if isinstance(raw_ignored, list) else ())
+                if isinstance(r, str) and (norm := normalize_posix_path(r))
+            }
 
     def ignore_attention(self, item_id: str) -> bool:
         raw = item_id.strip()
-        att = self._attention.get(raw)
         if not self._attention.ignore(raw):
             return False
-        if raw.startswith("refresh_unmatched:"):
-            root = normalize_posix_path(raw.removeprefix("refresh_unmatched:")) or (
-                normalize_posix_path(att.location) if att and att.location else ""
-            )
-            if root:
-                with self._lock:
-                    self._ignored_unmatched_roots.add(root)
-                    self._reported_unmatched_roots.add(root)
-                    self._unmatched_last_dir.pop(root, None)
+        if raw.startswith("refresh_unmatched:") and (root := normalize_posix_path(raw.removeprefix("refresh_unmatched:"))):
+            with self._lock:
+                self._ignored_unmatched_roots.add(root)
+                self._unmatched_last_dir.pop(root, None)
         self._persist_log()
         return True
 
@@ -393,29 +375,14 @@ class TransferRefreshManager:
 
     def retry_attention(self, item_id: str) -> bool:
         """用户点击「重新检查」时将该目录重新放回待刷新队列，走同一条扫描与核对流程。"""
-        if not self.enabled:
+        if not self.enabled or (att := self._attention.get(raw := item_id.strip())) is None or not att.retryable or not att.location:
             return False
-        raw = item_id.strip()
-        att = self._attention.get(raw)
-        if att is None or not att.retryable or not att.location:
-            return False
-        loc = normalize_posix_path(att.location)
-        if not loc or loc == "/":
+        if not (loc := normalize_posix_path(att.location)) or loc == "/":
             return False
         now = self._clock()
-        persist = False
         with self._lock:
-            if raw.startswith("refresh_unmatched:"):
-                self._reported_unmatched_roots.discard(loc)
-                if loc in self._ignored_unmatched_roots:
-                    self._ignored_unmatched_roots.discard(loc)
-                    persist = True
-                mp_dir = self._unmatched_last_dir.get(loc) or loc
-            else:
-                mp_dir = loc
+            mp_dir = self._unmatched_last_dir.get(loc, loc) if raw.startswith("refresh_unmatched:") else loc
             self._pending_refreshes[mp_dir] = _PendingRefresh(mp_dir, None, att.title, set(), now, now, year=att.year)
-        if persist:
-            self._persist_log()
         self._wake_worker()
         return True
 
@@ -686,15 +653,11 @@ class TransferRefreshManager:
             )
             return
 
-        changed_ignored = False
         with self._lock:
-            self._reported_unmatched_roots.discard(target_root)
             self._unmatched_last_dir.pop(target_root, None)
-            if target_root in self._ignored_unmatched_roots:
-                self._ignored_unmatched_roots.discard(target_root)
-                changed_ignored = True
-        self._clear_notice(f"refresh_unmatched:{target_root}")
-        if changed_ignored:
+            removed_ig = target_root in self._ignored_unmatched_roots
+            self._ignored_unmatched_roots.discard(target_root)
+        if self._attention.clear(f"refresh_unmatched:{target_root}") or removed_ig:
             self._persist_log()
         now = self._clock()
         for target in targets:
@@ -723,14 +686,13 @@ class TransferRefreshManager:
                     ev.check_at = now + self._verify_delay_seconds
 
     def _report_unmatched_once(self, entry: _PendingRefresh, target_root: str, reason: str) -> None:
+        item_id = f"refresh_unmatched:{target_root}"
         with self._lock:
-            if target_root in self._ignored_unmatched_roots or target_root in self._reported_unmatched_roots:
+            if target_root in self._ignored_unmatched_roots or self._attention.get(item_id) is not None:
                 return
-            self._reported_unmatched_roots.add(target_root)
             self._unmatched_last_dir[target_root] = entry.mp_dir
         logger.warning(f"Cirvel 整理后刷新跳过未对应目录：{entry.mp_dir}（根目录 {target_root}）")
-        root_title = PurePosixPath(target_root).name or target_root
-        self._add_notice(f"refresh_unmatched:{target_root}", root_title, reason, target_root)
+        self._add_notice(item_id, PurePosixPath(target_root).name or target_root, reason, target_root)
 
     def _filter_missing(self, srv_name: str, items: Sequence[_PendingVerify], parts: Sequence[ActivePlexPart]) -> list[tuple[_PendingVerify, list[str]]]:
         seen = {fold_parts(path_parts(p.part_file)) for p in parts}

@@ -98,6 +98,7 @@ _CONFIG_CHECK_SECONDS = 60.0
 _PENDING_LIB_REFRESH_COOLDOWN_SECONDS = 15.0
 _STATUS_REFRESH_TIMEOUT_SECONDS = 6.0
 _CONN_PERSIST_MIN_INTERVAL = 5.0
+_MAX_SEEN_HOOK_EVENTS = 512
 
 
 def require_admin(payload=Depends(verify_token)):
@@ -193,6 +194,7 @@ class Cirvel(_PluginBase):
         self._last_server_uuid: Optional[str] = None
         self._last_server_name: Optional[str] = None
         self._last_conn_saved_at: float = 0.0
+        self._seen_hook_ids: dict[tuple[str, str], None] = {}
 
         self._host_compat = HostCompatStatus(history_deleted_supported=False, message=None)
         self._servers: dict[str, PlexServerStatus] = {}
@@ -284,6 +286,7 @@ class Cirvel(_PluginBase):
         with self._state_lock:
             self._ready = False
             self._initial_sync_done = False
+            self._seen_hook_ids.clear()
         if self.is_clone:
             self._enabled = False
             self._linked_cleanup_enabled = False
@@ -418,8 +421,6 @@ class Cirvel(_PluginBase):
             if leftovers := self._delete_sync.pending_dirs():
                 logger.warning(f"Cirvel 插件已停用，磁盘上仍有 {len(leftovers)} 个待清理空文件夹：{leftovers}")
             return
-
-        self._linked_cleanup.executor.ensure_stats_since_persisted()
 
         if want_test_notify:
             try:
@@ -813,6 +814,17 @@ class Cirvel(_PluginBase):
             },
         )
 
+    def _mark_hook_seen(self, hook_key: tuple[str, str]) -> None:
+        with self._state_lock:
+            self._seen_hook_ids[hook_key] = None
+            if len(self._seen_hook_ids) > _MAX_SEEN_HOOK_EVENTS:
+                self._seen_hook_ids.pop(next(iter(self._seen_hook_ids)))
+
+    def _hook_event_time(self, payload: Mapping[str, Any]) -> float:
+        extra = payload.get("Extra") if isinstance(payload.get("Extra"), Mapping) else {}
+        raw_ts = extra.get("time")
+        return float(raw_ts) if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) and raw_ts > 0 else float(self._clock())
+
     async def api_cirvel_hook(self, request: Request) -> JSONResponse:
         """POST /hook：接收 Cirvel 推送的 multipart/form-data 事件，存好任务才回 200。"""
         if err_resp := self._check_cirvel_request_auth(request):
@@ -830,80 +842,46 @@ class Cirvel(_PluginBase):
         except Exception:  # noqa: BLE001
             return JSONResponse(status_code=400, content={"error": "invalid_payload"})
 
+        hook_key = (server_uuid, event_id)
+        with self._state_lock:
+            if hook_key in self._seen_hook_ids:
+                return JSONResponse(status_code=200, content={"status": "accepted"})
+            ready = self._ready
+
         servers = self._get_servers_snapshot()
         matched = next((s for s in servers if s.server_id == server_uuid), None)
         server_label = matched.name if matched is not None else server_title
-        if event_type == "library.new":
-            with self._state_lock:
-                ready = self._ready
-            if not ready:
-                return JSONResponse(status_code=503, content={"error": "plugin_not_ready"})
+        if event_type in {"library.new", "media.play", "media.stop", "server.alert"}:
             await self._record_cirvel_contact(server_uuid, server_label)
-            # 补订阅处理每一条逐条入库事件（汇总不进补订阅，也不看是否带 card）。
-            if self._subscribe_backfill.enabled:
-                self._subscribe_backfill.enqueue_library_new(payload)
-            stat_keys, stat_extra = extract_library_new_stat_items(payload)
-            if stat_keys or stat_extra > 0:
-                await asyncio.to_thread(
-                    self._linked_cleanup.executor.record_added_titles,
-                    event_id=event_id,
-                    title_keys=stat_keys,
-                    extra_count=stat_extra,
-                )
-            # 有 Extra.card 才写「入库」动态并按开关发通知，两处共用最近动态的 event_id 去重。
-            if (card := extract_card(payload)) is not None:
-                extra = payload.get("Extra") if isinstance(payload.get("Extra"), Mapping) else {}
-                meta = payload.get("Metadata") if isinstance(payload.get("Metadata"), Mapping) else {}
-                raw_ts = extra.get("time")
-                completed_at = (
-                    float(raw_ts)
-                    if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) and raw_ts > 0
-                    else float(self._clock())
-                )
-                activity = build_card_activity(
-                    card,
-                    event_id=event_id,
-                    completed_at=completed_at,
-                    extra=extra,
-                    year=parse_optional_int(meta.get("year")),
-                )
-                is_new = await asyncio.to_thread(self._linked_cleanup.executor.add_recent, activity)
-                if is_new and self._ingest_notify.enabled:
-                    self._ingest_notify.enqueue_card(event_type, card, fallback_server=server_label)
-            return JSONResponse(status_code=200, content={"status": "accepted"})
-        if event_type in {"media.play", "media.stop"}:
-            await self._record_cirvel_contact(server_uuid, server_label)
-            if not self._ingest_notify.play_enabled:
+            if event_type in {"media.play", "media.stop"} and not self._ingest_notify.play_enabled:
                 return JSONResponse(status_code=200, content={"status": "ignored", "reason": "play_notify_disabled"})
-            with self._state_lock:
-                ready = self._ready
-            if not ready:
-                return JSONResponse(status_code=503, content={"error": "plugin_not_ready"})
-            if (card := extract_card(payload)) is None:
-                return JSONResponse(status_code=200, content={"status": "ignored", "reason": "no_card"})
-            self._ingest_notify.enqueue_card(event_type, card, fallback_server=server_label, event_id=event_id)
-            return JSONResponse(status_code=200, content={"status": "accepted"})
-        if event_type == "server.alert":
-            await self._record_cirvel_contact(server_uuid, server_label)
-            if not self._ingest_notify.alert_enabled:
+            if event_type == "server.alert" and not self._ingest_notify.alert_enabled:
                 return JSONResponse(status_code=200, content={"status": "ignored", "reason": "alert_notify_disabled"})
-            with self._state_lock:
-                ready = self._ready
             if not ready:
                 return JSONResponse(status_code=503, content={"error": "plugin_not_ready"})
-            if (card := extract_card(payload)) is None:
-                return JSONResponse(status_code=200, content={"status": "ignored", "reason": "no_card"})
-            extra = payload.get("Extra") if isinstance(payload.get("Extra"), Mapping) else {}
-            raw_ts = extra.get("time")
-            completed_at = (
-                float(raw_ts)
-                if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) and raw_ts > 0
-                else float(self._clock())
-            )
-            activity = build_card_activity(card, event_id=event_id, completed_at=completed_at, kind="server_alert")
-            is_new = await asyncio.to_thread(self._linked_cleanup.executor.add_recent, activity)
-            if is_new:
-                self._ingest_notify.enqueue_card(event_type, card, fallback_server=server_label)
+            card = extract_card(payload)
+            if event_type == "library.new":
+                if self._subscribe_backfill.enabled:
+                    self._subscribe_backfill.enqueue_library_new(payload)
+                stat_keys, stat_extra = extract_library_new_stat_items(payload)
+                if stat_keys or stat_extra > 0:
+                    await asyncio.to_thread(self._linked_cleanup.executor.record_added_titles, stat_keys, stat_extra)
+                if card is not None:
+                    extra = payload.get("Extra") if isinstance(payload.get("Extra"), Mapping) else {}
+                    meta = payload.get("Metadata") if isinstance(payload.get("Metadata"), Mapping) else {}
+                    activity = build_card_activity(card, event_id=event_id, completed_at=self._hook_event_time(payload), extra=extra, year=parse_optional_int(meta.get("year")))
+                    if await asyncio.to_thread(self._linked_cleanup.executor.add_recent, activity) and self._ingest_notify.enabled:
+                        self._ingest_notify.enqueue_card(event_type, card, fallback_server=server_label)
+            else:
+                if card is None:
+                    return JSONResponse(status_code=200, content={"status": "ignored", "reason": "no_card"})
+                if event_type == "server.alert":
+                    activity = build_card_activity(card, event_id=event_id, completed_at=self._hook_event_time(payload), kind="server_alert")
+                    if await asyncio.to_thread(self._linked_cleanup.executor.add_recent, activity):
+                        self._ingest_notify.enqueue_card(event_type, card, fallback_server=server_label)
+                else:
+                    self._ingest_notify.enqueue_card(event_type, card, fallback_server=server_label)
+            self._mark_hook_seen(hook_key)
             return JSONResponse(status_code=200, content={"status": "accepted"})
         if event_type != "media.deleted" or parsed_event is None:
             await self._record_cirvel_contact(server_uuid, server_label)
@@ -911,9 +889,6 @@ class Cirvel(_PluginBase):
         if not self._linked_cleanup.any_delete_enabled:
             await self._record_cirvel_contact(server_uuid, server_label)
             return JSONResponse(status_code=200, content={"status": "ignored", "reason": "linked_cleanup_disabled"})
-
-        with self._state_lock:
-            ready = self._ready
         if not ready:
             return JSONResponse(status_code=503, content={"error": "plugin_not_ready"})
 
@@ -941,6 +916,7 @@ class Cirvel(_PluginBase):
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"Cirvel 落盘删除事件任务失败：{type(exc).__name__}")
             return JSONResponse(status_code=503, content={"error": "storage_unavailable"})
+        self._mark_hook_seen(hook_key)
         return JSONResponse(status_code=200, content={"status": "accepted"})
 
     async def api_cirvel_release_list(self, request: Request) -> JSONResponse:
