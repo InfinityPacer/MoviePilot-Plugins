@@ -44,9 +44,9 @@ from .delete_sync import CachedLibraryContext, DeleteSyncManager, supports_histo
 from .downloader_bridge import DownloaderBridge
 from .ingest_notify import (
     IngestNotifyManager,
-    build_library_new_activity,
+    build_card_activity,
     build_plugin_notification_types,
-    should_notify_library_new,
+    extract_card,
 )
 from .linked_cleanup import DEFAULT_PROTECTED_TAGS, LinkedCleanupManager, format_size, parse_protected_tags
 from .plexmatch import PlexMatchManager
@@ -62,7 +62,6 @@ from .schemas import (
     HostCompatStatus,
     IngestNotifyStatus,
     IntegrationEvent,
-    NotifyTestRequest,
     PlexMatchBackfillSummary,
     PlexServerStatus,
     ReleaseConfirmRequest,
@@ -409,7 +408,10 @@ class Cirvel(_PluginBase):
             return
 
         if want_test_notify:
-            self._ingest_notify.enqueue_test(server_name=self._preferred_server_name())
+            try:
+                self._ingest_notify.send_test(server_name=self._preferred_server_name())
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"Cirvel 发送测试通知失败：{exc}")
 
         stop_event, wake_event = threading.Event(), threading.Event()
         with self._state_lock:
@@ -1125,17 +1127,22 @@ class Cirvel(_PluginBase):
             if not ready:
                 return JSONResponse(status_code=503, content={"error": "plugin_not_ready"})
             await self._record_cirvel_contact(server_uuid, server_label)
-            # 补订阅处理每一条逐条入库事件（汇总不进补订阅，也不看 notify 字段）。
+            # 补订阅处理每一条逐条入库事件（汇总不进补订阅，也不看是否带 card）。
             if self._subscribe_backfill.enabled:
                 self._subscribe_backfill.enqueue_library_new(payload)
-            # 通知与「入库」动态均只看契约里的 Extra.notify == True。
-            if should_notify_library_new(payload):
-                if self._ingest_notify.enabled:
-                    self._ingest_notify.enqueue_library_new(payload, event_id=event_id, server_name=server_label)
-                activity = build_library_new_activity(
-                    payload, event_id=event_id, server_name=server_label, now=float(self._clock())
+            # 有 Extra.card 才写「入库」动态并按开关发通知，两处共用最近动态的 event_id 去重。
+            if (card := extract_card(payload)) is not None:
+                extra = payload.get("Extra") if isinstance(payload.get("Extra"), Mapping) else {}
+                raw_ts = extra.get("time")
+                completed_at = (
+                    float(raw_ts)
+                    if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) and raw_ts > 0
+                    else float(self._clock())
                 )
-                await asyncio.to_thread(self._linked_cleanup.executor.add_recent, activity)
+                activity = build_card_activity(card, event_id=event_id, completed_at=completed_at)
+                is_new = await asyncio.to_thread(self._linked_cleanup.executor.add_recent, activity)
+                if is_new and self._ingest_notify.enabled:
+                    self._ingest_notify.enqueue_card(event_type, card, fallback_server=server_label)
             return JSONResponse(status_code=200, content={"status": "accepted"})
         if event_type != "media.deleted" or parsed_event is None:
             await self._record_cirvel_contact(server_uuid, server_label)
@@ -1361,20 +1368,16 @@ class Cirvel(_PluginBase):
                 return sorted(self._servers.keys())[0]
         return None
 
-    async def api_send_test_notification(
-        self,
-        request: Optional[NotifyTestRequest] = Body(default=None),
-    ) -> host_schemas.Response[dict[str, str]]:
+    async def api_send_test_notification(self) -> host_schemas.Response[dict[str, str]]:
         if self.is_clone or not self._enabled:
             return host_schemas.Response(success=False, message="插件未启用，无法发送测试通知", data={})
-        sample = request.sample if request is not None else "movie"
         server_name = self._preferred_server_name()
         try:
-            title = await asyncio.to_thread(self._ingest_notify.send_test, sample, server_name=server_name)
+            title = await asyncio.to_thread(self._ingest_notify.send_test, server_name=server_name)
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"Cirvel 发送测试通知失败：{exc}")
             return host_schemas.Response(success=False, message=f"发送测试通知失败：{exc}", data={})
-        return host_schemas.Response(success=True, message=f"已发送测试通知：{title}", data={"title": title, "sample": sample})
+        return host_schemas.Response(success=True, message=f"已发送测试通知：{title}", data={"title": title})
 
     async def api_release_preview(self) -> host_schemas.Response[ReleasePreviewData]:
         if self.is_clone:

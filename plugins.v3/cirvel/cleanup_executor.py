@@ -744,14 +744,14 @@ class CleanupExecutor:
         if self._attention.clear(*item_ids):
             self._persist_log()
 
-    def add_recent(self, activity: RecentCleanupActivity) -> None:
+    def add_recent(self, activity: RecentCleanupActivity) -> bool:
         """按同一次删除合并写入最近动态（Plex 按 request_id，历史页按短时间内的同主种哈希，入库按 event_id 去重）。"""
         mergeable_req = activity.activity_id.startswith("req:")
         mergeable_hash = activity.activity_id.startswith("hash:")
         dedup_ingest = activity.activity_id.startswith("ingest:")
         with self._lock:
             if dedup_ingest and any(item.activity_id == activity.activity_id for item in self._recent):
-                return
+                return False
             existing: Optional[RecentCleanupActivity] = None
             kept: list[RecentCleanupActivity] = []
             for item in self._recent:
@@ -763,6 +763,7 @@ class CleanupExecutor:
             kept.append(_merge_activities(existing, activity) if existing is not None else activity)
             self._recent = deque(kept[-_MAX_LOG_ITEMS:], maxlen=_MAX_LOG_ITEMS)
         self._persist_log()
+        return True
 
     def mark_event_processed(self, event_key: Optional[str]) -> None:
         if not event_key:
