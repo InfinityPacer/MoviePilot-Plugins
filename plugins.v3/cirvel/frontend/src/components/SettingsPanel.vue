@@ -1158,7 +1158,7 @@ defineExpose({
                     <label for="cv-linked-cleanup" class="cv-item-title cv-setting-label">联动清理</label>
                     <span class="cv-danger-tag">会删文件</span>
                   </div>
-                  <div class="cv-desc mt-1">Plex 删片后自动清理本地源文件、关联种子和整理记录，删除后无法恢复</div>
+                  <div class="cv-desc mt-1">Plex 删片后自动清理本地源文件、关联种子和整理记录，删除后无法恢复。装了同类插件请只留一个</div>
                 </div>
                 <VSwitch id="cv-linked-cleanup" v-model="draft.linkedCleanupEnabled" color="primary" hide-details />
               </div>
