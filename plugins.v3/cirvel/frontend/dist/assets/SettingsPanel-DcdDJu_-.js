@@ -1,6 +1,6 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
 import { u as useHostBridge, a as formatBytes, n as notifyCirvelStatusChanged, i as copyToClipboard, e as createCirvelApi, _ as _export_sfc } from './layout-CsNon5Zh.js';
-import { n as normalizeConfigDraft, c as cloneConfigDraft, f as formatMaskedKey, s as splitBreakablePath, a as serializeConfigPayload } from './pendingMeta-VOTWkCBC.js';
+import { n as normalizeConfigDraft, c as cloneConfigDraft, f as formatMaskedKey, s as splitBreakablePath, a as serializeConfigPayload } from './pendingMeta-BjFljZLA.js';
 
 function buildSamplePluginKey(_revision = 0) {
   return "";
