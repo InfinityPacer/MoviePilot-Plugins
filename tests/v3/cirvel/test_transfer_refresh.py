@@ -651,13 +651,42 @@ def test_same_name_folder_on_two_disks_and_unmatched_skip_whole_scan(tmp_path: P
     assert refresh_calls == []
     items = mgr.get_status().attention_items
     assert len(items) == 1 and items[0].retryable is True
+    assert items[0].item_id == f"refresh_unmatched:{local_root.as_posix()}" and items[0].location == local_root.as_posix()
 
-    # 同一未对应目录再次整理只提示一次。
-    assert mgr.ignore_attention(items[0].item_id) is True
-    mgr.enqueue_transfer_target(parse_transfer_complete(_transfer_event(str(new_ep), title="SharedShow")))
+    # 同一未对应目标根目录下再来另一部剧，仍只保留 1 条提示（例如 Emby 用户目录不刷屏）
+    other_ep = local_root / "AnotherEmbyShow (2025)" / "Season 01" / "AnotherEmbyShow - S01E01.mkv"
+    other_ep.parent.mkdir(parents=True)
+    other_ep.write_bytes(b"v")
+    mgr.enqueue_transfer_target(parse_transfer_complete(_transfer_event(str(other_ep), title="AnotherEmbyShow")))
     clock.advance(1.5)
     mgr.process_pending(servers=[srv], endpoints_by_name={srv.name: ep}, configured_local_roots=(str(local_root),))
-    assert mgr.get_status().attention_items == []
+    assert len(mgr.get_status().attention_items) == 1
+
+    # 忽略该根目录后持久化并在重启后生效，同一根目录下的新整理不再提示；另一个未对应根目录仍单独提示 1 条
+    persisted_log: list[dict[str, Any]] = []
+    mgr._save_log = persisted_log.append
+    assert mgr.ignore_attention(items[0].item_id) is True
+    assert persisted_log and local_root.as_posix() in persisted_log[-1]["ignored_unmatched_roots"]
+
+    mgr2 = TransferRefreshManager(client=client, clock=clock, debounce_seconds=1.0, verify_delay_seconds=10.0)
+    mgr2.load_persisted(persisted_log[-1])
+    third_ep = local_root / "ThirdEmbyShow (2025)" / "Season 01" / "ThirdEmbyShow - S01E01.mkv"
+    third_ep.parent.mkdir(parents=True)
+    third_ep.write_bytes(b"v")
+    mgr2.enqueue_transfer_target(parse_transfer_complete(_transfer_event(str(third_ep), title="ThirdEmbyShow")))
+    clock.advance(1.5)
+    mgr2.process_pending(servers=[srv], endpoints_by_name={srv.name: ep}, configured_local_roots=(str(local_root),))
+    assert mgr2.get_status().attention_items == []
+
+    other_root = tmp_path / "jellyfin" / "movies"
+    jf_mv = other_root / "JellyMovie (2025)" / "JellyMovie (2025).mkv"
+    jf_mv.parent.mkdir(parents=True)
+    jf_mv.write_bytes(b"v")
+    mgr2.enqueue_transfer_target(parse_transfer_complete(_transfer_event(str(jf_mv), title="JellyMovie", media_type=MediaType.MOVIE)))
+    clock.advance(1.5)
+    mgr2.process_pending(servers=[srv], endpoints_by_name={srv.name: ep}, configured_local_roots=(str(local_root), str(other_root)))
+    jf_items = mgr2.get_status().attention_items
+    assert len(jf_items) == 1 and jf_items[0].item_id == f"refresh_unmatched:{other_root.as_posix()}"
 
 
 def test_verify_once_and_manual_recheck_clears_attention(tmp_path: Path):

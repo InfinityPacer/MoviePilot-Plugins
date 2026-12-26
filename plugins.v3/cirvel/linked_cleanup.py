@@ -51,6 +51,7 @@ from .cleanup_executor import (
     query_transfer_history,
     query_transfer_history_by_text,
     sizes_match,
+    split_title_year,
     task_notice_id,
 )
 from .client import CirvelHttpClient, PlexServerEndpoint, fold_name, fold_parts, is_relative_to, is_vlib_path, normalize_posix_path, path_parts
@@ -70,10 +71,11 @@ from .schemas import (
     TaskHistoryItem,
     TaskTorrentItem,
 )
+from .subscribe_backfill import format_season_label
 
 __all__ = ["DEFAULT_PROTECTED_TAGS", "RETRY_INTERVAL_SECONDS", "LinkedCleanupManager", "format_size", "parse_protected_tags"]
 
-_MAX_DD_SNAPSHOTS = 500
+_MAX_DD_SNAPSHOTS = 50
 _HISTORY_SNAPSHOT_WAIT_SECONDS = 30.0
 _SORT_DESC = QuerySort(field=QuerySortField.ID, direction=QuerySortDirection.DESC)
 _EXTRA_DIR_NAMES: frozenset[str] = frozenset({
@@ -140,11 +142,14 @@ def _ends_with_segments(full_path: str, rel_path: str) -> bool:
 
 def _event_title(ev: IntegrationEvent, part: IntegrationEventPart) -> str:
     if (item := ev.item) is not None:
-        if item.type == "episode" and (show := item.show_title or item.title or ""):
-            se = f" S{item.season:02d}E{item.episode:02d}" if item.season is not None and item.episode is not None else (f" S{item.season:02d}" if item.season is not None else "")
-            return f"{show}{se}".strip()
+        if item.type == "episode" and (show := split_title_year(item.show_title or item.title or "")[0]):
+            if item.season is not None and item.episode is not None:
+                return f"{show} S{item.season:02d}E{item.episode:02d}"
+            if item.season is not None and (label := format_season_label(item.season)):
+                return f"{show} · {label}"
+            return show
         if item.title:
-            return f"{item.title} ({item.year})" if item.year else item.title
+            return split_title_year(item.title)[0]
     return PurePosixPath(normalize_posix_path(part.path)).name or part.path or ev.event_id
 
 
@@ -152,8 +157,9 @@ def _event_media_meta(ev: IntegrationEvent) -> tuple[Optional[str], Optional[int
     if (item := ev.item) is None:
         return None, None, None
     mtype: Optional[MediaTypeKind] = "tv" if item.type == "episode" else ("movie" if item.type == "movie" else None)
-    mtitle = (item.show_title or item.title) if item.type == "episode" else item.title
-    return (mtitle.strip() or None) if isinstance(mtitle, str) else None, item.year, mtype
+    raw_title = (item.show_title or item.title) if item.type == "episode" else item.title
+    mtitle, myear = split_title_year(raw_title or "", item.year) if isinstance(raw_title, str) else ("", item.year)
+    return (mtitle or None), myear, mtype
 
 
 def _verify_source_size(path: str, st: os.stat_result, expected_size: Optional[int]) -> None:
@@ -249,7 +255,6 @@ class LinkedCleanupManager:
         exclude_words_provider: Callable[[], Sequence[str]] = lambda: (),
         save_tasks: Callable[[list[dict[str, Any]]], None] = lambda _: None,
         save_processed_events: Callable[[list[str]], None] = lambda _: None,
-        save_download_deleted: Callable[[dict[str, dict[str, Any]]], None] = lambda _: None,
         save_state_log: Callable[[dict[str, Any]], None] = lambda _: None,
         save_cloud_mappings: Callable[[dict[str, Any]], None] = lambda _: None,
         wake_worker: Callable[[], None] = lambda: None,
@@ -261,7 +266,7 @@ class LinkedCleanupManager:
         self._servers_provider, self._roots_provider, self._exclude_words_provider = servers_provider, roots_provider, exclude_words_provider
         self._media_roots_provider = media_roots_provider or roots_provider
         self._delete_sync = delete_sync
-        self._save_download_deleted, self._wake_worker, self._clock = save_download_deleted, wake_worker, clock
+        self._wake_worker, self._clock = wake_worker, clock
         self._retry_interval = max(1.0, float(retry_interval_seconds))
         self._executor = CleanupExecutor(
             downloader_bridge=self._downloaders, get_history_fn=get_history_fn,
@@ -280,7 +285,7 @@ class LinkedCleanupManager:
             retry_interval_seconds=self._retry_interval,
         )
         self._lock, self._exec_lock = threading.RLock(), threading.Lock()
-        self._enabled, self._cloud_delete_enabled, self._dd_dirty = False, False, False
+        self._enabled, self._cloud_delete_enabled = False, False
         self._download_deleted: dict[str, DownloadDeletedTorrentSnapshot] = {}
 
     @property
@@ -335,22 +340,11 @@ class LinkedCleanupManager:
         *,
         raw_tasks: Any = None,
         raw_processed_events: Any = None,
-        raw_download_deleted: Any = None,
         raw_state_log: Any = None,
         raw_cloud_mappings: Any = None,
     ) -> None:
         self._executor.load_persisted(raw_tasks=raw_tasks, raw_processed_events=raw_processed_events, raw_state_log=raw_state_log)
         self._cloud_delete.load_persisted(raw_cloud_mappings)
-        dd: dict[str, DownloadDeletedTorrentSnapshot] = {}
-        for k, v in (raw_download_deleted.items() if isinstance(raw_download_deleted, dict) else ()):
-            if isinstance(k, str) and isinstance(v, dict):
-                try:
-                    snap = DownloadDeletedTorrentSnapshot.model_validate(v)
-                    dd[snap.hash.lower()] = snap
-                except Exception:  # noqa: BLE001
-                    continue
-        with self._lock:
-            self._download_deleted, self._dd_dirty = dd, False
 
     def get_status(self) -> LinkedCleanupStatus:
         tasks, attention, recent = self._executor.snapshot_state()
@@ -358,15 +352,9 @@ class LinkedCleanupManager:
 
     def has_pending_work(self) -> bool:
         kinds = self._active_task_kinds()
-        with self._lock:
-            if self._dd_dirty:
-                return True
         return bool(kinds) and self._executor.has_tasks(kinds=kinds, auto_only=True)
 
     def next_retry_wait_seconds(self) -> Optional[float]:
-        with self._lock:
-            if self._dd_dirty:
-                return 0.0
         kinds = self._active_task_kinds()
         return self._executor.next_wait_seconds(kinds=kinds) if kinds else None
 
@@ -421,7 +409,10 @@ class LinkedCleanupManager:
         """目录对应变化后，作废不再匹配当前目录对应的未完成删网盘与反向清 STRM 待办。"""
         removed = self._executor.cancel_tasks(
             lambda t: (t.kind == "cloud_delete" and not self._cloud_delete.current_mapping_for_task(t)[0])
-            or (t.kind == "cloud_strm_delete" and not self._cloud_delete.match_reverse_mappings(t.cloud_storage or "", t.cloud_path or ""))
+            or (
+                t.kind == "cloud_strm_delete"
+                and not self._cloud_delete.match_reverse_mappings(t.cloud_storage or "", t.cloud_path or "", server_key=t.server_key)
+            )
         )
         now = self._clock()
         for t in removed:
@@ -456,27 +447,13 @@ class LinkedCleanupManager:
             if len(self._download_deleted) > _MAX_DD_SNAPSHOTS:
                 for stale in sorted(self._download_deleted.values(), key=lambda x: x.recorded_at)[: len(self._download_deleted) - _MAX_DD_SNAPSHOTS]:
                     self._download_deleted.pop(stale.hash, None)
-            self._dd_dirty = True
-        self._wake_worker()
-
-    def _flush_dd(self) -> None:
-        with self._lock:
-            if not self._dd_dirty:
-                return
-            payload, self._dd_dirty = {k: v.model_dump(mode="json") for k, v in self._download_deleted.items()}, False
-        try:
-            self._save_download_deleted(payload)
-        except Exception as exc:  # noqa: BLE001
-            with self._lock:
-                self._dd_dirty = True
-            logger.warning(f"Cirvel 保存下载任务删除快照失败：{exc}")
 
     def enqueue_history_deleted(self, event_data: Any) -> bool:
-        """历史页删源成功后建本地收尾任务，删网盘文件且命中目录对应时建反向移 Plex STRM 任务。"""
+        """历史页删源（含已不在）后建本地收尾任务，删网盘文件且命中目录对应时按 Plex 各自建反向移 STRM 任务。"""
         data = as_mapping(event_data)
         now, hid = self._clock(), parse_optional_int(data.get("history_id"))
         new_tasks: list[CleanupTask] = []
-        if self.enabled and str(data.get("source_status") or "").strip().lower() == "deleted":
+        if self.enabled and str(data.get("source_status") or "").strip().lower() in {"deleted", "already_missing"}:
             src = normalize_posix_path(str(data.get("src") or ""))
             if src and is_local_storage(str(data.get("src_storage") or "").strip() or None):
                 src_sz, src_dev, src_ino = extract_fileitem_meta(data.get("src_fileitem"))
@@ -490,13 +467,19 @@ class LinkedCleanupManager:
         if self.cloud_delete_enabled and str(data.get("destination_status") or "").strip().lower() in {"deleted", "already_missing"}:
             dest = normalize_posix_path(str(data.get("dest") or ""))
             dest_storage = str(data.get("dest_storage") or "").strip()
-            if dest and dest_storage and not is_local_storage(dest_storage) and self._cloud_delete.match_reverse_mappings(dest_storage, dest):
-                suffix = hashlib.sha1(f"{dest_storage}:{dest}".encode("utf-8")).hexdigest()[:8]
-                new_tasks.append(CleanupTask(
-                    task_id=f"revstrm:{hid or 0}:{int(now * 1000)}:{suffix}", kind="cloud_strm_delete", phase="waiting",
-                    title=PurePosixPath(dest).stem or PurePosixPath(dest).name or dest, created_at=now,
-                    cloud_storage=self._cloud_delete.resolve_storage_id(dest_storage), cloud_path=dest, history_id=hid,
-                ))
+            if dest and dest_storage and not is_local_storage(dest_storage):
+                if rev_maps := self._cloud_delete.match_reverse_mappings(dest_storage, dest):
+                    suffix = hashlib.sha1(f"{dest_storage}:{dest}".encode("utf-8")).hexdigest()[:8]
+                    resolved_storage = self._cloud_delete.resolve_storage_id(dest_storage)
+                    title, rev_year = split_title_year(PurePosixPath(dest).stem or PurePosixPath(dest).name or dest)
+                    server_keys = self._cloud_delete.reverse_target_server_keys(rev_maps)
+                    for idx, srv_key in enumerate(server_keys):
+                        tid = f"revstrm:{hid or 0}:{int(now * 1000)}:{suffix}" if len(server_keys) == 1 else f"revstrm:{hid or 0}:{int(now * 1000)}:{suffix}:s{idx}"
+                        new_tasks.append(CleanupTask(
+                            task_id=tid, kind="cloud_strm_delete", phase="waiting",
+                            title=title, year=rev_year, created_at=now, server_key=srv_key,
+                            cloud_storage=resolved_storage, cloud_path=dest, history_id=hid,
+                        ))
         if not new_tasks:
             return False
         self._executor.accept_tasks(new_tasks)
@@ -570,7 +553,7 @@ class LinkedCleanupManager:
                         ev_gk = f"req:{server_key}:{ev.request_id}" if ev.request_id else f"ev:{event_key}"
                         self._executor.add_attention(
                             item_id=build_attention_notice_id(ev_gk, str(exc), fallback_id=f"cloud:{event_key}:{idx}"),
-                            title=_event_title(ev, sp), category=exc.category,
+                            title=_event_title(ev, sp), year=myear, category=exc.category,
                             reason=str(exc), location=exc.location or sp.path, size=sp.size, retryable=False,
                         )
                         continue
@@ -601,7 +584,6 @@ class LinkedCleanupManager:
 
     def process_pending(self, *, should_stop: Callable[[], bool] = lambda: False, after_task: Callable[[], None] = lambda: None) -> None:
         with self._exec_lock:
-            self._flush_dd()
             kinds = self._active_task_kinds()
             if not kinds or should_stop():
                 return
@@ -611,7 +593,19 @@ class LinkedCleanupManager:
             rev_tasks = [t for tid in due_ids if (t := self._executor.get_task(tid)) is not None and t.kind == "cloud_strm_delete"]
             if rev_tasks:
                 self._cloud_delete.prepare_reverse_batch(rev_tasks, batch=cloud_batch)
+            spawned_ids: list[str] = []
+
+            def _spawn(children: Sequence[CleanupTask]) -> None:
+                self._executor.accept_tasks(children)
+                self._cloud_delete.prepare_reverse_batch(children, batch=cloud_batch)
+                spawned_ids.extend(c.task_id for c in children)
+
             for tid in due_ids:
+                if should_stop() or not self._active_task_kinds():
+                    return
+                self._run_task(tid, get_inv=get_inv, peek_inv=peek_inv, cloud_batch=cloud_batch, should_stop=should_stop, spawn_tasks=_spawn)
+                after_task()
+            for tid in spawned_ids:
                 if should_stop() or not self._active_task_kinds():
                     return
                 self._run_task(tid, get_inv=get_inv, peek_inv=peek_inv, cloud_batch=cloud_batch, should_stop=should_stop)
@@ -625,6 +619,7 @@ class LinkedCleanupManager:
         peek_inv: Callable[[], Optional[DownloaderInventory]],
         cloud_batch: CloudDeleteBatchState,
         should_stop: Callable[[], bool],
+        spawn_tasks: Optional[Callable[[Sequence[CleanupTask]], None]] = None,
     ) -> None:
         task = self._executor.get_task(task_id)
         if task is None or should_stop() or task.kind not in self._active_task_kinds():
@@ -642,6 +637,7 @@ class LinkedCleanupManager:
                 else:
                     finished, activity = self._cloud_delete.execute_reverse_strm_task(
                         task, batch=cloud_batch, should_stop=should_stop, is_task_active=self._executor.is_task_active,
+                        spawn_tasks=spawn_tasks,
                     )
                     if finished:
                         self._executor.finish_task(task, activity=activity)
@@ -659,7 +655,7 @@ class LinkedCleanupManager:
                 )
             except PermanentBlockError as exc:
                 self._executor.finish_task(task, notice=AttentionItem(
-                    item_id=task_notice_id(task, str(exc)), title=task.title, category=exc.category, reason=str(exc),
+                    item_id=task_notice_id(task, str(exc)), title=task.title, year=task.year, category=exc.category, reason=str(exc),
                     location=exc.location or task.part_path or task.cloud_path, size=exc.size if exc.size is not None else task.part_size, retryable=False, created_at=self._clock(),
                 ))
             except Exception as exc:  # noqa: BLE001
@@ -691,7 +687,7 @@ class LinkedCleanupManager:
                 self._executor.defer_task(task, str(exc), category="downloader_offline")
         except PermanentBlockError as exc:
             self._executor.finish_task(task, notice=AttentionItem(
-                item_id=task_notice_id(task, str(exc)), title=task.title, category=exc.category, reason=str(exc),
+                item_id=task_notice_id(task, str(exc)), title=task.title, year=task.year, category=exc.category, reason=str(exc),
                 location=exc.location or task.part_path or task.history_src, size=exc.size if exc.size is not None else task.part_size, retryable=False, created_at=self._clock(),
             ))
         except Exception as exc:  # noqa: BLE001

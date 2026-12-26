@@ -510,3 +510,112 @@ def test_reverse_strm_batch_scans_each_library_once_for_24_eps_same_item_multi_v
     assert list_counts["1"] == 2
     assert deleted == [("602", 6003)]
     assert plugin.get_status().linked_cleanup.tasks == []
+
+
+def test_reverse_strm_two_plex_servers_identical_paths_independent_and_no_repeat_on_retry() -> None:
+    """两台 Plex 挂相同 /strm 路径时分别判断唯一并各自移除；单台多匹配/故障/403 不影响另一台，重试不重复已完成的服务器。"""
+    chain = _FakeCloudChain()
+    clock_box = [1_767_000_000.0]
+    srv1 = PlexServerStatus(
+        name="HomePlex", host="http://plex1:32400", server_id="srv-1",
+        libraries=[PlexLibraryInfo(id="1", title="Movies", type="movie", locations=["/strm/movies"], is_multi_root=False)],
+        libraries_synced_at=clock_box[0],
+    )
+    srv2 = PlexServerStatus(
+        name="RemotePlex", host="http://plex2:32400", server_id="srv-2",
+        libraries=[PlexLibraryInfo(id="1", title="Movies", type="movie", locations=["/strm/movies"], is_multi_root=False)],
+        libraries_synced_at=clock_box[0],
+    )
+    servers = [srv1, srv2]
+    endpoints = {
+        "HomePlex": PlexServerEndpoint("HomePlex", "http://plex1:32400", "tok1"),
+        "RemotePlex": PlexServerEndpoint("RemotePlex", "http://plex2:32400", "tok2"),
+    }
+    plex1_meta = [
+        # SamePath：两台各 1 个相同路径 STRM -> 两台各自移除
+        {"ratingKey": "10", "title": "SamePath", "year": 2024, "Media": [
+            {"id": 1001, "Part": [{"id": 1001, "file": "/strm/movies/SamePath (2024)/SamePath (2024).strm"}]},
+        ]},
+        # OneDup：HomePlex 有 2 个匹配（歧义阻断），RemotePlex 只有 1 个（照常移除）
+        {"ratingKey": "11", "title": "OneDup", "year": 2024, "Media": [
+            {"id": 1011, "Part": [{"id": 1011, "file": "/strm/movies/OneDup (2024)/OneDup (2024).strm"}]},
+            {"id": 1012, "Part": [{"id": 1012, "file": "/strm/movies/OneDup (2024)/OneDup (2024).mkv.strm"}]},
+        ]},
+        # OneFails：HomePlex 成功，RemotePlex 先 500 再 403，重试时 HomePlex 不重复 DELETE
+        {"ratingKey": "12", "title": "OneFails", "year": 2024, "Media": [
+            {"id": 1021, "Part": [{"id": 1021, "file": "/strm/movies/OneFails (2024)/OneFails (2024).strm"}]},
+        ]},
+    ]
+    plex2_meta = [
+        {"ratingKey": "20", "title": "SamePath", "year": 2024, "Media": [
+            {"id": 2001, "Part": [{"id": 2001, "file": "/strm/movies/SamePath (2024)/SamePath (2024).strm"}]},
+        ]},
+        {"ratingKey": "21", "title": "OneDup", "year": 2024, "Media": [
+            {"id": 2011, "Part": [{"id": 2011, "file": "/strm/movies/OneDup (2024)/OneDup (2024).strm"}]},
+        ]},
+        {"ratingKey": "22", "title": "OneFails", "year": 2024, "Media": [
+            {"id": 2021, "Part": [{"id": 2021, "file": "/strm/movies/OneFails (2024)/OneFails (2024).strm"}]},
+        ]},
+    ]
+    remote_fail_mode = {"code": 500}
+    deleted: list[tuple[str, str, int]] = []
+
+    def plex_handler(method: str, host: str, path: str, _q: dict[str, Any], hdrs: dict[str, str]):
+        if method == "GET" and path == "/library/sections/1/all":
+            meta = plex1_meta if host == "plex1" else plex2_meta
+            return 200, {"MediaContainer": {"totalSize": len(meta), "size": len(meta), "Metadata": meta}}
+        if method == "DELETE" and "/media/" in path:
+            assert hdrs.get("X-Cirvel-Skip-Hook") == "1"
+            p = path.strip("/").split("/")
+            rk, mid = p[2], int(p[4])
+            if host == "plex2" and rk == "22" and remote_fail_mode["code"] != 200:
+                return remote_fail_mode["code"], ""
+            deleted.append((host, rk, mid))
+            return 200, ""
+        return 404, {}
+
+    plugin, _, _ = _make_reverse_plugin(plex_handler, chain, servers=servers, endpoints=endpoints, clock_box=clock_box)
+    plugin._linked_cleanup.cloud_delete.save_mappings([
+        CloudPathMappingInput(plex_prefix="/strm/movies", storage="u115-1", cloud_prefix="/115/movies", server_id="srv-1"),
+        CloudPathMappingInput(plex_prefix="/strm/movies", storage="u115-1", cloud_prefix="/115/movies", server_id="srv-2"),
+    ])
+
+    # 1. SamePath：两台相同路径各自唯一移除，同批只查 1 次网盘严格查询
+    before_strict = len(chain.strict_calls)
+    assert plugin._linked_cleanup.enqueue_history_deleted(
+        {"history_id": 501, "dest_storage": "u115-1", "dest": "/115/movies/SamePath (2024)/SamePath (2024).mkv", "destination_status": "deleted"}
+    ) is True
+    plugin._linked_cleanup.process_pending()
+    assert deleted == [("plex1", "10", 1001), ("plex2", "20", 2001)]
+    assert len(chain.strict_calls) - before_strict == 1
+    assert plugin.get_status().linked_cleanup.attention_items == []
+
+    # 2. OneDup：HomePlex 2 个匹配阻断并写明 HomePlex，RemotePlex 照常移除
+    deleted.clear()
+    assert plugin._linked_cleanup.enqueue_history_deleted(
+        {"history_id": 502, "dest_storage": "u115-1", "dest": "/115/movies/OneDup (2024)/OneDup (2024).mkv", "destination_status": "deleted"}
+    ) is True
+    plugin._linked_cleanup.process_pending()
+    assert deleted == [("plex2", "21", 2011)]
+    dup_atts = [a for a in plugin.get_status().linked_cleanup.attention_items if "OneDup" in a.title]
+    assert len(dup_atts) == 1 and "HomePlex" in dup_atts[0].reason and "2 个匹配" in dup_atts[0].reason
+
+    # 3. OneFails：HomePlex 成功，RemotePlex 先 500 自动重试变成 403 手动重试；重试 RemotePlex 时 HomePlex 不重复执行
+    deleted.clear()
+    assert plugin._linked_cleanup.enqueue_history_deleted(
+        {"history_id": 503, "dest_storage": "u115-1", "dest": "/115/movies/OneFails (2024)/OneFails (2024).mkv", "destination_status": "deleted"}
+    ) is True
+    plugin._linked_cleanup.process_pending()
+    assert deleted == [("plex1", "12", 1021)]
+
+    remote_fail_mode["code"] = 403
+    clock_box[0] += 60.0
+    plugin._linked_cleanup.process_pending()
+    assert deleted == [("plex1", "12", 1021)]
+    r403 = next(a for a in plugin.get_status().linked_cleanup.attention_items if "RemotePlex" in a.reason and "允许删除媒体" in a.reason)
+
+    remote_fail_mode["code"] = 200
+    assert plugin.api_retry_task(CleanupTaskActionRequest(task_id=r403.item_id)).success is True
+    plugin._linked_cleanup.process_pending()
+    assert deleted == [("plex1", "12", 1021), ("plex2", "22", 2021)]
+    assert plugin.get_status().linked_cleanup.tasks == []

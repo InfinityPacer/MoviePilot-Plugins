@@ -43,6 +43,7 @@ from .cleanup_executor import (
     query_transfer_history,
     record_media_type,
     sizes_match,
+    split_title_year,
 )
 from .client import (
     SUPPORTED_SECTION_TYPES,
@@ -56,7 +57,7 @@ from .client import (
     normalize_posix_path,
     path_parts,
 )
-from .delete_sync import DeleteSyncManager, MediaKind
+from .delete_sync import _SEASON_DIR_RE, DeleteSyncManager, MediaKind
 from .downloader_bridge import (
     DownloaderBridge,
     DownloaderInventory,
@@ -83,7 +84,7 @@ from .schemas import (
 )
 
 DEFAULT_RELEASE_MIN_DAYS = 7
-_CHECK_RESULT_MAX_AGE_SECONDS = 7200.0
+_CHECK_RESULT_MAX_AGE_SECONDS = 86400.0
 _MAX_CONCURRENT_WAIT_PLEX = 5
 _WAIT_PLEX_POLL_SECONDS = 5.0
 _WAIT_PLEX_RESCAN_SECONDS = 120.0
@@ -373,6 +374,15 @@ class _PlexReleaseIndex:
         return local_hit, chosen, failed_parts[chosen.part_id]
 
 
+def _count_kept_titles(paths: set[str]) -> int:
+    """按作品部数统计保留本地条目：季文件夹下多集按同一剧集归为 1 部，其余按文件计数。"""
+    titles: set[str] = set()
+    for p in paths:
+        segs = path_parts(p)
+        titles.add("/" + "/".join(segs[:-2]) if (len(segs) >= 3 and _SEASON_DIR_RE.match(segs[-2])) else p)
+    return len(titles)
+
+
 class ReleaseLocalManager:
     """释放本地核心管理器：条件评估、接口处理与四步持久化状态机。"""
 
@@ -514,9 +524,19 @@ class ReleaseLocalManager:
         with self._lock:
             return ReleaseLocalStatus(
                 enabled=self._enabled, confirmed=self._confirmed, min_seeding_days=self._min_seeding_days,
+                kept_local_count=_count_kept_titles(self._kept_local_paths),
                 active_jobs=sorted((j.model_copy(deep=True) for j in self._active_jobs.values()), key=lambda x: x.created_at),
                 small_confirm_items=sorted((s.model_copy(deep=True) for s in self._small_confirm_items.values()), key=lambda x: x.created_at, reverse=True),
             )
+
+    def restore_kept_local(self) -> int:
+        """恢复全部保留本地记录，使其重新进入后续候选清单，不直接创建删除任务。"""
+        with self._lock:
+            restored = _count_kept_titles(self._kept_local_paths)
+            if self._kept_local_paths:
+                self._kept_local_paths.clear()
+                self._persist_locked()
+            return restored
 
     def _active_wait_plex_count_locked(self) -> int:
         return sum(1 for j in self._active_jobs.values() if j.phase == "wait_plex" and not j.strm_missing_paused)
@@ -529,7 +549,7 @@ class ReleaseLocalManager:
                 return out
             for item in self._small_confirm_items.values():
                 out.append(AttentionItem(
-                    item_id=f"release_small:{item.group_id}", title=item.title, category="release_confirm",
+                    item_id=f"release_small:{item.group_id}", title=item.title, year=item.year, category="release_confirm",
                     reason=item.reason, size=item.local_size, retryable=False, created_at=item.created_at,
                 ))
             for job in self._active_jobs.values():
@@ -538,7 +558,7 @@ class ReleaseLocalManager:
                 if not job.strm_missing_paused and job.wait_started_at is not None and (now - job.wait_started_at) < _WAIT_ATTENTION_THRESHOLD_SECONDS:
                     continue
                 out.append(AttentionItem(
-                    item_id=f"release_job:{job.job_id}", title=job.title, category="manual_check",
+                    item_id=f"release_job:{job.job_id}", title=job.title, year=job.year, category="manual_check",
                     reason=job.last_error, retryable=True, created_at=job.created_at,
                 ))
         return out
@@ -584,30 +604,77 @@ class ReleaseLocalManager:
             self._clear_group_notices(gid)
         return self.get_status()
 
-    def decide_small_group(self, group_id: str, action: Literal["force_release", "keep_local"]) -> bool:
+    def decide_small_group(
+        self,
+        group_id: str,
+        action: Literal["force_release", "keep_local"],
+    ) -> Literal["not_found", "kept_local", "started", "expired_wait_next", "changed_wait_next"]:
         gid = group_id.strip().removeprefix("release_small:")
         if not gid:
-            return False
+            return "not_found"
+        now = self._clock()
         with self._lock:
             item = self._small_confirm_items.pop(gid, None)
             if item is None:
-                return False
+                return "not_found"
             pkey = self._paths_key(item.local_paths)
-            if action == "force_release":
-                if pkey:
-                    self._confirmed_small_groups[pkey] = dict(item.strm_sizes)
-                for p in item.local_paths:
-                    self._kept_local_paths.discard(p)
-            else:
+            if action == "keep_local":
                 self._keep_paths_locked(item.local_paths, drop_group_id=gid)
+                self._persist_locked()
+                return "kept_local"
+            if pkey:
+                self._confirmed_small_groups[pkey] = dict(item.strm_sizes)
+            for p in item.local_paths:
+                self._kept_local_paths.discard(p)
+            can_start = self._enabled and self._confirmed
+            is_fresh = (now - float(item.checked_at)) <= _CHECK_RESULT_MAX_AGE_SECONDS
+            target_server_id = item.server_id or (self._cached_groups[gid].server_id if gid in self._cached_groups else None)
             self._persist_locked()
-            return True
+
+        if not is_fresh:
+            return "expired_wait_next"
+        if not can_start:
+            return "changed_wait_next"
+
+        groups, _ = self._evaluate_for_servers(target_server_id)
+        group = next((g for g in groups if g.group_id == gid), None)
+        if (
+            group is None
+            or self._paths_key([f.local_mp_path for f in group.files]) != pkey
+            or sum(f.local_size for f in group.files) != item.local_size
+            or {str(f.strm_part_id) for f in group.files} != set(item.strm_sizes.keys())
+        ):
+            return "changed_wait_next"
+
+        with self._lock:
+            local_paths = [f.local_mp_path for f in group.files]
+            if (
+                not self._enabled
+                or not self._confirmed
+                or any(p in self._kept_local_paths for p in local_paths)
+                or any(j.group_id == gid for j in self._active_jobs.values())
+                or any(p in {jf.local_mp_path for j in self._active_jobs.values() for jf in j.files} for p in local_paths)
+            ):
+                return "changed_wait_next"
+            job = ReleaseJob(
+                job_id=f"rel:{group.group_id}:{int(now * 1000)}", group_id=group.group_id, title=group.title,
+                year=group.year, media_type=group.media_type, poster=group.poster,
+                server_id=group.server_id, server_name=group.server_name,
+                checked_at=item.checked_at, created_at=now, phase="delete_media", files=list(group.files),
+            )
+            self._active_jobs[job.job_id] = job
+            self._cached_groups.pop(gid, None)
+            self._confirmed_small_groups.pop(pkey, None)
+            self._persist_locked()
+
+        self._wake_worker()
+        return "started"
 
     def ignore_item(self, item_id: str) -> bool:
         """忽略释放本地的任意「需要处理」项，将该组本地媒体库文件路径记入保留本地。"""
         raw = item_id.strip()
         if raw.startswith("release_small:"):
-            return self.decide_small_group(raw, "keep_local")
+            return self.decide_small_group(raw, "keep_local") != "not_found"
         for prefix in _NOTICE_PREFIXES:
             if raw.startswith(prefix):
                 if not (gid := raw.removeprefix(prefix)):
@@ -865,10 +932,14 @@ class ReleaseLocalManager:
     ) -> _CandidateGroup:
         specs = [self._make_file_spec(e) for e in entries]
         head = entries[0]
+        clean_title, parsed_year = split_title_year(
+            str(head.rec.title or "").strip() or PurePosixPath(head.dest).stem,
+            parse_optional_int(head.rec.year),
+        )
         return _CandidateGroup(
             group_id=group_id,
-            title=str(head.rec.title or "").strip() or PurePosixPath(head.dest).stem,
-            year=parse_optional_int(head.rec.year), media_type=head.mtype,
+            title=clean_title,
+            year=parsed_year, media_type=head.mtype,
             poster=str(head.rec.image or "").strip() or None,
             server_id=specs[0].plex_server_id, server_name=specs[0].plex_server_name,
             seeding_seconds=seeding_seconds, torrent_names=[t.name or t.hash for t in torrents],
@@ -1017,7 +1088,7 @@ class ReleaseLocalManager:
             if notice_spec is not None:
                 with self._lock:
                     self._notice_paths[group_id] = local_paths
-                self._executor.add_attention(item_id=f"{notice_spec[0]}{group_id}", title=group.title, category="manual_check", reason=notice_spec[1], retryable=False)
+                self._executor.add_attention(item_id=f"{notice_spec[0]}{group_id}", title=group.title, year=group.year, category="manual_check", reason=notice_spec[1], retryable=False)
             return 200, {"status": "skipped", "reasons": sorted(non_ok)}
 
         total_local = total_cloud = 0
@@ -1039,6 +1110,7 @@ class ReleaseLocalManager:
             if smaller and self._confirmed_small_groups.get(pkey) != strm_sizes:
                 self._small_confirm_items[group_id] = ReleaseSmallConfirmItem(
                     group_id=group_id, title=group.title, year=group.year, media_type=group.media_type, poster=group.poster,
+                    server_id=group.server_id,
                     local_size=total_local, cloud_size=total_cloud, checked_at=checked_at, strm_sizes=strm_sizes,
                     local_paths=local_paths,
                     reason=f"网盘版本（{format_size(total_cloud)}）比本地文件（{format_size(total_local)}）小，确认后再释放本地文件",
@@ -1099,7 +1171,7 @@ class ReleaseLocalManager:
     def _reverify_before_delete(self, job: ReleaseJob, get_inv: Callable[[], DownloaderInventory]) -> Optional[str]:
         now = self._clock()
         if (now - float(job.checked_at)) > _CHECK_RESULT_MAX_AGE_SECONDS:
-            return "网盘校验结果已超过 2 小时"
+            return "网盘校验结果已超过 24 小时"
         recs: dict[int, Any] = {}
         for f in job.files:
             rec = self._get_history_fn(f.history_id)
@@ -1251,7 +1323,7 @@ class ReleaseLocalManager:
                 is_queued = job.phase == "delete_media" and not any(f.media_deleted for f in job.files)
                 if is_queued and slots_full:
                     if (self._clock() - float(job.checked_at)) > _CHECK_RESULT_MAX_AGE_SECONDS:
-                        self._drop_job_quietly(job, "网盘校验结果已超过 2 小时")
+                        self._drop_job_quietly(job, "网盘校验结果已超过 24 小时")
                     continue
                 self._step_job(job, get_inv=get_inv, peek_inv=peek_inv, should_stop=should_stop)
 
@@ -1285,7 +1357,7 @@ class ReleaseLocalManager:
                     if not stat.S_ISREG(st.st_mode) or st.st_size != f.local_size:
                         self._finish_job(job)
                         self._executor.add_attention(
-                            item_id=f"release_changed:{job.job_id}", title=job.title, category="manual_check",
+                            item_id=f"release_changed:{job.job_id}", title=job.title, year=job.year, category="manual_check",
                             reason=f"本地媒体库文件「{PurePosixPath(f.local_mp_path).name}」大小已变化，已停止本组释放，请手动核对",
                             location=f.local_mp_path, size=st.st_size if stat.S_ISREG(st.st_mode) else None, retryable=False,
                         )
@@ -1372,7 +1444,7 @@ class ReleaseLocalManager:
                 except PermanentBlockError as exc:
                     self._finish_job_stopped(job)
                     self._executor.add_attention(
-                        item_id=f"release_block:{job.job_id}", title=job.title, category=exc.category,
+                        item_id=f"release_block:{job.job_id}", title=job.title, year=job.year, category=exc.category,
                         reason=str(exc), location=exc.location, size=exc.size, retryable=False,
                     )
                     return

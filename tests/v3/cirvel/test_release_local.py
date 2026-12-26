@@ -523,32 +523,29 @@ def test_release_small_cloud_confirm_stale_dedup_and_four_step_restart_recovery(
     g_small = next(g for g in groups if g["files"][0]["strm_part_id"] == 21)
     g_move = next(g for g in groups if g["files"][0]["strm_part_id"] == 22)
 
-    # 1. checked_at 超 2 小时 -> 200 忽略不建单
+    # 1. checked_at 超 24 小时 -> 200 忽略不建单（3 小时内仍有效）
     r_stale = client.post(
         "/api/v1/plugin/Cirvel/release/result",
-        json={"server_uuid": known_uuid, "group_id": g_small["group_id"], "checked_at": int(now_box[0] - 7300), "files": [{"strm_part_id": 21, "status": "ok", "size": 5000}]},
+        json={"server_uuid": known_uuid, "group_id": g_small["group_id"], "checked_at": int(now_box[0] - 86500), "files": [{"strm_part_id": 21, "status": "ok", "size": 5000}]},
         headers=auth,
     )
     assert r_stale.status_code == 200 and r_stale.json()["reason"] == "stale_check"
 
-    # 2. 网盘比本地小（3000 < 5000）-> 绝不自动释放，进入 release_confirm 待确认
+    # 2. 网盘比本地小（3000 < 5000，且 3 小时前的检查结果仍在 24 小时内）-> 绝不自动释放，进入 release_confirm 待确认
     r_sm = client.post(
         "/api/v1/plugin/Cirvel/release/result",
-        json={"server_uuid": known_uuid, "group_id": g_small["group_id"], "checked_at": int(now_box[0]), "files": [{"strm_part_id": 21, "status": "ok", "size": 3000}]},
+        json={"server_uuid": known_uuid, "group_id": g_small["group_id"], "checked_at": int(now_box[0] - 10800), "files": [{"strm_part_id": 21, "status": "ok", "size": 3000}]},
         headers=auth,
     )
     assert r_sm.status_code == 200 and r_sm.json()["status"] == "needs_confirmation"
     assert d1.exists() and s1.exists()
     assert any(a.category == "release_confirm" for a in p1.get_status().linked_cleanup.attention_items)
 
-    # 用户点「仍然释放」-> 下次拉清单重新出现，再次收到 ok 后正式接受建单（重复投递去重）
-    assert client.post("/api/v1/plugin/Cirvel/release/confirm-small", json={"group_id": g_small["group_id"], "action": "force_release"}).json()["success"] is True
-    r_acc = client.post(
-        "/api/v1/plugin/Cirvel/release/result",
-        json={"server_uuid": known_uuid, "group_id": g_small["group_id"], "checked_at": int(now_box[0]), "files": [{"strm_part_id": 21, "status": "ok", "size": 3000}]},
-        headers=auth,
-    )
-    assert r_acc.status_code == 200 and r_acc.json()["status"] == "accepted"
+    # 用户点「仍然释放」且结果 <= 24 小时、条件仍满足 -> 直接建释放任务并唤醒，不必等下一轮；重投 /release/result 去重
+    r_force = client.post("/api/v1/plugin/Cirvel/release/confirm-small", json={"group_id": g_small["group_id"], "action": "force_release"})
+    assert r_force.status_code == 200 and r_force.json()["success"] is True
+    assert "已开始释放" in r_force.json()["message"]
+    assert len(r_force.json()["data"]["active_jobs"]) == 1
     r_dup = client.post(
         "/api/v1/plugin/Cirvel/release/result",
         json={"server_uuid": known_uuid, "group_id": g_small["group_id"], "checked_at": int(now_box[0]), "files": [{"strm_part_id": 21, "status": "ok", "size": 3000}]},
@@ -702,7 +699,7 @@ def test_release_pauses_and_recovers_when_strm_vanishes_midway_and_drops_before_
     assert dest.exists() and src.exists() and plugin._release_local.get_status().active_jobs == []
     assert plugin.get_status().linked_cleanup.attention_items == []
 
-    # 校验结果超 2 小时过期同样静默取消不打扰
+    # 校验结果超 24 小时过期同样静默取消不打扰（超过 2 小时仍有效）
     state["strm_ok"] = True
     gid = client.post("/api/v1/plugin/Cirvel/release/list", json={"server_uuid": known_uuid}, headers=auth).json()["groups"][0]["group_id"]
     assert client.post(
@@ -710,10 +707,36 @@ def test_release_pauses_and_recovers_when_strm_vanishes_midway_and_drops_before_
         json={"server_uuid": known_uuid, "group_id": gid, "checked_at": int(now_box[0]), "files": [{"strm_part_id": 21, "status": "ok", "size": 4000}]},
         headers=auth,
     ).status_code == 200
-    now_box[0] += 7300.0
+    now_box[0] += 86500.0
     plugin._release_local.process_active_jobs()
     assert dest.exists() and src.exists() and plugin._release_local.get_status().active_jobs == []
     assert plugin.get_status().linked_cleanup.attention_items == []
+
+    # C. 仍然释放遇到超 24 小时或条件变化（例如加了 H&R）不立刻建单，应答写明等下一轮
+    admin_client = _mount_plugin(plugin, token_user=SimpleNamespace(super_user=True))
+    gid = client.post("/api/v1/plugin/Cirvel/release/list", json={"server_uuid": known_uuid}, headers=auth).json()["groups"][0]["group_id"]
+    assert client.post(
+        "/api/v1/plugin/Cirvel/release/result",
+        json={"server_uuid": known_uuid, "group_id": gid, "checked_at": int(now_box[0]), "files": [{"strm_part_id": 21, "status": "ok", "size": 2000}]},
+        headers=auth,
+    ).json()["status"] == "needs_confirmation"
+    now_box[0] += 86500.0
+    r_exp = admin_client.post("/api/v1/plugin/Cirvel/release/confirm-small", json={"group_id": gid, "action": "force_release"})
+    assert r_exp.status_code == 200 and r_exp.json()["success"] is True
+    assert "超过 24 小时" in r_exp.json()["message"] and r_exp.json()["data"]["active_jobs"] == []
+
+    # 重新收到更小结果，此时给种子加上 H&R 令条件不再满足 -> 点「仍然释放」不立刻建单，应答写明条件已变化等下一轮
+    assert client.post(
+        "/api/v1/plugin/Cirvel/release/result",
+        json={"server_uuid": known_uuid, "group_id": gid, "checked_at": int(now_box[0]), "files": [{"strm_part_id": 21, "status": "ok", "size": 1500}]},
+        headers=auth,
+    ).json()["status"] == "needs_confirmation"
+    qb.torrents["h-vs"]["tags"] = "H&R"
+    r_chg = admin_client.post("/api/v1/plugin/Cirvel/release/confirm-small", json={"group_id": gid, "action": "force_release"})
+    assert r_chg.status_code == 200 and r_chg.json()["success"] is True
+    assert "条件已变化" in r_chg.json()["message"] and r_chg.json()["data"]["active_jobs"] == []
+    qb.torrents["h-vs"]["tags"] = ""
+    plugin._release_local._confirmed_small_groups.clear()
 
     # B. 恢复后正常动手：Step 1 删完本地视频进入 wait_plex，此时 STRM 暂时消失 -> 停在 wait_plex 每 10 分钟重查，绝不放弃也不删源文件
     state["strm_ok"] = True
@@ -1077,10 +1100,30 @@ def test_both_switches_step4_retry_isolation_companion_history_ignore_and_confir
     assert len(admin_client.post("/api/v1/plugin/Cirvel/release/list", json={"server_uuid": known_uuid}, headers=auth).json()["groups"]) == 3
     assert admin_client.post("/api/v1/plugin/Cirvel/release/confirm", json={"keep_local_group_ids": [gid_c]}).status_code == 200
     assert dc.as_posix() in plugin._release_local._kept_local_paths
+    assert plugin.get_status().release_local.kept_local_count == 1
     # 模拟用户事后从 qB 删掉 KeepFilmC 的种子 -> 变为无种子单文件，因按文件路径保留，绝不会重新进释放清单！
     qb.torrents.pop("h-dc", None)
     groups = admin_client.post("/api/v1/plugin/Cirvel/release/list", json={"server_uuid": known_uuid}, headers=auth).json()["groups"]
     assert all(g["files"][0]["strm_part_id"] != 23 for g in groups) and len(groups) == 2
+
+    # 保留本地可全部恢复（管理员鉴权）：多集季目录按 1 部计；恢复后重新进清单，不建删除任务也不删文件
+    plugin._release_local._kept_local_paths.update({
+        "/media/tv/KeptShow (2024)/Season 01/KeptShow - S01E01.mkv",
+        "/media/tv/KeptShow (2024)/Season 01/KeptShow - S01E02.mkv",
+    })
+    assert plugin.get_status().release_local.kept_local_count == 2
+    non_admin_client = _mount_plugin(plugin, token_user=SimpleNamespace(super_user=False))
+    assert non_admin_client.post("/api/v1/plugin/Cirvel/release/restore-kept").status_code == 403
+    r_restore = admin_client.post("/api/v1/plugin/Cirvel/release/restore-kept")
+    assert r_restore.status_code == 200 and r_restore.json()["success"] is True
+    assert "2 部" in r_restore.json()["message"] and r_restore.json()["data"]["kept_local_count"] == 0
+    assert r_restore.json()["data"]["active_jobs"] == [] and dc.exists()
+    groups_after_restore = admin_client.post("/api/v1/plugin/Cirvel/release/list", json={"server_uuid": known_uuid}, headers=auth).json()["groups"]
+    assert any(g["files"][0]["strm_part_id"] == 23 for g in groups_after_restore) and len(groups_after_restore) == 3
+    # 恢复后重新保留 KeepFilmC 以继续验证剩余两组释放流程
+    assert admin_client.post("/api/v1/plugin/Cirvel/release/confirm", json={"keep_local_group_ids": [next(g["group_id"] for g in groups_after_restore if g["files"][0]["strm_part_id"] == 23)]}).status_code == 200
+    groups = admin_client.post("/api/v1/plugin/Cirvel/release/list", json={"server_uuid": known_uuid}, headers=auth).json()["groups"]
+    assert len(groups) == 2
 
     gid_a = next(g["group_id"] for g in groups if g["files"][0]["strm_part_id"] == 21)
     gid_b = next(g["group_id"] for g in groups if g["files"][0]["strm_part_id"] == 22)
@@ -1382,8 +1425,13 @@ def test_release_300_jobs_concurrency_limit_2min_rescan_wait_attention_and_defau
     assert {"Edge_1", "Edge_2", "Edge_3", "Edge_4", "Edge_5"}.issubset(att_titles2)
     assert scan_count_by_rk["4"] >= 2
 
-    # Tick 3 (+7000s，总计 > 2 小时)：排队中的 Edge_7 检查结果过期 -> 静默取消不删本地文件、不进需要处理
+    # Tick 3 (+7000s，总计 ~2 小时仍在 24 小时有效期内)：排队中的 Edge_7 仍留在队列中；推进到 > 24 小时后静默取消
     now_box2[0] += 7000.0
+    p2._release_local.process_active_jobs()
+    assert (lib2 / "Edge_7 (2024)" / "Edge_7 (2024).mp4").exists()
+    assert any(j.title == "Edge_7" for j in p2._release_local.get_status().active_jobs)
+
+    now_box2[0] += 80000.0
     p2._release_local.process_active_jobs()
     assert (lib2 / "Edge_7 (2024)" / "Edge_7 (2024).mp4").exists()
     assert not any(j.title == "Edge_7" for j in p2._release_local.get_status().active_jobs)

@@ -128,26 +128,23 @@ def test_out_of_box_status_page_copy_and_clone_rejection() -> None:
             assert len(resp.data.connection.plugin_key) == 48
             assert resp.data.connection.connected is False
             assert saved_cfgs and saved_cfgs[-1]["plugin_key"] == resp.data.connection.plugin_key
-
-            page_text = "\n".join(el["props"]["text"] for el in plugin.get_page())
-            assert "BadTokenPlex" in page_text and "令牌" in page_text
-            assert "尚未收到 Cirvel 消息" in page_text and "集成" in page_text and "MoviePilot" in page_text
-            for forbidden in (
-                "官方 Plex", "支持事件同步", "正在拉取", "游标", "遗漏",
-                "请刷新", "点击刷新", "重新刷新", "刷新状态", "手动删除", "脱钩", "卡住", "24 小时", "；", ";",
-            ):
-                assert forbidden not in page_text
+            assert Cirvel.plugin_desc == "删片联动清理、释放本地空间、入库同步与通知"
+            assert plugin.get_page() is None
+            srv_by_name = {s.name: s for s in resp.data.servers}
+            assert "BadTokenPlex" in srv_by_name and srv_by_name["BadTokenPlex"].libraries_error and "令牌" in srv_by_name["BadTokenPlex"].libraries_error
+            assert resp.data.connection.connected is False
         finally:
             plugin.stop_service()
 
-    # 分身实例不启动后台并在状态页明确提示不支持分身
+    # 分身实例不启动后台、状态关闭、接口拒绝分身操作
     clone, _a2, _s2 = _make_plugin(handler)
     clone.is_clone = True
     clone.init_plugin({"enabled": True})
     assert clone.get_state() is False
     assert clone.get_service() == []
     assert clone._worker_thread is None
-    assert "不支持分身" in "\n".join(el["props"]["text"] for el in clone.get_page())
+    assert clone.get_page() is None
+    assert clone.api_regenerate_key().success is False
 
 
 def test_plugin_key_lifecycle_auto_generate_persist_and_regenerate() -> None:
@@ -182,10 +179,13 @@ def test_plugin_key_lifecycle_auto_generate_persist_and_regenerate() -> None:
             assert len(key1) == 48 and persisted_cfg["plugin_key"] == key1
             assert persisted_cfg["regenerate_key"] is False
             form_elements, form_model = p1.get_form()
-            form_json = json.dumps(form_elements, ensure_ascii=False)
-            assert '"model": "plugin_key"' in form_json and '"readonly": true' in form_json
-            assert '"model": "regenerate_key"' in form_json and "MoviePilot" in form_json
-            assert form_model["plugin_key"] == key1 and form_model["regenerate_key"] is False
+            assert form_elements is None
+            assert form_model["plugin_key"] == key1
+            assert form_model["enabled"] is True
+            assert form_model["ingest_notify_enabled"] is False
+            assert form_model["play_notify_enabled"] is False
+            assert form_model["alert_notify_enabled"] is False
+            assert "regenerate_key" not in form_model and "send_test_notify" not in form_model
         finally:
             p1.stop_service()
 
@@ -372,8 +372,9 @@ def test_reload_never_leaves_duplicate_workers_and_disable_warns_leftover_dirs(t
         store["pending_cleanups"] = [{"mp_dir": str(leftover), "created_dirs": [str(leftover)], "recreated_at": 100.0}]
         plugin.init_plugin({"enabled": False})
         try:
-            page_text = "\n".join(el["props"]["text"] for el in plugin.get_page())
-            assert str(leftover) in page_text and "重新启用" in page_text and "手动删除" not in page_text
+            st_off = plugin.get_status()
+            assert st_off.enabled is False and plugin.get_page() is None
+            assert [i.mp_dir for i in st_off.delete_sync.pending_cleanups] == [str(leftover)]
         finally:
             plugin.stop_service()
 
@@ -393,8 +394,8 @@ def test_disables_delete_protection_when_host_lacks_dest_field() -> None:
             status = plugin.get_status()
             assert status.host_compat.history_deleted_supported is False
             assert status.delete_sync.active is False
-            page_text = "\n".join(el["props"]["text"] for el in plugin.get_page())
-            assert "升级 MoviePilot" in page_text and "HistoryDeletedEventData" not in page_text
+            assert status.host_compat.message and "升级 MoviePilot" in status.host_compat.message
+            assert "HistoryDeletedEventData" not in status.host_compat.message
         finally:
             plugin.stop_service()
 
@@ -497,14 +498,23 @@ def test_connection_contact_persisted_across_restart_and_async_callbacks() -> No
         try:
             assert p1.get_status().linked_cleanup.enabled is False
             assert p1.get_status().linked_cleanup.protected_tags == ["H&R"]
-            assert "尚未收到 Cirvel 消息" in "\n".join(el["props"]["text"] for el in p1.get_page())
+            assert p1.get_status().connection.connected is False
             asyncio.run(p1._record_cirvel_contact("srv-lc", "MainPlex", force_persist=True))
             assert p1.get_status().connection.connected is True
             assert p1.get_status().connection.last_message_at == 1766700000.0
         finally:
             p1.stop_service()
 
-        # 重启后最近连接时间与服务器名称仍在，页面正确展示且大小格式化无分号
+        # 重启后最近连接时间与服务器名称仍在；容量格式统一一位小数且整数不带尾零
+        from app.plugins.cirvel.cleanup_executor import format_size
+
+        assert format_size(512) == "512 B"
+        assert format_size(1024) == "1 KB"
+        assert format_size(4 * 1024**3) == "4 GB"
+        assert format_size(2 * 1024**3 + 512 * 1024**2) == "2.5 GB"
+        assert format_size(int(4.2 * 1024**3)) == "4.2 GB"
+        assert format_size(int(16.1 * 1024**3)) == "16.1 GB"
+
         p2, _, _ = _make_plugin(handler, store=shared_store, clock=lambda: clock_box[0])
         p2.systemconfig = MagicMock()
         p2.systemconfig.get.return_value = []
@@ -515,19 +525,7 @@ def test_connection_contact_persisted_across_restart_and_async_callbacks() -> No
             assert st.connection.connected is True
             assert st.connection.last_message_at == 1766700000.0
             assert st.connection.last_server_name == "MainPlex"
-
-            p2._linked_cleanup.executor.add_attention(
-                item_id="att-size-fmt",
-                title="BigMovie",
-                reason="发现疑似改名的种子，未自动清理",
-                location="/downloads/BigMovie.mkv",
-                size=2 * 1024 * 1024 * 1024 + 512 * 1024 * 1024,
-                retryable=False,
-            )
-            page_text = "\n".join(el["props"]["text"] for el in p2.get_page())
-            assert "已收到 Cirvel 消息" in page_text and "MainPlex" in page_text
-            assert "2.50 GB" in page_text and "字节" not in page_text
-            assert "；" not in page_text and ";" not in page_text
+            assert p2.get_page() is None
         finally:
             p2.stop_service()
 

@@ -423,14 +423,12 @@ def _make_manager(
         exclude_words_provider=lambda: list(exclude_words or ()),
         save_tasks=_save_t,
         save_processed_events=lambda p: data.__setitem__("processed", p),
-        save_download_deleted=lambda p: data.__setitem__("dd", p),
         save_state_log=lambda p: data.__setitem__("log", p),
         clock=lambda: now_box[0],
     )
     mgr.load_persisted(
         raw_tasks=data.get("tasks"),
         raw_processed_events=data.get("processed"),
-        raw_download_deleted=data.get("dd"),
         raw_state_log=data.get("log"),
     )
     mgr.configure(enabled=True, protected_tags=["H&R"] if protected_tags is None else protected_tags)
@@ -1042,14 +1040,15 @@ def test_history_deleted_cross_seed_unwant_remove_and_protected_retry(tmp_path: 
     mgr, _ = _make_manager(helper, clock_box=clock_box)
 
     assert mgr.enqueue_history_deleted({"history_id": 1, "src": e1.as_posix(), "src_storage": "local", "source_status": "not_requested"}) is False
+    assert mgr.enqueue_history_deleted({"history_id": 2, "src": e1.as_posix(), "src_storage": "local", "source_status": "failed"}) is False
     assert mgr.enqueue_history_deleted({"history_id": 101, "src": e1.as_posix(), "src_storage": "local", "source_status": "deleted"}) is True
     mgr.process_pending()
     assert qb.set_files_calls == [("h-hs-qb", [0], 0)] and tr.unwanted_calls == []
     assert "h-hs-qb" in qb.torrents and "h-hs-tr" in tr.torrents and jpg.exists()
 
-    # 删完最后一集 E02：无标签 qB 种子移除，但因 H&R 种子还在同目录，poster.jpg 与目录保留！
+    # 删完最后一集 E02（source_status=already_missing 与 deleted 同样清理辅种）：无标签 qB 移除，H&R 留在同目录保护 poster.jpg
     e2.unlink()
-    assert mgr.enqueue_history_deleted({"history_id": 102, "src": e2.as_posix(), "src_storage": "local", "source_status": "deleted"}) is True
+    assert mgr.enqueue_history_deleted({"history_id": 102, "src": e2.as_posix(), "src_storage": "local", "source_status": "already_missing"}) is True
     mgr.process_pending()
     assert "h-hs-qb" not in qb.torrents and "h-hs-tr" in tr.torrents and jpg.exists()
 
@@ -1535,6 +1534,17 @@ def test_history_deleted_cleans_rule4_cross_seed_copy_via_download_deleted_snaps
     clock_box[0] += 600.0
     mgr.process_pending()
     assert not hr_pack.exists() and tr.torrents == {}
+
+    # 下载任务删除快照只放内存、最多留最近 50 条、不落库也不存在 _flush_dd
+    assert not hasattr(mgr, "_flush_dd") and not hasattr(mgr, "_save_download_deleted")
+    for idx in range(60):
+        clock_box[0] += 1.0
+        mgr.record_download_deleted({
+            "hash": f"h-cap-{idx:02d}",
+            "torrents": [{"downloader": "qb", "hash": f"h-cap-{idx:02d}", "title": f"Pack.{idx:02d}", "size": 1000 + idx}],
+        })
+    assert len(mgr._download_deleted) == 50
+    assert "h-cap-09" not in mgr._download_deleted and "h-cap-10" in mgr._download_deleted and "h-cap-59" in mgr._download_deleted
 
 
 def test_strm_delete_without_local_remaining_matches_by_folder_and_stem_without_cloud_mapping(tmp_path: Path) -> None:

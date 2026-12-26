@@ -19,7 +19,7 @@ from app.chain.subscribe import SubscribeChain
 from app.schemas.types import MediaSource, MediaType
 from app.sdk.logging import logger
 
-from .cleanup_executor import as_mapping, parse_optional_int, parse_positive_int
+from .cleanup_executor import as_mapping, parse_optional_int, parse_positive_int, split_title_year
 from .client import CirvelHttpClient, PlexClientError, PlexServerEndpoint, PlexShowSummary, fold_name, parse_plex_guids
 from .schemas import PlexServerStatus, SubscribeBackfillActivity, SubscribeBackfillStatus
 
@@ -62,10 +62,11 @@ def format_episode_ranges(episodes: Sequence[int]) -> str:
     return f"已有{span}，不再重复下载" if span else ""
 
 
-def _subscription_title(subscribe: Any) -> str:
-    name = str(subscribe.name or "").strip() or f"订阅 #{subscribe.id}"
+def _subscription_title(subscribe: Any) -> tuple[str, Optional[int]]:
+    raw_name = str(subscribe.name or "").strip() or f"订阅 #{subscribe.id}"
+    name, year = split_title_year(raw_name, parse_positive_int(subscribe.year))
     label = format_season_label(subscribe.season)
-    return f"{name} {label}" if label else name
+    return (f"{name} · {label}" if label else name), year
 
 
 def _show_matches_subscription(show: PlexShowSummary, subscribe: Any) -> bool:
@@ -198,10 +199,14 @@ class SubscribeBackfillManager:
         if not nums:
             return None
         now = self._clock()
+        sub_title, sub_year = _subscription_title(subscribe)
+        poster = str(subscribe.poster or "").strip() or None
         activity = SubscribeBackfillActivity(
             activity_id=f"sub:{subscribe.id}:{int(now * 1000)}",
             subscribe_id=int(subscribe.id),
-            title=_subscription_title(subscribe),
+            title=sub_title,
+            year=sub_year,
+            poster=poster,
             season=subscribe.season,
             episodes=nums,
             summary=format_episode_ranges(nums),
