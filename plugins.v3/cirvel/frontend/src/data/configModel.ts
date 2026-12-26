@@ -19,12 +19,12 @@ export interface CirvelConfigDraft {
   pluginKey: string
 }
 
-/** 统一脱敏展示 48 位密钥：显示前 8 位与后 4 位。 */
+/** 统一脱敏展示 48 位密钥：显示前 8 位与后 4 位，中间 6 个圆点避免窄卡折行。 */
 export function formatMaskedKey(raw: string, revealed: boolean): string {
   if (!raw) return ''
   if (revealed) return raw
   if (raw.length <= 14) return raw
-  return `${raw.slice(0, 8)}••••••••••••${raw.slice(-4)}`
+  return `${raw.slice(0, 8)}••••••${raw.slice(-4)}`
 }
 
 /** 解析逗号或换行分隔的保护标签配置，同时兼容字符串与数组。 */

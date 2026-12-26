@@ -4,7 +4,6 @@ import {
   formatDayGroup,
   formatProxiedMediaUrl,
   formatRelativeTime,
-  optimizePosterUrl,
 } from '@/data/formatters'
 import type {
   ActivityDetailEntry,
@@ -212,7 +211,7 @@ function isRedundantKeptNote(note: string, summary: string, act: RecentCleanupAc
   return false
 }
 
-function mapCleanupActivity(act: RecentCleanupActivity, nowMs: number): ActivityViewItem {
+function mapCleanupActivity(act: RecentCleanupActivity, nowMs: number, useGlobalImageCache: boolean): ActivityViewItem {
   const removed: ActivityDetailEntry[] = []
 
   for (const file of act.deleted_files) {
@@ -279,6 +278,7 @@ function mapCleanupActivity(act: RecentCleanupActivity, nowMs: number): Activity
 
   const { title, year } = splitTrailingYear(act.title, act.year)
   const showBatchCount = act.item_count > 1 && (act.kind === 'library_new' || act.media_type === 'tv' || !act.poster)
+  const posterMedia = formatProxiedMediaUrl(act.poster, 'poster', useGlobalImageCache)
 
   return {
     id: act.activity_id,
@@ -290,7 +290,8 @@ function mapCleanupActivity(act: RecentCleanupActivity, nowMs: number): Activity
     year,
     mediaType: act.media_type ?? undefined,
     visualKind: resolveActivityVisualKind(act),
-    posterUrl: optimizePosterUrl(act.poster),
+    posterUrl: posterMedia.primary,
+    posterFallbackUrl: posterMedia.fallback,
     backdropUrl: act.backdrop ?? undefined,
     batchCount: showBatchCount ? act.item_count : undefined,
     freedLabel: act.freed_bytes > 0 ? formatBytes(act.freed_bytes) : undefined,
@@ -301,7 +302,11 @@ function mapCleanupActivity(act: RecentCleanupActivity, nowMs: number): Activity
   }
 }
 
-function mapSubscribeActivity(act: SubscribeBackfillActivity, nowMs: number): ActivityViewItem {
+function mapSubscribeActivity(
+  act: SubscribeBackfillActivity,
+  nowMs: number,
+  useGlobalImageCache: boolean,
+): ActivityViewItem {
   const removed: ActivityDetailEntry[] = []
   if (act.episodes.length > 0) {
     removed.push({
@@ -312,7 +317,7 @@ function mapSubscribeActivity(act: SubscribeBackfillActivity, nowMs: number): Ac
   }
 
   const { title, year } = splitTrailingYear(act.title, act.year ?? null)
-  const posterUrl = optimizePosterUrl(act.poster)
+  const posterMedia = formatProxiedMediaUrl(act.poster, 'poster', useGlobalImageCache)
 
   return {
     id: act.activity_id,
@@ -323,8 +328,9 @@ function mapSubscribeActivity(act: SubscribeBackfillActivity, nowMs: number): Ac
     title,
     year,
     mediaType: 'tv',
-    visualKind: posterUrl ? 'poster' : 'missing',
-    posterUrl,
+    visualKind: posterMedia.primary ? 'poster' : 'missing',
+    posterUrl: posterMedia.primary,
+    posterFallbackUrl: posterMedia.fallback,
     summary: act.summary,
     removed,
     kept: [],
@@ -332,14 +338,18 @@ function mapSubscribeActivity(act: SubscribeBackfillActivity, nowMs: number): Ac
   }
 }
 
-function mapNewArrivals(activities: RecentCleanupActivity[], nowMs: number): NewArrivalItem[] {
+function mapNewArrivals(
+  activities: RecentCleanupActivity[],
+  nowMs: number,
+  useGlobalImageCache: boolean,
+): NewArrivalItem[] {
   const items: NewArrivalItem[] = []
   for (const act of activities) {
     if (act.kind !== 'library_new') continue
     const { title, year } = splitTrailingYear(act.title, act.year)
     const rawBackdrop = act.backdrop ?? undefined
-    const stageMedia = formatProxiedMediaUrl(rawBackdrop, 'stage')
-    const cardMedia = formatProxiedMediaUrl(rawBackdrop, 'card')
+    const stageMedia = formatProxiedMediaUrl(rawBackdrop, 'stage', useGlobalImageCache)
+    const cardMedia = formatProxiedMediaUrl(rawBackdrop, 'card', useGlobalImageCache)
     items.push({
       id: act.activity_id,
       title,
@@ -414,7 +424,11 @@ function buildServerNotices(status: CirvelStatusData): PlexServerNotice[] {
 }
 
 /** 将后端 GET /status 返回的 CirvelStatusData 映射为前端统一展示快照。 */
-export function mapCirvelStatusToViewModel(status: CirvelStatusData, nowMs = Date.now()): CirvelStatusViewModel {
+export function mapCirvelStatusToViewModel(
+  status: CirvelStatusData,
+  nowMs = Date.now(),
+  useGlobalImageCache = false,
+): CirvelStatusViewModel {
   const smallMap = new Map<string, ReleaseSmallConfirmItem>()
   for (const small of status.release_local.small_confirm_items) {
     smallMap.set(small.group_id, small)
@@ -438,8 +452,8 @@ export function mapCirvelStatusToViewModel(status: CirvelStatusData, nowMs = Dat
   mergedPending.sort((a, b) => b.createdAt - a.createdAt)
 
   const mergedActivities: ActivityViewItem[] = [
-    ...status.linked_cleanup.recent_activities.map(act => mapCleanupActivity(act, nowMs)),
-    ...status.subscribe_backfill.recent_activities.map(act => mapSubscribeActivity(act, nowMs)),
+    ...status.linked_cleanup.recent_activities.map(act => mapCleanupActivity(act, nowMs, useGlobalImageCache)),
+    ...status.subscribe_backfill.recent_activities.map(act => mapSubscribeActivity(act, nowMs, useGlobalImageCache)),
   ]
   mergedActivities.sort((a, b) => b.completedAt - a.completedAt)
 
@@ -464,7 +478,7 @@ export function mapCirvelStatusToViewModel(status: CirvelStatusData, nowMs = Dat
     },
     stats: resolveHeroStats(status),
     keptLocalCount: Math.max(0, status.release_local.kept_local_count ?? 0),
-    newArrivals: mapNewArrivals(status.linked_cleanup.recent_activities, nowMs),
+    newArrivals: mapNewArrivals(status.linked_cleanup.recent_activities, nowMs, useGlobalImageCache),
     pendingItems: mergedPending,
     activities: mergedActivities,
   }

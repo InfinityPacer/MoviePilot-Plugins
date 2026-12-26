@@ -27,6 +27,8 @@ const props = withDefaults(
     newArrivals: NewArrivalItem[]
     pendingDecisionCount: number
     showSettingsEntry?: boolean
+    /** 宿主顶栏已托管「状态 / 设置 / 刷新 / 教程」时隐藏舞台内重复控件，顶部仅留单行品牌与连接态。 */
+    hideHeaderControls?: boolean
     loading?: boolean
     error?: boolean
     errorMessage?: string | null
@@ -37,6 +39,7 @@ const props = withDefaults(
     serverName: undefined,
     pluginKey: '',
     showSettingsEntry: true,
+    hideHeaderControls: false,
     loading: false,
     error: false,
     errorMessage: null,
@@ -128,8 +131,8 @@ const visibleArrivals = computed(() => props.newArrivals.slice(0, 12))
 const showArrivalsStrip = computed(
   () => props.connected && !props.loading && !props.error && visibleArrivals.value.length > 0,
 )
+const isSoloArrival = computed(() => showArrivalsStrip.value && visibleArrivals.value.length === 1)
 const showOnboardingStrip = computed(() => !props.connected && !props.loading && !props.error)
-const hasOverlapStrip = computed(() => showArrivalsStrip.value || showOnboardingStrip.value)
 
 const activeArrival = computed<NewArrivalItem | null>(() => {
   if (visibleArrivals.value.length === 0) return null
@@ -176,7 +179,68 @@ function handleCardImgError(item: NewArrivalItem) {
 
 const activeStageSrc = computed(() => resolveStageSrc(activeArrival.value))
 const activeStageKey = computed(() => `${activeArrival.value?.id ?? 'none'}:${activeStageSrc.value ?? 'empty'}`)
-const hasStageBackdrop = computed(() => props.connected && !props.error && Boolean(activeStageSrc.value))
+
+// 切换新片时保留上一张已就绪剧照，等新大图加载并解码完成后再淡入，避免首次悬停黑场闪空。
+const displayedStageSrc = ref<string | undefined>(undefined)
+const displayedStageKey = ref('none:empty')
+let stageLoadSeq = 0
+
+function commitStageBackdrop(src: string | undefined, key: string) {
+  displayedStageSrc.value = src
+  displayedStageKey.value = key
+}
+
+function loadStageBackdrop(targetSrc: string | undefined, targetKey: string, fallbackItem: NewArrivalItem | null) {
+  stageLoadSeq += 1
+  const seq = stageLoadSeq
+  if (!targetSrc) {
+    commitStageBackdrop(undefined, 'none:empty')
+    return
+  }
+  if (targetSrc === displayedStageSrc.value) {
+    displayedStageKey.value = targetKey
+    return
+  }
+  if (typeof Image === 'undefined') {
+    commitStageBackdrop(targetSrc, targetKey)
+    return
+  }
+  const loader = new Image()
+  const finish = () => {
+    if (seq !== stageLoadSeq) return
+    commitStageBackdrop(targetSrc, targetKey)
+  }
+  loader.onload = () => {
+    if (typeof loader.decode === 'function') {
+      loader.decode().then(finish, finish)
+    } else {
+      finish()
+    }
+  }
+  loader.onerror = () => {
+    if (seq !== stageLoadSeq) return
+    handleStageImgError(fallbackItem)
+  }
+  loader.src = targetSrc
+  if (loader.complete && loader.naturalWidth > 0) {
+    finish()
+  }
+}
+
+watch(
+  [() => props.connected, () => props.error, activeStageSrc, activeStageKey],
+  ([connected, error, src, key]) => {
+    if (!connected || error) {
+      stageLoadSeq += 1
+      commitStageBackdrop(undefined, 'none:empty')
+      return
+    }
+    loadStageBackdrop(src, key, activeArrival.value)
+  },
+  { immediate: true },
+)
+
+const hasStageBackdrop = computed(() => props.connected && !props.error && Boolean(displayedStageSrc.value))
 
 function formatAnimatedBytes(targetBytes: number): string {
   const split = splitBytesValue(targetBytes)
@@ -194,9 +258,7 @@ function formatAnimatedInt(target: number): string {
   return String(Math.round(target * animProgress.value))
 }
 
-/**
- * 按 design-plugin-page.md 修正口径：纯白大字，仅数字用品牌青强调，不做整句渐变。
- */
+/** 按 design-plugin-page.md 修正口径：纯白大字，仅数字用品牌青强调，不做整句渐变。 */
 const headline = computed<{ eyebrow?: string; line1: HeadlineSegment; line2: HeadlineSegment }>(() => {
   if (props.error) {
     return {
@@ -327,39 +389,39 @@ watch(
 
 <template>
   <section class="cv-hero-wrap" :class="{ 'cv-hero-wrap--entered': entered }" aria-label="Cirvel 首屏舞台">
-    <!-- 固定深色影院舞台：浅色与玻璃主题下均保持深底，光感来自当前影片剧照本身，换片时整面舞台氛围随之变化 -->
+    <!-- 固定深色影院舞台：整排新片与三步引导完整收在舞台内，玻璃与浅色主题下零穿边、零脏影、零 backdrop-filter -->
     <div
       class="cv-stage"
       :class="{
-        'cv-stage--with-strip': hasOverlapStrip,
         'cv-stage--has-backdrop': hasStageBackdrop,
+        'cv-stage--with-strip': showArrivalsStrip || showOnboardingStrip,
       }"
     >
       <div class="cv-stage__bg" aria-hidden="true">
-        <!-- 底层环境光：同一张剧照放大并重模糊铺满舞台，让影片自身色调照亮舞台 -->
+        <!-- 底层环境光：同一张剧照放大并重模糊铺满舞台，换片待新图就绪再淡入 -->
         <Transition name="cv-backdrop-fade">
           <img
             v-if="hasStageBackdrop"
-            :key="`amb:${activeStageKey}`"
-            :src="activeStageSrc"
+            :key="`amb:${displayedStageKey}`"
+            :src="displayedStageSrc"
             alt=""
             class="cv-stage__ambient"
           />
         </Transition>
 
-        <!-- 上层清晰画面：右侧约三分之二完整清晰呈现，不蒙灰雾 -->
+        <!-- 上层清晰画面：桌面右侧约三分之二完整清晰，手机上半部露出完整人物与主体 -->
         <Transition name="cv-backdrop-fade">
           <img
             v-if="hasStageBackdrop"
-            :key="`fg:${activeStageKey}`"
-            :src="activeStageSrc"
+            :key="`fg:${displayedStageKey}`"
+            :src="displayedStageSrc"
             alt=""
             class="cv-stage__backdrop"
             @error="handleStageImgError(activeArrival)"
           />
         </Transition>
 
-        <!-- 无剧照时的品牌静谧舞台：深青黑底 + 大号 Cirvel 环形标志图形，不退回网格 -->
+        <!-- 无剧照时的品牌静谧底图：深青黑底 + 大号 Cirvel 环形标志，不退回网格 -->
         <svg v-if="!hasStageBackdrop" viewBox="0 0 64 64" class="cv-stage__emblem" aria-hidden="true">
           <path
             d="M44 22a14 14 0 1 0 0 20"
@@ -371,18 +433,18 @@ watch(
           <circle cx="46" cy="32" r="2.2" fill="#7fd6c8" />
         </svg>
 
-        <!-- 克制压暗层：仅压暗左侧文字背后、窄顶栏与下沿，右侧剧照保持清晰高对比 -->
+        <!-- 克制压暗层：仅在文字背后与底部压暗，保证亮暗剧照大字均清楚可读 -->
         <div class="cv-stage__scrim" />
       </div>
 
-      <!-- 舞台顶部栏：左 Cirvel 标识 + 紧凑连接态，右分段切换 + 教程 + 刷新 -->
-      <header class="cv-stage__bar">
-        <div class="cv-stage__brand-cluster">
-          <div class="cv-stage__brand">
-            <CirvelMark :size="34" />
-            <CirvelWordmark :height="18" tone="light" />
-          </div>
+      <!-- 舞台顶部栏：宿主托管页签时仅留单行「左品牌字标 + 右连接状态」，腾出上方剧照视野 -->
+      <header class="cv-stage__bar" :class="{ 'cv-stage__bar--minimal': hideHeaderControls }">
+        <div class="cv-stage__brand">
+          <CirvelMark :size="30" class="cv-brand-mark" />
+          <CirvelWordmark :height="16" tone="light" />
+        </div>
 
+        <div class="cv-stage__bar-right">
           <div v-if="!loading && !error" class="cv-stage__conn" :aria-label="connected ? '已连接 Cirvel' : '等待连接'">
             <span class="cv-stage__conn-primary">
               <span class="cv-stage__conn-dot" :class="{ 'cv-stage__conn-dot--idle': !connected }" aria-hidden="true" />
@@ -399,33 +461,31 @@ watch(
               <span class="cv-stage__conn-time cv-hide-sm">{{ connectionHintText }}</span>
             </template>
           </div>
-        </div>
 
-        <div class="cv-stage__controls">
-          <div class="cv-stage__seg" role="tablist" aria-label="Cirvel 页面视图">
-            <button
-              type="button"
-              role="tab"
-              class="cv-stage__seg-btn"
-              :class="{ 'cv-stage__seg-btn--active': activeTab === 'status' }"
-              :aria-selected="activeTab === 'status'"
-              @click="emit('update:activeTab', 'status')"
-            >
-              状态
-            </button>
-            <button
-              type="button"
-              role="tab"
-              class="cv-stage__seg-btn"
-              :class="{ 'cv-stage__seg-btn--active': activeTab === 'settings' }"
-              :aria-selected="activeTab === 'settings'"
-              @click="emit('update:activeTab', 'settings')"
-            >
-              设置
-            </button>
-          </div>
+          <div v-if="!hideHeaderControls" class="cv-stage__controls">
+            <div class="cv-stage__seg" role="tablist" aria-label="Cirvel 页面视图">
+              <button
+                type="button"
+                role="tab"
+                class="cv-stage__seg-btn"
+                :class="{ 'cv-stage__seg-btn--active': activeTab === 'status' }"
+                :aria-selected="activeTab === 'status'"
+                @click="emit('update:activeTab', 'status')"
+              >
+                状态
+              </button>
+              <button
+                type="button"
+                role="tab"
+                class="cv-stage__seg-btn"
+                :class="{ 'cv-stage__seg-btn--active': activeTab === 'settings' }"
+                :aria-selected="activeTab === 'settings'"
+                @click="emit('update:activeTab', 'settings')"
+              >
+                设置
+              </button>
+            </div>
 
-          <div class="cv-stage__actions-right">
             <a
               href="https://cirvel.tidewren.com"
               target="_blank"
@@ -450,7 +510,7 @@ watch(
         </div>
       </header>
 
-      <!-- 舞台主角区：纯白两行大字 + 品牌青数字强调 + 简洁时间与累计小字 + 单枚待办/重试胶囊 -->
+      <!-- 舞台主角区：纯白大字 + 品牌青数字强调 + 简洁时间累计 + 单枚待办/重试胶囊 -->
       <div class="cv-stage__main">
         <div v-if="loading" class="cv-stage__skeleton" aria-busy="true" aria-label="正在读取插件状态">
           <div class="cv-skel-bar cv-skel-bar--h1" />
@@ -498,210 +558,169 @@ watch(
         </div>
       </div>
 
-      <!-- 舞台底部微栏：仅在有新片一排时显示「最近入库」与左右翻页控件 -->
-      <div v-if="showArrivalsStrip" class="cv-stage__strip-head">
-        <span class="cv-stage__strip-label">最近入库</span>
-
-        <div v-if="canScrollLeft || canScrollRight" class="cv-stage__strip-nav cv-hide-xs">
-          <button
-            type="button"
-            class="cv-stage__nav-btn"
-            aria-label="向左浏览新片"
-            :disabled="!canScrollLeft"
-            @click="scrollArrivals(-1)"
-          >
-            <VIcon icon="mdi-chevron-left" size="18" />
-          </button>
-          <button
-            type="button"
-            class="cv-stage__nav-btn"
-            aria-label="向右浏览新片"
-            :disabled="!canScrollRight"
-            @click="scrollArrivals(1)"
-          >
-            <VIcon icon="mdi-chevron-right" size="18" />
-          </button>
-        </div>
-      </div>
-
-      <div v-else-if="showOnboardingStrip" class="cv-stage__strip-head">
-        <span class="cv-stage__strip-label">三步完成连接</span>
-      </div>
-    </div>
-
-    <!-- 新片一排：横版 16:9 剧照卡，左缘与大字严格对齐，1 到 2 部自动舒展不留空洞 -->
-    <div v-if="showArrivalsStrip" class="cv-arrivals-shell" aria-label="最近入库影片">
-      <!-- 仅 1 部新片时：单张宽屏聚光卡（左 16:9 剧照 + 右详情），避免孤零零小卡片留白 -->
-      <div v-if="visibleArrivals.length === 1" class="cv-arrival-solo">
-        <button
-          type="button"
-          class="cv-arrival-solo__card"
-          @mouseenter="selectArrival(visibleArrivals[0].id)"
-          @focus="selectArrival(visibleArrivals[0].id)"
-          @click="selectArrival(visibleArrivals[0].id)"
-        >
-          <div class="cv-arrival-solo__media">
-            <img
-              v-if="resolveCardSrc(visibleArrivals[0])"
-              :src="resolveCardSrc(visibleArrivals[0])"
-              :alt="visibleArrivals[0].title"
-              class="cv-arrival-card__img"
-              loading="lazy"
-              @error="handleCardImgError(visibleArrivals[0])"
-            />
-            <div v-else class="cv-arrival-card__empty cv-arrival-card__empty--solo" aria-hidden="true">
-              <svg viewBox="0 0 64 64" class="cv-arrival-card__empty-ring">
-                <path
-                  d="M44 22a14 14 0 1 0 0 20"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="2.5"
-                  stroke-linecap="round"
-                />
-                <circle cx="46" cy="32" r="2.2" fill="#7fd6c8" />
-              </svg>
-              <VIcon :icon="arrivalEmptyIcon(visibleArrivals[0])" size="28" />
-            </div>
-            <span v-if="arrivalBadgeText(visibleArrivals[0])" class="cv-arrival-card__count cv-num">
+      <!-- 新片区（完整收在舞台内部，左缘与大字严格对齐，手机端可一直滑到舞台边缘） -->
+      <div v-if="showArrivalsStrip" class="cv-stage__lower" aria-label="最近入库影片">
+        <!-- 只有 1 部新片时：舞台本身就是这部片的剧照，底部只给一条不重复图、不重复规格的精简信息条 -->
+        <div v-if="isSoloArrival" class="cv-solo-bar">
+          <div class="cv-solo-bar__left">
+            <span class="cv-solo-bar__kicker">最近入库</span>
+            <span class="cv-solo-bar__sep" aria-hidden="true">·</span>
+            <span class="cv-solo-bar__title">{{ visibleArrivals[0].title }}</span>
+            <span v-if="visibleArrivals[0].year" class="cv-solo-bar__year cv-num">{{ visibleArrivals[0].year }}</span>
+            <span v-if="arrivalBadgeText(visibleArrivals[0])" class="cv-solo-bar__badge cv-num">
               {{ arrivalBadgeText(visibleArrivals[0]) }}
             </span>
           </div>
-
-          <div class="cv-arrival-solo__body">
-            <div class="cv-arrival-solo__title-row">
-              <span class="cv-arrival-solo__title">{{ visibleArrivals[0].title }}</span>
-              <span v-if="visibleArrivals[0].year" class="cv-arrival-solo__year cv-num">
-                {{ visibleArrivals[0].year }}
-              </span>
-            </div>
-            <div class="cv-arrival-solo__spec">{{ visibleArrivals[0].specLabel }}</div>
-            <div v-if="visibleArrivals[0].summary !== visibleArrivals[0].specLabel" class="cv-arrival-solo__summary">
-              {{ visibleArrivals[0].summary }}
-            </div>
-            <div class="cv-arrival-solo__time cv-num">{{ visibleArrivals[0].timeLabel }}</div>
+          <div class="cv-solo-bar__right">
+            <span class="cv-solo-bar__spec">{{ visibleArrivals[0].specLabel }}</span>
+            <span class="cv-solo-bar__sep" aria-hidden="true">·</span>
+            <span class="cv-solo-bar__time cv-num">{{ visibleArrivals[0].timeLabel }}</span>
           </div>
-        </button>
+        </div>
+
+        <!-- 2 部及以上：标题微栏 + 舞台内横向 16:9 剧照卡 -->
+        <template v-else>
+          <div class="cv-stage__strip-head">
+            <span class="cv-stage__strip-label">最近入库</span>
+
+            <div v-if="canScrollLeft || canScrollRight" class="cv-stage__strip-nav cv-hide-xs">
+              <button
+                type="button"
+                class="cv-stage__nav-btn"
+                aria-label="向左浏览新片"
+                :disabled="!canScrollLeft"
+                @click="scrollArrivals(-1)"
+              >
+                <VIcon icon="mdi-chevron-left" size="18" />
+              </button>
+              <button
+                type="button"
+                class="cv-stage__nav-btn"
+                aria-label="向右浏览新片"
+                :disabled="!canScrollRight"
+                @click="scrollArrivals(1)"
+              >
+                <VIcon icon="mdi-chevron-right" size="18" />
+              </button>
+            </div>
+          </div>
+
+          <div
+            class="cv-arrivals-viewport"
+            :class="{
+              'cv-arrivals-viewport--fade-left': canScrollLeft,
+              'cv-arrivals-viewport--fade-right': canScrollRight,
+            }"
+          >
+            <div
+              ref="arrivalTrackRef"
+              class="cv-arrivals-track"
+              :class="{ 'cv-arrivals-track--pair': visibleArrivals.length === 2 }"
+              @scroll.passive="updateTrackScrollState"
+            >
+              <button
+                v-for="item in visibleArrivals"
+                :key="item.id"
+                type="button"
+                class="cv-arrival-card"
+                :class="{ 'cv-arrival-card--active': activeArrival?.id === item.id }"
+                :aria-pressed="activeArrival?.id === item.id"
+                @mouseenter="selectArrival(item.id)"
+                @focus="selectArrival(item.id)"
+                @click="selectArrival(item.id)"
+              >
+                <div class="cv-arrival-card__media">
+                  <img
+                    v-if="resolveCardSrc(item)"
+                    :src="resolveCardSrc(item)"
+                    :alt="item.title"
+                    class="cv-arrival-card__img"
+                    loading="lazy"
+                    @error="handleCardImgError(item)"
+                  />
+                  <div v-else class="cv-arrival-card__empty" aria-hidden="true">
+                    <VIcon :icon="arrivalEmptyIcon(item)" size="28" />
+                  </div>
+
+                  <span v-if="arrivalBadgeText(item)" class="cv-arrival-card__count cv-num">
+                    {{ arrivalBadgeText(item) }}
+                  </span>
+                  <div class="cv-arrival-card__scrim" aria-hidden="true" />
+                  <div class="cv-arrival-card__overlay">
+                    <div class="cv-arrival-card__title" :title="item.title">
+                      {{ item.title }}<span v-if="item.year" class="cv-arrival-card__year cv-num">{{ item.year }}</span>
+                    </div>
+                    <div class="cv-arrival-card__spec">{{ item.specLabel }}</div>
+                  </div>
+                </div>
+              </button>
+            </div>
+          </div>
+        </template>
       </div>
 
-      <!-- 2 部及以上：2 部均匀舒展，3 部及以上横向轨道并带边缘渐隐 -->
-      <div
-        v-else
-        ref="arrivalTrackRef"
-        class="cv-arrivals-track"
-        :class="{
-          'cv-arrivals-track--pair': visibleArrivals.length === 2,
-          'cv-arrivals-track--fade-left': canScrollLeft,
-          'cv-arrivals-track--fade-right': canScrollRight,
-        }"
-        @scroll.passive="updateTrackScrollState"
-      >
-        <button
-          v-for="item in visibleArrivals"
-          :key="item.id"
-          type="button"
-          class="cv-arrival-card"
-          :class="{ 'cv-arrival-card--active': activeArrival?.id === item.id }"
-          :aria-pressed="activeArrival?.id === item.id"
-          @mouseenter="selectArrival(item.id)"
-          @focus="selectArrival(item.id)"
-          @click="selectArrival(item.id)"
-        >
-          <div class="cv-arrival-card__media">
-            <img
-              v-if="resolveCardSrc(item)"
-              :src="resolveCardSrc(item)"
-              :alt="item.title"
-              class="cv-arrival-card__img"
-              loading="lazy"
-              @error="handleCardImgError(item)"
-            />
-            <div v-else class="cv-arrival-card__empty" aria-hidden="true">
-              <svg viewBox="0 0 64 64" class="cv-arrival-card__empty-ring">
-                <path
-                  d="M44 22a14 14 0 1 0 0 20"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="2.5"
-                  stroke-linecap="round"
-                />
-                <circle cx="46" cy="32" r="2.2" fill="#7fd6c8" />
-              </svg>
-              <VIcon :icon="arrivalEmptyIcon(item)" size="26" />
-            </div>
+      <!-- 未连接三步引导：同样收在舞台内底部，玻璃与浅色主题下边界利落 -->
+      <div v-else-if="showOnboardingStrip" class="cv-stage__lower" aria-label="连接 Cirvel 三步引导">
+        <div class="cv-stage__strip-head">
+          <span class="cv-stage__strip-label">三步完成连接</span>
+        </div>
 
-            <span v-if="arrivalBadgeText(item)" class="cv-arrival-card__count cv-num">
-              {{ arrivalBadgeText(item) }}
-            </span>
-            <div class="cv-arrival-card__scrim" aria-hidden="true" />
-            <div class="cv-arrival-card__overlay">
-              <div class="cv-arrival-card__title">
-                <span class="cv-arrival-card__name">{{ item.title }}</span>
-                <span v-if="item.year" class="cv-arrival-card__year cv-num">{{ item.year }}</span>
+        <div class="cv-onboard-grid">
+          <div class="cv-onboard-card">
+            <div class="cv-onboard-card__head">
+              <span class="cv-onboard-num cv-num">1</span>
+              <span class="cv-onboard-title">复制插件密钥</span>
+            </div>
+            <p class="cv-onboard-desc">启用插件时已自动生成密钥，复制后填进 Cirvel</p>
+            <div class="cv-onboard-key">
+              <code class="cv-mono cv-onboard-key__val">{{ displayPluginKey }}</code>
+              <div class="cv-onboard-key__actions">
+                <button
+                  v-if="pluginKey"
+                  type="button"
+                  class="cv-onboard-btn cv-onboard-btn--ghost"
+                  @click="revealKey = !revealKey"
+                >
+                  <VIcon :icon="revealKey ? 'mdi-eye-off-outline' : 'mdi-eye-outline'" size="15" />
+                  <span>{{ revealKey ? '隐藏' : '显示' }}</span>
+                </button>
+                <button
+                  type="button"
+                  class="cv-onboard-btn cv-onboard-btn--primary"
+                  :disabled="!pluginKey"
+                  @click="handleCopyKey"
+                >
+                  <VIcon :icon="keyCopied ? 'mdi-check' : 'mdi-content-copy'" size="14" />
+                  <span>{{ keyCopied ? '已复制' : '复制' }}</span>
+                </button>
               </div>
-              <div class="cv-arrival-card__spec">{{ item.specLabel }}</div>
             </div>
           </div>
-        </button>
-      </div>
-    </div>
 
-    <!-- 未连接三步引导：占同一条压边位置，不换舞台版面 -->
-    <div v-else-if="showOnboardingStrip" class="cv-arrivals-shell" aria-label="连接 Cirvel 三步引导">
-      <div class="cv-onboard-grid">
-        <div class="cv-onboard-card">
-          <div class="cv-onboard-card__head">
-            <span class="cv-onboard-num cv-num">1</span>
-            <span class="cv-onboard-title">复制插件密钥</span>
+          <div class="cv-onboard-card">
+            <div class="cv-onboard-card__head">
+              <span class="cv-onboard-num cv-num">2</span>
+              <span class="cv-onboard-title">在 Cirvel 填写地址与密钥</span>
+            </div>
+            <p class="cv-onboard-desc">
+              打开 Cirvel 侧栏的集成，进入 MoviePilot 页面，填入 MoviePilot 的访问地址和上面的密钥
+            </p>
           </div>
-          <p class="cv-onboard-desc">启用插件时已自动生成密钥，复制后填进 Cirvel</p>
-          <div class="cv-onboard-key">
-            <code class="cv-mono cv-onboard-key__val">{{ displayPluginKey }}</code>
-            <div class="cv-onboard-key__actions">
-              <button
-                v-if="pluginKey"
-                type="button"
-                class="cv-onboard-btn cv-onboard-btn--ghost"
-                @click="revealKey = !revealKey"
-              >
-                <VIcon :icon="revealKey ? 'mdi-eye-off-outline' : 'mdi-eye-outline'" size="15" />
-                <span>{{ revealKey ? '隐藏' : '显示' }}</span>
-              </button>
-              <button
-                type="button"
-                class="cv-onboard-btn cv-onboard-btn--primary"
-                :disabled="!pluginKey"
-                @click="handleCopyKey"
-              >
-                <VIcon :icon="keyCopied ? 'mdi-check' : 'mdi-content-copy'" size="14" />
-                <span>{{ keyCopied ? '已复制' : '复制' }}</span>
+
+          <div class="cv-onboard-card">
+            <div class="cv-onboard-card__head">
+              <span class="cv-onboard-num cv-num">3</span>
+              <span class="cv-onboard-title">测试连接并按需开启功能</span>
+            </div>
+            <p class="cv-onboard-desc">
+              测试连通后这里会自动更新状态，联动清理、删网盘与释放本地默认关闭，没打开前不会删文件
+            </p>
+            <div v-if="showSettingsEntry" class="cv-onboard-card__foot">
+              <button type="button" class="cv-onboard-btn cv-onboard-btn--ghost" @click="emit('openSettings')">
+                <span>前往设置</span>
+                <VIcon icon="mdi-chevron-right" size="16" />
               </button>
             </div>
-          </div>
-        </div>
-
-        <div class="cv-onboard-card">
-          <div class="cv-onboard-card__head">
-            <span class="cv-onboard-num cv-num">2</span>
-            <span class="cv-onboard-title">在 Cirvel 填写地址与密钥</span>
-          </div>
-          <p class="cv-onboard-desc">
-            打开 Cirvel 侧栏的集成，进入 MoviePilot 页面，填入 MoviePilot 的访问地址和上面的密钥
-          </p>
-        </div>
-
-        <div class="cv-onboard-card">
-          <div class="cv-onboard-card__head">
-            <span class="cv-onboard-num cv-num">3</span>
-            <span class="cv-onboard-title">测试连接并按需开启功能</span>
-          </div>
-          <p class="cv-onboard-desc">
-            测试连通后这里会自动更新状态，联动清理、删网盘与释放本地默认关闭，没打开前不会删文件
-          </p>
-          <div v-if="showSettingsEntry" class="cv-onboard-card__foot">
-            <button type="button" class="cv-onboard-btn cv-onboard-btn--ghost" @click="emit('openSettings')">
-              <span>前往设置</span>
-              <VIcon icon="mdi-chevron-right" size="16" />
-            </button>
           </div>
         </div>
       </div>
@@ -710,14 +729,14 @@ watch(
 </template>
 
 <style scoped>
-/* 固定深色影院舞台：无网格、无固定青雾、无整句渐变；环境光完全来自当前剧照本身，仅数字用 Cirvel 品牌青点亮。 */
+/* 固定深色影院舞台：无网格、无固定青雾、无 backdrop-filter；环境光来自剧照本身，新片一排完整收在舞台内。 */
 .cv-hero-wrap {
-  --cv-stage-bg: oklch(0.155 0.012 220);
+  --cv-stage-bg: #101519;
   --cv-stage-fg: #ffffff;
-  --cv-stage-muted: oklch(0.8 0.012 210);
+  --cv-stage-muted: rgba(235, 242, 242, 0.8);
   --cv-stage-tide: #7fd6c8;
   --cv-stage-ease: cubic-bezier(0.2, 0.8, 0.2, 1);
-  --cv-stage-px: clamp(1.25rem, 3vw, 2.75rem);
+  --cv-stage-px: clamp(1.25rem, 3vw, 2.5rem);
 
   position: relative;
   min-inline-size: 0;
@@ -729,21 +748,21 @@ watch(
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  min-block-size: clamp(21rem, 45vh, 27rem);
-  padding: 1.25rem var(--cv-stage-px) 2rem;
-  border: 1px solid oklch(1 0 0 / 10%);
+  min-block-size: clamp(20rem, 42vh, 26rem);
+  padding: 1.25rem var(--cv-stage-px) 1.5rem;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.1);
   border-radius: 1.375rem;
   background: var(--cv-stage-bg);
   color: var(--cv-stage-fg);
   box-shadow:
-    0 24px 56px -28px rgba(0, 0, 0, 0.65),
-    inset 0 1px 0 oklch(1 0 0 / 8%);
+    0 18px 44px -26px rgba(0, 0, 0, 0.65),
+    inset 0 1px 0 rgba(255, 255, 255, 0.08);
   isolation: isolate;
 }
 
 .cv-stage--with-strip {
-  min-block-size: clamp(25.5rem, 52vh, 32rem);
-  padding-block-end: 6.25rem;
+  min-block-size: clamp(27rem, 56vh, 34rem);
 }
 
 .cv-stage__bg {
@@ -755,7 +774,7 @@ watch(
   pointer-events: none;
 }
 
-/* 底层环境光：同一张剧照放大、重模糊后铺满整个舞台，换片时整面舞台的冷暖色感自然跟随变化。 */
+/* 底层环境光：同一张剧照放大、重模糊铺满舞台，换片时舞台色温随之变化。 */
 .cv-stage__ambient {
   position: absolute;
   inset: -14%;
@@ -765,11 +784,11 @@ watch(
   object-position: center;
   transform: scale(1.12);
   opacity: 0.72;
-  filter: blur(58px) saturate(1.48) brightness(0.72);
+  filter: blur(56px) saturate(1.48) brightness(0.7);
   will-change: opacity;
 }
 
-/* 上层清晰剧照：右侧约三分之二完整清透呈现，仅左缘轻柔溶入底层同源剧照环境光。 */
+/* 上层清晰剧照：桌面右侧约三分之二清透呈现，不蒙灰雾。 */
 .cv-stage__backdrop {
   position: absolute;
   inset-block: 0;
@@ -777,18 +796,18 @@ watch(
   inline-size: 74%;
   block-size: 100%;
   object-fit: cover;
-  object-position: center 22%;
+  object-position: center 20%;
   opacity: 0.98;
   filter: contrast(1.04) saturate(1.04);
-  mask-image: linear-gradient(90deg, transparent 0%, rgba(0, 0, 0, 0.5) 18%, black 38%);
+  mask-image: linear-gradient(90deg, transparent 0%, rgba(0, 0, 0, 0.48) 18%, black 38%);
 }
 
-/* 克制压暗层：仅在左侧文字背后、极窄顶栏与下沿温和压暗，保证极亮或极暗剧照下大字都清楚，同时保留底层影片色温。 */
+/* 克制压暗层：提高底部压暗起点以收敛剧照底部字幕干扰，同时保留右侧主体清透对比。 */
 .cv-stage__scrim {
   position: absolute;
   inset: 0;
   background:
-    radial-gradient(ellipse 50% 78% at 17% 48%, rgba(8, 12, 15, 0.68), transparent 72%),
+    radial-gradient(ellipse 50% 74% at 17% 44%, rgba(8, 12, 15, 0.68), transparent 72%),
     linear-gradient(
       90deg,
       rgba(9, 13, 16, 0.74) 0%,
@@ -799,48 +818,38 @@ watch(
     linear-gradient(
       180deg,
       rgba(9, 13, 16, 0.48) 0%,
-      rgba(9, 13, 16, 0.08) 18%,
-      transparent 30%,
-      transparent 74%,
-      rgba(9, 13, 16, 0.68) 90%,
-      rgba(9, 13, 16, 0.92) 100%
+      rgba(9, 13, 16, 0.08) 16%,
+      transparent 28%,
+      transparent 46%,
+      rgba(12, 16, 20, 0.74) 66%,
+      rgba(12, 16, 20, 0.96) 100%
     );
 }
 
-/* 无剧照时的品牌静谧底图：右侧一圈大号 Cirvel 环形标志，安静且一眼认得出 */
+/* 无剧照时的品牌静谧底图：右侧一圈大号 Cirvel 环形标志 */
 .cv-stage__emblem {
   position: absolute;
-  inset-block-start: 50%;
-  inset-inline-end: clamp(-2rem, 4vw, 3.5rem);
-  inline-size: clamp(18rem, 34vw, 29rem);
-  block-size: clamp(18rem, 34vw, 29rem);
+  inset-block-start: 42%;
+  inset-inline-end: clamp(-1.5rem, 4vw, 3.5rem);
+  inline-size: clamp(16rem, 32vw, 27rem);
+  block-size: clamp(16rem, 32vw, 27rem);
   transform: translateY(-50%);
   color: rgba(230, 240, 239, 0.14);
-  opacity: 0.9;
 }
 
 .cv-stage:not(.cv-stage--has-backdrop) .cv-stage__scrim {
   background:
-    radial-gradient(ellipse 64% 72% at 76% 48%, rgba(127, 214, 200, 0.08), transparent 68%),
-    linear-gradient(180deg, transparent 70%, rgba(9, 13, 16, 0.5) 100%);
+    radial-gradient(ellipse 64% 72% at 76% 42%, rgba(127, 214, 200, 0.08), transparent 68%),
+    linear-gradient(180deg, transparent 62%, rgba(12, 16, 20, 0.58) 100%);
 }
 
-/* 舞台顶部栏 */
+/* 舞台顶部栏：单行左品牌 + 右连接态（宿主已接管页签与操作） */
 .cv-stage__bar {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   justify-content: space-between;
-  gap: 0.75rem 1rem;
-  min-inline-size: 0;
-}
-
-.cv-stage__brand-cluster {
-  display: flex;
-  flex: 1 1 auto;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.75rem 1rem;
+  gap: 0.75rem;
   min-inline-size: 0;
 }
 
@@ -848,7 +857,16 @@ watch(
   display: flex;
   flex: 0 0 auto;
   align-items: center;
+  gap: 0.55rem;
+}
+
+.cv-stage__bar-right {
+  display: flex;
+  flex: 0 1 auto;
+  align-items: center;
+  justify-content: flex-end;
   gap: 0.625rem;
+  min-inline-size: 0;
 }
 
 .cv-stage__conn {
@@ -857,11 +875,10 @@ watch(
   gap: 0.45rem;
   max-inline-size: 100%;
   min-inline-size: 0;
-  padding: 0.325rem 0.75rem;
-  border: 1px solid oklch(1 0 0 / 13%);
+  padding: 0.3rem 0.72rem;
+  border: 1px solid rgba(255, 255, 255, 0.14);
   border-radius: 999px;
-  background: rgba(11, 15, 19, 0.56);
-  backdrop-filter: blur(14px);
+  background: rgba(11, 15, 19, 0.76);
   font-size: 0.78rem;
   line-height: 1.35;
 }
@@ -881,11 +898,11 @@ watch(
   block-size: 0.45rem;
   border-radius: 999px;
   background: #7fd6c8;
-  box-shadow: 0 0 10px rgba(127, 214, 200, 0.65);
+  box-shadow: 0 0 8px rgba(127, 214, 200, 0.65);
 }
 
 .cv-stage__conn-dot--idle {
-  background: oklch(0.65 0.02 210);
+  background: rgba(200, 212, 216, 0.55);
   box-shadow: none;
 }
 
@@ -896,7 +913,7 @@ watch(
 
 .cv-stage__conn-sep {
   flex: 0 0 auto;
-  color: oklch(1 0 0 / 34%);
+  color: rgba(255, 255, 255, 0.34);
 }
 
 .cv-stage__conn-server {
@@ -904,7 +921,7 @@ watch(
   min-inline-size: 0;
   max-inline-size: 16rem;
   overflow: hidden;
-  color: rgba(242, 247, 247, 0.88);
+  color: rgba(242, 247, 247, 0.9);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -922,25 +939,17 @@ watch(
   gap: 0.5rem;
 }
 
-.cv-stage__actions-right {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.5rem;
-}
-
 .cv-stage__seg {
   display: inline-flex;
   align-items: center;
   padding: 0.2rem;
-  border: 1px solid oklch(1 0 0 / 16%);
+  border: 1px solid rgba(255, 255, 255, 0.16);
   border-radius: 0.75rem;
-  background: rgba(11, 15, 19, 0.56);
-  backdrop-filter: blur(16px);
-  box-shadow: inset 0 1px 0 oklch(1 0 0 / 9%);
+  background: rgba(11, 15, 19, 0.76);
 }
 
 .cv-stage__seg-btn {
-  padding: 0.3rem 0.85rem;
+  padding: 0.28rem 0.8rem;
   border: 0;
   border-radius: 0.55rem;
   background: transparent;
@@ -949,19 +958,11 @@ watch(
   font-weight: 500;
   line-height: 1.3;
   cursor: pointer;
-  transition:
-    background-color 140ms var(--cv-stage-ease),
-    color 140ms var(--cv-stage-ease);
-}
-
-.cv-stage__seg-btn:hover {
-  color: #ffffff;
 }
 
 .cv-stage__seg-btn--active {
-  background: oklch(1 0 0 / 18%);
+  background: rgba(255, 255, 255, 0.18);
   color: #ffffff;
-  box-shadow: inset 0 1px 0 oklch(1 0 0 / 15%);
 }
 
 .cv-stage__icon-link,
@@ -971,19 +972,14 @@ watch(
   justify-content: center;
   gap: 0.35rem;
   block-size: 2rem;
-  padding-inline: 0.68rem;
-  border: 1px solid oklch(1 0 0 / 16%);
+  padding-inline: 0.65rem;
+  border: 1px solid rgba(255, 255, 255, 0.16);
   border-radius: 0.65rem;
-  background: rgba(11, 15, 19, 0.56);
-  backdrop-filter: blur(16px);
+  background: rgba(11, 15, 19, 0.76);
   color: rgba(242, 247, 247, 0.92);
   font-size: 0.8125rem;
   text-decoration: none;
   cursor: pointer;
-  transition:
-    border-color 140ms var(--cv-stage-ease),
-    background-color 140ms var(--cv-stage-ease),
-    color 140ms var(--cv-stage-ease);
 }
 
 .cv-stage__icon-btn {
@@ -991,21 +987,9 @@ watch(
   padding-inline: 0;
 }
 
-.cv-stage__icon-link:hover,
-.cv-stage__icon-btn:hover {
-  border-color: oklch(1 0 0 / 28%);
-  background: rgba(22, 28, 34, 0.76);
-  color: #ffffff;
-}
-
-.cv-stage__icon-btn:disabled {
-  opacity: 0.5;
-  cursor: default;
-}
-
 /* 舞台主角内容区：纯白大字 + 仅数字品牌青强调 */
 .cv-stage__main {
-  padding-block: clamp(2.15rem, 5.2vh, 3.4rem) clamp(1.3rem, 3vh, 2.1rem);
+  padding-block: clamp(1.85rem, 4.6vh, 3rem) clamp(1rem, 2.2vh, 1.5rem);
   max-inline-size: 46rem;
 }
 
@@ -1023,7 +1007,7 @@ watch(
 }
 
 .cv-stage__eyebrow {
-  margin-block-end: 0.75rem;
+  margin-block-end: 0.65rem;
   color: var(--cv-stage-tide);
   font-size: 0.8125rem;
   font-weight: 500;
@@ -1032,11 +1016,11 @@ watch(
 
 .cv-stage__title {
   margin: 0;
-  font-size: clamp(2.65rem, 4.6vw, 4rem);
+  font-size: clamp(2.55rem, 4.5vw, 3.9rem);
   font-weight: 600;
   line-height: 1.1;
   letter-spacing: -0.028em;
-  text-shadow: 0 2px 22px rgba(0, 0, 0, 0.48);
+  text-shadow: 0 2px 22px rgba(0, 0, 0, 0.52);
 }
 
 .cv-stage__line-1 {
@@ -1044,7 +1028,7 @@ watch(
 }
 
 .cv-stage__line-2 {
-  color: rgba(255, 255, 255, 0.9);
+  color: rgba(255, 255, 255, 0.92);
 }
 
 .cv-stage__accent {
@@ -1052,8 +1036,8 @@ watch(
 }
 
 .cv-stage__subline {
-  margin: 1rem 0 0;
-  color: rgba(235, 242, 242, 0.84);
+  margin: 0.875rem 0 0;
+  color: rgba(235, 242, 242, 0.86);
   font-size: 0.9375rem;
   line-height: 1.5;
   text-shadow: 0 1px 12px rgba(0, 0, 0, 0.55);
@@ -1064,7 +1048,7 @@ watch(
   flex-wrap: wrap;
   align-items: center;
   gap: 0.75rem;
-  margin-block-start: 1.35rem;
+  margin-block-start: 1.125rem;
 }
 
 .cv-stage__pending-pill,
@@ -1072,16 +1056,14 @@ watch(
   display: inline-flex;
   align-items: center;
   gap: 0.5rem;
-  padding: 0.46rem 0.95rem;
-  border: 1px solid oklch(1 0 0 / 18%);
+  padding: 0.44rem 0.9rem;
+  border: 1px solid rgba(255, 255, 255, 0.18);
   border-radius: 999px;
-  background: rgba(11, 15, 19, 0.58);
+  background: rgba(11, 15, 19, 0.78);
   color: #ffffff;
   font-size: 0.8125rem;
   font-weight: 500;
   line-height: 1.3;
-  backdrop-filter: blur(14px);
-  box-shadow: inset 0 1px 0 oklch(1 0 0 / 9%);
   cursor: pointer;
   transition:
     border-color 140ms var(--cv-stage-ease),
@@ -1090,14 +1072,14 @@ watch(
 }
 
 .cv-stage__retry-pill {
-  border-color: rgba(127, 214, 200, 0.44);
-  background: rgba(127, 214, 200, 0.16);
+  border-color: rgba(127, 214, 200, 0.48);
+  background: rgba(18, 38, 38, 0.88);
 }
 
 .cv-stage__pending-pill:hover,
 .cv-stage__retry-pill:hover {
   border-color: rgba(127, 214, 200, 0.58);
-  background: rgba(22, 28, 34, 0.78);
+  background: rgba(22, 28, 34, 0.9);
 }
 
 .cv-stage__pending-pill:active,
@@ -1110,7 +1092,7 @@ watch(
   block-size: 0.45rem;
   border-radius: 999px;
   background: #f5b342;
-  box-shadow: 0 0 9px rgba(245, 179, 66, 0.72);
+  box-shadow: 0 0 8px rgba(245, 179, 66, 0.75);
 }
 
 /* 加载骨架 */
@@ -1122,7 +1104,7 @@ watch(
 
 .cv-skel-bar {
   border-radius: 0.5rem;
-  background: oklch(1 0 0 / 8%);
+  background: rgba(255, 255, 255, 0.09);
 }
 
 .cv-skel-bar--h1 {
@@ -1141,7 +1123,23 @@ watch(
   margin-block-start: 0.25rem;
 }
 
-/* 新片一排标题微栏 */
+/* 舞台内下半部：新片一排或三步引导，完整收在舞台内 */
+.cv-stage__lower {
+  display: flex;
+  flex-direction: column;
+  gap: 0.625rem;
+  opacity: 0;
+  transform: translateY(10px);
+  transition:
+    opacity 500ms var(--cv-stage-ease) 80ms,
+    transform 500ms var(--cv-stage-ease) 80ms;
+}
+
+.cv-hero-wrap--entered .cv-stage__lower {
+  opacity: 1;
+  transform: translateY(0);
+}
+
 .cv-stage__strip-head {
   display: flex;
   align-items: center;
@@ -1167,12 +1165,11 @@ watch(
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  inline-size: 1.75rem;
-  block-size: 1.75rem;
-  border: 1px solid oklch(1 0 0 / 18%);
+  inline-size: 1.85rem;
+  block-size: 1.85rem;
+  border: 1px solid rgba(255, 255, 255, 0.24);
   border-radius: 999px;
-  background: rgba(11, 15, 19, 0.64);
-  backdrop-filter: blur(10px);
+  background: rgba(11, 15, 19, 0.86);
   color: #ffffff;
   cursor: pointer;
   transition:
@@ -1181,120 +1178,121 @@ watch(
 }
 
 .cv-stage__nav-btn:hover:not(:disabled) {
-  border-color: rgba(127, 214, 200, 0.58);
-  background: rgba(24, 30, 36, 0.86);
+  border-color: rgba(127, 214, 200, 0.65);
+  background: rgba(24, 30, 36, 0.96);
 }
 
 .cv-stage__nav-btn:disabled {
-  opacity: 0.54;
-  background: rgba(11, 15, 19, 0.56);
+  opacity: 0.56;
   cursor: default;
 }
 
-/* 新片一排与未连接三步卡：左缘与舞台大字像素级对齐（包含舞台 1px 描边） */
-.cv-arrivals-shell {
-  position: relative;
-  z-index: 2;
-  margin-block-start: -5.25rem;
-  padding-inline: calc(var(--cv-stage-px) + 1px);
-  opacity: 0;
-  transform: translateY(14px);
-  transition:
-    opacity 540ms var(--cv-stage-ease) 100ms,
-    transform 540ms var(--cv-stage-ease) 100ms;
-}
-
-.cv-hero-wrap--entered .cv-arrivals-shell {
-  opacity: 1;
-  transform: translateY(0);
-}
-
-/* 只有 1 部新片时的宽屏聚光卡，不留空洞 */
-.cv-arrival-solo__card {
-  display: grid;
-  grid-template-columns: minmax(16rem, 23rem) minmax(0, 1fr);
-  align-items: stretch;
-  inline-size: min(100%, 48rem);
-  padding: 0;
-  border: 1px solid rgba(127, 214, 200, 0.45);
-  border-radius: 0.9375rem;
-  overflow: hidden;
-  background: rgba(16, 21, 25, 0.92);
-  backdrop-filter: blur(16px);
-  color: var(--cv-stage-fg);
-  text-align: start;
-  cursor: pointer;
-  box-shadow: 0 20px 42px -16px rgba(0, 0, 0, 0.8);
-}
-
-.cv-arrival-solo__media {
-  position: relative;
-  aspect-ratio: 16 / 9;
-  inline-size: 100%;
-  overflow: hidden;
-  background: oklch(0.18 0.014 220);
-}
-
-.cv-arrival-solo__body {
+/* 只有 1 部新片时的精简信息条：不重复剧照、不重复规格 */
+.cv-solo-bar {
   display: flex;
-  flex-direction: column;
-  justify-content: center;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.45rem 1rem;
+  padding: 0.75rem 1rem;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 0.875rem;
+  background: rgba(11, 15, 19, 0.78);
+}
+
+.cv-solo-bar__left,
+.cv-solo-bar__right {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
   gap: 0.4rem;
   min-inline-size: 0;
-  padding: 1rem 1.25rem;
 }
 
-.cv-arrival-solo__title-row {
-  display: flex;
-  align-items: baseline;
-  gap: 0.5rem;
-  min-inline-size: 0;
-}
-
-.cv-arrival-solo__title {
-  overflow: hidden;
-  color: #ffffff;
-  font-size: 1.0625rem;
-  font-weight: 600;
-  line-height: 1.3;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.cv-arrival-solo__year {
-  flex: 0 0 auto;
-  color: rgba(235, 242, 242, 0.72);
-  font-size: 0.875rem;
-}
-
-.cv-arrival-solo__spec {
+.cv-solo-bar__kicker {
   color: var(--cv-stage-tide);
-  font-size: 0.8125rem;
-  font-weight: 500;
-}
-
-.cv-arrival-solo__summary {
-  display: -webkit-box;
-  overflow: hidden;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-  color: rgba(235, 242, 242, 0.8);
-  font-size: 0.8125rem;
-  line-height: 1.45;
-}
-
-.cv-arrival-solo__time {
-  margin-block-start: 0.15rem;
-  color: rgba(215, 226, 228, 0.68);
   font-size: 0.75rem;
+  font-weight: 600;
 }
 
-/* 2 部及以上横向轨道 */
+.cv-solo-bar__title {
+  color: #ffffff;
+  font-size: 0.9375rem;
+  font-weight: 600;
+}
+
+.cv-solo-bar__year {
+  color: rgba(235, 242, 242, 0.72);
+  font-size: 0.8125rem;
+}
+
+.cv-solo-bar__badge {
+  padding: 0.08rem 0.45rem;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  color: #ffffff;
+  font-size: 0.6875rem;
+  font-weight: 600;
+}
+
+.cv-solo-bar__spec {
+  color: rgba(235, 242, 242, 0.88);
+  font-size: 0.8125rem;
+}
+
+.cv-solo-bar__time {
+  color: rgba(215, 226, 228, 0.68);
+  font-size: 0.78rem;
+}
+
+.cv-solo-bar__sep {
+  color: rgba(255, 255, 255, 0.3);
+}
+
+/* 新片一排横滑视口：贴边滑至舞台边缘，边缘渐变用舞台深底遮罩而非镂空 mask */
+.cv-arrivals-viewport {
+  position: relative;
+  margin-inline: calc(var(--cv-stage-px) * -1);
+}
+
+.cv-arrivals-viewport::before,
+.cv-arrivals-viewport::after {
+  position: absolute;
+  inset-block: 0;
+  z-index: 2;
+  inline-size: 2.75rem;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 160ms var(--cv-stage-ease);
+  content: '';
+}
+
+.cv-arrivals-viewport::before {
+  inset-inline-start: 0;
+  background: linear-gradient(90deg, rgba(12, 16, 20, 0.88), transparent);
+}
+
+.cv-arrivals-viewport::after {
+  inset-inline-end: 0;
+  background: linear-gradient(270deg, rgba(12, 16, 20, 0.88), transparent);
+}
+
+.cv-arrivals-viewport--fade-left::before {
+  opacity: 1;
+}
+
+.cv-arrivals-viewport--fade-right::after {
+  opacity: 1;
+}
+
 .cv-arrivals-track {
   display: flex;
   gap: 0.875rem;
   overflow-x: auto;
-  padding-block: 0.25rem 0.6rem;
+  padding-inline: var(--cv-stage-px);
+  padding-block: 0.25rem 0.5rem;
+  scroll-padding-inline: var(--cv-stage-px);
   scroll-snap-type: x proximity;
   scrollbar-width: none;
 }
@@ -1305,39 +1303,26 @@ watch(
   overflow-x: visible;
 }
 
-.cv-arrivals-track--fade-right {
-  mask-image: linear-gradient(90deg, black 0%, black calc(100% - 4.5rem), transparent 100%);
-}
-
-.cv-arrivals-track--fade-left {
-  mask-image: linear-gradient(90deg, transparent 0%, black 3.5rem, black 100%);
-}
-
-.cv-arrivals-track--fade-left.cv-arrivals-track--fade-right {
-  mask-image: linear-gradient(90deg, transparent 0%, black 3.5rem, black calc(100% - 4.5rem), transparent 100%);
-}
-
 .cv-arrivals-track::-webkit-scrollbar {
   display: none;
 }
 
+/* 1440 下完整放 4 张并露第 5 张边缘，1920 下完整放 5 张并露第 6 张半张提示可滑。 */
 .cv-arrival-card {
   position: relative;
-  flex: 0 0 clamp(14.5rem, 22.8%, 18.5rem);
+  flex: 0 0 clamp(14.5rem, 21.5%, 17.75rem);
   padding: 0;
-  border: 1px solid oklch(1 0 0 / 13%);
-  border-radius: 0.9375rem;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 0.875rem;
   overflow: hidden;
-  background: oklch(0.18 0.014 220);
+  background: #171d22;
   color: var(--cv-stage-fg);
   text-align: start;
   scroll-snap-align: start;
   cursor: pointer;
-  box-shadow: 0 18px 38px -18px rgba(0, 0, 0, 0.74);
   transition:
     transform 180ms var(--cv-stage-ease),
-    border-color 180ms var(--cv-stage-ease),
-    box-shadow 180ms var(--cv-stage-ease);
+    border-color 180ms var(--cv-stage-ease);
 }
 
 .cv-arrival-card:hover,
@@ -1348,10 +1333,8 @@ watch(
 }
 
 .cv-arrival-card--active {
-  border-color: rgba(127, 214, 200, 0.78);
-  box-shadow:
-    0 20px 42px -16px rgba(0, 0, 0, 0.85),
-    0 0 0 1px rgba(127, 214, 200, 0.34);
+  border-color: rgba(127, 214, 200, 0.82);
+  box-shadow: 0 0 0 1px rgba(127, 214, 200, 0.32);
 }
 
 .cv-arrival-card__media {
@@ -1359,7 +1342,7 @@ watch(
   aspect-ratio: 16 / 9;
   inline-size: 100%;
   overflow: hidden;
-  background: oklch(0.18 0.014 220);
+  background: #171d22;
 }
 
 .cv-arrival-card__img {
@@ -1367,7 +1350,7 @@ watch(
   inline-size: 100%;
   block-size: 100%;
   object-fit: cover;
-  object-position: center 24%;
+  object-position: center 22%;
   transition: transform 420ms var(--cv-stage-ease);
 }
 
@@ -1375,7 +1358,6 @@ watch(
   transform: scale(1.03);
 }
 
-/* 无剧照卡：深青黑底 + 极淡 Cirvel 环印与图标，无网格 */
 .cv-arrival-card__empty {
   position: relative;
   display: grid;
@@ -1383,21 +1365,8 @@ watch(
   block-size: 100%;
   place-items: center;
   padding-block-end: 2.25rem;
-  background: linear-gradient(155deg, oklch(0.2 0.016 218) 0%, oklch(0.15 0.012 220) 100%);
-  color: rgba(127, 214, 200, 0.65);
-}
-
-.cv-arrival-card__empty--solo {
-  padding-block-end: 0;
-}
-
-.cv-arrival-card__empty-ring {
-  position: absolute;
-  inset-inline-end: -0.75rem;
-  inset-block-start: -0.75rem;
-  inline-size: 6.5rem;
-  block-size: 6.5rem;
-  color: rgba(230, 240, 239, 0.1);
+  background: linear-gradient(155deg, #1d242a 0%, #14191e 100%);
+  color: rgba(127, 214, 200, 0.68);
 }
 
 .cv-arrival-card__count {
@@ -1406,19 +1375,18 @@ watch(
   inset-inline-end: 0.5rem;
   z-index: 2;
   padding: 0.125rem 0.48rem;
-  border: 1px solid oklch(1 0 0 / 16%);
+  border: 1px solid rgba(255, 255, 255, 0.16);
   border-radius: 999px;
-  background: rgba(11, 15, 19, 0.72);
+  background: rgba(11, 15, 19, 0.82);
   color: #ffffff;
   font-size: 0.6875rem;
   font-weight: 600;
-  backdrop-filter: blur(8px);
 }
 
 .cv-arrival-card__scrim {
   position: absolute;
   inset: 0;
-  background: linear-gradient(180deg, transparent 24%, rgba(9, 13, 16, 0.45) 56%, rgba(9, 13, 16, 0.92) 100%);
+  background: linear-gradient(180deg, transparent 18%, rgba(9, 13, 16, 0.52) 52%, rgba(9, 13, 16, 0.94) 100%);
 }
 
 .cv-arrival-card__overlay {
@@ -1426,33 +1394,28 @@ watch(
   inset-inline: 0;
   inset-block-end: 0;
   z-index: 1;
-  padding: 0.625rem 0.8rem 0.65rem;
+  padding: 0.6rem 0.78rem 0.62rem;
 }
 
+/* 长片名最多两行省略，不向上盖满剧照主体 */
 .cv-arrival-card__title {
-  display: flex;
-  align-items: baseline;
-  gap: 0.42rem;
-  min-inline-size: 0;
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
   color: #ffffff;
   font-size: 0.875rem;
   font-weight: 600;
   line-height: 1.3;
-  text-shadow: 0 1px 8px rgba(0, 0, 0, 0.65);
-}
-
-.cv-arrival-card__name {
-  min-inline-size: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  text-shadow: 0 1px 8px rgba(0, 0, 0, 0.68);
 }
 
 .cv-arrival-card__year {
-  flex: 0 0 auto;
-  color: rgba(235, 242, 242, 0.74);
+  margin-inline-start: 0.42em;
+  color: rgba(235, 242, 242, 0.76);
   font-size: 0.75rem;
   font-weight: 400;
+  white-space: nowrap;
 }
 
 .cv-arrival-card__spec {
@@ -1465,7 +1428,7 @@ watch(
   white-space: nowrap;
 }
 
-/* 未连接三步引导卡片条：与新片一排同处压边位置 */
+/* 未连接三步引导卡片条：收在舞台内底部 */
 .cv-onboard-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -1476,13 +1439,11 @@ watch(
   display: flex;
   flex-direction: column;
   gap: 0.55rem;
-  padding: 1.05rem 1.125rem;
-  border: 1px solid oklch(1 0 0 / 12%);
-  border-radius: 0.9375rem;
-  background: rgba(18, 23, 27, 0.94);
-  backdrop-filter: blur(14px);
+  padding: 1rem 1.05rem;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 0.875rem;
+  background: rgba(18, 24, 29, 0.92);
   color: var(--cv-stage-fg);
-  box-shadow: 0 18px 38px -18px rgba(0, 0, 0, 0.72);
 }
 
 .cv-onboard-card__head {
@@ -1518,36 +1479,40 @@ watch(
   line-height: 1.5;
 }
 
+/* 密钥单行置顶、操作按钮置下右对齐，桌面三栏与手机均不折断密钥 */
 .cv-onboard-key {
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
+  flex-direction: column;
+  align-items: stretch;
   gap: 0.5rem;
   margin-block-start: auto;
-  padding: 0.45rem 0.55rem 0.45rem 0.75rem;
-  border: 1px solid oklch(1 0 0 / 11%);
+  padding: 0.55rem 0.65rem 0.55rem 0.75rem;
+  border: 1px solid rgba(255, 255, 255, 0.12);
   border-radius: 0.625rem;
-  background: rgba(11, 15, 19, 0.72);
+  background: rgba(10, 14, 18, 0.84);
 }
 
 .cv-onboard-key__val {
-  flex: 1 1 8rem;
   min-inline-size: 0;
+  overflow: hidden;
   color: rgba(240, 247, 247, 0.92);
   font-size: 0.78rem;
-  overflow-wrap: anywhere;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   user-select: all;
 }
 
-.cv-onboard-key__actions,
-.cv-onboard-card__foot {
+.cv-onboard-key__actions {
   display: flex;
   align-items: center;
+  justify-content: flex-end;
   gap: 0.35rem;
 }
 
 .cv-onboard-card__foot {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
   margin-block-start: auto;
   padding-block-start: 0.25rem;
 }
@@ -1561,9 +1526,6 @@ watch(
   font-size: 0.78rem;
   font-weight: 500;
   cursor: pointer;
-  transition:
-    background-color 140ms var(--cv-stage-ease),
-    border-color 140ms var(--cv-stage-ease);
 }
 
 .cv-onboard-btn--primary {
@@ -1572,31 +1534,21 @@ watch(
   color: var(--cv-stage-tide);
 }
 
-.cv-onboard-btn--primary:hover:not(:disabled) {
-  background: rgba(127, 214, 200, 0.26);
-}
-
 .cv-onboard-btn--primary:disabled {
   opacity: 0.45;
   cursor: default;
 }
 
 .cv-onboard-btn--ghost {
-  border: 1px solid oklch(1 0 0 / 12%);
-  background: oklch(1 0 0 / 5%);
-  color: rgba(235, 242, 242, 0.88);
-}
-
-.cv-onboard-btn--ghost:hover {
-  border-color: oklch(1 0 0 / 22%);
-  background: oklch(1 0 0 / 10%);
-  color: #ffffff;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.06);
+  color: rgba(235, 242, 242, 0.9);
 }
 
 /* 舞台背景剧照切换短淡入 */
 .cv-backdrop-fade-enter-active,
 .cv-backdrop-fade-leave-active {
-  transition: opacity 360ms var(--cv-stage-ease);
+  transition: opacity 340ms var(--cv-stage-ease);
 }
 
 .cv-backdrop-fade-enter-from,
@@ -1614,7 +1566,7 @@ watch(
   animation: cv-spin 760ms linear infinite;
 }
 
-/* 中等宽度与平板：上层清晰剧照铺上半部，底层模糊剧照做全局氛围光 */
+/* 平板与窄屏：上层清晰剧照铺上半部，大字落于其下压暗区域 */
 @media (width <= 960px) {
   .cv-hide-sm {
     display: none;
@@ -1627,25 +1579,29 @@ watch(
   .cv-stage__backdrop {
     inset-block-end: auto;
     inline-size: 100%;
-    block-size: 62%;
-    opacity: 0.94;
-    object-position: center 18%;
-    mask-image: linear-gradient(180deg, black 0%, black 52%, transparent 100%);
+    block-size: 56%;
+    opacity: 0.96;
+    object-position: center 16%;
+    mask-image: linear-gradient(180deg, black 0%, black 58%, transparent 100%);
   }
 
+  /* 手机左上角补局部暗衬保护白色 Cirvel 字标，下方压暗保住大字清晰 */
   .cv-stage__scrim {
-    background: linear-gradient(
-      180deg,
-      rgba(9, 13, 16, 0.62) 0%,
-      rgba(9, 13, 16, 0.24) 22%,
-      rgba(9, 13, 16, 0.52) 46%,
-      rgba(9, 13, 16, 0.82) 68%,
-      rgba(9, 13, 16, 0.95) 88%
-    );
+    background:
+      radial-gradient(ellipse 56% 28% at 14% 7%, rgba(9, 13, 16, 0.72), transparent 76%),
+      linear-gradient(
+        180deg,
+        rgba(9, 13, 16, 0.46) 0%,
+        rgba(9, 13, 16, 0.06) 16%,
+        rgba(9, 13, 16, 0.14) 32%,
+        rgba(12, 16, 20, 0.8) 50%,
+        rgba(12, 16, 20, 0.96) 64%,
+        rgba(12, 16, 20, 0.98) 100%
+      );
   }
 }
 
-/* 手机端：剧照上半部清晰可见、连接态紧凑单行、新片左缘与大字严格对齐 */
+/* 手机端：单行极简顶栏 + 上半部完整露出剧照人物 + 大字紧贴下方压暗区 + 零多余空黑 + 整排新片收在舞台内 */
 @media (width <= 600px) {
   .cv-hero-wrap {
     --cv-stage-px: 1rem;
@@ -1656,75 +1612,64 @@ watch(
   }
 
   .cv-stage {
-    min-block-size: 18.5rem;
-    padding: 1rem var(--cv-stage-px) 1.75rem;
+    min-block-size: auto;
+    padding: 0.875rem var(--cv-stage-px) 1.05rem;
     border-radius: 1.125rem;
   }
 
   .cv-stage--with-strip {
-    min-block-size: 22rem;
-    padding-block-end: 4.5rem;
-  }
-
-  .cv-stage__bar {
-    gap: 0.625rem;
-  }
-
-  .cv-stage__brand-cluster {
-    flex-wrap: nowrap;
-    justify-content: space-between;
-    inline-size: 100%;
-    gap: 0.5rem;
-  }
-
-  .cv-stage__controls {
-    justify-content: space-between;
-    inline-size: 100%;
+    min-block-size: auto;
   }
 
   .cv-stage__conn {
-    flex: 0 1 auto;
-    max-inline-size: calc(100% - 7.5rem);
-    padding: 0.25rem 0.625rem;
-    font-size: 0.75rem;
+    max-inline-size: 100%;
+    padding: 0.24rem 0.6rem;
+    font-size: 0.74rem;
   }
 
   .cv-stage__conn-server {
     max-inline-size: 8.5rem;
   }
 
-  .cv-stage__main {
-    padding-block: 1.85rem 1.05rem;
+  /* 有剧照时顶部留出清晰画面视窗，让人物头身完整露出来，大字落在其下方的压暗区 */
+  .cv-stage--has-backdrop .cv-stage__main {
+    padding-block: clamp(7.25rem, 38vw, 9.75rem) 0.75rem;
+  }
+
+  .cv-stage:not(.cv-stage--has-backdrop) .cv-stage__main {
+    padding-block: 1.35rem 0.9rem;
   }
 
   .cv-stage__eyebrow {
-    margin-block-end: 0.5rem;
+    margin-block-end: 0.45rem;
     font-size: 0.75rem;
   }
 
   .cv-stage__title {
-    font-size: clamp(2.05rem, 8.8vw, 2.55rem);
+    font-size: clamp(1.95rem, 8.4vw, 2.45rem);
   }
 
   .cv-stage__subline {
-    margin-block-start: 0.75rem;
+    margin-block-start: 0.55rem;
     font-size: 0.8125rem;
   }
 
   .cv-stage__meta-row {
-    margin-block-start: 1rem;
+    margin-block-start: 0.8rem;
   }
 
-  .cv-arrivals-shell {
-    margin-block-start: -3.5rem;
+  .cv-stage__lower {
+    margin-block-start: 0.35rem;
+    gap: 0.5rem;
   }
 
-  .cv-arrival-solo__card {
-    grid-template-columns: minmax(0, 1fr);
+  .cv-arrivals-viewport::before,
+  .cv-arrivals-viewport::after {
+    display: none;
   }
 
-  .cv-arrival-solo__body {
-    padding: 0.85rem 0.95rem;
+  .cv-arrivals-track {
+    gap: 0.6875rem;
   }
 
   .cv-arrivals-track--pair {
@@ -1732,24 +1677,20 @@ watch(
     overflow-x: auto;
   }
 
-  .cv-arrivals-track--fade-right {
-    mask-image: linear-gradient(90deg, black 0%, black calc(100% - 1.5rem), transparent 100%);
-  }
-
+  /* 手机端一张占 68%，右侧自然露出下一张并一直滑到舞台边缘 */
   .cv-arrival-card {
-    flex: 0 0 66%;
+    flex: 0 0 68%;
   }
 
+  /* 手机窄屏不叠背景圆环，避免压住「入库与删片自动同步」两行大字 */
   .cv-stage__emblem {
-    inset-inline-end: -2.5rem;
-    inline-size: 14rem;
-    block-size: 14rem;
+    display: none;
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
   .cv-stage__copy,
-  .cv-arrivals-shell {
+  .cv-stage__lower {
     opacity: 1;
     transform: none;
     transition: none;
@@ -1760,8 +1701,7 @@ watch(
   .cv-arrival-card,
   .cv-arrival-card__img,
   .cv-stage__pending-pill,
-  .cv-stage__retry-pill,
-  .cv-stage__seg-btn {
+  .cv-stage__retry-pill {
     transition: none;
   }
 

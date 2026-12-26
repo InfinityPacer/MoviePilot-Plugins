@@ -2,7 +2,7 @@ function formatMaskedKey(raw, revealed) {
   if (!raw) return "";
   if (revealed) return raw;
   if (raw.length <= 14) return raw;
-  return `${raw.slice(0, 8)}••••••••••••${raw.slice(-4)}`;
+  return `${raw.slice(0, 8)}••••••${raw.slice(-4)}`;
 }
 function parseProtectedTags(value) {
   if (Array.isArray(value)) {

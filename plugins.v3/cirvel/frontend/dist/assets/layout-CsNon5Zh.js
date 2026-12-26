@@ -182,23 +182,29 @@ function optimizeTmdbImageUrl(rawUrl, variant = "poster") {
     `$1${targetSize}$2`
   );
 }
-function optimizePosterUrl(rawUrl) {
-  return optimizeTmdbImageUrl(rawUrl, "poster");
-}
-function formatProxiedMediaUrl(rawUrl, variant) {
+function formatProxiedMediaUrl(rawUrl, variant, useGlobalImageCache = false) {
   const direct = optimizeTmdbImageUrl(rawUrl, variant);
   if (!direct) return {};
   if (!/^https?:\/\//i.test(direct)) {
     return { primary: direct };
   }
   if (direct.includes("doubanio.com")) {
-    const proxied = `/api/v1/system/img/0?imgurl=${encodeURIComponent(direct)}&cache=true`;
     return {
-      primary: proxied,
+      primary: `/api/v1/system/img/0?imgurl=${encodeURIComponent(direct)}&cache=true`,
       fallback: direct
     };
   }
-  return { primary: direct };
+  const hostCached = `/api/v1/system/cache/image?url=${encodeURIComponent(direct)}`;
+  if (useGlobalImageCache) {
+    return {
+      primary: hostCached,
+      fallback: direct
+    };
+  }
+  return {
+    primary: direct,
+    fallback: hostCached
+  };
 }
 function extractErrorMessage(error, fallback) {
   if (error && typeof error === "object") {
@@ -401,6 +407,25 @@ function createCirvelApi(getApi, getPluginId) {
     savePluginConfig: (payload) => callPut(`plugin/${getPluginId()}`, payload, "保存设置失败，请稍后重试")
   };
 }
+let cachedGlobalImageCache = null;
+let globalImageCachePromise = null;
+async function resolveHostGlobalImageCache(api) {
+  if (cachedGlobalImageCache !== null) return cachedGlobalImageCache;
+  if (!api?.get) return false;
+  if (!globalImageCachePromise) {
+    globalImageCachePromise = api.get("system/global", { ...SILENT_OPTIONS, params: { token: "moviepilot" } }).then((raw) => {
+      const payload = isEnvelope(raw) ? raw.data : raw;
+      const enabled = Boolean(
+        payload && typeof payload === "object" && payload.GLOBAL_IMAGE_CACHE
+      );
+      cachedGlobalImageCache = enabled;
+      return enabled;
+    }).catch(() => false).finally(() => {
+      globalImageCachePromise = null;
+    });
+  }
+  return globalImageCachePromise;
+}
 const STATUS_SYNC_EVENT = "cirvel:status-changed";
 function notifyCirvelStatusChanged() {
   if (typeof window !== "undefined") {
@@ -413,4 +438,4 @@ function subscribeCirvelStatusChanged(listener) {
   return () => window.removeEventListener(STATUS_SYNC_EVENT, listener);
 }
 
-export { CirvelMark as C, _export_sfc as _, formatBytes as a, formatClockTime as b, formatDayGroup as c, formatProxiedMediaUrl as d, createCirvelApi as e, formatRelativeTime as f, CirvelWordmark as g, copyToClipboard as h, formatLastMessageText as i, formatTrimmedNumber as j, splitBytesValue as k, notifyCirvelStatusChanged as n, optimizePosterUrl as o, subscribeCirvelStatusChanged as s, useHostBridge as u };
+export { CirvelMark as C, _export_sfc as _, formatBytes as a, formatProxiedMediaUrl as b, formatClockTime as c, formatDayGroup as d, createCirvelApi as e, formatRelativeTime as f, CirvelWordmark as g, formatLastMessageText as h, copyToClipboard as i, formatTrimmedNumber as j, splitBytesValue as k, notifyCirvelStatusChanged as n, resolveHostGlobalImageCache as r, subscribeCirvelStatusChanged as s, useHostBridge as u };

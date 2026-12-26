@@ -1,9 +1,12 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 
+import CirvelMiniStage from '@/components/CirvelMiniStage.vue'
 import StatusPanel from '@/components/StatusPanel.vue'
 import CirvelMark from '@/components/brand/CirvelMark.vue'
 import CirvelWordmark from '@/components/brand/CirvelWordmark.vue'
+import { useHostBridge } from '@/data/hostBridge'
+import { createEmptyStatusViewModel } from '@/data/statusMapper'
 import type { HostPluginApi, HostPluginSdk } from '@/types/cirvel'
 
 const props = withDefaults(
@@ -35,10 +38,21 @@ const emit = defineEmits<{
 // 弹窗状态页与设置页统一 58rem，避免切页时外框宽度跳变。
 emit('layout', { maxWidth: '58rem' })
 
+const bridge = useHostBridge(props)
 const panelRef = ref<InstanceType<typeof StatusPanel> | null>(null)
+
+const miniSnapshot = computed(() => panelRef.value?.snapshot ?? createEmptyStatusViewModel())
+const miniPendingCount = computed(() => panelRef.value?.activeDecisionCount ?? 0)
+const miniLoading = computed(() => panelRef.value?.isLoading ?? true)
+const miniError = computed(() => panelRef.value?.isError ?? false)
 
 function handleRefresh() {
   panelRef.value?.refresh()
+}
+
+function handleOpenFullPage() {
+  emit('close')
+  void bridge.openAppPage('main')
 }
 </script>
 
@@ -104,6 +118,22 @@ function handleRefresh() {
     </header>
 
     <div class="cv-dialog-body">
+      <!-- 复用首页小组件同款小舞台：展示连接态、7 天与累计腾出大数字，并提供「打开整页」入口 -->
+      <div class="cv-dialog-stage">
+        <CirvelMiniStage
+          :snapshot="miniSnapshot"
+          :active-decision-count="miniPendingCount"
+          :loading="miniLoading"
+          :error="miniError"
+          :refreshing="Boolean(panelRef?.refreshing)"
+          :show-brand="false"
+          open-label="打开整页"
+          hide-pending-pill
+          @open="handleOpenFullPage"
+          @refresh="handleRefresh"
+        />
+      </div>
+
       <StatusPanel
         ref="panelRef"
         :api="props.api"
@@ -111,6 +141,7 @@ function handleRefresh() {
         :plugin-id="props.pluginId"
         :show-settings-entry="props.show_switch"
         nested-in-dialog
+        hide-error-state
         @open-settings="emit('switch')"
         @refreshed="emit('action')"
       />
@@ -170,7 +201,14 @@ function handleRefresh() {
 }
 
 .cv-dialog-body {
+  display: flex;
+  flex-direction: column;
+  gap: 1.25rem;
   padding-block: 1.25rem 1.75rem;
+}
+
+.cv-dialog-stage {
+  min-inline-size: 0;
 }
 
 @container (width <= 600px) {
