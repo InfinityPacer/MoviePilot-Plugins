@@ -578,7 +578,10 @@ def build_task_activity(
     act_id = gk if gk else f"done:{task.task_id}:{int(now * 1000)}"
     hids = list(dict.fromkeys(deleted_history_ids))
     files = list(deleted_files)
-    item_key = f"ev:{task.event_key}" if task.event_key else f"task:{task.task_id}"
+    if task.kind == "release_source" and task.request_id:
+        item_key = f"rel:{task.request_id}:0"
+    else:
+        item_key = f"ev:{task.event_key}" if task.event_key else f"task:{task.task_id}"
     act = RecentCleanupActivity(
         activity_id=act_id,
         kind="release_local" if task.kind == "release_source" else task.kind,

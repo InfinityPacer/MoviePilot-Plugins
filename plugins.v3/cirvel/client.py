@@ -637,6 +637,7 @@ class CirvelHttpClient:
         section_type: str,
         *,
         page_size: int = 500,
+        include_guids: bool = True,
     ) -> Iterator[PlexMediaItemInfo]:
         """流式分页读取电影/剧集列表（含外部编号与 Part.id），逐条产出以免把整库条目囤在内存。"""
         media_type = SUPPORTED_SECTION_TYPES.get(section_type)
@@ -644,7 +645,7 @@ class CirvelHttpClient:
             return
         show_guids_by_key: dict[str, tuple[str, ...]] = {}
         with self._http_scope(use_session=True) as http:
-            if section_type == "show":
+            if include_guids and section_type == "show":
                 start = 0
                 seen_shows: set[str] = set()
                 while True:
@@ -676,17 +677,19 @@ class CirvelHttpClient:
             seen_keys: set[str] = set()
             start = 0
             while True:
+                params: dict[str, Any] = {
+                    "type": media_type,
+                    "X-Plex-Container-Start": start,
+                    "X-Plex-Container-Size": page_size,
+                    "excludeElements": _PLEX_EXCLUDE_ELEMENTS_KEEP_GUID if include_guids else _PLEX_EXCLUDE_ELEMENTS,
+                    "excludeFields": _PLEX_EXCLUDE_FIELDS,
+                }
+                if include_guids:
+                    params["includeGuids"] = 1
                 resp = self._get(
                     endpoint,
                     f"/library/sections/{section_id}/all",
-                    params={
-                        "type": media_type,
-                        "includeGuids": 1,
-                        "X-Plex-Container-Start": start,
-                        "X-Plex-Container-Size": page_size,
-                        "excludeElements": _PLEX_EXCLUDE_ELEMENTS_KEEP_GUID,
-                        "excludeFields": _PLEX_EXCLUDE_FIELDS,
-                    },
+                    params=params,
                     http=http,
                 )
                 total, raw_meta = self._parse_media_container(resp, "媒体库内容", start=start)

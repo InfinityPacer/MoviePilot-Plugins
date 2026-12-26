@@ -1101,6 +1101,7 @@ class ReleaseLocalManager:
         self._finish_job(job, activity=RecentCleanupActivity(
             activity_id=f"req:release:{job.group_id}", kind="release_local", title=job.title, year=job.year,
             media_type=job.media_type, poster=job.poster, item_count=len(job.files),
+            counted_item_keys=[f"rel:{job.group_id}:{i}" for i in range(len(job.files))],
             summary="已停止释放本地，源文件与种子仍保留", kept_notes=["已停止释放本地，源文件与种子仍保留"],
             completed_at=self._clock(),
         ))
@@ -1167,17 +1168,57 @@ class ReleaseLocalManager:
         except PlexClientError as exc:
             return "error", f"查询 Plex 条目状态失败：{exc}"
 
+        # 已删掉本地媒体后，若 STRM 短暂消失曾被 Plex 清掉旧条目并重新扫回，Plex 会分配新 ratingKey；
+        # 此时在原 STRM 媒体库按精确 STRM 路径兜底核对，避免永久卡死，同时仍严格确认本地路径已移除。
+        missing_strm_secs: dict[tuple[str, str], set[str]] = {}
+        if any(f.media_deleted for f in job.files):
+            for f in job.files:
+                strm_item = fetched.get((f.strm_section_id, f.strm_rating_key))
+                if strm_item is None or not any(
+                    p.is_strm and (p.part_id == f.strm_part_id or p.part_file == f.strm_path)
+                    for p in strm_item.parts
+                ):
+                    missing_strm_secs.setdefault((f.strm_section_id, f.strm_section_type), set()).add(f.strm_path)
+
+        fallback_strm: dict[tuple[str, str], tuple[str, Optional[int]]] = {}
+        fallback_local_present: set[tuple[str, str]] = set()
+        if missing_strm_secs:
+            wanted_local_by_sec: dict[tuple[str, str], set[str]] = {}
+            if require_local_gone:
+                for f in job.files:
+                    if (f.local_section_id, f.local_section_type) in missing_strm_secs:
+                        wanted_local_by_sec.setdefault((f.local_section_id, f.local_section_type), set()).add(f.local_plex_path)
+            try:
+                for (sec_id, sec_type), wanted_strms in missing_strm_secs.items():
+                    wanted_locals = wanted_local_by_sec.get((sec_id, sec_type), set())
+                    for item in self._client.iter_section_media_items(ep, sec_id, sec_type, include_guids=False):
+                        for p in item.parts:
+                            if p.is_strm and p.part_file in wanted_strms:
+                                fallback_strm.setdefault((sec_id, p.part_file), (item.rating_key, p.part_id))
+                            if wanted_locals and p.part_file in wanted_locals:
+                                fallback_local_present.add((sec_id, p.part_file))
+            except PlexClientError as exc:
+                return "error", f"查询 Plex 条目状态失败：{exc}"
+
         all_local_gone = True
-        for f in job.files:
+        for idx, f in enumerate(job.files):
             strm_item = fetched.get((f.strm_section_id, f.strm_rating_key))
-            if strm_item is None or not any(
+            has_strm = strm_item is not None and any(
                 p.is_strm and (p.part_id == f.strm_part_id or p.part_file == f.strm_path)
                 for p in strm_item.parts
-            ):
-                return "strm_missing", f"暂时未在 Plex 中看到「{f.title}」的 STRM 版本，已暂停等待并保留源文件与种子，每 10 分钟自动重查"
+            )
+            if not has_strm:
+                if (rebound := fallback_strm.get((f.strm_section_id, f.strm_path))) is not None:
+                    new_rk, new_pid = rebound
+                    job.files[idx] = f.model_copy(update={"strm_rating_key": new_rk, "strm_part_id": new_pid or f.strm_part_id})
+                else:
+                    return "strm_missing", f"暂时未在 Plex 中看到「{f.title}」的 STRM 版本，已暂停等待并保留源文件与种子，每 10 分钟自动重查"
             if require_local_gone:
                 local_item = fetched.get((f.local_section_id, f.local_rating_key))
-                if local_item is not None and any(p.part_file == f.local_plex_path for p in local_item.parts):
+                if (
+                    (local_item is not None and any(p.part_file == f.local_plex_path for p in local_item.parts))
+                    or (f.local_section_id, f.local_plex_path) in fallback_local_present
+                ):
                     all_local_gone = False
         return ("waiting", "已删除本地媒体库视频并触发扫描，等待 Plex 移除本地版本登记") if (require_local_gone and not all_local_gone) else ("ok", "")
 
@@ -1420,6 +1461,7 @@ class ReleaseLocalManager:
             self._finish_job(job, activity=RecentCleanupActivity(
                 activity_id=f"req:release:{job.group_id}", kind="release_local", title=job.title, year=job.year,
                 media_type=job.media_type, poster=job.poster, item_count=len(job.files),
+                counted_item_keys=[f"rel:{job.group_id}:{i}" for i in range(len(job.files))],
                 summary=f"已释放本地版本保留 STRM，释放 {len(job.files)} 个本地媒体文件",
                 deleted_files=[
                     CleanupFileRecord(
