@@ -45,7 +45,6 @@ from .schemas import (
     CirvelConnectionStatus,
     CirvelStatusData,
     CleanupTaskActionRequest,
-    CloudDeleteStatus,
     CloudMappingCandidatesData,
     CloudMappingPreviewData,
     CloudMappingPreviewRequest,
@@ -236,7 +235,7 @@ class Cirvel(_PluginBase):
             self._cloud_delete_enabled = False
             self._release_local_enabled = False
             self._plugin_key = ""
-            self._linked_cleanup.configure(enabled=False, protected_tags=DEFAULT_PROTECTED_TAGS, cloud_delete_enabled=False)
+            self._linked_cleanup.configure(enabled=False, protected_tags=DEFAULT_PROTECTED_TAGS, cloud_delete_enabled=False, plugin_enabled=False)
             self._release_local.configure(enabled=False, min_seeding_days=DEFAULT_RELEASE_MIN_DAYS)
             logger.warning("Cirvel 插件不支持分身，已停止当前分身实例，请在主插件中使用")
             return
@@ -244,7 +243,7 @@ class Cirvel(_PluginBase):
         cfg = dict(config) if isinstance(config, dict) else {}
         self._enabled = True if not cfg else bool(cfg.get("enabled", True))
         self._linked_cleanup_enabled = bool(cfg.get("linked_cleanup_enabled", False))
-        self._cloud_delete_enabled = bool(cfg.get("cloud_delete_enabled", cfg.get("delete_cloud_files", False)))
+        self._cloud_delete_enabled = bool(cfg.get("cloud_delete_enabled", False))
         self._release_local_enabled = bool(cfg.get("release_local_enabled", cfg.get("release_local", False)))
         raw_days = cfg.get("release_local_min_days", DEFAULT_RELEASE_MIN_DAYS)
         try:
@@ -302,7 +301,12 @@ class Cirvel(_PluginBase):
         linked_active = self._enabled and self._linked_cleanup_enabled
         cloud_active = self._enabled and self._cloud_delete_enabled
         release_active = self._enabled and self._release_local_enabled
-        self._linked_cleanup.configure(enabled=linked_active, protected_tags=self._protected_tags, cloud_delete_enabled=cloud_active)
+        self._linked_cleanup.configure(
+            enabled=linked_active,
+            protected_tags=self._protected_tags,
+            cloud_delete_enabled=cloud_active,
+            plugin_enabled=self._enabled,
+        )
         self._release_local.configure(enabled=release_active, min_seeding_days=self._release_local_min_days)
         self._sync_configured_servers()
         self._publish_context()
@@ -1045,11 +1049,7 @@ class Cirvel(_PluginBase):
             servers=servers,
             delete_sync=self._delete_sync.get_status(),
             linked_cleanup=lc_status,
-            cloud_delete=CloudDeleteStatus(
-                enabled=self._linked_cleanup.cloud_delete_enabled,
-                revision=self._linked_cleanup.cloud_delete.revision,
-                mappings=self._linked_cleanup.cloud_delete.mappings,
-            ),
+            cloud_delete=self._cloud_mappings_data(),
             release_local=self._release_local.get_status(),
         )
 
@@ -1126,7 +1126,7 @@ class Cirvel(_PluginBase):
 
     def _cloud_mappings_data(self) -> CloudMappingsData:
         cd = self._linked_cleanup.cloud_delete
-        return CloudMappingsData(enabled=self._linked_cleanup.cloud_delete_enabled, revision=cd.revision, mappings=cd.mappings)
+        return CloudMappingsData(enabled=self._linked_cleanup.cloud_delete_enabled, mappings=cd.mappings)
 
     def api_get_cloud_mappings(self) -> host_schemas.Response[CloudMappingsData]:
         return host_schemas.Response(success=True, message="", data=self._cloud_mappings_data())
@@ -1170,11 +1170,11 @@ class Cirvel(_PluginBase):
         if self.is_clone:
             return host_schemas.Response(success=False, message="不支持分身操作")
         try:
-            mappings, new_rev, changed = await asyncio.to_thread(
+            mappings, removed_ids = await asyncio.to_thread(
                 self._linked_cleanup.cloud_delete.save_mappings, request.mappings
             )
-            if changed:
-                await asyncio.to_thread(self._linked_cleanup.invalidate_mapping_cloud_tasks, new_rev)
+            if removed_ids:
+                await asyncio.to_thread(self._linked_cleanup.invalidate_mapping_cloud_tasks, removed_ids)
         except ValueError as exc:
             return host_schemas.Response(success=False, message=str(exc), data=self._cloud_mappings_data())
         except Exception as exc:  # noqa: BLE001
@@ -1183,7 +1183,7 @@ class Cirvel(_PluginBase):
         return host_schemas.Response(
             success=True,
             message="已保存网盘目录对应",
-            data=CloudMappingsData(enabled=self._linked_cleanup.cloud_delete_enabled, revision=new_rev, mappings=mappings),
+            data=CloudMappingsData(enabled=self._linked_cleanup.cloud_delete_enabled, mappings=mappings),
         )
 
     @eventmanager.register(EventType.DownloadDeleted)

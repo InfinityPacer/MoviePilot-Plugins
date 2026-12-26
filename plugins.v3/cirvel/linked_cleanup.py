@@ -13,7 +13,6 @@ import re
 import stat
 import threading
 import time
-import unicodedata
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import PurePosixPath
 from typing import Any, Optional
@@ -22,7 +21,7 @@ from pydantic import BaseModel
 
 from app.db.oper.downloadhistory import DownloadHistoryOper
 from app.db.oper.transferhistory import TransferHistoryOper
-from app.schemas.query import MAX_QUERY_PAGE_SIZE, QueryPageRequest, QuerySort, QuerySortDirection, QuerySortField, TransferHistoryFilter
+from app.schemas.query import QueryPageRequest, QuerySort, QuerySortDirection, QuerySortField, TransferHistoryFilter
 from app.sdk.logging import logger
 from app.sdk.queries import get_transfer_history, list_transfer_history
 
@@ -46,10 +45,12 @@ from .cleanup_executor import (
     is_video_path,
     parse_optional_int,
     parse_protected_tags,
+    query_transfer_history,
+    query_transfer_history_by_text,
     sizes_match,
 )
-from .client import CirvelHttpClient, PlexServerEndpoint, fold_parts, is_relative_to, normalize_posix_path, path_parts
-from .cloud_delete import CloudDeleteBatchState, CloudDeleteManager, CloudRateLimitError, CloudStorageAdapter, is_vlib_path
+from .client import CirvelHttpClient, PlexServerEndpoint, fold_name, fold_parts, is_relative_to, is_vlib_path, normalize_posix_path, path_parts
+from .cloud_delete import CloudDeleteBatchState, CloudDeleteManager, CloudRateLimitError, CloudStorageAdapter
 from .downloader_bridge import DownloaderBridge, DownloaderInventory, DownloaderQueryError, TorrentFileEntry, TorrentSnapshot, torrent_rmdir_stop_dir
 from .schemas import (
     AttentionItem,
@@ -60,6 +61,7 @@ from .schemas import (
     LinkedCleanupStatus,
     MediaTypeKind,
     PlexServerStatus,
+    RecentCleanupActivity,
     TaskFileItem,
     TaskHistoryItem,
     TaskTorrentItem,
@@ -323,11 +325,20 @@ class LinkedCleanupManager:
                 kinds.add("cloud_delete")
             return frozenset(kinds)
 
-    def configure(self, *, enabled: bool, protected_tags: Sequence[str], cloud_delete_enabled: bool = False) -> None:
+    def configure(
+        self,
+        *,
+        enabled: bool,
+        protected_tags: Sequence[str],
+        cloud_delete_enabled: bool = False,
+        plugin_enabled: bool = True,
+    ) -> None:
         self._executor.set_protected_tags(protected_tags)
         with self._lock:
             self._enabled = bool(enabled)
             self._cloud_delete_enabled = bool(cloud_delete_enabled)
+        if plugin_enabled and not cloud_delete_enabled:
+            self.cancel_pending_cloud_tasks()
 
     def load_persisted(
         self,
@@ -377,20 +388,55 @@ class LinkedCleanupManager:
             self._wake_worker()
         return ok
 
-    def invalidate_mapping_cloud_tasks(self, new_revision: str) -> int:
-        """目录对应变化后，立刻作废按旧对应记下且已确定走映射分支的未完成删网盘待办。"""
-        tasks, _, _ = self._executor.snapshot_state()
-        count = 0
-        for t in tasks:
-            if t.kind == "cloud_delete" and t.cloud_source == "mapping" and t.mapping_revision != new_revision:
-                if self._executor.finish_task(
-                    t,
-                    activity=build_task_activity(
-                        t, now=self._clock(), kept_notes=["网盘目录对应已修改，按旧对应记下的删网盘待办已取消，无需处理"],
-                    ),
-                ):
-                    count += 1
-        return count
+    def cancel_pending_cloud_tasks(self) -> int:
+        """用户关掉「删除网盘文件」开关时作废全部未删完的网盘任务并记入最近动态。"""
+        removed = self._executor.cancel_tasks(lambda t: t.kind == "cloud_delete")
+        if not removed:
+            return 0
+        now = self._clock()
+        note = f"已停止，还有 {len(removed)} 个网盘文件未删除"
+        group_keys = {
+            (f"req:{t.server_key or ''}:{t.request_id}" if t.request_id else None)
+            for t in removed
+        }
+        head = removed[0]
+        if len(group_keys) == 1 and (single_gk := next(iter(group_keys))) is not None:
+            act_id = single_gk
+            title = head.media_title or head.title
+            year, mtype, poster = head.year, head.media_type, head.poster
+        else:
+            act_id = f"stop:cloud:{int(now * 1000)}"
+            title = head.media_title or head.title if len(removed) == 1 else f"{head.media_title or head.title} 等 {len(removed)} 项"
+            year, mtype, poster = (head.year, head.media_type, head.poster) if len(removed) == 1 else (None, None, None)
+        keys = list(dict.fromkeys(f"ev:{t.event_key}" if t.event_key else f"task:{t.task_id}" for t in removed))
+        self._executor.add_recent(RecentCleanupActivity(
+            activity_id=act_id,
+            kind="cloud_delete",
+            title=title,
+            year=year,
+            media_type=mtype,
+            poster=poster,
+            item_count=len(keys),
+            counted_item_keys=keys,
+            summary=note,
+            kept_notes=[note],
+            completed_at=now,
+        ))
+        return len(removed)
+
+    def invalidate_mapping_cloud_tasks(self, removed_mapping_ids: set[str]) -> int:
+        """仅作废引用了被改删目录对应（mapping_id）的未完成删网盘待办，无关对应的任务不受影响。"""
+        if not removed_mapping_ids:
+            return 0
+        removed = self._executor.cancel_tasks(
+            lambda t: t.kind == "cloud_delete" and t.cloud_source == "mapping" and bool(t.mapping_id) and t.mapping_id in removed_mapping_ids
+        )
+        now = self._clock()
+        for t in removed:
+            self._executor.add_recent(build_task_activity(
+                t, now=now, kept_notes=["网盘目录对应已修改或删除，网盘文件未删除"],
+            ))
+        return len(removed)
 
     def ignore_task(self, task_id: str) -> bool:
         return self._executor.ignore_task(task_id)
@@ -483,7 +529,7 @@ class LinkedCleanupManager:
         seen_keys: set[str] = set()
         video_exts = host_video_extensions()
         now = self._clock()
-        mapping_rev = self._cloud_delete.revision
+        server_id = server_key[3:] if server_key.startswith("id:") else None
         for ev in events:
             event_key = f"{server_key}:{ev.event_id}"
             if event_key in seen_keys or self._executor.is_event_known(event_key):
@@ -496,6 +542,11 @@ class LinkedCleanupManager:
             local_parts = [p for p in ev.deleted_parts if str(p.kind or "").strip().lower() == "local" and p.path and not p.path.lower().endswith(".strm")]
             strm_parts = [p for p in ev.deleted_parts if p.path and (str(p.kind or "").strip().lower() == "strm" or p.path.lower().endswith(".strm"))]
             has_local_remaining = any(str(p.kind or "").strip().lower() == "local" and p.path and not p.path.lower().endswith(".strm") for p in ev.remaining_parts)
+            remaining_strms = [
+                p for p in ev.remaining_parts
+                if p.path and not is_vlib_path(p.path) and (str(p.kind or "").strip().lower() == "strm" or p.path.lower().endswith(".strm"))
+            ]
+            event_time = float(ev.time) if (ev.time is not None and ev.time > 0) else now
 
             ev_tasks: list[CleanupTask] = []
             mtitle, myear, mtype = _event_media_meta(ev)
@@ -503,11 +554,11 @@ class LinkedCleanupManager:
                 chosen: list[tuple[IntegrationEventPart, str]] = [(p, "local") for p in local_parts]
                 if not has_local_remaining and strm_parts:
                     local_stems = {
-                        (fold_parts((segs[-2],))[0], fold_parts((_media_stem(segs[-1], video_exts),))[0])
+                        (fold_name(segs[-2]), fold_name(_media_stem(segs[-1], video_exts)))
                         for lp in local_parts if len(segs := path_parts(lp.path)) >= 2
                     }
                     for sp in strm_parts:
-                        if len(segs := path_parts(sp.path)) >= 2 and (fold_parts((segs[-2],))[0], fold_parts((_media_stem(segs[-1], video_exts),))[0]) in local_stems:
+                        if len(segs := path_parts(sp.path)) >= 2 and (fold_name(segs[-2]), fold_name(_media_stem(segs[-1], video_exts))) in local_stems:
                             continue
                         chosen.append((sp, "strm"))
                 for idx, (p, p_kind) in enumerate(chosen):
@@ -517,11 +568,20 @@ class LinkedCleanupManager:
                         created_at=now, event_key=event_key, request_id=ev.request_id, server_key=server_key,
                         part_path=p.path, part_kind="strm" if p_kind == "strm" else "local", part_size=p.size,
                         item_type=ev.item.type if ev.item is not None else None, library_id=ev.item.library_id if ev.item is not None else None,
+                        event_time=event_time,
                     ))
 
             if cloud_on:
                 for idx, sp in enumerate(strm_parts):
                     if is_vlib_path(sp.path):
+                        continue
+                    try:
+                        matched_map = self._cloud_delete.match_mapping(sp.path, server_id=server_id)
+                    except PermanentBlockError as exc:
+                        self._executor.add_attention(
+                            item_id=f"block:cloud:{event_key}:{idx}", title=_event_title(ev, sp), category=exc.category,
+                            reason=str(exc), location=exc.location or sp.path, size=sp.size, retryable=False,
+                        )
                         continue
                     ev_tasks.append(CleanupTask(
                         task_id=f"cloud:{event_key}:{idx}", kind="cloud_delete", phase="waiting",
@@ -529,7 +589,11 @@ class LinkedCleanupManager:
                         created_at=now, event_key=event_key, request_id=ev.request_id, server_key=server_key,
                         part_path=sp.path, part_kind="strm", part_size=sp.size,
                         item_type=ev.item.type if ev.item is not None else None, library_id=ev.item.library_id if ev.item is not None else None,
-                        mapping_revision=mapping_rev,
+                        event_time=event_time,
+                        remaining_strms=list(remaining_strms),
+                        cloud_source="mapping" if matched_map is not None else "history",
+                        mapping_id=matched_map.mapping_id if matched_map is not None else None,
+                        cloud_storage=matched_map.storage if matched_map is not None else None,
                     ))
 
             if not ev_tasks:
@@ -571,22 +635,25 @@ class LinkedCleanupManager:
         if task is None or should_stop() or task.kind not in self._active_task_kinds():
             return
         if task.kind == "cloud_delete":
-            if task.cloud_storage and task.cloud_storage in cloud_batch.rate_limited_storages:
-                self._executor.defer_task(
-                    task, f"网盘存储「{task.cloud_storage}」触发限流，本批暂停删除，稍后会自动继续",
-                    category="cloud_rate_limit", retry_delay_seconds=self._retry_interval, location=task.part_path,
-                )
-                return
             try:
                 depth = max(2, self._plex_tail_depth(task.server_key, task.item_type, task.library_id, task.part_path or ""))
                 activity = self._cloud_delete.execute_cloud_task(
-                    task, depth=depth, batch=cloud_batch, on_task_bound=self._executor.save_task
+                    task,
+                    depth=depth,
+                    batch=cloud_batch,
+                    on_task_bound=self._executor.save_task,
+                    should_stop=should_stop,
+                    is_task_active=self._executor.is_task_active,
                 )
-                self._executor.finish_task(task, activity=activity)
+                if activity is not None:
+                    self._executor.finish_task(task, activity=activity)
             except TaskInvalidatedError as exc:
                 self._executor.finish_task(task, activity=build_task_activity(task, now=self._clock(), kept_notes=[str(exc)]))
             except CloudRateLimitError as exc:
-                self._executor.defer_task(task, str(exc), category="cloud_rate_limit", retry_delay_seconds=exc.retry_delay_seconds, location=exc.location)
+                self._executor.defer_task(
+                    task, str(exc), category="cloud_rate_limit", retry_delay_seconds=exc.retry_delay_seconds,
+                    location=exc.location, increment_attempts=not exc.paused_skip,
+                )
             except RetryableStepError as exc:
                 self._executor.defer_task(task, str(exc), category=exc.category, retry_delay_seconds=exc.retry_delay_seconds, location=exc.location, size=exc.size)
             except PermanentBlockError as exc:
@@ -631,17 +698,7 @@ class LinkedCleanupManager:
             self._executor.defer_task(task, "处理联动清理任务时读取数据失败，稍后会自动重试，请检查 MoviePilot 状态", category="manual_check")
 
     def _query_history(self, flt: TransferHistoryFilter) -> list[Any]:
-        seen, out, page_num = set(), [], 1
-        while True:
-            page = self._list_history_fn(flt, QueryPageRequest(page=page_num, count=MAX_QUERY_PAGE_SIZE, sort=_SORT_DESC))
-            for r in page.items:
-                if r.id not in seen:
-                    seen.add(r.id)
-                    out.append(r)
-            if not page.items or page_num * MAX_QUERY_PAGE_SIZE >= page.total:
-                break
-            page_num += 1
-        return out
+        return query_transfer_history(self._list_history_fn, flt)
 
     def _plex_tail_depth(self, server_key: Optional[str], item_type: Optional[str], library_id: Optional[str], part_path: str) -> int:
         if item_type != "episode" or len(segs := path_parts(norm := normalize_posix_path(part_path))) < 3:
@@ -676,38 +733,66 @@ class LinkedCleanupManager:
             raise PermanentBlockError("删除事件里的文件路径层级不足，无法匹配整理记录，未自动清理，请手动核对", category="manual_check", location=task.part_path)
 
         video_exts = host_video_extensions()
-        query_name = part_segs[-1] if is_local_del else _media_stem(part_segs[-1], video_exts)
+        real_video_exts = video_exts - {".strm"}
+        leaf_stripped = part_segs[-1][:-5] if (not is_local_del and part_segs[-1].lower().endswith(".strm")) else part_segs[-1]
+        has_explicit_ext = (not is_local_del) and PurePosixPath(leaf_stripped).suffix.lower() in real_video_exts
+        query_name = part_segs[-1] if is_local_del else (leaf_stripped if has_explicit_ext else _media_stem(part_segs[-1], real_video_exts))
         if not query_name:
             raise _UnmatchedHistorySkip()
-        nfc, nfd = unicodedata.normalize("NFC", query_name), unicodedata.normalize("NFD", query_name)
-        rows = self._query_history(TransferHistoryFilter(status=True, text=nfc))
-        if nfd != nfc:
-            seen = {r.id for r in rows}
-            rows.extend(r for r in self._query_history(TransferHistoryFilter(status=True, text=nfd)) if r.id not in seen)
+        rows = query_transfer_history_by_text(self._list_history_fn, query_name)
+
+        mapped_scope: Optional[tuple[str, tuple[str, ...]]] = None
+        if not is_local_del and task.part_path:
+            sid = task.server_key[3:] if (task.server_key and task.server_key.startswith("id:")) else None
+            try:
+                mp = self._cloud_delete.match_mapping(task.part_path, server_id=sid)
+            except PermanentBlockError:
+                mp = None
+            if mp is not None:
+                mapped_full = self._cloud_delete.mapped_cloud_path(mp, task.part_path)
+                mapped_scope = (mp.storage, fold_parts(path_parts(PurePosixPath(mapped_full).parent.as_posix())))
 
         folder_tail = fold_parts(part_segs[-depth:-1])
-        folded_target = fold_parts((query_name,))[0]
+        folded_target = fold_name(query_name)
         # 同一目标路径多次成功整理（洗版/重下）时先按最新一条去重，再比对大小。
         latest_by_dest: dict[tuple[str, str], Any] = {}
         for rec in rows:
             if rec.status is not True or (is_local_del and not is_local_storage(rec.dest_storage)):
                 continue
-            rs = path_parts(str(rec.dest or ""))
+            dest_norm = normalize_posix_path(str(rec.dest or ""))
+            rs = path_parts(dest_norm)
             if len(rs) < depth or fold_parts(rs[-depth:-1]) != folder_tail:
                 continue
-            rec_leaf = rs[-1] if is_local_del else _media_stem(rs[-1], video_exts)
-            if fold_parts((rec_leaf,))[0] != folded_target:
+            if not is_local_del and not is_local_storage(rec.dest_storage):
+                if dest_norm.lower().endswith(".strm"):
+                    continue
+                if mapped_scope is not None:
+                    rec_parent = fold_parts(path_parts(PurePosixPath(dest_norm).parent.as_posix()))
+                    if self._cloud_delete.resolve_storage_id(rec.dest_storage) != mapped_scope[0] or rec_parent != mapped_scope[1]:
+                        continue
+            if is_local_del:
+                rec_leaf = rs[-1]
+            elif has_explicit_ext:
+                rec_leaf = rs[-1][:-5] if rs[-1].lower().endswith(".strm") else rs[-1]
+            else:
+                rec_leaf = _media_stem(rs[-1], real_video_exts)
+            if fold_name(rec_leaf) != folded_target:
                 continue
-            dkey = (str(rec.dest_storage or "local").strip() or "local", normalize_posix_path(str(rec.dest or "")))
+            dkey = (str(rec.dest_storage or "local").strip() or "local", dest_norm)
             latest_by_dest.setdefault(dkey, rec)
 
         matched = []
         for rec in latest_by_dest.values():
             dest_sz = extract_fileitem_meta(rec.dest_fileitem)[0]
             src_sz = extract_fileitem_meta(rec.src_fileitem)[0]
-            rec_sz = src_sz if (not is_local_del and str(rec.dest or "").lower().endswith(".strm") and has_valid_size(src_sz)) else (dest_sz if has_valid_size(dest_sz) else src_sz)
-            if sizes_match(rec_sz, task.part_size):
-                matched.append(rec)
+            if not is_local_del and not is_local_storage(rec.dest_storage):
+                rec_sizes = [sz for sz in (src_sz, dest_sz) if has_valid_size(sz)]
+                if not has_valid_size(task.part_size) or not rec_sizes or task.part_size in rec_sizes:
+                    matched.append(rec)
+            else:
+                rec_sz = src_sz if (not is_local_del and str(rec.dest or "").lower().endswith(".strm") and has_valid_size(src_sz)) else (dest_sz if has_valid_size(dest_sz) else src_sz)
+                if sizes_match(rec_sz, task.part_size):
+                    matched.append(rec)
         if not matched:
             raise _UnmatchedHistorySkip()
 
