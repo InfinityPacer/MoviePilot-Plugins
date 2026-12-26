@@ -1170,11 +1170,10 @@ class Cirvel(_PluginBase):
         if self.is_clone:
             return host_schemas.Response(success=False, message="不支持分身操作")
         try:
-            mappings, removed_ids = await asyncio.to_thread(
+            mappings = await asyncio.to_thread(
                 self._linked_cleanup.cloud_delete.save_mappings, request.mappings
             )
-            if removed_ids:
-                await asyncio.to_thread(self._linked_cleanup.invalidate_mapping_cloud_tasks, removed_ids)
+            await asyncio.to_thread(self._linked_cleanup.invalidate_mapping_cloud_tasks)
         except ValueError as exc:
             return host_schemas.Response(success=False, message=str(exc), data=self._cloud_mappings_data())
         except Exception as exc:  # noqa: BLE001

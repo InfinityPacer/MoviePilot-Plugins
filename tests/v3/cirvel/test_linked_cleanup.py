@@ -313,6 +313,7 @@ def _seed_history(
     status: bool = True,
     image: Optional[str] = None,
     add_download_file: bool = True,
+    date_ts: Optional[float] = None,
 ) -> int:
     h_oper = TransferHistoryOper()
     h_oper.add(
@@ -335,6 +336,16 @@ def _seed_history(
     )
     rec = h_oper.get_by_src(src.as_posix(), src_storage)
     assert rec is not None
+    # 默认整理时间早于测试夹具事件时刻（1766700000 = 2025-12-25），避免把历史夹具误当成删后重整理。
+    from app.db.models.transferhistory import TransferHistory
+    from app.db.session import SessionFactory
+
+    date_str = datetime.fromtimestamp(date_ts).strftime("%Y-%m-%d %H:%M:%S") if date_ts is not None else "2025-12-20 00:00:00"
+    with SessionFactory() as db:
+        row = db.query(TransferHistory).filter(TransferHistory.id == rec.id).first()
+        assert row is not None
+        row.date = date_str
+        db.commit()
     if add_download_file:
         DownloadHistoryOper().add_files(
             [

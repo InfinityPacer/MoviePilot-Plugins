@@ -42,6 +42,7 @@ from .cleanup_executor import (
     history_matches,
     host_video_extensions,
     is_local_storage,
+    is_record_newer_than,
     is_video_path,
     parse_optional_int,
     parse_protected_tags,
@@ -424,12 +425,10 @@ class LinkedCleanupManager:
         ))
         return len(removed)
 
-    def invalidate_mapping_cloud_tasks(self, removed_mapping_ids: set[str]) -> int:
-        """仅作废引用了被改删目录对应（mapping_id）的未完成删网盘待办，无关对应的任务不受影响。"""
-        if not removed_mapping_ids:
-            return 0
+    def invalidate_mapping_cloud_tasks(self) -> int:
+        """目录对应变化后，作废当前命中对应与建单时不一致的未完成删网盘待办，无关对应不受影响。"""
         removed = self._executor.cancel_tasks(
-            lambda t: t.kind == "cloud_delete" and t.cloud_source == "mapping" and bool(t.mapping_id) and t.mapping_id in removed_mapping_ids
+            lambda t: t.kind == "cloud_delete" and not self._cloud_delete.current_mapping_for_task(t)[0]
         )
         now = self._clock()
         for t in removed:
@@ -569,6 +568,7 @@ class LinkedCleanupManager:
                         part_path=p.path, part_kind="strm" if p_kind == "strm" else "local", part_size=p.size,
                         item_type=ev.item.type if ev.item is not None else None, library_id=ev.item.library_id if ev.item is not None else None,
                         event_time=event_time,
+                        remaining_strms=list(remaining_strms) if p_kind == "strm" else [],
                     ))
 
             if cloud_on:
@@ -738,6 +738,7 @@ class LinkedCleanupManager:
             raise _UnmatchedHistorySkip()
         rows = query_transfer_history_by_text(self._list_history_fn, query_name)
 
+        mp = None
         mapped_scope: Optional[tuple[str, tuple[str, ...]]] = None
         if not is_local_del and task.part_path:
             sid = task.server_key[3:] if (task.server_key and task.server_key.startswith("id:")) else None
@@ -746,6 +747,10 @@ class LinkedCleanupManager:
             except PermanentBlockError:
                 mp = None
             if mp is not None:
+                if task.remaining_strms and self._cloud_delete.has_mapping_remaining_strm_conflict(
+                    mp, task.part_path, task.remaining_strms, server_id=sid, video_exts=real_video_exts,
+                ):
+                    raise _SilentSkip()
                 mapped_full = self._cloud_delete.mapped_cloud_path(mp, task.part_path)
                 mapped_scope = (mp.storage, fold_parts(path_parts(PurePosixPath(mapped_full).parent.as_posix())))
 
@@ -816,7 +821,19 @@ class LinkedCleanupManager:
                 category="manual_check", location="、".join(str(r.dest or "") for r in gone), size=task.part_size,
             )
 
-        bound = build_history_snapshot(gone[0], fallback_dest_size=task.part_size if (is_local_del and has_valid_size(task.part_size)) else None)
+        chosen_rec = gone[0]
+        if not is_local_del and mp is None and task.remaining_strms:
+            dest_sz = extract_fileitem_meta(chosen_rec.dest_fileitem)[0]
+            src_sz = extract_fileitem_meta(chosen_rec.src_fileitem)[0]
+            rec_sizes = tuple(dict.fromkeys(sz for sz in (src_sz, dest_sz) if has_valid_size(sz)))
+            self._cloud_delete.check_history_remaining_conflict(
+                normalize_posix_path(str(chosen_rec.dest or "")), rec_sizes, task, depth=depth, video_exts=real_video_exts,
+            )
+        cutoff_ts = task.event_time if task.event_time is not None else task.created_at
+        if is_record_newer_than(chosen_rec.date, cutoff_ts):
+            raise TaskInvalidatedError("已重新整理，未删除")
+
+        bound = build_history_snapshot(chosen_rec, fallback_dest_size=task.part_size if (is_local_del and has_valid_size(task.part_size)) else None)
         task.bound_history = bound
         task.poster = bound.image or task.poster
         task.media_title = task.media_title or bound.title
