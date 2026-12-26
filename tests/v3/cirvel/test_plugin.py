@@ -296,26 +296,38 @@ def test_real_eventmanager_dispatch_zero_metadata_detail_and_config_change_refre
             assert _wait_until(lambda: bool(plugin.get_status().servers and plugin.get_status().servers[0].libraries_synced_at), timeout=5.0)
 
             observed_threads: list[str] = []
+            enqueue_threads: list[str] = []
             orig_exec = plugin._delete_sync.execute_plan_on_fs_thread
+            orig_enq = plugin._linked_cleanup.enqueue_history_deleted
 
             def spy_exec(plan):
                 observed_threads.append(threading.current_thread().name)
                 return orig_exec(plan)
 
+            def spy_enq(ev_data):
+                enqueue_threads.append(threading.current_thread().name)
+                return orig_enq(ev_data)
+
             plugin._delete_sync.execute_plan_on_fs_thread = spy_exec
+            plugin._linked_cleanup.enqueue_history_deleted = spy_enq  # type: ignore[method-assign]
+            plugin._linked_cleanup.configure(enabled=True, protected_tags=["H&R"])
 
             eventmanager.send_event(
                 EventType.HistoryDeleted,
                 HistoryDeletedEventData(
                     history_id=7,
+                    src=str(tmp_path / "dl" / "Inception (2010).mp4"),
+                    src_storage="local",
+                    source_status="deleted",
                     dest=str(deleted_dir / "Inception (2010).mp4"),
                     dest_storage=None,
                     delete_destination=True,
                     destination_status="deleted",
                 ),
             )
-            assert _wait_until(lambda: len(observed_threads) == 1, timeout=5.0)
+            assert _wait_until(lambda: len(observed_threads) == 1 and len(enqueue_threads) == 1, timeout=5.0)
             assert observed_threads[0].startswith("cirvel-fs")
+            assert not enqueue_threads[0].startswith("cirvel-fs"), "存任务不得占用补文件夹专属线程"
             assert _wait_until(
                 lambda: any(p == "/library/sections/5/refresh" and q.get("path") == "/plex-mount/local/Inception (2010)" for _h, p, q in adapter.calls),
                 timeout=5.0,
@@ -569,7 +581,9 @@ def test_linked_cleanup_toggle_cursor_lifecycle_dedup_and_async_callbacks() -> N
             )
             assert marked_keys == ["id:srv-lc:ev-once-11"]
             # 重放同一条 event_id 不得二次处理
-            p2._linked_cleanup.handle_events("id:srv-lc", [p2._poller._client.fetch_integration_events(p2._endpoints["MainCirvel"], after=10).events[0]])
+            replay_ev = p2._poller._client.fetch_integration_events(p2._endpoints["MainCirvel"], after=10).events[0]
+            p2._linked_cleanup.accept_events("id:srv-lc", [replay_ev])
+            p2._linked_cleanup.process_pending()
             assert marked_keys == ["id:srv-lc:ev-once-11"]
         finally:
             p2.stop_service()
@@ -611,7 +625,7 @@ def test_linked_cleanup_toggle_cursor_lifecycle_dedup_and_async_callbacks() -> N
 
 
 def test_task_retry_now_and_ignore_api_endpoints(tmp_path: Path) -> None:
-    """规则 8：插件暴露 /tasks/retry 与 /tasks/ignore 接口，支持立即重试与忽略待处理任务及提示。"""
+    """插件暴露 /tasks/retry 与 /tasks/ignore 接口，支持单条与同组同原因整组立即重试与忽略。"""
     from app.db.oper.downloadhistory import DownloadHistoryOper
     from app.db.oper.transferhistory import TransferHistoryOper
     from app.plugins.cirvel.downloader_bridge import DownloaderBridge
@@ -623,20 +637,30 @@ def test_task_retry_now_and_ignore_api_endpoints(tmp_path: Path) -> None:
 
     dl_root, lib_root = tmp_path / "dl", tmp_path / "media" / "movies"
     lib_root.mkdir(parents=True)
-    s1, d1 = dl_root / "r1" / "RetryFilm.mp4", lib_root / "RetryFilm (2025)" / "RetryFilm (2025).mp4"
-    s2, d2 = dl_root / "r2" / "IgnoreFilm.mp4", lib_root / "IgnoreFilm (2025)" / "IgnoreFilm (2025).mp4"
-    _write_file(s1, b"retry-film-bytes")
-    _write_file(d1, b"retry-film-bytes")
-    _write_file(s2, b"ignore-film-bytes")
-    _write_file(d2, b"ignore-film-bytes")
-    hid1 = _seed_history(src=s1, dest=d1, title="RetryFilm", downloader="qb", download_hash="h-r1")
-    hid2 = _seed_history(src=s2, dest=d2, title="IgnoreFilm", downloader="qb", download_hash="h-r2")
-    d1.unlink()
-    d2.unlink()
+    # 同一删除请求（同 request_id）下 3 集被 H&R 拦住 -> 合并为一条并整组重试
+    s_eps = []
+    d_eps = []
+    h_eps = []
+    qb_files = []
+    for ep in range(1, 4):
+        sp = dl_root / "show" / f"Show.S01E0{ep}.mp4"
+        dp = lib_root / "Show (2025)" / "Season 01" / f"Show - S01E0{ep}.mp4"
+        _write_file(sp, f"show-ep-{ep}".encode() * 100)
+        _write_file(dp, sp.read_bytes())
+        h_eps.append(_seed_history(src=sp, dest=dp, mtype="电视剧", title="Show", seasons="S01", episodes=f"E0{ep}", downloader="qb", download_hash="h-grp"))
+        dp.unlink()
+        s_eps.append(sp)
+        d_eps.append(dp)
+        qb_files.append({"id": ep - 1, "name": f"Show.S01E0{ep}.mp4", "size": sp.stat().st_size, "priority": 1})
+
+    # 另一条历史页删源（2 集共享同一 history_hash）被 H&R 拦住 -> 合并为一条并整组忽略
+    hs1, hs2 = dl_root / "hshow" / "HShow.S01E01.mp4", dl_root / "hshow" / "HShow.S01E02.mp4"
+    (dl_root / "hshow").mkdir(parents=True)
+    (dl_root / "hshow" / "keep.bin").write_bytes(b"alive")
 
     qb = _FakeQbClient()
-    qb.add_torrent(thash="h-r1", name="RetryFilm.mp4", save_path=(dl_root / "r1").as_posix(), files=[{"id": 0, "name": "RetryFilm.mp4", "size": s1.stat().st_size, "priority": 1}], tags="H&R")
-    qb.add_torrent(thash="h-r2", name="IgnoreFilm.mp4", save_path=(dl_root / "r2").as_posix(), files=[{"id": 0, "name": "IgnoreFilm.mp4", "size": s2.stat().st_size, "priority": 1}], tags="H&R")
+    qb.add_torrent(thash="h-grp", name="Show.S01", save_path=(dl_root / "show").as_posix(), files=qb_files, tags="H&R")
+    qb.add_torrent(thash="h-hgrp", name="HShow.S01", save_path=(dl_root / "hshow").as_posix(), files=[{"id": 0, "name": "HShow.S01E01.mp4", "size": 500, "priority": 1}, {"id": 1, "name": "HShow.S01E02.mp4", "size": 500, "priority": 1}], tags="H&R")
     helper = _FakeDownloaderHelper()
     helper.register("qb", "qbittorrent", qb)
 
@@ -656,28 +680,43 @@ def test_task_retry_now_and_ignore_api_endpoints(tmp_path: Path) -> None:
         plugin.systemconfig.get.return_value = []
         plugin.init_plugin({"enabled": True, "linked_cleanup_enabled": True})
         try:
-            ev1 = IntegrationEvent(cursor=1, event_id="ev-api-r1", type="media.deleted", time=1766700000, item=IntegrationEventItem(type="movie", title="RetryFilm"), deleted_parts=[IntegrationEventPart(path="/plex/RetryFilm (2025)/RetryFilm (2025).mp4", kind="local", size=s1.stat().st_size)])
-            ev2 = IntegrationEvent(cursor=2, event_id="ev-api-r2", type="media.deleted", time=1766700000, item=IntegrationEventItem(type="movie", title="IgnoreFilm"), deleted_parts=[IntegrationEventPart(path="/plex/IgnoreFilm (2025)/IgnoreFilm (2025).mp4", kind="local", size=s2.stat().st_size)])
-            plugin._linked_cleanup.handle_events("id:srv1", [ev1, ev2])
-            assert len(plugin.get_status().linked_cleanup.tasks) == 2
+            plex_evs = [
+                IntegrationEvent(
+                    cursor=ep, event_id=f"ev-grp-{ep}", type="media.deleted", time=1766700000, request_id="req-season-hr",
+                    item=IntegrationEventItem(type="episode", title=f"E0{ep}", show_title="Show", season=1, episode=ep),
+                    deleted_parts=[IntegrationEventPart(path=f"/plex/Show (2025)/Season 01/Show - S01E0{ep}.mp4", kind="local", size=s_eps[ep - 1].stat().st_size)],
+                )
+                for ep in range(1, 4)
+            ]
+            plugin._linked_cleanup.accept_events("id:srv1", plex_evs)
+            plugin._linked_cleanup.enqueue_history_deleted({"history_id": 801, "src": hs1.as_posix(), "src_storage": "local", "download_hash": "h-hgrp", "source_status": "deleted"})
+            plugin._linked_cleanup.enqueue_history_deleted({"history_id": 802, "src": hs2.as_posix(), "src_storage": "local", "download_hash": "h-hgrp", "source_status": "deleted"})
+            plugin._linked_cleanup.process_pending()
 
-            # 1. 立即重试：去掉 H&R 后不推时钟，直接调用 api_retry_task 即可清完
-            qb.torrents["h-r1"]["tags"] = ""
-            res_retry = plugin.api_retry_task(CleanupTaskActionRequest(task_id="task:plex:id:srv1:ev-api-r1:0"))
+            st_before = plugin.get_status().linked_cleanup
+            assert len(st_before.tasks) == 5
+            # 3 集 Plex 同请求同原因合成 1 条，2 集历史页同主种哈希同原因合成 1 条
+            assert len(st_before.attention_items) == 2
+            plex_att = next(a for a in st_before.attention_items if "Show" in a.title and "HShow" not in a.title)
+            hist_att = next(a for a in st_before.attention_items if "HShow" in a.title)
+            assert "3 集" in plex_att.title and "2 集" in hist_att.title
+
+            # 1. 整组立即重试：去掉 H&R 后对合并条点一次重试，3 集全部清完
+            qb.torrents["h-grp"]["tags"] = ""
+            res_retry = plugin.api_retry_task(CleanupTaskActionRequest(task_id=plex_att.item_id))
             assert res_retry.success is True
-            assert _wait_until(lambda: not s1.exists() and TransferHistoryOper().get(hid1) is None, timeout=5.0)
-            assert "h-r1" not in qb.torrents
+            assert _wait_until(lambda: all(not p.exists() for p in s_eps) and all(TransferHistoryOper().get(h) is None for h in h_eps), timeout=5.0)
+            assert "h-grp" not in qb.torrents
 
-            # 2. 忽略：移出任务且标记事件已处理，重放同一事件不再重建，源文件与记录保留
-            res_ignore = plugin.api_ignore_task(CleanupTaskActionRequest(task_id="plex:id:srv1:ev-api-r2:0"))
+            # 2. 整组忽略：对合并条点一次忽略，2 集历史页待办一并移出，种子保留
+            res_ignore = plugin.api_ignore_task(CleanupTaskActionRequest(task_id=hist_att.item_id))
             assert res_ignore.success is True
-            assert s2.exists() and "h-r2" in qb.torrents and TransferHistoryOper().get(hid2) is not None
             assert plugin.get_status().linked_cleanup.tasks == []
-            assert plugin._linked_cleanup.accept_events("id:srv1", [ev2]) == 0
+            assert "h-hgrp" in qb.torrents
 
             # 3. 忽略非任务提示与未知标识
-            plugin._linked_cleanup.executor.add_attention(item_id="dl-offline:tr", title="下载器 tr", reason="离线", retryable=False)
-            assert plugin.api_ignore_task(CleanupTaskActionRequest(task_id="dl-offline:tr")).success is True
+            plugin._linked_cleanup.executor.add_attention(item_id="block:manual", title="手动核对", reason="测试", retryable=False)
+            assert plugin.api_ignore_task(CleanupTaskActionRequest(task_id="block:manual")).success is True
             assert plugin.api_retry_task(CleanupTaskActionRequest(task_id="missing-id")).success is False
             assert plugin.api_ignore_task(CleanupTaskActionRequest(task_id="missing-id")).success is False
         finally:

@@ -66,6 +66,13 @@ def _field(obj: Any, *names: str) -> Any:
     return None
 
 
+def _tr_field(raw: Any, *names: str) -> Any:
+    if (val := _field(raw, *names)) is not None:
+        return val
+    fields = _field(raw, "fields")
+    return _field(fields, *names) if isinstance(fields, Mapping) else None
+
+
 def _split_tags(raw: Any) -> tuple[str, ...]:
     if raw is None:
         return ()
@@ -76,23 +83,14 @@ def _has_completed(val: Any) -> bool:
     return (val.timestamp() > 0) if isinstance(val, datetime) else (isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0)
 
 
-def _clear_sdk_list(items: Any) -> None:
-    if callable(fn := getattr(items, "clear", None)):
-        try:
-            fn()
-        except Exception:  # noqa: BLE001
-            pass
-
-
 def map_downloader_return_path(raw_path: str, *, downloader_name: str, service: ServiceInfo) -> str:
     """仅复用宿主 normalize_return_path，本地路径返回规范绝对路径，远程返回空串。"""
     if not (cleaned := (raw_path or "").strip()):
         return ""
-    fn = getattr(service.module, "normalize_return_path", None) if service.module is not None else None
-    if not callable(fn):
+    if service.module is None:
         raise DownloaderQueryError(f"下载器「{downloader_name}」缺少路径换算能力，请检查下载器配置")
     try:
-        mapped = str(fn(Path(cleaned), downloader_name))
+        mapped = str(service.module.normalize_return_path(Path(cleaned), downloader_name))
     except Exception as exc:  # noqa: BLE001
         logger.warning(f"Cirvel 换算下载器「{downloader_name}」路径失败：{exc}")
         raise DownloaderQueryError(f"下载器「{downloader_name}」路径换算失败，请检查路径映射配置") from exc
@@ -121,24 +119,33 @@ def _canonical_rel_path(dl_type: str, t_name: str, raw_save: str, raw_content: s
 
 def _parse_torrent(name: str, dl_type: str, service: ServiceInfo, raw: Any) -> Optional[TorrentSnapshot]:
     if dl_type == "transmission":
-        raw_hash = str(_field(raw, "hashString", "hash_string", "hash") or "").strip()
-        total_size = max(0, int(_field(raw, "total_size", "totalSize") or 0))
-        raw_save, raw_content = str(_field(raw, "download_dir", "downloadDir") or ""), ""
-        done_val = _field(raw, "done_date", "doneDate")
-        if done_val is None and isinstance(fields := getattr(raw, "fields", None), Mapping):
-            done_val = fields.get("doneDate")
-        never_done, tags = not _has_completed(done_val), _split_tags(_field(raw, "labels"))
+        raw_hash = str(_tr_field(raw, "hashString", "hash_string", "hash") or "").strip()
+        total_size = max(0, int(_tr_field(raw, "total_size", "totalSize") or 0))
+        raw_save, raw_content = str(_tr_field(raw, "download_dir", "downloadDir") or ""), ""
+        has_done_time = _has_completed(_tr_field(raw, "done_date", "doneDate"))
+        left_val, pct_val = _tr_field(raw, "left_until_done", "leftUntilDone"), _tr_field(raw, "percent_done", "percentDone")
+        has_remaining = (int(left_val) > 0) if left_val is not None else (float(pct_val) < 1.0 if pct_val is not None else False)
+        tags = _split_tags(_tr_field(raw, "labels"))
     elif dl_type in {"qbittorrent", "rtorrent"}:
         raw_hash = str(_field(raw, "hash") or "").strip()
         total_size = max(0, int(_field(raw, "total_size", "size") or 0))
         raw_save, raw_content = str(_field(raw, "save_path") or ""), str(_field(raw, "content_path") or "")
-        never_done = (not _has_completed(_field(raw, "completion_on"))) if dl_type == "qbittorrent" else (str(_field(raw, "complete")) == "0")
+        if dl_type == "qbittorrent":
+            has_done_time = _has_completed(_field(raw, "completion_on"))
+            left_val, pct_val = _field(raw, "amount_left"), _field(raw, "progress")
+            has_remaining = (int(left_val) > 0) if left_val is not None else (float(pct_val) < 1.0 if pct_val is not None else False)
+        else:
+            has_done_time = False
+            comp_flag = _field(raw, "complete")
+            has_remaining = (str(comp_flag) == "0") if comp_flag is not None else (int(_field(raw, "completed") or 0) < total_size)
         tags = _split_tags(_field(raw, "tags"))
     else:
         raise DownloaderQueryError(f"下载器「{name}」类型「{dl_type}」暂不支持联动清理")
 
-    if not (thash := raw_hash.lower()):
+    # 跳过无效哈希与尚未拉取元数据的 0 字节磁力任务。
+    if not (thash := raw_hash.lower()) or total_size <= 0:
         return None
+    never_done = (not has_done_time) and has_remaining
     t_name = str(_field(raw, "name") or "")
     if not raw_content and raw_save and t_name:
         raw_content = (PurePosixPath(raw_save.replace("\\", "/")) / t_name).as_posix()
@@ -262,23 +269,20 @@ class DownloaderInventory:
         if not raw_files:
             raise DownloaderQueryError(f"下载器「{torrent.downloader}」未返回种子文件列表，请检查下载器连接")
         entries: list[TorrentFileEntry] = []
-        try:
-            for item in raw_files:
-                if not (raw_name := str(_field(item, "name") or "").strip()):
-                    continue
-                size = max(0, int(_field(item, "size") or 0))
-                flag = _field(item, "selected") if torrent.downloader_type == "transmission" else _field(item, "priority")
-                wanted = True if flag is None else (bool(flag) if torrent.downloader_type == "transmission" else int(flag) > 0)
-                raw_id = _field(item, "id", "index")
-                fid = int(raw_id) if isinstance(raw_id, int) and not isinstance(raw_id, bool) else None
-                rel = raw_name.replace("\\", "/").lstrip("/")
-                full_raw = (PurePosixPath(torrent.raw_save_path.replace("\\", "/")) / rel).as_posix() if torrent.raw_save_path else raw_name.replace("\\", "/")
-                entries.append(TorrentFileEntry(
-                    fid, raw_name, _canonical_rel_path(torrent.downloader_type, torrent.name, torrent.raw_save_path, torrent.raw_content_path, raw_name),
-                    map_downloader_return_path(full_raw, downloader_name=torrent.downloader, service=service), size, wanted,
-                ))
-        finally:
-            _clear_sdk_list(raw_files)
+        for item in raw_files:
+            if not (raw_name := str(_field(item, "name") or "").strip()):
+                continue
+            size = max(0, int(_field(item, "size") or 0))
+            flag = _field(item, "selected") if torrent.downloader_type == "transmission" else _field(item, "priority")
+            wanted = True if flag is None else (bool(flag) if torrent.downloader_type == "transmission" else int(flag) > 0)
+            raw_id = _field(item, "id", "index")
+            fid = int(raw_id) if isinstance(raw_id, int) and not isinstance(raw_id, bool) else None
+            rel = raw_name.replace("\\", "/").lstrip("/")
+            full_raw = (PurePosixPath(torrent.raw_save_path.replace("\\", "/")) / rel).as_posix() if torrent.raw_save_path else raw_name.replace("\\", "/")
+            entries.append(TorrentFileEntry(
+                fid, raw_name, _canonical_rel_path(torrent.downloader_type, torrent.name, torrent.raw_save_path, torrent.raw_content_path, raw_name),
+                map_downloader_return_path(full_raw, downloader_name=torrent.downloader, service=service), size, wanted,
+            ))
         if not entries:
             raise DownloaderQueryError(f"下载器「{torrent.downloader}」返回的种子文件列表为空，请检查下载器状态")
         torrent._files = entries
@@ -294,13 +298,12 @@ class DownloaderBridge:
     def _require_active(self, name: str, service: Optional[ServiceInfo]) -> ServiceInfo:
         if service is None or service.instance is None:
             raise DownloaderQueryError(f"下载器「{name}」当前未连接，请检查下载器是否在线")
-        if callable(inactive := getattr(service.instance, "is_inactive", None)) and inactive():
-            if callable(reconnect := getattr(service.instance, "reconnect", None)):
-                try:
-                    reconnect()
-                except Exception:  # noqa: BLE001
-                    pass
-            if inactive():
+        if service.instance.is_inactive():
+            try:
+                service.instance.reconnect()
+            except Exception:  # noqa: BLE001
+                pass
+            if service.instance.is_inactive():
                 raise DownloaderQueryError(f"下载器「{name}」当前未连接，请检查下载器是否在线")
         return service
 
@@ -323,10 +326,7 @@ class DownloaderBridge:
                 if not isinstance(raw_res, tuple) or len(raw_res) != 2 or raw_res[1]:
                     raise DownloaderQueryError(f"下载器「{name}」查询任务出错，请检查下载器是否在线")
                 dl_type = str(service.type or enabled_configs[name].type or "").strip().lower()
-                try:
-                    parsed = [s for it in (raw_res[0] or ()) if (s := _parse_torrent(name, dl_type, service, it)) is not None]
-                finally:
-                    _clear_sdk_list(raw_res[0])
+                parsed = [s for it in (raw_res[0] or ()) if (s := _parse_torrent(name, dl_type, service, it)) is not None]
                 services[name], torrents_by_dl[name] = service, parsed
             except DownloaderQueryError as exc:
                 unavailable[name] = str(exc)
@@ -344,6 +344,17 @@ class DownloaderBridge:
             logger.warning(f"Cirvel 获取下载器「{downloader}」连接失败：{exc}")
             raise DownloaderQueryError(f"下载器「{downloader}」暂时连不上，恢复后会自动继续") from exc
         return service.instance, str(service.type or (service.config.type if service.config else "") or "").strip().lower()
+
+    def torrent_exists(self, downloader: str, torrent_hash: str) -> Optional[bool]:
+        """核对种子是否仍在下载器中；连不上或查询出错返回 None。"""
+        try:
+            client, _ = self._get_client(downloader)
+            raw_res = client.get_torrents(ids=torrent_hash)
+            if not isinstance(raw_res, tuple) or len(raw_res) != 2 or raw_res[1]:
+                return None
+            return bool(raw_res[0])
+        except Exception:  # noqa: BLE001
+            return None
 
     def set_files_unwanted(self, downloader: str, torrent_hash: str, file_ids: Sequence[int]) -> bool:
         if not (ids := list(dict.fromkeys(int(fid) for fid in file_ids))):

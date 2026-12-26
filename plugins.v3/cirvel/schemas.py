@@ -4,7 +4,7 @@ Cirvel 插件状态接口、删除保护、联动清理与 integration/v1 事件
 
 from __future__ import annotations
 
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -177,12 +177,16 @@ class CleanupTask(BaseModel):
     library_id: Optional[str] = Field(default=None, description="所属 Plex 媒体库编号")
     history_src: Optional[str] = Field(default=None, description="历史页删除的源文件路径")
     history_src_dev: Optional[int] = Field(default=None, description="历史页源文件设备号")
+    history_src_ino: Optional[int] = Field(default=None, description="历史页源文件编号")
     history_src_size: Optional[int] = Field(default=None, description="历史页删除记录的源文件大小")
     history_hash: Optional[str] = Field(default=None, description="历史页删除记录的种子哈希")
     history_id: Optional[int] = Field(default=None, description="历史页记录编号")
     anchor_name: Optional[str] = Field(default=None, description="缓存的主种名称，供主种移除后重试继续匹配另存辅种")
     anchor_total_size: Optional[int] = Field(default=None, description="缓存的主种总字节数")
     anchor_rel_path: Optional[str] = Field(default=None, description="缓存的种子内相对文件路径")
+    source_cleanup_stop_dir: Optional[str] = Field(default=None, description="无关联种子时清理源上级空目录的停止边界")
+    offline_downloaders: list[str] = Field(default_factory=list, description="本次清理时离线而未处理的其他下载器")
+    post_exec_defer: Optional[dict[str, Any]] = Field(default=None, description="部分收尾完成后继续等待的原因与参数")
     bound_history: Optional[TaskHistoryItem] = Field(default=None, description="首次匹配绑定的主整理记录")
     files: list[TaskFileItem] = Field(default_factory=list, description="待删本地文件清单")
     torrents: list[TaskTorrentItem] = Field(default_factory=list, description="待收尾关联种子清单")

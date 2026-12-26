@@ -17,7 +17,6 @@ import os
 import re
 import threading
 import time
-import unicodedata
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -34,7 +33,10 @@ from .client import (
     CirvelHttpClient,
     PlexClientError,
     PlexServerEndpoint,
+    fold_parts,
+    is_relative_to,
     normalize_posix_path,
+    path_parts,
 )
 from .schemas import DeleteSyncStatus, PendingCleanupStatus, PlexLibraryInfo, PlexServerStatus
 
@@ -67,13 +69,7 @@ def supports_history_deleted_dest() -> bool:
         from app.schemas.event import HistoryDeletedEventData
     except ImportError:
         return False
-    fields = getattr(HistoryDeletedEventData, "model_fields", None)
-    return isinstance(fields, dict) and "dest" in fields
-
-
-def _parts(path: str) -> tuple[str, ...]:
-    norm = normalize_posix_path(path)
-    return tuple(p for p in PurePosixPath(norm).parts if p and p != "/") if norm else ()
+    return "dest" in HistoryDeletedEventData.model_fields
 
 
 def _parent(path: str) -> str:
@@ -81,32 +77,13 @@ def _parent(path: str) -> str:
     return "" if not norm or norm == "/" else normalize_posix_path(PurePosixPath(norm).parent.as_posix())
 
 
-def _is_descendant(path: str, ancestor: str, *, strict: bool = True) -> bool:
-    p, a = normalize_posix_path(path), normalize_posix_path(ancestor)
-    if not p or not a or (strict and p == a):
-        return False
-    return PurePosixPath(p).is_relative_to(PurePosixPath(a))
-
-
-def _fold_seg(seg: str) -> str:
-    return seg.casefold() if seg.isascii() else unicodedata.normalize("NFC", seg).casefold()
-
-
-def _fold_parts(parts: tuple[str, ...]) -> tuple[str, ...]:
-    return tuple(_fold_seg(seg) for seg in parts)
-
-
 def _join_prefix(original_path: str, dir_parts: tuple[str, ...], length: int) -> str:
     return ("/" if original_path.startswith("/") else "") + "/".join(dir_parts[:length])
 
 
-def _split_normalized(path: str) -> tuple[str, ...]:
-    return tuple(seg for seg in path.split("/") if seg)
-
-
 def _sort_inner_to_outer(paths: list[str]) -> list[str]:
     unique = {normalize_posix_path(x) for x in paths if normalize_posix_path(x)}
-    return sorted(unique, key=lambda x: (-len(_parts(x)), x))
+    return sorted(unique, key=lambda x: (-len(path_parts(x)), x))
 
 
 def _infer_media_kind(
@@ -115,27 +92,27 @@ def _infer_media_kind(
     mp_dir: str,
     target_path: str,
     directory_media_types: Sequence[tuple[str, MediaKind]],
-) -> MediaKind:
-    """按事件类型字段、宿主目录配置或季集命名推断电影/剧集，避免跨类型读库。"""
+) -> Optional[MediaKind]:
+    """按事件类型字段、宿主目录配置或季集命名推断电影/剧集，认不出时返回 None 查两类库。"""
     raw_type = str(data.get("type") or "").strip().lower()
     if raw_type in {"电影", "movie"}:
         return "movie"
     if raw_type in {"电视剧", "show", "episode", "tv"}:
         return "show"
     matched = [
-        (len(_parts(root)), kind)
+        (len(path_parts(root)), kind)
         for root, kind in directory_media_types
-        if _is_descendant(mp_dir, root, strict=False)
+        if is_relative_to(mp_dir, root)
     ]
     if matched:
         return max(matched, key=lambda x: x[0])[1]
-    dir_segs = _parts(mp_dir)
+    dir_segs = path_parts(mp_dir)
     if dir_segs and _SEASON_DIR_RE.match(dir_segs[-1]):
         return "show"
-    file_segs = _parts(target_path)
+    file_segs = path_parts(target_path)
     if file_segs and _EPISODE_FILE_RE.search(file_segs[-1]):
         return "show"
-    return "movie"
+    return None
 
 
 def mkdir_recording_created(target_dir: str, stop_at: Optional[str] = None) -> list[str]:
@@ -149,7 +126,7 @@ def mkdir_recording_created(target_dir: str, stop_at: Optional[str] = None) -> l
     if not target or target == "/":
         return []
     boundary = normalize_posix_path(stop_at) if stop_at else None
-    if boundary and (not _is_descendant(target, boundary) or not os.path.isdir(boundary)):
+    if boundary and (not is_relative_to(target, boundary, strict=True) or not os.path.isdir(boundary)):
         return []
 
     created: list[str] = []
@@ -200,35 +177,6 @@ class TrackedPlexFolder:
     last_error: Optional[str] = None
 
 
-def match_part_to_mp_dir(
-    part_file: str,
-    *,
-    section_type: str,
-    locations: list[str],
-    mp_dir: str,
-) -> Optional[str]:
-    """按末尾文件夹名（剧集为剧与季两级，电影为一级）以 NFC+忽略大小写比对本地文件路径。"""
-    if part_file.lower().endswith(".strm"):
-        return None
-    p_parts, mp_parts = _parts(part_file), _parts(mp_dir)
-    if len(p_parts) < 2 or not mp_parts:
-        return None
-
-    dir_parts = p_parts[:-1]
-    min_start = max((len(_parts(loc)) for loc in locations if _is_descendant(part_file, loc)), default=0)
-    rel_dir_depth = len(dir_parts) - min_start
-    if rel_dir_depth <= 0:
-        return None
-
-    folded_dirs, folded_mp = _fold_parts(dir_parts), _fold_parts(mp_parts)
-    needle_len = 2 if (section_type == "show" and rel_dir_depth >= 2 and len(folded_mp) >= 2) else 1
-    needle = folded_mp[-needle_len:]
-    for idx in range(len(dir_parts) - needle_len, min_start - 1, -1):
-        if folded_dirs[idx : idx + needle_len] == needle:
-            return _join_prefix(part_file, dir_parts, idx + needle_len)
-    return None
-
-
 def _build_section_folder_index(
     local_parts: list[ActivePlexPart],
     *,
@@ -240,18 +188,14 @@ def _build_section_folder_index(
 
     避免批量删除时按「待办数 × 库文件夹数」两层循环比对。
     """
-    loc_prefixes = [
-        (norm.rstrip("/") + "/", len(_split_normalized(norm)))
-        for loc in locations
-        if (norm := normalize_posix_path(loc))
-    ]
+    loc_prefixes = [(norm.rstrip("/") + "/", len(path_parts(norm))) for loc in locations if (norm := normalize_posix_path(loc))]
     key_to_dirs: dict[tuple[str, ...], set[str]] = {}
     parts_by_prefix: dict[str, list[ActivePlexPart]] = {}
     seen_dirs: set[str] = set()
 
     for part in local_parts:
         pfile = part.part_file
-        p_parts = _split_normalized(pfile)
+        p_parts = tuple(seg for seg in pfile.split("/") if seg)
         if len(p_parts) < 2:
             continue
         dir_parts = p_parts[:-1]
@@ -272,7 +216,7 @@ def _build_section_folder_index(
             continue
         seen_dirs.add(part.plex_dir)
 
-        folded_dirs = _fold_parts(dir_parts)
+        folded_dirs = fold_parts(dir_parts)
         if section_type == "show":
             if rel_dir_depth >= 2:
                 for idx in range(min_start, len(dir_parts) - 1):
@@ -337,7 +281,7 @@ class _PendingEntry:
         if raw_kind in {"movie", "show"}:
             media_kind: Optional[MediaKind] = raw_kind
         else:
-            segs = _parts(mp_dir)
+            segs = path_parts(mp_dir)
             media_kind = "show" if (segs and _SEASON_DIR_RE.match(segs[-1])) else None
         return cls(
             mp_dir=mp_dir,
@@ -391,13 +335,7 @@ class CachedLibraryContext:
         ]
 
     def multi_root_libraries(self) -> list[tuple[str, PlexLibraryInfo]]:
-        return [
-            (s.name, lib)
-            for s in self.servers
-            if s.libraries_synced_at is not None and s.libraries_error is None
-            for lib in s.libraries
-            if lib.is_multi_root and lib.type in SUPPORTED_SECTION_TYPES
-        ]
+        return [(s, lib) for s, lib in self.all_media_libraries() if lib.is_multi_root]
 
 
 @dataclass(frozen=True, slots=True)
@@ -562,21 +500,19 @@ class DeleteSyncManager:
             return None
 
         dest_item = data.get("dest_fileitem")
-        storage = data.get("dest_storage") or (
-            dest_item.get("storage") if isinstance(dest_item, Mapping) else getattr(dest_item, "storage", None)
-        )
+        dest_map = dest_item if isinstance(dest_item, Mapping) else {}
+        storage = data.get("dest_storage") or dest_map.get("storage")
         # 宿主规定本地存储实例 ID 恒为 local，旧记录缺少存储字段时缺省按 local 处理。
         resolved_storage = storage.strip() if isinstance(storage, str) and storage.strip() else "local"
         if resolved_storage != "local":
             return None
 
-        item_type = dest_item.get("type") if isinstance(dest_item, Mapping) else getattr(dest_item, "type", None)
-        is_dir = item_type == "dir" or raw_dest.strip().endswith("/")
+        is_dir = dest_map.get("type") == "dir" or raw_dest.strip().endswith("/")
         target_path = normalize_posix_path(raw_dest)
         mp_dir = target_path if is_dir else _parent(target_path)
         if not target_path or not mp_dir or mp_dir == "/":
             return None
-        roots = [r for r in ctx.configured_local_roots if _is_descendant(mp_dir, r)]
+        roots = [r for r in ctx.configured_local_roots if is_relative_to(mp_dir, r, strict=True)]
         media_kind = _infer_media_kind(
             data, mp_dir=mp_dir, target_path=target_path, directory_media_types=ctx.directory_media_types
         )
@@ -584,7 +520,7 @@ class DeleteSyncManager:
             target_path,
             is_dir,
             mp_dir,
-            max(roots, key=lambda r: len(_parts(r))) if roots else None,
+            max(roots, key=lambda r: len(path_parts(r))) if roots else None,
             allow_recreate=allow_recreate,
             destination_status=str(dest_status),
             media_kind=media_kind,
@@ -596,8 +532,8 @@ class DeleteSyncManager:
                 continue
             extra = [
                 d for d in newly_created
-                if _is_descendant(e.mp_dir, d, strict=False)
-                and (not e.mp_root or _is_descendant(d, e.mp_root))
+                if is_relative_to(e.mp_dir, d)
+                and (not e.mp_root or is_relative_to(d, e.mp_root, strict=True))
                 and d not in e.created_dirs
             ]
             if extra:
@@ -641,7 +577,7 @@ class DeleteSyncManager:
                     siblings = [
                         (e.mp_dir, e.mp_root)
                         for e in self._pending.values()
-                        if e.created_dirs and e.mp_dir != plan.mp_dir and any(_is_descendant(e.mp_dir, anc) for anc in created)
+                        if e.created_dirs and e.mp_dir != plan.mp_dir and any(is_relative_to(e.mp_dir, anc, strict=True) for anc in created)
                     ]
                     if self._first_unlocated_at is None:
                         self._first_unlocated_at = now
@@ -675,14 +611,9 @@ class DeleteSyncManager:
                 self._pending[plan.mp_dir] = _PendingEntry(
                     plan.mp_dir, plan.mp_root, [], now, media_kind=plan.media_kind
                 )
-            elif existing.is_scan_only:
-                existing.recreated_at = now
-                existing.media_kind = plan.media_kind or existing.media_kind
-                existing.located_servers.clear()
-                existing.located_at = None
-                existing.tracked_folders = []
-                existing.generation += 1
-            elif existing.located_servers:
+            elif existing.is_scan_only or existing.located_servers:
+                if existing.is_scan_only:
+                    existing.recreated_at = now
                 existing.media_kind = plan.media_kind or existing.media_kind
                 existing.located_servers.clear()
                 existing.located_at = None
@@ -711,7 +642,7 @@ class DeleteSyncManager:
                 live = self._pending.get(mp_dir)
                 if live is None or live.generation != expected_gen:
                     return False
-            if not directory or directory == "/" or (mp_root and not _is_descendant(directory, mp_root)):
+            if not directory or directory == "/" or (mp_root and not is_relative_to(directory, mp_root, strict=True)):
                 continue
             if not os.path.lexists(directory):
                 continue
@@ -783,7 +714,7 @@ class DeleteSyncManager:
             for mp_dir, _gen, done, media_kind in unlocated:
                 if srv_name in done or (media_kind is not None and media_kind != lib.type):
                     continue
-                folded_mp = _fold_parts(_parts(mp_dir))
+                folded_mp = fold_parts(path_parts(mp_dir))
                 if not folded_mp:
                     continue
                 matched_dirs: set[str] = set()

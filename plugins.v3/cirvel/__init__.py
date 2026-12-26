@@ -515,15 +515,7 @@ class Cirvel(_PluginBase):
                 except RuntimeError:
                     return
         if self._linked_cleanup.enabled:
-            try:
-                if executor is not None:
-                    await asyncio.get_running_loop().run_in_executor(
-                        executor, self._linked_cleanup.enqueue_history_deleted, event.event_data
-                    )
-                else:
-                    await asyncio.to_thread(self._linked_cleanup.enqueue_history_deleted, event.event_data)
-            except RuntimeError:
-                return
+            await asyncio.to_thread(self._linked_cleanup.enqueue_history_deleted, event.event_data)
 
     def _snapshot_host_config(
         self,
@@ -766,17 +758,6 @@ class Cirvel(_PluginBase):
             if stop_event.is_set():
                 break
 
-            if self._linked_cleanup.enabled and self._linked_cleanup.has_pending_work():
-                try:
-                    self._linked_cleanup.process_pending(
-                        should_stop=stop_event.is_set,
-                        after_task=lambda: self._advance_delete_sync_step(stop_event),
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning(f"Cirvel 执行联动清理待办出错：{exc}")
-            if stop_event.is_set():
-                break
-
             if self._poller.enabled and (self._clock() - last_poll_at) >= self._poller.interval_seconds:
                 last_poll_at = self._clock()
                 with self._state_lock:
@@ -792,14 +773,17 @@ class Cirvel(_PluginBase):
                         self._poller.poll_server(ep, server_id=srv_id, should_stop=stop_event.is_set)
                     except Exception as exc:  # noqa: BLE001
                         logger.warning(f"Cirvel 拉取事件出错：{exc}")
-                if self._linked_cleanup.enabled and self._linked_cleanup.has_pending_work() and not stop_event.is_set():
-                    try:
-                        self._linked_cleanup.process_pending(
-                            should_stop=stop_event.is_set,
-                            after_task=lambda: self._advance_delete_sync_step(stop_event),
-                        )
-                    except Exception as exc:  # noqa: BLE001
-                        logger.warning(f"Cirvel 执行联动清理待办出错：{exc}")
+            if stop_event.is_set():
+                break
+
+            if self._linked_cleanup.enabled and self._linked_cleanup.has_pending_work():
+                try:
+                    self._linked_cleanup.process_pending(
+                        should_stop=stop_event.is_set,
+                        after_task=lambda: self._advance_delete_sync_step(stop_event),
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(f"Cirvel 执行联动清理待办出错：{exc}")
 
             wait_s = max(0.5, _CONFIG_CHECK_SECONDS - (self._clock() - last_cfg_at))
             if debounce_wait > 0.0:
