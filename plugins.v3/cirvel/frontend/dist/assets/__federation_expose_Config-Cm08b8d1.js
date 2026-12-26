@@ -1,5 +1,5 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
-import { S as SettingsPanel } from './SettingsPanel-CZy1pd_Z.js';
+import { S as SettingsPanel } from './SettingsPanel-6bn924gF.js';
 import { C as CirvelMark, g as CirvelWordmark, _ as _export_sfc } from './layout-CsNon5Zh.js';
 
 const {defineComponent:_defineComponent} = await importShared('vue');

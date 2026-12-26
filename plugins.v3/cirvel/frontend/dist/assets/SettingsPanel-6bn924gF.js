@@ -1988,6 +1988,6 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
   }
 });
 
-const SettingsPanel = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-184ff58a"]]);
+const SettingsPanel = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-e2733d9a"]]);
 
 export { SettingsPanel as S };

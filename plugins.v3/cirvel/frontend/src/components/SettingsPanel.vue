@@ -1911,9 +1911,7 @@ defineExpose({
   white-space: nowrap;
 }
 
-:global(.v-theme--dark) .cv-danger-tag,
-:global(.v-theme--plain) .cv-danger-tag,
-:global(html[data-glass-color-scheme='dark']) .cv-danger-tag {
+html[data-glass-color-scheme='dark'] .cv-danger-tag {
   color: #fbbf24;
 }
 
