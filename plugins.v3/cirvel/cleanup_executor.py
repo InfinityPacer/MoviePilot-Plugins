@@ -382,13 +382,9 @@ def check_torrent_guard(torrent: TorrentSnapshot, *, protected_tags_folded: froz
         )
 
 
-def _record_media_type(raw_type: Any) -> Optional[MediaTypeKind]:
+def record_media_type(raw_type: Any) -> Optional[MediaTypeKind]:
     cleaned = str(raw_type or "").strip().lower()
-    if cleaned in {"电影", "movie"}:
-        return "movie"
-    if cleaned in {"电视剧", "show", "tv", "episode"}:
-        return "tv"
-    return None
+    return "movie" if cleaned in {"电影", "movie"} else ("tv" if cleaned in {"电视剧", "show", "tv", "episode"} else None)
 
 
 def build_history_snapshot(record: Any, *, fallback_dest_size: Optional[int] = None) -> TaskHistoryItem:
@@ -405,7 +401,7 @@ def build_history_snapshot(record: Any, *, fallback_dest_size: Optional[int] = N
         src_size=src_sz, src_dev=src_dev, dest_size=dest_sz if dest_sz is not None else fallback_dest_size, dest_dev=dest_dev,
         title=str(record.title or "").strip() or None,
         year=parse_optional_int(record.year),
-        media_type=_record_media_type(record.type),
+        media_type=record_media_type(record.type),
         image=str(record.image or "").strip() or None,
     )
 

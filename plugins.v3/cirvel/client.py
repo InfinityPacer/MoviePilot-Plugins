@@ -368,6 +368,8 @@ class CirvelHttpClient:
         for item in metadata_list:
             if not isinstance(item, dict):
                 raise PlexClientError("Plex 返回的条目格式异常")
+            if item.get("deletedAt"):
+                continue
             rk = str(item.get("ratingKey") or "").strip()
             if not rk:
                 raise PlexClientError("Plex 返回的条目缺少编号，稍后重新确认")
@@ -392,6 +394,8 @@ class CirvelHttpClient:
                 for part in part_list:
                     if not isinstance(part, dict):
                         raise PlexClientError("Plex 返回的文件记录格式异常")
+                    if part.get("deletedAt"):
+                        continue
                     part_file = normalize_posix_path(str(part.get("file") or ""))
                     if part_file:
                         parts.append(
@@ -596,6 +600,8 @@ class CirvelHttpClient:
         for raw in metadata_list:
             if not isinstance(raw, dict):
                 raise PlexClientError("Plex 返回的条目格式异常")
+            if raw.get("deletedAt"):
+                continue
             rk = str(raw.get("ratingKey") or "").strip()
             if not rk:
                 raise PlexClientError("Plex 返回的条目缺少编号，稍后重新确认")
@@ -613,7 +619,7 @@ class CirvelHttpClient:
                     if not isinstance(part_list, list):
                         continue
                     for part in part_list:
-                        if not isinstance(part, dict) or not (pfile := normalize_posix_path(str(part.get("file") or ""))):
+                        if not isinstance(part, dict) or part.get("deletedAt") or not (pfile := normalize_posix_path(str(part.get("file") or ""))):
                             continue
                         raw_sz = part.get("size")
                         parts.append(PlexPartInfo(
@@ -720,6 +726,43 @@ class CirvelHttpClient:
                 if start >= total:
                     break
 
+    def _iter_section_items_by_keys(
+        self,
+        endpoint: PlexServerEndpoint,
+        section_id: str,
+        section_type: str,
+        rating_keys: Sequence[str],
+        *,
+        batch_size: int = 50,
+    ) -> Iterator[list[Any]]:
+        """经 `/library/sections/{id}/all?id=...` 批量查询指定条目原始 Metadata，绝不访问条目详情。"""
+        media_type = SUPPORTED_SECTION_TYPES.get(section_type)
+        if media_type is None:
+            raise PlexClientError(f"媒体库类型 {section_type} 不在查询范围内")
+        unique_keys = list(dict.fromkeys(str(k).strip() for k in rating_keys if str(k).strip()))
+        if not unique_keys:
+            return
+        step = max(1, int(batch_size))
+        with self._http_scope(use_session=True) as http:
+            for idx in range(0, len(unique_keys), step):
+                chunk = unique_keys[idx : idx + step]
+                resp = self._get(
+                    endpoint,
+                    f"/library/sections/{section_id}/all",
+                    params={
+                        "type": media_type, "id": ",".join(chunk),
+                        "X-Plex-Container-Start": 0, "X-Plex-Container-Size": len(chunk),
+                        "excludeElements": _PLEX_EXCLUDE_ELEMENTS, "excludeFields": _PLEX_EXCLUDE_FIELDS,
+                    },
+                    http=http,
+                )
+                total, raw_meta = self._parse_media_container(resp, "条目查询")
+                if total == 0:
+                    continue
+                if len(raw_meta) != total:
+                    raise PlexClientError("Plex 返回的条目查询结果不完整")
+                yield raw_meta
+
     def fetch_section_items_media_info(
         self,
         endpoint: PlexServerEndpoint,
@@ -729,38 +772,10 @@ class CirvelHttpClient:
         *,
         batch_size: int = 50,
     ) -> dict[str, PlexMediaItemInfo]:
-        """经 `/library/sections/{id}/all?id=...` 批量查询指定条目的 Part.id/size 与文件状态，绝不访问条目详情。"""
-        media_type = SUPPORTED_SECTION_TYPES.get(section_type)
-        if media_type is None:
-            raise PlexClientError(f"媒体库类型 {section_type} 不在查询范围内")
-        unique_keys = list(dict.fromkeys(str(k).strip() for k in rating_keys if str(k).strip()))
-        if not unique_keys:
-            return {}
         result: dict[str, PlexMediaItemInfo] = {}
-        step = max(1, int(batch_size))
-        with self._http_scope(use_session=True) as http:
-            for idx in range(0, len(unique_keys), step):
-                chunk = unique_keys[idx : idx + step]
-                resp = self._get(
-                    endpoint,
-                    f"/library/sections/{section_id}/all",
-                    params={
-                        "type": media_type,
-                        "id": ",".join(chunk),
-                        "X-Plex-Container-Start": 0,
-                        "X-Plex-Container-Size": len(chunk),
-                        "excludeElements": _PLEX_EXCLUDE_ELEMENTS,
-                        "excludeFields": _PLEX_EXCLUDE_FIELDS,
-                    },
-                    http=http,
-                )
-                total, raw_meta = self._parse_media_container(resp, "条目查询")
-                if total == 0:
-                    continue
-                if len(raw_meta) != total:
-                    raise PlexClientError("Plex 返回的条目查询结果不完整")
-                for info in self._extract_media_items(raw_meta, section_id=section_id, section_type=section_type):
-                    result[info.rating_key] = info
+        for raw_meta in self._iter_section_items_by_keys(endpoint, section_id, section_type, rating_keys, batch_size=batch_size):
+            for info in self._extract_media_items(raw_meta, section_id=section_id, section_type=section_type):
+                result[info.rating_key] = info
         return result
 
     def fetch_section_items_active_parts(
@@ -772,40 +787,10 @@ class CirvelHttpClient:
         *,
         batch_size: int = 50,
     ) -> dict[str, list[ActivePlexPart]]:
-        """经 `/library/sections/{id}/all?id=...` 批量查询指定条目，不访问触发分析的条目详情。"""
-        media_type = SUPPORTED_SECTION_TYPES.get(section_type)
-        if media_type is None:
-            raise PlexClientError(f"媒体库类型 {section_type} 不在查询范围内")
-
-        unique_keys = list(dict.fromkeys(str(k).strip() for k in rating_keys if str(k).strip()))
-        if not unique_keys:
-            return {}
-
         result: dict[str, list[ActivePlexPart]] = {}
-        step = max(1, int(batch_size))
-        with self._http_scope(use_session=True) as http:
-            for idx in range(0, len(unique_keys), step):
-                chunk = unique_keys[idx : idx + step]
-                response = self._get(
-                    endpoint,
-                    f"/library/sections/{section_id}/all",
-                    params={
-                        "type": media_type,
-                        "id": ",".join(chunk),
-                        "X-Plex-Container-Start": 0,
-                        "X-Plex-Container-Size": len(chunk),
-                        "excludeElements": _PLEX_EXCLUDE_ELEMENTS,
-                        "excludeFields": _PLEX_EXCLUDE_FIELDS,
-                    },
-                    http=http,
-                )
-                total_size, raw_meta = self._parse_media_container(response, "条目查询")
-                if total_size == 0:
-                    continue
-                if len(raw_meta) != total_size:
-                    raise PlexClientError("Plex 返回的条目查询结果不完整")
-                for rk, item_parts in self._extract_active_parts(raw_meta).items():
-                    result.setdefault(rk, []).extend(item_parts)
+        for raw_meta in self._iter_section_items_by_keys(endpoint, section_id, section_type, rating_keys, batch_size=batch_size):
+            for rk, item_parts in self._extract_active_parts(raw_meta).items():
+                result.setdefault(rk, []).extend(item_parts)
         return result
 
     def fetch_section_recent_parts(
