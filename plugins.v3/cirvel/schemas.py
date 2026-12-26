@@ -140,6 +140,7 @@ class ManifestTorrentEntry(BaseModel):
     save_path: str = Field(description="映射后的本地保存目录")
     cleanup_stop_dir: Optional[str] = Field(default=None, description="移除种子后清理空文件夹的停止边界目录")
     save_path_dev: Optional[int] = Field(default=None, description="保存目录登记时的文件系统编号")
+    unwanted_file_ids: list[int] = Field(default_factory=list, description="种子保留时需设为不下载的文件编号列表")
     done: bool = Field(default=False, description="是否已收尾")
     outcome: Optional[str] = Field(default=None, description="收尾结论，如 removed、kept_remaining_files、already_gone")
 
@@ -180,7 +181,8 @@ class CleanupManifest(BaseModel):
     min_seeding_seconds: Optional[int] = Field(default=None, description="可选最小做种时长要求，联动清理为空")
     files: list[ManifestFileEntry] = Field(default_factory=list, description="待删本地文件清单")
     torrents: list[ManifestTorrentEntry] = Field(default_factory=list, description="待核对或移除的关联种子清单")
-    history: Optional[ManifestHistorySnapshot] = Field(default=None, description="待清理的整理记录快照")
+    history: Optional[ManifestHistorySnapshot] = Field(default=None, description="待清理的主整理记录快照")
+    companion_histories: list[ManifestHistorySnapshot] = Field(default_factory=list, description="随附带文件一并清理的整理记录快照")
     last_error: Optional[str] = Field(default=None, description="最近一次暂停或重试原因")
     retry_after: float = Field(default=0.0, description="下次自动重试时间戳")
     attempts: int = Field(default=0, ge=0, description="已重试次数")
