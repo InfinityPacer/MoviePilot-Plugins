@@ -527,7 +527,7 @@ def test_linked_cleanup_toggle_cursor_lifecycle_dedup_and_async_callbacks() -> N
             p1.stop_service()
 
         # 3. 模拟重启后收到同一事件两次（例如崩溃未落盘游标）：只处理一次
-        processed_calls: list[str] = []
+        marked_keys: list[str] = []
         state["latest_cursor"] = 11
         state["events"] = [
             {
@@ -543,23 +543,24 @@ def test_linked_cleanup_toggle_cursor_lifecycle_dedup_and_async_callbacks() -> N
         p2, _, _ = _make_plugin(handler, store=shared_store)
         p2.systemconfig = MagicMock()
         p2.systemconfig.get.return_value = []
-        orig_proc = p2._linked_cleanup._process_plex_delete_event
+        orig_mark = p2._linked_cleanup.executor.mark_event_processed
 
-        def spy_proc(skey, ev, **kwargs):
-            processed_calls.append(ev.event_id)
-            return orig_proc(skey, ev, **kwargs)
+        def spy_mark(event_key):
+            if event_key:
+                marked_keys.append(event_key)
+            return orig_mark(event_key)
 
-        p2._linked_cleanup._process_plex_delete_event = spy_proc  # type: ignore[method-assign]
+        p2._linked_cleanup.executor.mark_event_processed = spy_mark  # type: ignore[method-assign]
         p2.init_plugin({"enabled": True, "linked_cleanup_enabled": True})
         try:
             assert _wait_until(
                 lambda: shared_store.get("event_cursors", {}).get("id:srv-lc", {}).get("cursor") == 11,
                 timeout=5.0,
             )
-            assert processed_calls == ["ev-once-11"]
+            assert marked_keys == ["id:srv-lc:ev-once-11"]
             # 重放同一条 event_id 不得二次处理
             p2._linked_cleanup.handle_events("id:srv-lc", [p2._poller._client.fetch_integration_events(p2._endpoints["MainCirvel"], after=10).events[0]])
-            assert processed_calls == ["ev-once-11"]
+            assert marked_keys == ["id:srv-lc:ev-once-11"]
         finally:
             p2.stop_service()
 

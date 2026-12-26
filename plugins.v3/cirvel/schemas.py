@@ -115,98 +115,80 @@ class DeleteSyncStatus(BaseModel):
     pending_cleanups: list[PendingCleanupStatus] = Field(default_factory=list, description="等待清理的临时空文件夹")
 
 
-class ManifestFileEntry(BaseModel):
-    """联动清理清单中的单个本地待删文件快照。"""
+class TaskFileItem(BaseModel):
+    """联动清理任务中的单个本地待删文件。"""
 
     path: str = Field(description="本地文件绝对路径")
-    storage: str = Field(default="local", description="所属存储标识，联动清理文件阶段仅限 local")
-    role: Literal["source", "companion"] = Field(default="source", description="文件角色：source 源文件，companion 种子附带文件")
-    size: int = Field(ge=0, description="登记时的文件字节大小")
-    file_id: str = Field(description="登记时的文件系统与文件编号，格式 dev:ino")
-    mtime_ns: int = Field(description="登记时的纳秒级修改时间")
-    save_path: Optional[str] = Field(default=None, description="所在下载目录或上级目录路径")
-    save_path_dev: Optional[int] = Field(default=None, description="所在下载目录登记时的文件系统编号")
-    done: bool = Field(default=False, description="是否已确认删除")
+    role: Literal["source", "companion"] = Field(default="source", description="文件角色：source 源文件，companion 种子其余文件")
+    size: Optional[int] = Field(default=None, ge=0, description="源文件核对大小，其余文件可为空")
+    done: bool = Field(default=False, description="是否已删除")
 
 
-class ManifestTorrentEntry(BaseModel):
-    """联动清理清单中的单个关联种子任务。"""
+class TaskTorrentItem(BaseModel):
+    """联动清理任务中的单个关联种子。"""
 
     downloader: str = Field(description="下载器配置名称")
-    downloader_type: str = Field(default="", description="下载器类型，如 qbittorrent、transmission、rtorrent")
     hash: str = Field(description="小写种子哈希")
+    raw_hash: str = Field(default="", description="下载器原始哈希")
     name: str = Field(default="", description="种子名称")
-    total_size: int = Field(default=0, ge=0, description="种子总字节数")
-    save_path: str = Field(description="映射后的本地保存目录")
-    cleanup_stop_dir: Optional[str] = Field(default=None, description="移除种子后清理空文件夹的停止边界目录")
-    save_path_dev: Optional[int] = Field(default=None, description="保存目录登记时的文件系统编号")
-    unwanted_file_ids: list[int] = Field(default_factory=list, description="种子保留时需设为不下载的文件编号列表")
-    done: bool = Field(default=False, description="是否已收尾")
-    outcome: Optional[str] = Field(default=None, description="收尾结论，如 removed、kept_remaining_files、already_gone")
+    action: Literal["remove", "keep"] = Field(default="keep", description="收尾动作：remove 移除，keep 保留并设为不下载")
+    save_path: str = Field(default="", description="映射后的本地保存目录")
+    cleanup_stop_dir: str = Field(default="", description="移除种子后清理空文件夹的停止边界")
+    unwanted_file_ids: list[int] = Field(default_factory=list, description="保留种子时需设为不下载的文件编号")
+    remaining_videos: list[str] = Field(default_factory=list, description="保留种子中剩余视频文件名")
+    torrent_file_paths: list[str] = Field(default_factory=list, description="种子清单中的本地文件路径，供清理空目录")
+    torrent_done: bool = Field(default=False, description="种子操作是否已完成")
+    rmdir_done: bool = Field(default=False, description="移除种子后的空文件夹清理是否已完成")
 
 
-class ManifestHistorySnapshot(BaseModel):
-    """联动清理清单中的整理记录快照，用于重启续做前核对记录未被重新整理覆盖。"""
+class TaskHistoryItem(BaseModel):
+    """整理记录绑定快照，用于等待期间检测重新整理并按编号核销。"""
 
     history_id: int = Field(description="整理记录编号")
     src: str = Field(description="源文件路径")
     src_storage: str = Field(default="local", description="源存储标识")
     dest: str = Field(description="媒体库目标路径")
     dest_storage: str = Field(default="local", description="目标存储标识")
-    date: Optional[str] = Field(default=None, description="整理记录时间戳")
-    mode: Optional[str] = Field(default=None, description="整理模式")
-    title: Optional[str] = Field(default=None, description="媒体标题")
-    year: Optional[str] = Field(default=None, description="年份")
-    seasons: Optional[str] = Field(default=None, description="季范围")
-    episodes: Optional[str] = Field(default=None, description="集范围")
+    date: Optional[str] = Field(default=None, description="整理记录时间")
     downloader: Optional[str] = Field(default=None, description="记录关联下载器")
     download_hash: Optional[str] = Field(default=None, description="记录关联种子哈希")
     src_size: Optional[int] = Field(default=None, description="整理时登记的源文件大小")
-    src_mtime_ns: Optional[int] = Field(default=None, description="整理时登记的源文件纳秒修改时间")
-    src_mtime: Optional[float] = Field(default=None, description="整理时登记的源文件秒级修改时间")
+    src_dev: Optional[int] = Field(default=None, description="整理时登记的源文件设备号")
     dest_size: Optional[int] = Field(default=None, description="整理时登记的目标文件大小")
     dest_dev: Optional[int] = Field(default=None, description="整理时登记的目标文件设备号")
-    done: bool = Field(default=False, description="整理记录与下载文件状态是否均已清理并复核")
+    done: bool = Field(default=False, description="记录与下载文件状态是否已核销")
 
 
-class CleanupManifest(BaseModel):
-    """动手前持久化的不可逆清理执行清单。"""
+class CleanupTask(BaseModel):
+    """联动清理统一任务：一个待清理文件一张任务，覆盖等待、重试、续做与作废全过程。"""
 
-    manifest_id: str = Field(description="清单唯一标识")
-    kind: Literal["plex_delete", "history_source_cleanup"] = Field(default="plex_delete", description="清理来源类型")
-    event_id: Optional[str] = Field(default=None, description="来源 Cirvel 事件标识")
-    server_key: Optional[str] = Field(default=None, description="来源服务器游标键")
-    title: str = Field(description="展示用片名或路径摘要")
+    task_id: str = Field(description="任务唯一标识")
+    kind: Literal["plex_delete", "history_source_cleanup"] = Field(default="plex_delete", description="任务来源")
+    phase: Literal["waiting", "executing"] = Field(default="waiting", description="当前阶段：waiting 等待规划，executing 执行中")
+    title: str = Field(description="展示用片名或文件名")
     created_at: float = Field(description="创建时间戳")
-    min_seeding_seconds: Optional[int] = Field(default=None, description="可选最小做种时长要求，联动清理为空")
-    files: list[ManifestFileEntry] = Field(default_factory=list, description="待删本地文件清单")
-    torrents: list[ManifestTorrentEntry] = Field(default_factory=list, description="待核对或移除的关联种子清单")
-    history: Optional[ManifestHistorySnapshot] = Field(default=None, description="待清理的主整理记录快照")
-    companion_histories: list[ManifestHistorySnapshot] = Field(default_factory=list, description="随附带文件一并清理的整理记录快照")
-    last_error: Optional[str] = Field(default=None, description="最近一次暂停或重试原因")
+    event_key: Optional[str] = Field(default=None, description="来源事件去重键")
+    server_key: Optional[str] = Field(default=None, description="来源 Cirvel 服务器键")
+    part_path: Optional[str] = Field(default=None, description="Plex 被删文件路径")
+    part_size: Optional[int] = Field(default=None, description="Plex 被删文件大小")
+    item_type: Optional[str] = Field(default=None, description="媒体条目类型，如 movie 或 episode")
+    library_id: Optional[str] = Field(default=None, description="所属 Plex 媒体库编号")
+    history_src: Optional[str] = Field(default=None, description="历史页删除的源文件路径")
+    history_src_dev: Optional[int] = Field(default=None, description="历史页源文件设备号")
+    history_id: Optional[int] = Field(default=None, description="历史页记录编号")
+    bound_history: Optional[TaskHistoryItem] = Field(default=None, description="首次匹配绑定的主整理记录")
+    files: list[TaskFileItem] = Field(default_factory=list, description="待删本地文件清单")
+    torrents: list[TaskTorrentItem] = Field(default_factory=list, description="待收尾关联种子清单")
+    histories: list[TaskHistoryItem] = Field(default_factory=list, description="待清理整理记录清单")
+    last_reason: Optional[str] = Field(default=None, description="最近一次暂停或等待的中文原因与建议")
+    last_location: Optional[str] = Field(default=None, description="相关路径")
+    last_size: Optional[int] = Field(default=None, description="相关字节大小")
     retry_after: float = Field(default=0.0, description="下次自动重试时间戳")
     attempts: int = Field(default=0, ge=0, description="已重试次数")
 
 
-class PendingRetryItem(BaseModel):
-    """尚未生成执行清单、因临时条件不满足而等待从头重查的清理任务。"""
-
-    retry_id: str = Field(description="重试项唯一标识")
-    kind: Literal["plex_delete", "history_source_cleanup"] = Field(description="来源类型")
-    title: str = Field(description="展示用标题")
-    server_key: Optional[str] = Field(default=None, description="来源服务器键")
-    event: Optional[IntegrationEvent] = Field(default=None, description="待重查的 Cirvel 删除事件")
-    history_src: Optional[str] = Field(default=None, description="历史页删除的源文件路径")
-    history_id: Optional[int] = Field(default=None, description="历史页删除的记录编号")
-    history_hash: Optional[str] = Field(default=None, description="历史页删除关联的种子哈希")
-    reason: str = Field(description="暂停原因")
-    created_at: float = Field(description="首次入队时间戳")
-    retry_after: float = Field(default=0.0, description="下次重试时间戳")
-    attempts: int = Field(default=0, ge=0, description="已尝试次数")
-
-
 class DownloadDeletedTorrentSnapshot(BaseModel):
-    """缓存主程序移除主种前广播的任务快照，供后续按种子名与总大小识别另存辅种。"""
+    """缓存主程序移除主种前广播的任务快照，供按名称与总大小识别另存辅种。"""
 
     hash: str = Field(description="小写种子哈希")
     downloader: Optional[str] = Field(default=None, description="所属下载器")
@@ -222,7 +204,7 @@ class AttentionItem(BaseModel):
 
     item_id: str = Field(description="条目去重标识")
     title: str = Field(description="片名或种子名称")
-    reason: str = Field(description="未自动清理的原因与后续处理说明")
+    reason: str = Field(description="原因与处理建议")
     location: Optional[str] = Field(default=None, description="相关文件或目录位置")
     size: Optional[int] = Field(default=None, description="相关文件或种子大小（字节）")
     retryable: bool = Field(default=False, description="条件恢复后是否会自动继续")
@@ -237,20 +219,19 @@ class RecentCleanupActivity(BaseModel):
     title: str = Field(description="片名或文件摘要")
     summary: str = Field(description="简明中文结果说明")
     deleted_files: list[str] = Field(default_factory=list, description="已删除的本地文件路径")
-    removed_torrents: list[str] = Field(default_factory=list, description="已移除的种子标识（下载器/哈希）")
-    kept_torrents: list[str] = Field(default_factory=list, description="因仍有其余文件而保留的种子标识")
+    removed_torrents: list[str] = Field(default_factory=list, description="已移除的种子标识")
+    kept_torrents: list[str] = Field(default_factory=list, description="因仍有其余视频而保留的种子标识")
     removed_dirs: list[str] = Field(default_factory=list, description="移除种子后已清理的空文件夹")
     deleted_history_ids: list[int] = Field(default_factory=list, description="已删除的整理记录编号")
     completed_at: float = Field(description="完成时间戳")
 
 
 class LinkedCleanupStatus(BaseModel):
-    """联动清理运行状态、待处理事项与最近动态。"""
+    """联动清理运行状态、进行中任务、需要处理事项与最近动态。"""
 
     enabled: bool = Field(default=False, description="联动清理开关状态")
     protected_tags: list[str] = Field(default_factory=list, description="保护标签列表")
-    active_manifests: list[CleanupManifest] = Field(default_factory=list, description="执行中或待续做的清理清单")
-    pending_retries: list[PendingRetryItem] = Field(default_factory=list, description="等待从头重查的清理任务")
+    tasks: list[CleanupTask] = Field(default_factory=list, description="等待或执行中的联动清理任务")
     attention_items: list[AttentionItem] = Field(default_factory=list, description="需要用户关注或等待恢复的事项")
     recent_activities: list[RecentCleanupActivity] = Field(default_factory=list, description="最近完成的联动清理动态")
 
