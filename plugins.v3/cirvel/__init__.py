@@ -32,15 +32,14 @@ from .client import (
 from .delete_sync import CachedLibraryContext, DeleteSyncManager, supports_history_deleted_dest
 from .downloader_bridge import DownloaderBridge
 from .event_poller import IntegrationEventPoller
-from .linked_cleanup import DEFAULT_PROTECTED_TAGS, LinkedCleanupManager, format_size_human, parse_protected_tags
+from .linked_cleanup import DEFAULT_PROTECTED_TAGS, LinkedCleanupManager, format_size, parse_protected_tags
 from .schemas import CirvelStatusData, HostCompatStatus, IntegrationEvent, PlexServerStatus
 
 _DATA_KEY_LIBRARY_CACHE = "library_cache"
 _DATA_KEY_PENDING_CLEANUPS = "pending_cleanups"
 _DATA_KEY_EVENT_CURSORS = "event_cursors"
 _DATA_KEY_LINKED_CLEANUP_ACTIVE = "linked_cleanup_active"
-_DATA_KEY_CLEANUP_MANIFESTS = "cleanup_manifests"
-_DATA_KEY_CLEANUP_RETRIES = "cleanup_retries"
+_DATA_KEY_CLEANUP_TASKS = "cleanup_tasks"
 _DATA_KEY_PROCESSED_EVENT_IDS = "processed_event_ids"
 _DATA_KEY_DOWNLOAD_DELETED = "download_deleted_snapshots"
 _DATA_KEY_CLEANUP_LOG = "cleanup_state_log"
@@ -108,19 +107,18 @@ class Cirvel(_PluginBase):
             wake_worker=self._wake_worker,
             clock=self._clock,
         )
+        self._poller.register_consumer(self._accept_cirvel_events)
         self._linked_cleanup = LinkedCleanupManager(
             downloader_bridge=downloader_bridge,
-            library_roots_provider=self._get_configured_roots,
             servers_provider=self._get_servers_snapshot,
-            save_manifests=lambda payload: self.save_data(_DATA_KEY_CLEANUP_MANIFESTS, payload),
-            save_retries=lambda payload: self.save_data(_DATA_KEY_CLEANUP_RETRIES, payload),
-            save_processed_ids=lambda payload: self.save_data(_DATA_KEY_PROCESSED_EVENT_IDS, payload),
+            save_tasks=lambda payload: self.save_data(_DATA_KEY_CLEANUP_TASKS, payload),
+            save_processed_events=lambda payload: self.save_data(_DATA_KEY_PROCESSED_EVENT_IDS, payload),
             save_download_deleted=lambda payload: self.save_data(_DATA_KEY_DOWNLOAD_DELETED, payload),
             save_state_log=lambda payload: self.save_data(_DATA_KEY_CLEANUP_LOG, payload),
             wake_worker=self._wake_worker,
             clock=self._clock,
         )
-        self._poller.register_consumer(self._handle_cirvel_events)
+        self._poller.register_consumer(self._accept_cirvel_events)
 
     def init_plugin(self, config: Optional[Dict[str, Any]] = None) -> None:
         self._stop_background()
@@ -151,9 +149,8 @@ class Cirvel(_PluginBase):
         self._delete_sync.load_pending(self.get_data(_DATA_KEY_PENDING_CLEANUPS))
         self._poller.load_cursors(self.get_data(_DATA_KEY_EVENT_CURSORS))
         self._linked_cleanup.load_persisted(
-            raw_manifests=self.get_data(_DATA_KEY_CLEANUP_MANIFESTS),
-            raw_retries=self.get_data(_DATA_KEY_CLEANUP_RETRIES),
-            raw_processed_ids=self.get_data(_DATA_KEY_PROCESSED_EVENT_IDS),
+            raw_tasks=self.get_data(_DATA_KEY_CLEANUP_TASKS),
+            raw_processed_events=self.get_data(_DATA_KEY_PROCESSED_EVENT_IDS),
             raw_download_deleted=self.get_data(_DATA_KEY_DOWNLOAD_DELETED),
             raw_state_log=self.get_data(_DATA_KEY_CLEANUP_LOG),
         )
@@ -370,11 +367,15 @@ class Cirvel(_PluginBase):
             if att.location:
                 extra.append(f"位置 {att.location}")
             if att.size is not None:
-                extra.append(f"大小 {format_size_human(att.size)}")
+                extra.append(f"大小 {format_size(att.size)}")
             detail = f"（{'，'.join(extra)}）" if extra else ""
             add("warning", f"需要处理：{att.title}{detail}，{att.reason}。")
+        if len(lc.attention_items) > _PAGE_MAX_ITEMS:
+            add("warning", f"还有 {len(lc.attention_items) - _PAGE_MAX_ITEMS} 条需要处理的事项未在此页显示，可在状态接口查看全部。")
         for act in lc.recent_activities[:_PAGE_MAX_ITEMS]:
             add("success", f"最近清理：{act.title}，{act.summary}。")
+        if len(lc.recent_activities) > _PAGE_MAX_ITEMS:
+            add("info", f"还有 {len(lc.recent_activities) - _PAGE_MAX_ITEMS} 条较早的清理记录未在此页显示。")
         return alerts
 
     def stop_service(self) -> None:
@@ -399,21 +400,12 @@ class Cirvel(_PluginBase):
         if wake_ev is not None:
             wake_ev.set()
 
-    def _is_worker_stopping(self) -> bool:
-        with self._state_lock:
-            stop_ev = self._worker_stop
-        return stop_ev is not None and stop_ev.is_set()
-
-    def _get_configured_roots(self) -> tuple[str, ...]:
-        with self._state_lock:
-            return self._configured_roots
-
     def _get_servers_snapshot(self) -> tuple[PlexServerStatus, ...]:
         with self._state_lock:
             return tuple(s.model_copy(deep=True) for s in self._servers.values())
 
-    def _handle_cirvel_events(self, server_key: str, events: list[IntegrationEvent]) -> None:
-        self._linked_cleanup.handle_events(server_key, events, should_stop=self._is_worker_stopping)
+    def _accept_cirvel_events(self, server_key: str, events: list[IntegrationEvent]) -> None:
+        self._linked_cleanup.accept_events(server_key, events)
 
     def get_status(self) -> CirvelStatusData:
         with self._state_lock:
@@ -447,20 +439,26 @@ class Cirvel(_PluginBase):
     async def on_history_deleted(self, event: Event) -> None:
         if self.is_clone or not self._enabled:
             return
-        if self._linked_cleanup.enabled:
-            self._linked_cleanup.enqueue_history_deleted(event.event_data)
-        if not self._host_compat.history_deleted_supported:
-            return
-        plan = self._delete_sync.plan_event(event.event_data)
-        if plan is None:
-            return
         executor = self._delete_sync.fs_executor
-        if executor is None:
-            return
-        try:
-            await asyncio.get_running_loop().run_in_executor(executor, self._delete_sync.execute_plan_on_fs_thread, plan)
-        except RuntimeError:
-            return
+        if self._host_compat.history_deleted_supported:
+            plan = self._delete_sync.plan_event(event.event_data)
+            if plan is not None and executor is not None:
+                try:
+                    await asyncio.get_running_loop().run_in_executor(
+                        executor, self._delete_sync.execute_plan_on_fs_thread, plan
+                    )
+                except RuntimeError:
+                    return
+        if self._linked_cleanup.enabled:
+            try:
+                if executor is not None:
+                    await asyncio.get_running_loop().run_in_executor(
+                        executor, self._linked_cleanup.enqueue_history_deleted, event.event_data
+                    )
+                else:
+                    await asyncio.to_thread(self._linked_cleanup.enqueue_history_deleted, event.event_data)
+            except RuntimeError:
+                return
 
     def _snapshot_host_config(self) -> tuple[bool, list[PlexServerEndpoint], tuple[str, ...], tuple[Any, ...]]:
         ok = True
@@ -609,6 +607,20 @@ class Cirvel(_PluginBase):
                 s.libraries_synced_at is not None and s.libraries_error is None for s in self._servers.values()
             )
 
+    def _advance_delete_sync_step(self, stop_event: threading.Event) -> None:
+        """在联动清理各任务间隙让出执行权，优先推进空文件夹确认与清理。"""
+        if stop_event.is_set() or not self._delete_sync.has_pending():
+            return
+        self._delete_sync.flush_pending()
+        if self._delete_sync.unlocated_debounce_remaining(_LOCATE_DEBOUNCE_SECONDS) > 0.0:
+            return
+        with self._state_lock:
+            endpoints = dict(self._endpoints)
+        try:
+            self._delete_sync.process_pending_once(endpoints, should_stop=stop_event.is_set)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"Cirvel 后台确认空文件夹状态失败：{exc}")
+
     def _background_loop(self, stop_event: threading.Event, wake_event: threading.Event) -> None:
         did_startup = False
         last_cfg_at = self._clock()
@@ -674,7 +686,10 @@ class Cirvel(_PluginBase):
 
             if self._linked_cleanup.enabled and self._linked_cleanup.has_pending_work():
                 try:
-                    self._linked_cleanup.process_pending(should_stop=stop_event.is_set)
+                    self._linked_cleanup.process_pending(
+                        should_stop=stop_event.is_set,
+                        after_task=lambda: self._advance_delete_sync_step(stop_event),
+                    )
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(f"Cirvel 执行联动清理待办出错：{exc}")
             if stop_event.is_set():
@@ -695,6 +710,14 @@ class Cirvel(_PluginBase):
                         self._poller.poll_server(ep, server_id=srv_id, should_stop=stop_event.is_set)
                     except Exception as exc:  # noqa: BLE001
                         logger.warning(f"Cirvel 拉取事件出错：{exc}")
+                if self._linked_cleanup.enabled and self._linked_cleanup.has_pending_work() and not stop_event.is_set():
+                    try:
+                        self._linked_cleanup.process_pending(
+                            should_stop=stop_event.is_set,
+                            after_task=lambda: self._advance_delete_sync_step(stop_event),
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(f"Cirvel 执行联动清理待办出错：{exc}")
 
             wait_s = max(0.5, _CONFIG_CHECK_SECONDS - (self._clock() - last_cfg_at))
             if debounce_wait > 0.0:
