@@ -808,18 +808,6 @@ class CleanupExecutor:
         with self._lock:
             return task_id in self._tasks
 
-    def find_hash_peer_meta(self, history_hash: str) -> Optional[tuple[Optional[str], Optional[int], Optional[MediaTypeKind], Optional[str]]]:
-        """从同主种哈希的已有任务或近期动态复用作品名、年份、类型与海报。"""
-        with self._lock:
-            for t in self._tasks.values():
-                if t.history_hash == history_hash and t.media_title:
-                    return t.media_title, t.year, t.media_type, t.poster
-            target_act = f"hash:{history_hash}"
-            for a in reversed(self._recent):
-                if a.activity_id == target_act and (a.year is not None or a.media_type is not None or a.poster):
-                    return a.title, a.year, a.media_type, a.poster
-        return None
-
     def is_event_known(self, event_key: str) -> bool:
         with self._lock:
             return bool(event_key) and (event_key in self._processed_set or any(t.event_key == event_key for t in self._tasks.values()))
