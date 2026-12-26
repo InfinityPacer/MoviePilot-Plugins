@@ -33,6 +33,7 @@ from .cleanup_executor import (
     RetryableStepError,
     TaskInvalidatedError,
     as_mapping,
+    build_attention_notice_id,
     build_history_snapshot,
     build_task_activity,
     check_path_gone,
@@ -50,6 +51,7 @@ from .cleanup_executor import (
     query_transfer_history,
     query_transfer_history_by_text,
     sizes_match,
+    task_notice_id,
 )
 from .client import CirvelHttpClient, PlexServerEndpoint, fold_name, fold_parts, is_relative_to, is_vlib_path, normalize_posix_path, path_parts
 from .cloud_delete import CloudDeleteBatchState, CloudDeleteManager, CloudRateLimitError, CloudStorageAdapter
@@ -573,8 +575,10 @@ class LinkedCleanupManager:
                     try:
                         matched_map = self._cloud_delete.match_mapping(sp.path, server_id=server_id)
                     except PermanentBlockError as exc:
+                        ev_gk = f"req:{server_key}:{ev.request_id}" if ev.request_id else f"ev:{event_key}"
                         self._executor.add_attention(
-                            item_id=f"block:cloud:{event_key}:{idx}", title=_event_title(ev, sp), category=exc.category,
+                            item_id=build_attention_notice_id(ev_gk, str(exc), fallback_id=f"cloud:{event_key}:{idx}"),
+                            title=_event_title(ev, sp), category=exc.category,
                             reason=str(exc), location=exc.location or sp.path, size=sp.size, retryable=False,
                         )
                         continue
@@ -653,7 +657,7 @@ class LinkedCleanupManager:
                 self._executor.defer_task(task, str(exc), category=exc.category, retry_delay_seconds=exc.retry_delay_seconds, location=exc.location, size=exc.size)
             except PermanentBlockError as exc:
                 self._executor.finish_task(task, notice=AttentionItem(
-                    item_id=f"block:{task.task_id}", title=task.title, category=exc.category, reason=str(exc),
+                    item_id=task_notice_id(task, str(exc)), title=task.title, category=exc.category, reason=str(exc),
                     location=exc.location or task.part_path, size=exc.size if exc.size is not None else task.part_size, retryable=False, created_at=self._clock(),
                 ))
             except Exception as exc:  # noqa: BLE001
@@ -685,7 +689,7 @@ class LinkedCleanupManager:
                 self._executor.defer_task(task, str(exc), category="downloader_offline")
         except PermanentBlockError as exc:
             self._executor.finish_task(task, notice=AttentionItem(
-                item_id=f"block:{task.task_id}", title=task.title, category=exc.category, reason=str(exc),
+                item_id=task_notice_id(task, str(exc)), title=task.title, category=exc.category, reason=str(exc),
                 location=exc.location or task.part_path or task.history_src, size=exc.size if exc.size is not None else task.part_size, retryable=False, created_at=self._clock(),
             ))
         except Exception as exc:  # noqa: BLE001
