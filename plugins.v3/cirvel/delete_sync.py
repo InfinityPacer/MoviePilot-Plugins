@@ -113,6 +113,7 @@ class DeletedTarget:
 class TrackedPlexFolder:
     server_name: str
     section_id: str
+    section_type: str
     plex_dir: str
     watched_rating_keys: tuple[str, ...]
     watched_parts: frozenset[str]
@@ -534,7 +535,7 @@ class DeleteSyncManager:
         ctx: CachedLibraryContext,
         endpoints: dict[str, PlexServerEndpoint],
     ) -> bool:
-        """对未定位记录，每个尚待检查的多目录库只读一次，再对命中条目批量 checkFiles=1 排除完好副本。"""
+        """对未定位记录，每个尚待检查的多目录库只读一次，不访问会触发分析的条目详情接口。"""
         if not ctx.servers:
             with self._lock:
                 for mp_dir, gen, _, _ in unlocated:
@@ -550,8 +551,7 @@ class DeleteSyncManager:
             name for _d, _g, _t, done in unlocated for name in (server_names - done)
         }
         server_errors: dict[str, str] = {}
-        raw_matches: dict[tuple[str, str, str], list[tuple[ActivePlexPart, str, bool]]] = {}
-        section_cache: dict[tuple[str, str], list[ActivePlexPart]] = {}
+        discovered: dict[str, list[TrackedPlexFolder]] = {mp_dir: [] for mp_dir, _, _, _ in unlocated}
 
         for srv_name, lib in ctx.multi_root_libraries():
             if srv_name not in needed_servers:
@@ -566,7 +566,6 @@ class DeleteSyncManager:
                 server_errors.setdefault(srv_name, f"读取 Plex「{srv_name}」媒体库「{lib.title}」失败：{exc}")
                 continue
 
-            section_cache[(srv_name, lib.id)] = parts
             by_name: dict[str, list[ActivePlexPart]] = {}
             non_strm: list[ActivePlexPart] = []
             for p in parts:
@@ -577,31 +576,37 @@ class DeleteSyncManager:
             for mp_dir, _gen, targets, done in unlocated:
                 if srv_name in done:
                     continue
-                hits = [
-                    (p, matched, t.is_dir)
-                    for t in targets
-                    for p in (non_strm if t.is_dir else by_name.get(PurePosixPath(t.mp_path).name, ()))
-                    if (matched := match_part_to_deleted_target(p.part_file, section_type=lib.type, locations=lib.locations, target=t))
-                ]
-                if hits:
-                    raw_matches[(mp_dir, srv_name, lib.id)] = hits
+                matched_dirs: dict[str, bool] = {}
+                for t in targets:
+                    candidates = non_strm if t.is_dir else by_name.get(PurePosixPath(t.mp_path).name, ())
+                    for p in candidates:
+                        matched = match_part_to_deleted_target(
+                            p.part_file,
+                            section_type=lib.type,
+                            locations=lib.locations,
+                            target=t,
+                        )
+                        if matched:
+                            matched_dirs[matched] = matched_dirs.get(matched, False) or t.is_dir
 
-        keys_by_srv: dict[str, set[str]] = {}
-        for (_dir, srv_name, _sec), hits in raw_matches.items():
-            keys_by_srv.setdefault(srv_name, set()).update(p.rating_key for p, _, _ in hits)
+                for plex_dir, is_dir_target in matched_dirs.items():
+                    matched_parts = [
+                        p for p in non_strm
+                        if (_is_descendant(p.part_file, plex_dir, strict=False) if is_dir_target else p.plex_dir == plex_dir)
+                    ]
+                    if matched_parts:
+                        discovered[mp_dir].append(
+                            TrackedPlexFolder(
+                                server_name=srv_name,
+                                section_id=lib.id,
+                                section_type=lib.type,
+                                plex_dir=plex_dir,
+                                watched_rating_keys=tuple(sorted({p.rating_key for p in matched_parts})),
+                                watched_parts=frozenset(p.part_file for p in matched_parts),
+                            )
+                        )
 
-        checked_by_srv: dict[str, dict[str, list[ActivePlexPart]]] = {}
-        for srv_name, rkeys in keys_by_srv.items():
-            ep = endpoints.get(srv_name)
-            if ep is None:
-                missing_ep.add(srv_name)
-                continue
-            try:
-                checked_by_srv[srv_name] = self._client.fetch_metadata_active_parts(ep, sorted(rkeys), check_files=True)
-            except PlexClientError as exc:
-                server_errors.setdefault(srv_name, f"核对 Plex「{srv_name}」文件状态失败：{exc}")
-
-        clean_servers = (needed_servers - unsynced - missing_ep - set(server_errors))
+        clean_servers = needed_servers - unsynced - missing_ep - set(server_errors)
         reason = (
             f"尚未获取到 Plex（{'、'.join(sorted(unsynced))}）的媒体库列表，恢复后会自动继续"
             if unsynced
@@ -609,37 +614,6 @@ class DeleteSyncManager:
             if missing_ep
             else next(iter(server_errors.values()), None)
         )
-
-        discovered: dict[str, list[TrackedPlexFolder]] = {mp_dir: [] for mp_dir, _, _, _ in unlocated}
-        for (mp_dir, srv_name, sec_id), hits in raw_matches.items():
-            if srv_name not in checked_by_srv:
-                continue
-            checked_map = checked_by_srv[srv_name]
-            sec_parts = section_cache.get((srv_name, sec_id), ())
-            confirmed_dirs: dict[str, bool] = {}
-            for part, matched_dir, is_dir_target in hits:
-                cur = [cp for cp in checked_map.get(part.rating_key, ()) if cp.part_file == part.part_file]
-                # 刚已被 Plex 摘除、或 Plex 确认磁盘上仍存在（另一目录里的同名副本）均跳过。
-                if not cur or all(cp.exists is True for cp in cur):
-                    continue
-                confirmed_dirs[matched_dir] = confirmed_dirs.get(matched_dir, False) or is_dir_target
-
-            for plex_dir, is_dir_target in confirmed_dirs.items():
-                matched_parts = [
-                    p for p in sec_parts
-                    if not p.part_file.lower().endswith(".strm")
-                    and (_is_descendant(p.part_file, plex_dir, strict=False) if is_dir_target else p.plex_dir == plex_dir)
-                ]
-                if matched_parts:
-                    discovered[mp_dir].append(
-                        TrackedPlexFolder(
-                            server_name=srv_name,
-                            section_id=sec_id,
-                            plex_dir=plex_dir,
-                            watched_rating_keys=tuple(sorted({p.rating_key for p in matched_parts})),
-                            watched_parts=frozenset(p.part_file for p in matched_parts),
-                        )
-                    )
 
         with self._lock:
             for mp_dir, gen, _targets, _done in unlocated:
@@ -655,6 +629,26 @@ class DeleteSyncManager:
                 live.last_error = None if live.is_fully_located(server_names) else reason
 
         return bool(unsynced)
+
+    @staticmethod
+    def _is_entry_confirmed(entry: _PendingEntry, server_names: set[str]) -> bool:
+        """
+        判断待收尾记录是否已在全部已同步 Plex 服务器上确认移除本地版本。
+
+        同一服务器上若因两个本地目录存在同名剧而命中多个不同 Plex 文件夹，任一候选文件夹的全部本地
+        记录消失即证明被删的那份已由 Plex 摘除，另一份仍完好保留在磁盘上的副本不阻断收尾。
+        """
+        if not entry.is_fully_located(server_names):
+            return False
+        if not entry.tracked_folders:
+            return True
+        by_server: dict[str, dict[str, list[TrackedPlexFolder]]] = {}
+        for tf in entry.tracked_folders:
+            by_server.setdefault(tf.server_name, {}).setdefault(tf.plex_dir, []).append(tf)
+        return all(
+            any(all(tf.confirmed_gone for tf in tfs) for tfs in dirs.values())
+            for dirs in by_server.values()
+        )
 
     def process_pending_once(
         self,
@@ -719,7 +713,7 @@ class DeleteSyncManager:
 
         scan_now = self._clock()
         with self._lock:
-            watch_keys: dict[str, set[str]] = {}
+            watch_keys: dict[tuple[str, str, str], set[str]] = {}
             for live in self._live_entries_locked(active):
                 for tf in live.tracked_folders:
                     skey = (tf.server_name, tf.section_id, tf.plex_dir)
@@ -734,19 +728,23 @@ class DeleteSyncManager:
                         else:
                             tf.last_error = scan_err[skey]
                     if not tf.confirmed_gone and tf.scan_sent:
-                        watch_keys.setdefault(tf.server_name, set()).update(tf.watched_rating_keys)
+                        watch_keys.setdefault((tf.server_name, tf.section_id, tf.section_type), set()).update(
+                            tf.watched_rating_keys
+                        )
 
-        watch_data: dict[str, dict[str, list[ActivePlexPart]]] = {}
-        watch_err: dict[str, str] = {}
-        for srv_name, rkeys in watch_keys.items():
+        watch_data: dict[tuple[str, str], dict[str, list[ActivePlexPart]]] = {}
+        watch_err: dict[tuple[str, str], str] = {}
+        for (srv_name, sec_id, sec_type), rkeys in watch_keys.items():
             ep = endpoints_by_name.get(srv_name)
             if ep is None:
-                watch_err[srv_name] = f"Plex「{srv_name}」当前不可用"
+                watch_err[(srv_name, sec_id)] = f"Plex「{srv_name}」当前不可用"
                 continue
             try:
-                watch_data[srv_name] = self._client.fetch_metadata_active_parts(ep, sorted(rkeys), check_files=False)
+                watch_data[(srv_name, sec_id)] = self._client.fetch_section_items_active_parts(
+                    ep, sec_id, sec_type, sorted(rkeys)
+                )
             except PlexClientError as exc:
-                watch_err[srv_name] = f"查询 Plex「{srv_name}」条目失败：{exc}"
+                watch_err[(srv_name, sec_id)] = f"查询 Plex「{srv_name}」条目失败：{exc}"
 
         ready_to_clean: list[tuple[str, int]] = []
         now = self._clock()
@@ -759,11 +757,12 @@ class DeleteSyncManager:
                     if not tf.scan_sent:
                         err = tf.last_error or err
                         continue
-                    if tf.server_name in watch_err:
-                        tf.last_error = watch_err[tf.server_name]
+                    wkey = (tf.server_name, tf.section_id)
+                    if wkey in watch_err:
+                        tf.last_error = watch_err[wkey]
                         err = tf.last_error
                         continue
-                    active_map = watch_data.get(tf.server_name, {})
+                    active_map = watch_data.get(wkey, {})
                     still = any(
                         p.part_file in tf.watched_parts
                         for rk in tf.watched_rating_keys
@@ -772,7 +771,7 @@ class DeleteSyncManager:
                     tf.confirmed_gone = not still
                     tf.last_error = None
 
-                if live.is_fully_located(server_names) and all(tf.confirmed_gone for tf in live.tracked_folders):
+                if self._is_entry_confirmed(live, server_names):
                     ready_to_clean.append((live.mp_dir, live.generation))
                     continue
                 if now - live.wait_since >= self._stuck_after_seconds:

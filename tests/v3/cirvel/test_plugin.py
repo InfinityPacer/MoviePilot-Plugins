@@ -1,6 +1,6 @@
 """
 Cirvel 插件端到端单测：从宿主 eventmanager 派发进入，验证开箱即用、异步线程隔离、
-状态页通俗文案与错误显示、单套定时任务、重载不留双线程及 Plex 离线恢复。
+全程不调用条目详情接口、状态页通俗文案与错误显示、单套定时任务、重载不留双线程及 Plex 离线恢复。
 """
 
 from __future__ import annotations
@@ -201,7 +201,7 @@ def test_out_of_box_multi_plex_status_page_errors_and_plain_language() -> None:
 
 
 def test_real_eventmanager_dispatch_protects_and_cleans_using_plex_path(tmp_path: Path) -> None:
-    """从宿主 eventmanager.send_event 派发进入，验证异步入口、专属单线程与 Plex 局部扫描路径。"""
+    """从宿主 eventmanager.send_event 派发进入，验证异步入口、专属单线程、Plex 路径与零详情请求。"""
     assert inspect.iscoroutinefunction(Cirvel.on_history_deleted)
 
     mp_movies = tmp_path / "mp-mount" / "movies"
@@ -211,6 +211,7 @@ def test_real_eventmanager_dispatch_protects_and_cleans_using_plex_path(tmp_path
     state = {"active": True}
 
     def handler(_host: str, path: str, _headers: dict[str, str], query: dict[str, Any]):
+        assert not path.startswith("/library/metadata/"), f"禁止调用条目详情接口：{path}"
         if path == "/identity":
             return 200, {"MediaContainer": {"machineIdentifier": "id-1"}}
         if path == "/library/sections":
@@ -227,25 +228,14 @@ def test_real_eventmanager_dispatch_protects_and_cleans_using_plex_path(tmp_path
                 }
             }
         if path == "/library/sections/5/all":
-            meta = (
-                [
-                    {
-                        "ratingKey": "42",
-                        "Media": [
-                            {"id": 1, "Part": [{"file": "/plex-mount/local/Inception (2010)/Inception (2010).mp4"}]},
-                            {"id": 2, "Part": [{"file": "/plex-mount/strm/Inception (2010)/Inception (2010).strm"}]},
-                        ],
-                    }
-                ]
-                if state["active"]
-                else []
-            )
-            return 200, {"MediaContainer": {"totalSize": len(meta), "size": len(meta), "Metadata": meta}}
-        if path == "/library/metadata/42":
-            media_list = [{"id": 2, "Part": [{"file": "/plex-mount/strm/Inception (2010)/Inception (2010).strm", "exists": True}]}]
+            media_list = [{"id": 2, "Part": [{"file": "/plex-mount/strm/Inception (2010)/Inception (2010).strm"}]}]
             if state["active"]:
-                media_list.insert(0, {"id": 1, "Part": [{"file": "/plex-mount/local/Inception (2010)/Inception (2010).mp4", "exists": False}]})
-            return 200, {"MediaContainer": {"size": 1, "Metadata": [{"ratingKey": "42", "Media": media_list}]}}
+                media_list.insert(0, {"id": 1, "Part": [{"file": "/plex-mount/local/Inception (2010)/Inception (2010).mp4"}]})
+            meta = [{"ratingKey": "42", "Media": media_list}]
+            if "id" in query:
+                wanted = set(str(query["id"]).split(","))
+                meta = [item for item in meta if item["ratingKey"] in wanted]
+            return 200, {"MediaContainer": {"totalSize": len(meta), "size": len(meta), "Metadata": meta}}
         if path == "/library/sections/5/refresh":
             if query.get("path") == "/plex-mount/local/Inception (2010)":
                 state["active"] = False
@@ -314,6 +304,8 @@ def test_real_eventmanager_dispatch_protects_and_cleans_using_plex_path(tmp_path
                 timeout=5.0,
             )
             assert mp_movies.is_dir()
+            assert not any(p.startswith("/library/metadata/") for _h, p, _q in adapter.calls)
+            assert any(p == "/library/sections/5/all" and q.get("id") == "42" for _h, p, q in adapter.calls)
         finally:
             plugin.stop_service()
             stop_bus()
@@ -328,6 +320,7 @@ def test_eventmanager_plex_offline_then_recovers_and_slow_db_does_not_block(tmp_
     plex_state = {"online": False, "active": True}
 
     def handler(_host: str, path: str, _headers: dict[str, str], query: dict[str, Any]):
+        assert not path.startswith("/library/metadata/"), f"禁止调用条目详情接口：{path}"
         if not plex_state["online"]:
             raise requests.exceptions.ConnectionError("connection refused")
         if path == "/identity":
@@ -351,21 +344,10 @@ def test_eventmanager_plex_offline_then_recovers_and_slow_db_does_not_block(tmp_
                 if plex_state["active"]
                 else []
             )
+            if "id" in query:
+                wanted = set(str(query["id"]).split(","))
+                meta = [item for item in meta if item["ratingKey"] in wanted]
             return 200, {"MediaContainer": {"totalSize": len(meta), "size": len(meta), "Metadata": meta}}
-        if path == "/library/metadata/88":
-            if not plex_state["active"]:
-                return 404, {}
-            return 200, {
-                "MediaContainer": {
-                    "size": 1,
-                    "Metadata": [
-                        {
-                            "ratingKey": "88",
-                            "Media": [{"id": 1, "Part": [{"file": "/plex-mount/local/Arrival (2016)/Arrival (2016).mp4", "exists": False}]}],
-                        }
-                    ],
-                }
-            }
         if path == "/library/sections/5/refresh":
             if query.get("path") == "/plex-mount/local/Arrival (2016)":
                 plex_state["active"] = False
@@ -437,9 +419,112 @@ def test_eventmanager_plex_offline_then_recovers_and_slow_db_does_not_block(tmp_
                 p == "/library/sections/5/refresh" and q.get("path") == "/plex-mount/local/Arrival (2016)"
                 for _h, p, q in adapter.calls
             )
+            assert not any(p.startswith("/library/metadata/") for _h, p, _q in adapter.calls)
             assert store.get("pending_cleanups") == []
         finally:
             db_release.set()
+            plugin.stop_service()
+            stop_bus()
+
+
+def test_full_lifecycle_including_duplicate_local_show_never_requests_metadata_detail(tmp_path: Path) -> None:
+    """整个删除保护流程（含两个本地目录同名剧）绝不发出 /library/metadata/{id} 条目详情请求。"""
+    mp_dual_a = tmp_path / "mp-dual-a"
+    mp_dual_a.mkdir(parents=True)
+    deleted_season = mp_dual_a / "Chernobyl (2019)" / "Season 1"
+
+    state = {"dual_a_active": True}
+
+    def handler(_host: str, path: str, _headers: dict[str, str], query: dict[str, Any]):
+        assert not path.startswith("/library/metadata/"), f"不应发出条目详情请求：{path}"
+        if path == "/identity":
+            return 200, {"MediaContainer": {"machineIdentifier": "id-1"}}
+        if path == "/library/sections":
+            return 200, {
+                "MediaContainer": {
+                    "Directory": [
+                        {
+                            "key": "6",
+                            "title": "DualLocal TV",
+                            "type": "show",
+                            "Location": [
+                                {"path": "/plex/dual-a"},
+                                {"path": "/plex/dual-b"},
+                                {"path": "/plex/dual-strm"},
+                            ],
+                        }
+                    ]
+                }
+            }
+        if path == "/library/sections/6/all":
+            media_list = [
+                {"id": 2, "Part": [{"file": "/plex/dual-b/Chernobyl (2019)/Season 1/S01E01.mp4"}]},
+                {"id": 3, "Part": [{"file": "/plex/dual-strm/Chernobyl (2019)/Season 1/S01E01.strm"}]},
+            ]
+            if state["dual_a_active"]:
+                media_list.insert(0, {"id": 1, "Part": [{"file": "/plex/dual-a/Chernobyl (2019)/Season 1/S01E01.mp4"}]})
+            meta = [{"ratingKey": "501", "Media": media_list}]
+            if "id" in query:
+                wanted = set(str(query["id"]).split(","))
+                meta = [item for item in meta if item["ratingKey"] in wanted]
+            return 200, {"MediaContainer": {"totalSize": len(meta), "size": len(meta), "Metadata": meta}}
+        if path == "/library/sections/6/refresh":
+            if query.get("path") == "/plex/dual-a/Chernobyl (2019)/Season 1":
+                state["dual_a_active"] = False
+            return 200, {}
+        return 404, {}
+
+    plugin, adapter, _store = _make_plugin(handler)
+    ms_configs = {
+        "LabPlex": MediaServerConf(
+            name="LabPlex",
+            type="plex",
+            enabled=True,
+            config={"host": "http://127.0.0.1:32400", "token": "tok"},
+        )
+    }
+    stop_bus = _start_event_bus(plugin, "test-cirvel-no-detail")
+
+    with (
+        patch("app.plugins.cirvel.MediaServerHelper") as mock_ms,
+        patch("app.plugins.cirvel.StorageHelper") as mock_st,
+    ):
+        mock_ms.return_value.get_configs.return_value = ms_configs
+        mock_st.return_value.get_storagies.return_value = []
+        plugin.systemconfig = MagicMock()
+        plugin.systemconfig.get.return_value = [
+            TransferDirectoryConf(library_storage="local", library_path=str(mp_dual_a)).model_dump()
+        ]
+
+        plugin.init_plugin({"enabled": True})
+        try:
+            assert _wait_until(lambda: bool(plugin.get_status().servers and plugin.get_status().servers[0].libraries_synced_at))
+            eventmanager.send_event(
+                EventType.HistoryDeleted,
+                HistoryDeletedEventData(
+                    history_id=9,
+                    dest=str(deleted_season / "S01E01.mp4"),
+                    dest_storage="local",
+                    delete_destination=True,
+                    destination_status="deleted",
+                ),
+            )
+            assert _wait_until(
+                lambda: any(
+                    p == "/library/sections/6/refresh" and q.get("path") == "/plex/dual-a/Chernobyl (2019)/Season 1"
+                    for _h, p, q in adapter.calls
+                ),
+                timeout=5.0,
+            )
+            assert _wait_until(
+                lambda: not (mp_dual_a / "Chernobyl (2019)").exists()
+                and plugin.get_status().delete_sync.pending_cleanups == [],
+                timeout=6.0,
+            )
+            assert adapter.calls
+            assert all(not p.startswith("/library/metadata/") for _h, p, _q in adapter.calls)
+            assert any(p == "/library/sections/6/all" and q.get("id") == "501" for _h, p, q in adapter.calls)
+        finally:
             plugin.stop_service()
             stop_bus()
 

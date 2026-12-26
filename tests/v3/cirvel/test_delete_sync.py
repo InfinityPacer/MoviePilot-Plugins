@@ -32,19 +32,17 @@ from app.schemas.event import HistoryDeletedEventData
 
 
 class _ScriptedPlexClient:
-    """可控的 Plex 客户端测试桩，记录全库读次数、局部扫描路径与按条目查询次数。"""
+    """可控的 Plex 客户端测试桩，记录全库读次数、局部扫描路径与按分区编号筛选查询次数。"""
 
     def __init__(self) -> None:
-        # `(section_id) -> list[ActivePlexPart]`
         self.section_parts: dict[str, list[ActivePlexPart]] = {}
-        # `(rating_key) -> list[ActivePlexPart]`（支持 check_files=True 的 exists 标记）
-        self.metadata_parts: dict[str, list[ActivePlexPart]] = {}
+        self.item_parts: dict[str, list[ActivePlexPart]] = {}
         self.section_error: Optional[Exception] = None
-        self.metadata_error: Optional[Exception] = None
+        self.item_error: Optional[Exception] = None
         self.refresh_error: Optional[Exception] = None
         self.section_calls: list[str] = []
         self.refresh_calls: list[tuple[str, str]] = []
-        self.metadata_calls: list[tuple[tuple[str, ...], bool]] = []
+        self.item_calls: list[tuple[str, str, tuple[str, ...]]] = []
 
     def fetch_section_active_parts(
         self,
@@ -59,18 +57,19 @@ class _ScriptedPlexClient:
             raise self.section_error
         return list(self.section_parts.get(section_id, []))
 
-    def fetch_metadata_active_parts(
+    def fetch_section_items_active_parts(
         self,
         _ep: PlexServerEndpoint,
+        section_id: str,
+        section_type: str,
         rating_keys: list[str],
         *,
-        check_files: bool = False,
         batch_size: int = 50,
     ) -> dict[str, list[ActivePlexPart]]:
-        self.metadata_calls.append((tuple(rating_keys), check_files))
-        if self.metadata_error is not None:
-            raise self.metadata_error
-        return {rk: list(self.metadata_parts[rk]) for rk in rating_keys if rk in self.metadata_parts}
+        self.item_calls.append((section_id, section_type, tuple(rating_keys)))
+        if self.item_error is not None:
+            raise self.item_error
+        return {rk: list(self.item_parts[rk]) for rk in rating_keys if rk in self.item_parts}
 
     def refresh_section_path(self, _ep: PlexServerEndpoint, section_id: str, plex_dir: str) -> None:
         self.refresh_calls.append((section_id, plex_dir))
@@ -207,11 +206,11 @@ def test_two_seasons_background_check_in_gap_keeps_season1_and_recreates_both(tm
     s2_dir = show_dir / "Season 2"
 
     client = _ScriptedPlexClient()
-    p1 = ActivePlexPart("101", "/plex/tv-local/Breaking Bad (2008)/Season 1/S01E07.mp4", "/plex/tv-local/Breaking Bad (2008)/Season 1", exists=False)
-    p2 = ActivePlexPart("201", "/plex/tv-local/Breaking Bad (2008)/Season 2/S02E10.mp4", "/plex/tv-local/Breaking Bad (2008)/Season 2", exists=False)
+    p1 = ActivePlexPart("101", "/plex/tv-local/Breaking Bad (2008)/Season 1/S01E07.mp4", "/plex/tv-local/Breaking Bad (2008)/Season 1")
+    p2 = ActivePlexPart("201", "/plex/tv-local/Breaking Bad (2008)/Season 2/S02E10.mp4", "/plex/tv-local/Breaking Bad (2008)/Season 2")
     client.section_parts["6"] = [p1, p2]
-    client.metadata_parts["101"] = [p1]
-    client.metadata_parts["201"] = [p2]
+    client.item_parts["101"] = [p1]
+    client.item_parts["201"] = [p2]
 
     ep = PlexServerEndpoint("LabPlex", "http://127.0.0.1:32400", "tok")
     mgr = DeleteSyncManager(client=client, save_pending=lambda _: None, wake_worker=lambda: None)  # type: ignore[arg-type]
@@ -249,7 +248,7 @@ def test_two_seasons_background_check_in_gap_keeps_season1_and_recreates_both(tm
         mgr.process_pending_once({"LabPlex": ep})
         assert ("6", "/plex/tv-local/Breaking Bad (2008)/Season 1") in client.refresh_calls
         assert ("6", "/plex/tv-local/Breaking Bad (2008)/Season 2") in client.refresh_calls
-        client.metadata_parts.clear()
+        client.item_parts.clear()
         mgr.process_pending_once({"LabPlex": ep})
         assert not s1_dir.exists()
         assert not s2_dir.exists()
@@ -266,7 +265,7 @@ def test_large_library_batch_reads_section_once_and_watches_only_matched_items(t
     mp_root.mkdir()
     client = _ScriptedPlexClient()
     parts: list[ActivePlexPart] = [
-        ActivePlexPart(f"s{i}", f"/plex/strm/A_Strm_{i:04d}/A_Strm_{i:04d}.strm", f"/plex/strm/A_Strm_{i:04d}", exists=True)
+        ActivePlexPart(f"s{i}", f"/plex/strm/A_Strm_{i:04d}/A_Strm_{i:04d}.strm", f"/plex/strm/A_Strm_{i:04d}")
         for i in range(1, 3051)
     ]
     movie_dirs: list[Path] = []
@@ -274,9 +273,9 @@ def test_large_library_batch_reads_section_once_and_watches_only_matched_items(t
         name = f"Z_Local_{i:02d} (2020)"
         d = mp_root / name
         movie_dirs.append(d)
-        p = ActivePlexPart(f"m{i}", f"/plex/local/{name}/{name}.mp4", f"/plex/local/{name}", exists=False)
+        p = ActivePlexPart(f"m{i}", f"/plex/local/{name}/{name}.mp4", f"/plex/local/{name}")
         parts.append(p)
-        client.metadata_parts[f"m{i}"] = [p]
+        client.item_parts[f"m{i}"] = [p]
     client.section_parts["5"] = parts
 
     ep = PlexServerEndpoint("LabPlex", "http://127.0.0.1:32400", "tok")
@@ -306,13 +305,13 @@ def test_large_library_batch_reads_section_once_and_watches_only_matched_items(t
         assert len(client.refresh_calls) == 20
         assert all(path.startswith("/plex/local/") for _sec, path in client.refresh_calls)
 
-        # 第 2 轮（Plex 尚未摘除）：只按 ratingKey 盯条目，绝不重读整个库！
+        # 第 2 轮（Plex 尚未摘除）：只按分区 id 筛选查命中条目，绝不重读整个库！
         mgr.process_pending_once({"LabPlex": ep})
         assert client.section_calls == ["5"]
-        assert len(client.metadata_calls) >= 2
+        assert len(client.item_calls) >= 2
 
         # 第 3 轮（Plex 已摘除）：全部清理干净，且仍未重读整个库
-        client.metadata_parts.clear()
+        client.item_parts.clear()
         mgr.process_pending_once({"LabPlex": ep})
         assert client.section_calls == ["5"]
         assert all(not d.exists() for d in movie_dirs)
@@ -321,18 +320,18 @@ def test_large_library_batch_reads_section_once_and_watches_only_matched_items(t
         mgr.stop()
 
 
-def test_two_local_dirs_same_show_only_scans_and_cleans_deleted_copy(tmp_path: Path) -> None:
-    """两个本地目录有同名剧，只删 A 份时通过 checkFiles=1 排除仍存在的 B 份，A 空目录顺利收尾且 B 不受影响。"""
+def test_two_local_dirs_same_show_cleans_deleted_copy_without_detail_or_check_files(tmp_path: Path) -> None:
+    """两个本地目录有同名剧，只删 A 份时对两处发局部扫描，A 消失即收尾，全程不调条目详情也不影响 B。"""
     mp_a = tmp_path / "mp-local-a"
     mp_a.mkdir()
     s1_a = mp_a / "Same Show (2022)" / "Season 1"
 
     client = _ScriptedPlexClient()
-    part_a = ActivePlexPart("501", "/plex/tv-a/Same Show (2022)/Season 1/S01E01.mp4", "/plex/tv-a/Same Show (2022)/Season 1", exists=False)
-    part_b = ActivePlexPart("501", "/plex/tv-b/Same Show (2022)/Season 1/S01E01.mp4", "/plex/tv-b/Same Show (2022)/Season 1", exists=True)
-    part_strm = ActivePlexPart("501", "/plex/tv-strm/Same Show (2022)/Season 1/S01E01.strm", "/plex/tv-strm/Same Show (2022)/Season 1", exists=True)
+    part_a = ActivePlexPart("501", "/plex/tv-a/Same Show (2022)/Season 1/S01E01.mp4", "/plex/tv-a/Same Show (2022)/Season 1")
+    part_b = ActivePlexPart("501", "/plex/tv-b/Same Show (2022)/Season 1/S01E01.mp4", "/plex/tv-b/Same Show (2022)/Season 1")
+    part_strm = ActivePlexPart("501", "/plex/tv-strm/Same Show (2022)/Season 1/S01E01.strm", "/plex/tv-strm/Same Show (2022)/Season 1")
     client.section_parts["6"] = [part_a, part_b, part_strm]
-    client.metadata_parts["501"] = [part_a, part_b, part_strm]
+    client.item_parts["501"] = [part_a, part_b, part_strm]
 
     ep = PlexServerEndpoint("LabPlex", "http://127.0.0.1:32400", "tok")
     mgr = DeleteSyncManager(client=client, save_pending=lambda _: None, wake_worker=lambda: None)  # type: ignore[arg-type]
@@ -350,11 +349,12 @@ def test_two_local_dirs_same_show_only_scans_and_cleans_deleted_copy(tmp_path: P
         assert s1_a.is_dir()
 
         mgr.process_pending_once({"LabPlex": ep})
-        # 只扫描被删的 tv-a，绝不扫描完好的 tv-b
-        assert client.refresh_calls == [("6", "/plex/tv-a/Same Show (2022)/Season 1")]
+        assert ("6", "/plex/tv-a/Same Show (2022)/Season 1") in client.refresh_calls
+        assert ("6", "/plex/tv-b/Same Show (2022)/Season 1") in client.refresh_calls
+        assert s1_a.is_dir()
 
-        # Plex 仅移除了 tv-a 版本，tv-b 与 STRM 依然存活 -> A 空文件夹仍能正常收尾！
-        client.metadata_parts["501"] = [part_b, part_strm]
+        # Plex 仅移除了 tv-a 版本，tv-b 与 STRM 依然存活 -> A 空文件夹立即收尾，无需 checkFiles=1！
+        client.item_parts["501"] = [part_b, part_strm]
         mgr.process_pending_once({"LabPlex": ep})
         assert not (mp_a / "Same Show (2022)").exists()
         assert mgr.pending_dirs() == []
@@ -496,9 +496,9 @@ def test_query_failure_keeps_folder_and_restart_resumes_cleanup(tmp_path: Path) 
 
     # 模拟 MoviePilot 重启后恢复，Plex 恢复正常并移除本地版本
     client.section_error = None
-    part = ActivePlexPart("701", "/plex/a/Dune (2021)/Dune (2021).mp4", "/plex/a/Dune (2021)", exists=False)
+    part = ActivePlexPart("701", "/plex/a/Dune (2021)/Dune (2021).mp4", "/plex/a/Dune (2021)")
     client.section_parts["5"] = [part]
-    client.metadata_parts["701"] = [part]
+    client.item_parts["701"] = [part]
 
     mgr2 = DeleteSyncManager(
         client=client,  # type: ignore[arg-type]
@@ -513,7 +513,7 @@ def test_query_failure_keeps_folder_and_restart_resumes_cleanup(tmp_path: Path) 
         assert ("5", "/plex/a/Dune (2021)") in client.refresh_calls
         assert mv_dir.is_dir()
 
-        client.metadata_parts.clear()
+        client.item_parts.clear()
         mgr2.process_pending_once({"LabPlex": ep})
         assert not mv_dir.exists()
         assert persisted == []
