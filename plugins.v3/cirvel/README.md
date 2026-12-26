@@ -55,6 +55,7 @@
 | API | `POST /api/v1/plugin/Cirvel/release/confirm` | 确认首次释放本地清单后开启自动执行，仅管理员可调用 |
 | API | `POST /api/v1/plugin/Cirvel/release/confirm-small` | 对网盘版本较小的待释放项选择「仍然释放」或「保留本地」，仅管理员可调用 |
 | API | `POST /api/v1/plugin/Cirvel/plexmatch/backfill` | 按成功整理记录一次性补全现存本地剧集目录的 `.plexmatch`，仅管理员可调用 |
+| API | `POST /api/v1/plugin/Cirvel/notify/test` | 通过 MoviePilot 通知渠道发送一条示例入库通知，仅管理员可调用 |
 
 ## 配置说明
 
@@ -68,6 +69,8 @@
 | 整理后刷新 Plex | `transfer_refresh_enabled` | bool | `true` | 本地整理完成后按目录触发 Plex 局部扫描并核对一次入库 | 默认开启，开启后可停用「媒体库服务器刷新」 |
 | 已有集数补进订阅 | `subscribe_backfill_enabled` | bool | `true` | 将 Plex 里已有的剧集补进订阅记录，避免重复下载 | 默认开启 |
 | 生成 .plexmatch | `plexmatch_enabled` | bool | `false` | 剧集整理完成后在剧根目录写入 TMDB 编号辅助 Plex 识别 | 默认关闭，会向本地媒体库写入文件 |
+| 入库通知 | `ingest_notify_enabled` | bool | `false` | 电影和剧集入库就绪时经 MoviePilot 通知渠道发送，同一季多集自动合并 | 默认关闭，与 Cirvel 面板里的 Telegram、Webhook 各自独立，两边都开会收到两条 |
+| 发一条测试 | `send_test_notify` | bool | `false` | 开启并保存后经 MoviePilot 通知渠道发送一条示例入库通知 | 发送后自动复位 |
 | 插件密钥 | `plugin_key` | str | 自动生成 | 用于校验 Cirvel 请求头 `X-Cirvel-Key` | 只读展示，双击全选复制后填入 Cirvel |
 | 重新生成密钥 | `regenerate_key` | bool | `false` | 开启并保存后立即更换新密钥 | 更换后旧密钥立即失效，保存后自动复位 |
 | 保护标签 | `protected_tags` | str | `H&R` | 带有这些标签的种子及其文件不会被联动清理删除 | 多个标签用逗号分隔，留空表示不设保护标签 |

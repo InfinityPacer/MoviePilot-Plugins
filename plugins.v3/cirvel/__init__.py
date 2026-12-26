@@ -26,11 +26,11 @@ from app.schemas.system import MediaServerConf, TransferDirectoryConf
 from app.schemas.types import EventType, SystemConfigKey
 from app.sdk.events import Event, eventmanager
 from app.sdk.logging import logger
+from app.sdk.notification import PluginNotificationType
 from app.sdk.plugin import _PluginBase
 from app.sdk.security import verify_token
 from app.sdk.services import DownloaderHelper, MediaServerHelper
 
-from .cleanup_executor import parse_optional_int, parse_positive_int
 from .client import (
     SUPPORTED_SECTION_TYPES,
     CirvelHttpClient,
@@ -42,6 +42,12 @@ from .client import (
 from .cloud_delete import CloudStorageAdapter
 from .delete_sync import CachedLibraryContext, DeleteSyncManager, supports_history_deleted_dest
 from .downloader_bridge import DownloaderBridge
+from .ingest_notify import (
+    IngestNotifyManager,
+    build_library_new_activity,
+    build_plugin_notification_types,
+    should_notify_library_new,
+)
 from .linked_cleanup import DEFAULT_PROTECTED_TAGS, LinkedCleanupManager, format_size, parse_protected_tags
 from .plexmatch import PlexMatchManager
 from .release_local import DEFAULT_RELEASE_MIN_DAYS, ReleaseLocalManager
@@ -54,17 +60,18 @@ from .schemas import (
     CloudMappingPreviewRequest,
     CloudMappingsData,
     HostCompatStatus,
+    IngestNotifyStatus,
     IntegrationEvent,
+    NotifyTestRequest,
     PlexMatchBackfillSummary,
     PlexServerStatus,
-    RecentCleanupActivity,
     ReleaseConfirmRequest,
     ReleaseLocalStatus,
     ReleasePreviewData,
     ReleaseSmallDecisionRequest,
     SaveCloudMappingsRequest,
 )
-from .subscribe_backfill import SubscribeBackfillManager, format_episode_span
+from .subscribe_backfill import SubscribeBackfillManager
 from .transfer_refresh import (
     DEFAULT_DEBOUNCE_SECONDS,
     DEFAULT_VERIFY_DELAY_SECONDS,
@@ -137,56 +144,6 @@ def _parse_hook_payload(payload: dict[str, Any]) -> tuple[str, str, Optional[str
     return event_type, server_uuid, server_title, event_id, event
 
 
-def _build_library_new_activity(
-    payload: Mapping[str, Any],
-    *,
-    event_id: str,
-    server_name: Optional[str],
-    now: float,
-) -> RecentCleanupActivity:
-    """将 Cirvel 推送的 library.new 转为一条面向界面的「入库」最近动态。"""
-    meta = payload.get("Metadata") if isinstance(payload.get("Metadata"), Mapping) else {}
-    extra = payload.get("Extra") if isinstance(payload.get("Extra"), Mapping) else {}
-    kind_raw = str(extra.get("kind") or meta.get("type") or "").strip().lower()
-    is_movie = kind_raw == "movie"
-    media_type: Optional[Literal["movie", "tv"]] = "movie" if is_movie else ("tv" if kind_raw in {"episode", "season", "show"} else None)
-    year = parse_positive_int(meta.get("year"))
-    season = parse_optional_int(extra.get("season"))
-    raw_eps = extra.get("episodes")
-    episodes = (
-        sorted({ep for x in raw_eps if (ep := parse_positive_int(x)) is not None})
-        if isinstance(raw_eps, list)
-        else []
-    )
-    if is_movie:
-        title = str(meta.get("title") or "").strip() or "新电影"
-    else:
-        show_title = str(meta.get("grandparentTitle") or meta.get("title") or "").strip() or "新剧集"
-        title = f"{show_title} 第 {season} 季" if (season is not None and f"第 {season} 季" not in show_title) else show_title
-
-    quality = str(extra.get("quality") or "").strip()
-    srv_text = f"已进入 {server_name}" if server_name else "已入库"
-    if episodes:
-        summary = f"新入库{format_episode_span(episodes)}，{srv_text}"
-    else:
-        summary = f"已入库到 {server_name}" if server_name else "已入库"
-    if quality:
-        summary = f"{summary}（{quality}）"
-
-    raw_ts = extra.get("time")
-    completed_at = float(raw_ts) if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) and raw_ts > 0 else float(now)
-    return RecentCleanupActivity(
-        activity_id=f"ingest:{event_id}",
-        kind="library_new",
-        title=title,
-        year=year,
-        media_type=media_type,
-        item_count=max(1, len(episodes)),
-        summary=summary,
-        completed_at=completed_at,
-    )
-
-
 class Cirvel(_PluginBase):
     """Cirvel 联动插件：配合 Cirvel 使用，复用现有 Plex 配置，无需填写任何目录。"""
 
@@ -227,6 +184,7 @@ class Cirvel(_PluginBase):
         self._transfer_refresh_enabled = True
         self._subscribe_backfill_enabled = True
         self._plexmatch_enabled = False
+        self._ingest_notify_enabled = False
         self._protected_tags: list[str] = list(DEFAULT_PROTECTED_TAGS)
         self._plugin_key = ""
         self._raw_config: dict[str, Any] = {}
@@ -309,6 +267,10 @@ class Cirvel(_PluginBase):
             save_log=lambda payload: self.save_data(_DATA_KEY_PLEXMATCH_LOG, payload),
             clock=self._clock,
         )
+        self._ingest_notify = IngestNotifyManager(
+            post_message_fn=self.post_message,
+            wake_worker=self._wake_worker,
+        )
 
     def _persist_plugin_config(self, cfg: dict[str, Any]) -> bool:
         try:
@@ -330,12 +292,14 @@ class Cirvel(_PluginBase):
             self._transfer_refresh_enabled = False
             self._subscribe_backfill_enabled = False
             self._plexmatch_enabled = False
+            self._ingest_notify_enabled = False
             self._plugin_key = ""
             self._linked_cleanup.configure(enabled=False, protected_tags=DEFAULT_PROTECTED_TAGS, cloud_delete_enabled=False, plugin_enabled=False)
             self._release_local.configure(enabled=False, min_seeding_days=DEFAULT_RELEASE_MIN_DAYS)
             self._transfer_refresh.configure(enabled=False)
             self._subscribe_backfill.configure(enabled=False)
             self._plexmatch.configure(enabled=False)
+            self._ingest_notify.configure(enabled=False)
             logger.warning("Cirvel 插件不支持分身，已停止当前分身实例，请在主插件中使用")
             return
 
@@ -347,6 +311,8 @@ class Cirvel(_PluginBase):
         self._transfer_refresh_enabled = bool(cfg.get("transfer_refresh_enabled", True))
         self._subscribe_backfill_enabled = bool(cfg.get("subscribe_backfill_enabled", True))
         self._plexmatch_enabled = bool(cfg.get("plexmatch_enabled", False))
+        self._ingest_notify_enabled = bool(cfg.get("ingest_notify_enabled", False))
+        want_test_notify = bool(cfg.get("send_test_notify", False))
         raw_days = cfg.get("release_local_min_days", DEFAULT_RELEASE_MIN_DAYS)
         try:
             self._release_local_min_days = max(0, int(raw_days))
@@ -368,11 +334,13 @@ class Cirvel(_PluginBase):
             "transfer_refresh_enabled": self._transfer_refresh_enabled,
             "subscribe_backfill_enabled": self._subscribe_backfill_enabled,
             "plexmatch_enabled": self._plexmatch_enabled,
+            "ingest_notify_enabled": self._ingest_notify_enabled,
+            "send_test_notify": False,
             "protected_tags": cfg.get("protected_tags", "H&R"),
             "plugin_key": candidate_key,
             "regenerate_key": False,
         }
-        if candidate_key != raw_key or want_regen:
+        if candidate_key != raw_key or want_regen or want_test_notify:
             if self._persist_plugin_config(candidate_cfg):
                 raw_key = candidate_key
             else:
@@ -412,6 +380,7 @@ class Cirvel(_PluginBase):
         refresh_active = self._enabled and self._transfer_refresh_enabled
         backfill_active = self._enabled and self._subscribe_backfill_enabled
         plexmatch_active = self._enabled and self._plexmatch_enabled
+        ingest_notify_active = self._enabled and self._ingest_notify_enabled
         was_backfill_active = bool(self.get_data(_DATA_KEY_SUBSCRIBE_BACKFILL_ACTIVE))
         self._linked_cleanup.configure(
             enabled=linked_active,
@@ -423,6 +392,7 @@ class Cirvel(_PluginBase):
         self._transfer_refresh.configure(enabled=refresh_active)
         self._subscribe_backfill.configure(enabled=backfill_active)
         self._plexmatch.configure(enabled=plexmatch_active)
+        self._ingest_notify.configure(enabled=ingest_notify_active)
         if backfill_active and not was_backfill_active:
             # 真正跑完一轮补集后才持久化已执行标记，避免先装插件后配 Plex 时漏补。
             self._subscribe_backfill.request_full_backfill()
@@ -437,6 +407,9 @@ class Cirvel(_PluginBase):
             if leftovers := self._delete_sync.pending_dirs():
                 logger.warning(f"Cirvel 插件已停用，磁盘上仍有 {len(leftovers)} 个待清理空文件夹：{leftovers}")
             return
+
+        if want_test_notify:
+            self._ingest_notify.enqueue_test(server_name=self._preferred_server_name())
 
         stop_event, wake_event = threading.Event(), threading.Event()
         with self._state_lock:
@@ -608,7 +581,20 @@ class Cirvel(_PluginBase):
                 "summary": "按整理记录一次性补全现存本地剧集目录的 .plexmatch",
                 "response_model": host_schemas.Response[PlexMatchBackfillSummary],
             },
+            {
+                "path": "/notify/test",
+                "endpoint": self.api_send_test_notification,
+                "methods": ["POST"],
+                "auth": "bear",
+                "dependencies": list(admin),
+                "summary": "通过 MoviePilot 通知渠道发送一条示例入库通知",
+                "response_model": host_schemas.Response[dict[str, str]],
+            },
         ]
+
+    def get_notification_types(self) -> List[PluginNotificationType]:
+        """声明 Cirvel 通知类型，供 MoviePilot 通知模板设置与预览列出。"""
+        return build_plugin_notification_types()
 
     def get_service(self) -> List[Dict[str, Any]]:
         if not self.get_state():
@@ -821,6 +807,41 @@ class Cirvel(_PluginBase):
                             },
                         ],
                     },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
+                                "content": [
+                                    {
+                                        "component": "VSwitch",
+                                        "props": {
+                                            "model": "ingest_notify_enabled",
+                                            "label": "入库通知",
+                                            "hint": "电影和剧集入库就绪时经 MoviePilot 通知渠道发送，同一季多集自动合并。与 Cirvel 面板里的 Telegram、Webhook 各自独立，两边都开会收到两条。打开后可关掉「媒体库服务器通知」",
+                                            "persistent-hint": True,
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
+                                "content": [
+                                    {
+                                        "component": "VSwitch",
+                                        "props": {
+                                            "model": "send_test_notify",
+                                            "label": "发一条测试",
+                                            "hint": "开启并保存后立即经 MoviePilot 通知渠道发送一条入库通知样例，发送后自动复位",
+                                            "persistent-hint": True,
+                                        },
+                                    }
+                                ],
+                            },
+                        ],
+                    },
                 ],
             }
         ], {
@@ -832,6 +853,8 @@ class Cirvel(_PluginBase):
             "transfer_refresh_enabled": True,
             "subscribe_backfill_enabled": True,
             "plexmatch_enabled": False,
+            "ingest_notify_enabled": False,
+            "send_test_notify": False,
             "plugin_key": self._plugin_key,
             "regenerate_key": False,
             "protected_tags": "H&R",
@@ -1071,7 +1094,7 @@ class Cirvel(_PluginBase):
                     "linked_cleanup": bool(self._enabled and self._linked_cleanup_enabled),
                     "cloud_delete": bool(self._enabled and self._cloud_delete_enabled),
                     "release_local": bool(self._enabled and self._release_local_enabled),
-                    "ingest_notify": False,
+                    "ingest_notify": bool(self._enabled and self._ingest_notify_enabled),
                 },
             },
         )
@@ -1102,12 +1125,17 @@ class Cirvel(_PluginBase):
             if not ready:
                 return JSONResponse(status_code=503, content={"error": "plugin_not_ready"})
             await self._record_cirvel_contact(server_uuid, server_label)
+            # 补订阅处理每一条逐条入库事件（汇总不进补订阅，也不看 notify 字段）。
             if self._subscribe_backfill.enabled:
                 self._subscribe_backfill.enqueue_library_new(payload)
-            activity = _build_library_new_activity(
-                payload, event_id=event_id, server_name=server_label, now=float(self._clock())
-            )
-            await asyncio.to_thread(self._linked_cleanup.executor.add_recent, activity)
+            # 通知与「入库」动态均只看契约里的 Extra.notify == True。
+            if should_notify_library_new(payload):
+                if self._ingest_notify.enabled:
+                    self._ingest_notify.enqueue_library_new(payload, event_id=event_id, server_name=server_label)
+                activity = build_library_new_activity(
+                    payload, event_id=event_id, server_name=server_label, now=float(self._clock())
+                )
+                await asyncio.to_thread(self._linked_cleanup.executor.add_recent, activity)
             return JSONResponse(status_code=200, content={"status": "accepted"})
         if event_type != "media.deleted" or parsed_event is None:
             await self._record_cirvel_contact(server_uuid, server_label)
@@ -1261,6 +1289,7 @@ class Cirvel(_PluginBase):
             transfer_refresh=self._transfer_refresh.get_status(),
             subscribe_backfill=self._subscribe_backfill.get_status(),
             plexmatch=self._plexmatch.get_status(),
+            ingest_notify=IngestNotifyStatus(enabled=self._ingest_notify.enabled),
         )
 
     def api_get_status(self) -> host_schemas.Response[CirvelStatusData]:
@@ -1324,11 +1353,28 @@ class Cirvel(_PluginBase):
         msg = f"已检查 {summary.checked_dirs} 个目录，新写入 {summary.written} 个、更新 {summary.updated} 个"
         return host_schemas.Response(success=True, message=msg, data=summary)
 
-    def handle_cirvel_library_new(self, payload: Mapping[str, Any]) -> bool:
-        """供外部或测试调用的 library.new 入队入口，立即返回并在后台补集。"""
-        if self.is_clone or not self._enabled or not self._subscribe_backfill.enabled:
-            return False
-        return self._subscribe_backfill.enqueue_library_new(payload)
+    def _preferred_server_name(self) -> Optional[str]:
+        with self._state_lock:
+            if self._last_server_name:
+                return self._last_server_name
+            if self._servers:
+                return sorted(self._servers.keys())[0]
+        return None
+
+    async def api_send_test_notification(
+        self,
+        request: Optional[NotifyTestRequest] = Body(default=None),
+    ) -> host_schemas.Response[dict[str, str]]:
+        if self.is_clone or not self._enabled:
+            return host_schemas.Response(success=False, message="插件未启用，无法发送测试通知", data={})
+        sample = request.sample if request is not None else "movie"
+        server_name = self._preferred_server_name()
+        try:
+            title = await asyncio.to_thread(self._ingest_notify.send_test, sample, server_name=server_name)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"Cirvel 发送测试通知失败：{exc}")
+            return host_schemas.Response(success=False, message=f"发送测试通知失败：{exc}", data={})
+        return host_schemas.Response(success=True, message=f"已发送测试通知：{title}", data={"title": title, "sample": sample})
 
     async def api_release_preview(self) -> host_schemas.Response[ReleasePreviewData]:
         if self.is_clone:
@@ -1774,6 +1820,14 @@ class Cirvel(_PluginBase):
                     )
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(f"Cirvel 执行订阅已有集数补录出错：{exc}")
+            if stop_event.is_set():
+                break
+
+            if self._ingest_notify.has_pending():
+                try:
+                    self._ingest_notify.process_pending(should_stop=stop_event.is_set)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(f"Cirvel 发送入库通知出错：{exc}")
             if stop_event.is_set():
                 break
 

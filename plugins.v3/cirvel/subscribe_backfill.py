@@ -49,6 +49,13 @@ def format_episode_span(episodes: Sequence[int]) -> str:
     return f"第 {'、'.join(ranges)} 集"
 
 
+def format_season_label(season: Optional[int]) -> Optional[str]:
+    """格式化季号展示文案：第 0 季写「特别篇」，正整数写「第 N 季」。"""
+    if season is None or isinstance(season, bool) or season < 0:
+        return None
+    return "特别篇" if season == 0 else f"第 {season} 季"
+
+
 def format_episode_ranges(episodes: Sequence[int]) -> str:
     """将集号列表格式化为紧凑中文说明，如「已有第 1 至 12 集，不再重复下载」。"""
     span = format_episode_span(episodes)
@@ -57,7 +64,8 @@ def format_episode_ranges(episodes: Sequence[int]) -> str:
 
 def _subscription_title(subscribe: Any) -> str:
     name = str(subscribe.name or "").strip() or f"订阅 #{subscribe.id}"
-    return f"{name} 第 {subscribe.season} 季" if subscribe.season is not None else name
+    label = format_season_label(subscribe.season)
+    return f"{name} {label}" if label else name
 
 
 def _show_matches_subscription(show: PlexShowSummary, subscribe: Any) -> bool:
@@ -103,7 +111,7 @@ def _parse_library_new_payload(payload: Mapping[str, Any]) -> Optional[_ParsedLi
         return None
     meta = payload.get("Metadata") if isinstance(payload.get("Metadata"), Mapping) else {}
     extra = payload.get("Extra") if isinstance(payload.get("Extra"), Mapping) else {}
-    if str(extra.get("kind") or meta.get("type") or "").strip().lower() == "movie":
+    if str(extra.get("kind") or meta.get("type") or "").strip().lower() in {"movie", "summary"}:
         return None
     season = parse_optional_int(extra.get("season"))
     if season is None:
