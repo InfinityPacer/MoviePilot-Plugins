@@ -38,6 +38,7 @@ from .cleanup_executor import (
     is_local_storage,
     is_strm_or_video,
     is_video_path,
+    media_stem,
     parse_optional_int,
     parse_transfer_date,
     query_transfer_history,
@@ -107,12 +108,6 @@ def _is_removable_companion_file(filename: str, video_exts: frozenset[str]) -> b
     return low in _COMPANION_EXACT_NAMES or PurePosixPath(low).suffix in _COMPANION_EXTS
 
 
-def _media_base_stem(filename: str, video_exts: frozenset[str]) -> str:
-    name = filename[:-5] if filename.lower().endswith(".strm") else filename
-    p = PurePosixPath(name)
-    return p.stem if p.suffix.lower() in video_exts else name
-
-
 def _unlink_companion_files(target_dir: str, *, video_exts: frozenset[str], only_matching_stem: Optional[str] = None) -> tuple[list[str], int]:
     removed: list[str] = []
     freed = 0
@@ -126,7 +121,7 @@ def _unlink_companion_files(target_dir: str, *, video_exts: frozenset[str], only
         # 同文件夹里仍有同主名 .strm 或视频（如保留的同名 STRM）时，不删其共用字幕与海报。
         if any(
             e.is_file(follow_symlinks=False) and is_strm_or_video(e.name, video_exts)
-            and unicodedata.normalize("NFC", _media_base_stem(e.name, video_exts)).casefold() == stem_folded
+            and unicodedata.normalize("NFC", media_stem(e.name, video_exts)).casefold() == stem_folded
             for e in entries
         ):
             return removed, freed
@@ -432,7 +427,7 @@ class ReleaseLocalManager:
         self._min_seeding_days = DEFAULT_RELEASE_MIN_DAYS
         self._active_jobs: dict[str, ReleaseJob] = {}
         self._small_confirm_items: dict[str, ReleaseSmallConfirmItem] = {}
-        self._confirmed_small_groups: dict[str, dict[str, int]] = {}
+        self._confirmed_small_groups: dict[str, dict[str, Any]] = {}
         self._kept_local_paths: set[str] = set()
         self._cached_groups: dict[str, _CandidateGroup] = {}
         self._notice_paths: dict[str, list[str]] = {}
@@ -475,11 +470,18 @@ class ReleaseLocalManager:
                         continue
             return out
 
-        conf_small = {
-            gid: {str(k): int(v) for k, v in mp.items() if isinstance(v, int)}
-            for gid, mp in (raw.get("confirmed_small_groups") or {}).items()
-            if isinstance(gid, str) and isinstance(mp, dict)
-        } if isinstance(raw.get("confirmed_small_groups"), dict) else {}
+        conf_small: dict[str, dict[str, Any]] = {}
+        if isinstance(raw.get("confirmed_small_groups"), dict):
+            for gid, mp in raw["confirmed_small_groups"].items():
+                if (
+                    isinstance(gid, str) and isinstance(mp, dict)
+                    and isinstance(lsz := mp.get("local_size"), int) and not isinstance(lsz, bool)
+                    and isinstance(ss := mp.get("strm_sizes"), dict)
+                ):
+                    conf_small[gid] = {
+                        "local_size": lsz,
+                        "strm_sizes": {str(k): int(v) for k, v in ss.items() if isinstance(v, int) and not isinstance(v, bool)},
+                    }
         kept = {norm for x in (raw.get("kept_local_paths") or ()) if isinstance(x, str) and (norm := normalize_posix_path(x))}
         with self._lock:
             self._confirmed = bool(raw.get("confirmed", False))
@@ -623,7 +625,7 @@ class ReleaseLocalManager:
                 self._persist_locked()
                 return "kept_local"
             if pkey:
-                self._confirmed_small_groups[pkey] = dict(item.strm_sizes)
+                self._confirmed_small_groups[pkey] = {"local_size": item.local_size, "strm_sizes": dict(item.strm_sizes)}
             for p in item.local_paths:
                 self._kept_local_paths.discard(p)
             can_start = self._enabled and self._confirmed
@@ -1106,8 +1108,9 @@ class ReleaseLocalManager:
 
         self._clear_group_notices(group_id)
         pkey = self._paths_key(local_paths)
+        confirm_sig = {"local_size": total_local, "strm_sizes": strm_sizes}
         with self._lock:
-            if smaller and self._confirmed_small_groups.get(pkey) != strm_sizes:
+            if smaller and self._confirmed_small_groups.get(pkey) != confirm_sig:
                 self._small_confirm_items[group_id] = ReleaseSmallConfirmItem(
                     group_id=group_id, title=group.title, year=group.year, media_type=group.media_type, poster=group.poster,
                     server_id=group.server_id,

@@ -253,6 +253,18 @@ def is_strm_or_video(filename: str, video_exts: frozenset[str]) -> bool:
     return low.endswith(".strm") or PurePosixPath(low).suffix in video_exts
 
 
+def strip_strm_suffix(name: str) -> str:
+    """去掉文件名或路径末尾的 .strm 后缀（不区分大小写）。"""
+    return name[:-5] if name.lower().endswith(".strm") else name
+
+
+def media_stem(filename: str, video_exts: frozenset[str]) -> str:
+    """去掉末尾 .strm（若有）与一层视频扩展名，得到用于比对的主名。"""
+    name = strip_strm_suffix((filename or "").strip())
+    p = PurePosixPath(name)
+    return p.stem if p.suffix.lower() in video_exts else name
+
+
 def dir_tree_has_media(root_dir: str, video_exts: frozenset[str], *, on_error: bool = True) -> bool:
     """检查整棵目录树是否仍有视频或 .strm 文件；读取失败时按 on_error 返回。"""
     try:
@@ -786,7 +798,6 @@ class CleanupExecutor:
                     "freed_bytes": max(0, int(e["freed_bytes"])),
                     "cleaned_count": max(0, int(e["cleaned_count"])),
                     "added_keys": list(dict.fromkeys(str(k) for k in e["added_keys"] if isinstance(k, str) and k)),
-                    "added_extra": max(0, int(e.get("added_extra", 0))),
                 }
                 for day, e in rs["daily"].items()
                 if isinstance(day, str) and day in keep
@@ -872,18 +883,16 @@ class CleanupExecutor:
     def _day_bucket_locked(self, now: float) -> dict[str, Any]:
         keep = _recent_day_keys(now, _STATS_RETENTION_DAYS)
         self._stats_daily = {d: v for d, v in self._stats_daily.items() if d in keep}
-        return self._stats_daily.setdefault(_day_key(now), {"freed_bytes": 0, "cleaned_count": 0, "added_keys": [], "added_extra": 0})
+        return self._stats_daily.setdefault(_day_key(now), {"freed_bytes": 0, "cleaned_count": 0, "added_keys": []})
 
-    def record_added_titles(self, title_keys: Sequence[str], extra_count: int = 0) -> None:
+    def record_added_titles(self, title_keys: Sequence[str]) -> None:
         """按天记录新入库部数（一季算一部，同片去重），只保留最近 30 天。"""
         keys = [k for k in title_keys if k]
-        inc = max(0, int(extra_count))
-        if not keys and inc <= 0:
+        if not keys:
             return
         with self._lock:
             bucket = self._day_bucket_locked(float(self._clock()))
             bucket["added_keys"] = list(dict.fromkeys([*bucket["added_keys"], *keys]))
-            bucket["added_extra"] += inc
         self._persist_log()
 
     def get_stats(self) -> CirvelStatsStatus:
@@ -892,7 +901,7 @@ class CleanupExecutor:
             week_days = _recent_day_keys(float(self._clock()), _STATS_WINDOW_DAYS)
             week_buckets = [b for d, b in self._stats_daily.items() if d in week_days]
             return CirvelStatsStatus(
-                week_added_titles=len({k for b in week_buckets for k in b["added_keys"]}) + sum(b["added_extra"] for b in week_buckets),
+                week_added_titles=len({k for b in week_buckets for k in b["added_keys"]}),
                 week_freed_bytes=sum(b["freed_bytes"] for b in week_buckets),
                 week_cleaned_count=sum(b["cleaned_count"] for b in week_buckets),
                 total_freed_bytes=self._stats_total_freed,

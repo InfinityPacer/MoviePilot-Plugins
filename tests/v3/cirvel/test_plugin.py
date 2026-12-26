@@ -187,7 +187,7 @@ def test_plugin_key_lifecycle_auto_generate_persist_and_regenerate() -> None:
         try:
             key1 = p1.get_status().connection.plugin_key
             assert len(key1) == 48 and persisted_cfg["plugin_key"] == key1
-            assert persisted_cfg["regenerate_key"] is False
+            assert "regenerate_key" not in persisted_cfg and "send_test_notify" not in persisted_cfg
             form_elements, form_model = p1.get_form()
             assert form_elements is None
             assert form_model["plugin_key"] == key1
@@ -199,14 +199,15 @@ def test_plugin_key_lifecycle_auto_generate_persist_and_regenerate() -> None:
         finally:
             p1.stop_service()
 
-        # 2. 真实重启：已有密钥保持不变
+        # 2. 真实重启：已有密钥保持不变；旧开关 regenerate_key 与旧键 release_local 不再生效，换钥仅走接口
         p2, _, _ = _make_plugin(handler, store=shared_store)
         p2.update_config = save_cfg
         p2.systemconfig = MagicMock()
         p2.systemconfig.get.return_value = []
-        p2.init_plugin(dict(persisted_cfg))
+        p2.init_plugin({**persisted_cfg, "regenerate_key": True, "release_local": True})
         try:
             assert p2.get_status().connection.plugin_key == key1
+            assert p2.get_status().release_local.enabled is False
             # 3. 通过接口换密钥
             res = p2.api_regenerate_key()
             assert res.success is True and res.data is not None
@@ -214,19 +215,6 @@ def test_plugin_key_lifecycle_auto_generate_persist_and_regenerate() -> None:
             assert len(key2) == 48 and key2 != key1 and persisted_cfg["plugin_key"] == key2
         finally:
             p2.stop_service()
-
-        # 4. 通过配置页 regenerate_key=True 换密钥，并重置开关为 False
-        p3, _, _ = _make_plugin(handler, store=shared_store)
-        p3.update_config = save_cfg
-        p3.systemconfig = MagicMock()
-        p3.systemconfig.get.return_value = []
-        p3.init_plugin({**persisted_cfg, "regenerate_key": True})
-        try:
-            key3 = p3.get_status().connection.plugin_key
-            assert len(key3) == 48 and key3 != key2 and persisted_cfg["plugin_key"] == key3
-            assert persisted_cfg["regenerate_key"] is False
-        finally:
-            p3.stop_service()
 
 
 def test_real_eventmanager_dispatch_zero_metadata_detail_and_config_change_refresh(tmp_path: Path, monkeypatch) -> None:
@@ -290,6 +278,13 @@ def test_real_eventmanager_dispatch_zero_metadata_detail_and_config_change_refre
                 "LabPlex": MediaServerConf(name="LabPlex", type="plex", enabled=True, config={"host": "http://127.0.0.1:32400", "token": "tok"})
             }
             assert _wait_until(lambda: bool(plugin.get_status().servers and plugin.get_status().servers[0].libraries_synced_at), timeout=5.0)
+            # 身份已在但媒体库读取失败时，后台按现有周期自动补刷并在恢复后立刻清空 libraries_error
+            monkeypatch.setattr(cirvel_mod, "_PENDING_LIB_REFRESH_COOLDOWN_SECONDS", 0.05)
+            plugin._servers["LabPlex"] = plugin._servers["LabPlex"].model_copy(update={"libraries_error": "暂不可达"})
+            assert plugin._needs_server_refresh() is True
+            plugin._wake_worker()
+            assert _wait_until(lambda: plugin.get_status().servers[0].libraries_error is None, timeout=5.0)
+            assert plugin._needs_server_refresh() is False
 
             observed_threads: list[str] = []
             enqueue_threads: list[str] = []

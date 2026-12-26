@@ -46,6 +46,7 @@ from .cleanup_executor import (
     is_local_storage,
     is_record_newer_than,
     is_video_path,
+    media_stem,
     parse_optional_int,
     parse_protected_tags,
     query_transfer_history,
@@ -53,6 +54,7 @@ from .cleanup_executor import (
     record_media_type,
     sizes_match,
     split_title_year,
+    strip_strm_suffix,
     task_notice_id,
 )
 from .client import CirvelHttpClient, PlexServerEndpoint, fold_name, fold_parts, is_relative_to, is_vlib_path, normalize_posix_path, path_parts
@@ -97,15 +99,6 @@ class _UnmatchedHistorySkip(Exception):
 
 class _SilentSkip(Exception):
     """确认本地版本仍在或无需处理，安静结束任务，不进需要处理也不进动态。"""
-
-
-def _media_stem(filename: str, video_exts: frozenset[str]) -> str:
-    """去掉末尾 .strm（若有）与一层视频扩展名，得到用于比对的主名。"""
-    name = (filename or "").strip()
-    if name.lower().endswith(".strm"):
-        name = name[:-5]
-    p = PurePosixPath(name)
-    return p.stem if p.suffix.lower() in video_exts else name
 
 
 def _matches_exclude_words(targets: Sequence[str], exclude_words: Sequence[str]) -> bool:
@@ -535,11 +528,11 @@ class LinkedCleanupManager:
                 chosen: list[tuple[IntegrationEventPart, str]] = [(p, "local") for p in local_parts]
                 if not has_local_remaining and strm_parts:
                     local_stems = {
-                        (fold_name(segs[-2]), fold_name(_media_stem(segs[-1], video_exts)))
+                        (fold_name(segs[-2]), fold_name(media_stem(segs[-1], video_exts)))
                         for lp in local_parts if len(segs := path_parts(lp.path)) >= 2
                     }
                     for sp in strm_parts:
-                        if len(segs := path_parts(sp.path)) >= 2 and (fold_name(segs[-2]), fold_name(_media_stem(segs[-1], video_exts))) in local_stems:
+                        if len(segs := path_parts(sp.path)) >= 2 and (fold_name(segs[-2]), fold_name(media_stem(segs[-1], video_exts))) in local_stems:
                             continue
                         chosen.append((sp, "strm"))
                 for idx, (p, p_kind) in enumerate(chosen):
@@ -724,9 +717,9 @@ class LinkedCleanupManager:
 
         video_exts = host_video_extensions()
         real_video_exts = video_exts - {".strm"}
-        leaf_stripped = part_segs[-1][:-5] if (not is_local_del and part_segs[-1].lower().endswith(".strm")) else part_segs[-1]
+        leaf_stripped = part_segs[-1] if is_local_del else strip_strm_suffix(part_segs[-1])
         has_explicit_ext = (not is_local_del) and PurePosixPath(leaf_stripped).suffix.lower() in real_video_exts
-        query_name = part_segs[-1] if is_local_del else (leaf_stripped if has_explicit_ext else _media_stem(part_segs[-1], real_video_exts))
+        query_name = part_segs[-1] if is_local_del else (leaf_stripped if has_explicit_ext else media_stem(part_segs[-1], real_video_exts))
         if not query_name:
             raise _UnmatchedHistorySkip()
         rows = query_transfer_history_by_text(self._list_history_fn, query_name)
@@ -768,9 +761,9 @@ class LinkedCleanupManager:
             if is_local_del:
                 rec_leaf = rs[-1]
             elif has_explicit_ext:
-                rec_leaf = rs[-1][:-5] if rs[-1].lower().endswith(".strm") else rs[-1]
+                rec_leaf = strip_strm_suffix(rs[-1])
             else:
-                rec_leaf = _media_stem(rs[-1], real_video_exts)
+                rec_leaf = media_stem(rs[-1], real_video_exts)
             if fold_name(rec_leaf) != folded_target:
                 continue
             dkey = (str(rec.dest_storage or "local").strip() or "local", dest_norm)

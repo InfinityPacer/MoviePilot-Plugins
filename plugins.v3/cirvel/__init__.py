@@ -48,7 +48,7 @@ from .ingest_notify import (
     build_card_activity,
     build_plugin_notification_types,
     extract_card,
-    extract_library_new_stat_items,
+    extract_library_new_stat_key,
 )
 from .linked_cleanup import DEFAULT_PROTECTED_TAGS, LinkedCleanupManager, parse_protected_tags
 from .plexmatch import PlexMatchManager
@@ -319,14 +319,13 @@ class Cirvel(_PluginBase):
         self._enabled = bool(cfg.get("enabled", True))
         self._linked_cleanup_enabled = bool(cfg.get("linked_cleanup_enabled", False))
         self._cloud_delete_enabled = bool(cfg.get("cloud_delete_enabled", False))
-        self._release_local_enabled = bool(cfg.get("release_local_enabled", cfg.get("release_local", False)))
+        self._release_local_enabled = bool(cfg.get("release_local_enabled", False))
         self._transfer_refresh_enabled = bool(cfg.get("transfer_refresh_enabled", True))
         self._subscribe_backfill_enabled = bool(cfg.get("subscribe_backfill_enabled", True))
         self._plexmatch_enabled = bool(cfg.get("plexmatch_enabled", False))
         self._ingest_notify_enabled = bool(cfg.get("ingest_notify_enabled", False))
         self._play_notify_enabled = bool(cfg.get("play_notify_enabled", False))
         self._alert_notify_enabled = bool(cfg.get("alert_notify_enabled", False))
-        want_test_notify = bool(cfg.get("send_test_notify", False))
         raw_days = cfg.get("release_local_min_days", DEFAULT_RELEASE_MIN_DAYS)
         try:
             self._release_local_min_days = max(0, int(raw_days))
@@ -336,8 +335,7 @@ class Cirvel(_PluginBase):
         self._protected_tags = parse_protected_tags(raw_tags)
 
         raw_key = str(cfg.get("plugin_key") or "").strip()
-        want_regen = bool(cfg.get("regenerate_key", False))
-        candidate_key = _generate_plugin_key() if (self._enabled and (not raw_key or want_regen)) else raw_key
+        candidate_key = _generate_plugin_key() if (self._enabled and not raw_key) else raw_key
         candidate_cfg = {
             **cfg,
             "enabled": self._enabled,
@@ -351,12 +349,10 @@ class Cirvel(_PluginBase):
             "ingest_notify_enabled": self._ingest_notify_enabled,
             "play_notify_enabled": self._play_notify_enabled,
             "alert_notify_enabled": self._alert_notify_enabled,
-            "send_test_notify": False,
             "protected_tags": cfg.get("protected_tags", "H&R"),
             "plugin_key": candidate_key,
-            "regenerate_key": False,
         }
-        if candidate_key != raw_key or want_regen or want_test_notify:
+        if candidate_key != raw_key:
             if self._persist_plugin_config(candidate_cfg):
                 raw_key = candidate_key
             else:
@@ -428,12 +424,6 @@ class Cirvel(_PluginBase):
             if leftovers := self._delete_sync.pending_dirs():
                 logger.warning(f"Cirvel 插件已停用，磁盘上仍有 {len(leftovers)} 个待清理空文件夹：{leftovers}")
             return
-
-        if want_test_notify:
-            try:
-                self._ingest_notify.send_test(server_name=self._preferred_server_name())
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(f"Cirvel 发送测试通知失败：{exc}")
 
         stop_event, wake_event = threading.Event(), threading.Event()
         with self._state_lock:
@@ -907,9 +897,8 @@ class Cirvel(_PluginBase):
             if event_type == "library.new":
                 if self._subscribe_backfill.enabled:
                     self._subscribe_backfill.enqueue_library_new(payload)
-                stat_keys, stat_extra = extract_library_new_stat_items(payload)
-                if stat_keys or stat_extra > 0:
-                    await asyncio.to_thread(self._linked_cleanup.executor.record_added_titles, stat_keys, stat_extra)
+                if stat_key := extract_library_new_stat_key(payload):
+                    await asyncio.to_thread(self._linked_cleanup.executor.record_added_titles, [stat_key])
                 if card is not None:
                     extra = payload.get("Extra") if isinstance(payload.get("Extra"), Mapping) else {}
                     meta = payload.get("Metadata") if isinstance(payload.get("Metadata"), Mapping) else {}
@@ -1098,7 +1087,7 @@ class Cirvel(_PluginBase):
             return host_schemas.Response(success=False, message="插件未启用，无法更换密钥", data=self.get_status())
         new_key = _generate_plugin_key()
         with self._state_lock:
-            candidate = {**self._raw_config, "plugin_key": new_key, "regenerate_key": False}
+            candidate = {**self._raw_config, "plugin_key": new_key}
         if not self._persist_plugin_config(candidate):
             return host_schemas.Response(success=False, message="保存新密钥失败，仍保留原密钥，请稍后重试", data=self.get_status())
         with self._state_lock:
@@ -1490,9 +1479,17 @@ class Cirvel(_PluginBase):
                 s.libraries_synced_at is not None and s.libraries_error is None for s in self._servers.values()
             )
 
-    def _has_missing_server_identity(self) -> bool:
+    def _needs_server_refresh(self) -> bool:
+        """缺少服务器身份或媒体库读取失败时，后台按现有间隔补刷以尽快恢复。"""
         with self._state_lock:
-            return self._config_read_error or not self._initial_sync_done or any(s.server_id is None for s in self._servers.values())
+            return (
+                self._config_read_error
+                or not self._initial_sync_done
+                or any(
+                    s.server_id is None or s.libraries_synced_at is None or s.libraries_error is not None
+                    for s in self._servers.values()
+                )
+            )
 
     def _advance_delete_sync_step(self, stop_event: threading.Event) -> None:
         """在联动清理各任务间隙让出执行权，优先推进空文件夹确认与清理。"""
@@ -1528,16 +1525,16 @@ class Cirvel(_PluginBase):
                     *_, sig = self._snapshot_host_config()
                     with self._state_lock:
                         changed = sig != self._last_config_sig
-                    if changed or self._has_missing_server_identity():
+                    if changed or self._needs_server_refresh():
                         self.refresh_servers_and_libraries(should_stop=stop_event.is_set)
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(f"Cirvel 检查宿主配置变化失败：{exc}")
-            elif self._has_missing_server_identity() and (self._clock() - last_lib_retry_at) >= _PENDING_LIB_REFRESH_COOLDOWN_SECONDS:
+            elif self._needs_server_refresh() and (self._clock() - last_lib_retry_at) >= _PENDING_LIB_REFRESH_COOLDOWN_SECONDS:
                 last_lib_retry_at = self._clock()
                 try:
                     self.refresh_servers_and_libraries(should_stop=stop_event.is_set)
                 except Exception as exc:  # noqa: BLE001
-                    logger.warning(f"Cirvel 补刷 Plex 身份失败：{exc}")
+                    logger.warning(f"Cirvel 补刷 Plex 身份与媒体库失败：{exc}")
             if stop_event.is_set():
                 break
 
