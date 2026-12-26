@@ -2,7 +2,8 @@
 Cirvel MoviePilot V3 插件主入口。
 
 复用 MoviePilot 中已启用的全部 Plex 配置，识别官方 Plex 与 Cirvel，
-在整理历史删除后保护混合库中的 STRM 版本、观看进度、手选海报与自定义信息，并提供事件拉取骨架。
+在整理历史删除后保护混合库中的 STRM 版本、观看进度、手选海报与自定义信息，
+并在用户启用「联动清理」后同步清理整理记录、本地源文件与主辅种。
 """
 
 from __future__ import annotations
@@ -29,16 +30,25 @@ from .client import (
     normalize_posix_path,
 )
 from .delete_sync import CachedLibraryContext, DeleteSyncManager, supports_history_deleted_dest
+from .downloader_bridge import DownloaderBridge
 from .event_poller import IntegrationEventPoller
-from .schemas import CirvelStatusData, HostCompatStatus, PlexServerStatus
+from .linked_cleanup import DEFAULT_PROTECTED_TAGS, LinkedCleanupManager, parse_protected_tags
+from .schemas import CirvelStatusData, HostCompatStatus, IntegrationEvent, PlexServerStatus
 
 _DATA_KEY_LIBRARY_CACHE = "library_cache"
 _DATA_KEY_PENDING_CLEANUPS = "pending_cleanups"
 _DATA_KEY_EVENT_CURSORS = "event_cursors"
+_DATA_KEY_LINKED_CLEANUP_ACTIVE = "linked_cleanup_active"
+_DATA_KEY_CLEANUP_MANIFESTS = "cleanup_manifests"
+_DATA_KEY_CLEANUP_RETRIES = "cleanup_retries"
+_DATA_KEY_PROCESSED_EVENT_IDS = "processed_event_ids"
+_DATA_KEY_DOWNLOAD_DELETED = "download_deleted_snapshots"
+_DATA_KEY_CLEANUP_LOG = "cleanup_state_log"
 
 _LOCATE_DEBOUNCE_SECONDS = 2.0
 _CONFIG_CHECK_SECONDS = 60.0
 _PENDING_LIB_REFRESH_COOLDOWN_SECONDS = 15.0
+_PAGE_MAX_ITEMS = 10
 
 _SERVER_KIND_LABELS: dict[str, str] = {
     "official_plex": "官方 Plex",
@@ -52,7 +62,7 @@ class Cirvel(_PluginBase):
     """Cirvel 联动插件：装上即可直接复用现有 Plex 配置，无需填写任何目录。"""
 
     plugin_name = "Cirvel"
-    plugin_desc = "复用现有 Plex 配置，整理历史删除时保住混合库 STRM、观看进度与海报，并提供 Cirvel 服务探测基础能力。"
+    plugin_desc = "复用现有 Plex 配置，整理历史删除时保住混合库 STRM、观看进度与海报，支持可选联动清理记录、源文件与主辅种。"
     plugin_icon = "https://raw.githubusercontent.com/InfinityPacer/MoviePilot-Plugins/main/icons/Plex_A.png"
     plugin_version = "0.1.0"
     plugin_author = "InfinityPacer"
@@ -61,7 +71,13 @@ class Cirvel(_PluginBase):
     plugin_order = 15
     auth_level = 1
 
-    def __init__(self, *, http_client: Optional[CirvelHttpClient] = None, clock: Any = time.time) -> None:
+    def __init__(
+        self,
+        *,
+        http_client: Optional[CirvelHttpClient] = None,
+        downloader_bridge: Optional[DownloaderBridge] = None,
+        clock: Any = time.time,
+    ) -> None:
         super().__init__()
         self._clock = clock
         self._client = http_client or CirvelHttpClient()
@@ -69,6 +85,8 @@ class Cirvel(_PluginBase):
         self._state_lock = threading.RLock()
         self._refresh_lock = threading.Lock()
         self._enabled = True
+        self._linked_cleanup_enabled = False
+        self._protected_tags: list[str] = list(DEFAULT_PROTECTED_TAGS)
         self._host_compat = HostCompatStatus(history_deleted_supported=False, message=None)
         self._servers: dict[str, PlexServerStatus] = {}
         self._endpoints: dict[str, PlexServerEndpoint] = {}
@@ -90,16 +108,34 @@ class Cirvel(_PluginBase):
             wake_worker=self._wake_worker,
             clock=self._clock,
         )
+        self._linked_cleanup = LinkedCleanupManager(
+            downloader_bridge=downloader_bridge,
+            library_roots_provider=self._get_configured_roots,
+            servers_provider=self._get_servers_snapshot,
+            save_manifests=lambda payload: self.save_data(_DATA_KEY_CLEANUP_MANIFESTS, payload),
+            save_retries=lambda payload: self.save_data(_DATA_KEY_CLEANUP_RETRIES, payload),
+            save_processed_ids=lambda payload: self.save_data(_DATA_KEY_PROCESSED_EVENT_IDS, payload),
+            save_download_deleted=lambda payload: self.save_data(_DATA_KEY_DOWNLOAD_DELETED, payload),
+            save_state_log=lambda payload: self.save_data(_DATA_KEY_CLEANUP_LOG, payload),
+            wake_worker=self._wake_worker,
+            clock=self._clock,
+        )
+        self._poller.register_consumer(self._handle_cirvel_events)
 
     def init_plugin(self, config: Optional[Dict[str, Any]] = None) -> None:
         self._stop_background()
         if self.is_clone:
             self._enabled = False
+            self._linked_cleanup_enabled = False
+            self._linked_cleanup.configure(enabled=False, protected_tags=DEFAULT_PROTECTED_TAGS)
             logger.warning("Cirvel 插件不支持分身，已停止当前分身实例，请在主插件中使用")
             return
 
         cfg = config if isinstance(config, dict) else {}
         self._enabled = True if not cfg else bool(cfg.get("enabled", True))
+        self._linked_cleanup_enabled = bool(cfg.get("linked_cleanup_enabled", False))
+        raw_tags = cfg["protected_tags"] if "protected_tags" in cfg else None
+        self._protected_tags = parse_protected_tags(raw_tags)
 
         supported = supports_history_deleted_dest()
         compat_msg = (
@@ -114,7 +150,27 @@ class Cirvel(_PluginBase):
         self._load_library_cache()
         self._delete_sync.load_pending(self.get_data(_DATA_KEY_PENDING_CLEANUPS))
         self._poller.load_cursors(self.get_data(_DATA_KEY_EVENT_CURSORS))
-        self._poller.stop()
+        self._linked_cleanup.load_persisted(
+            raw_manifests=self.get_data(_DATA_KEY_CLEANUP_MANIFESTS),
+            raw_retries=self.get_data(_DATA_KEY_CLEANUP_RETRIES),
+            raw_processed_ids=self.get_data(_DATA_KEY_PROCESSED_EVENT_IDS),
+            raw_download_deleted=self.get_data(_DATA_KEY_DOWNLOAD_DELETED),
+            raw_state_log=self.get_data(_DATA_KEY_CLEANUP_LOG),
+        )
+
+        was_linked_active = bool(self.get_data(_DATA_KEY_LINKED_CLEANUP_ACTIVE))
+        linked_active = self._enabled and self._linked_cleanup_enabled
+        self._linked_cleanup.configure(enabled=linked_active, protected_tags=self._protected_tags)
+        if linked_active:
+            if not was_linked_active:
+                self.save_data(_DATA_KEY_LINKED_CLEANUP_ACTIVE, True)
+            self._poller.start()
+        elif not self._linked_cleanup_enabled and was_linked_active:
+            # 用户主动关闭「联动清理」，清空已存游标，下次重新开启时从最新位置开始。
+            self._poller.disable()
+            self.save_data(_DATA_KEY_LINKED_CLEANUP_ACTIVE, False)
+        else:
+            self._poller.stop()
 
         self._sync_configured_servers()
         self._publish_context()
@@ -201,12 +257,52 @@ class Cirvel(_PluginBase):
                                         },
                                     }
                                 ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
+                                "content": [
+                                    {
+                                        "component": "VSwitch",
+                                        "props": {
+                                            "model": "linked_cleanup_enabled",
+                                            "label": "联动清理",
+                                            "hint": "在 Plex 删除本地版本后清理整理记录、源文件与主辅种，在历史页删源文件时同步收尾同目录辅种",
+                                            "persistent-hint": True,
+                                        },
+                                    }
+                                ],
+                            },
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {
+                                            "model": "protected_tags",
+                                            "label": "保护标签",
+                                            "placeholder": "H&R",
+                                            "hint": "带有这些标签的种子及其文件不会被联动清理删除，多个标签用逗号分隔",
+                                            "persistent-hint": True,
+                                        },
+                                    }
+                                ],
                             }
                         ],
-                    }
+                    },
                 ],
             }
-        ], {"enabled": True}
+        ], {
+            "enabled": True,
+            "linked_cleanup_enabled": False,
+            "protected_tags": "H&R",
+        }
 
     def get_page(self) -> List[Dict[str, Any]]:
         alerts: List[Dict[str, Any]] = []
@@ -266,6 +362,19 @@ class Cirvel(_PluginBase):
                     add("info", f"{cur.server_name}：{cur.notice}。")
                 if cur.last_error:
                     add("warning", f"读取「{cur.server_name}」的事件失败：{cur.last_error}。稍后会自动重试。")
+
+        # 联动清理状态：只展示「需要处理的事」与「最近做了什么」两类内容
+        lc = status.linked_cleanup
+        for att in lc.attention_items[:_PAGE_MAX_ITEMS]:
+            extra: list[str] = []
+            if att.location:
+                extra.append(f"位置 {att.location}")
+            if att.size is not None:
+                extra.append(f"大小 {att.size} 字节")
+            detail = f"（{'，'.join(extra)}）" if extra else ""
+            add("warning", f"需要处理：{att.title}{detail}，{att.reason}。")
+        for act in lc.recent_activities[:_PAGE_MAX_ITEMS]:
+            add("success", f"最近清理：{act.title}，{act.summary}。")
         return alerts
 
     def stop_service(self) -> None:
@@ -290,6 +399,22 @@ class Cirvel(_PluginBase):
         if wake_ev is not None:
             wake_ev.set()
 
+    def _is_worker_stopping(self) -> bool:
+        with self._state_lock:
+            stop_ev = self._worker_stop
+        return stop_ev is not None and stop_ev.is_set()
+
+    def _get_configured_roots(self) -> tuple[str, ...]:
+        with self._state_lock:
+            return self._configured_roots
+
+    def _get_servers_snapshot(self) -> tuple[PlexServerStatus, ...]:
+        with self._state_lock:
+            return tuple(s.model_copy(deep=True) for s in self._servers.values())
+
+    def _handle_cirvel_events(self, server_key: str, events: list[IntegrationEvent]) -> None:
+        self._linked_cleanup.handle_events(server_key, events, should_stop=self._is_worker_stopping)
+
     def get_status(self) -> CirvelStatusData:
         with self._state_lock:
             servers = sorted((s.model_copy(deep=True) for s in self._servers.values()), key=lambda s: s.name)
@@ -301,6 +426,7 @@ class Cirvel(_PluginBase):
             servers=servers,
             event_polling=self._poller.get_status(),
             delete_sync=self._delete_sync.get_status(),
+            linked_cleanup=self._linked_cleanup.get_status(),
         )
 
     def api_get_status(self) -> host_schemas.Response[CirvelStatusData]:
@@ -311,9 +437,19 @@ class Cirvel(_PluginBase):
             self.refresh_servers_and_libraries()
         return host_schemas.Response(success=True, message="已刷新", data=self.get_status())
 
+    @eventmanager.register(EventType.DownloadDeleted)
+    async def on_download_deleted(self, event: Event) -> None:
+        if self.is_clone or not self._enabled or not self._linked_cleanup.enabled:
+            return
+        self._linked_cleanup.record_download_deleted(event.event_data)
+
     @eventmanager.register(EventType.HistoryDeleted)
     async def on_history_deleted(self, event: Event) -> None:
-        if self.is_clone or not self._enabled or not self._host_compat.history_deleted_supported:
+        if self.is_clone or not self._enabled:
+            return
+        if self._linked_cleanup.enabled:
+            self._linked_cleanup.enqueue_history_deleted(event.event_data)
+        if not self._host_compat.history_deleted_supported:
             return
         plan = self._delete_sync.plan_event(event.event_data)
         if plan is None:
@@ -536,6 +672,14 @@ class Cirvel(_PluginBase):
             if stop_event.is_set():
                 break
 
+            if self._linked_cleanup.enabled and self._linked_cleanup.has_pending_work():
+                try:
+                    self._linked_cleanup.process_pending(should_stop=stop_event.is_set)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(f"Cirvel 执行联动清理待办出错：{exc}")
+            if stop_event.is_set():
+                break
+
             if self._poller.enabled and (self._clock() - last_poll_at) >= self._poller.interval_seconds:
                 last_poll_at = self._clock()
                 with self._state_lock:
@@ -557,6 +701,10 @@ class Cirvel(_PluginBase):
                 wait_s = min(wait_s, debounce_wait)
             elif summary is not None and summary.next_poll_seconds is not None:
                 wait_s = min(wait_s, max(0.5, summary.next_poll_seconds))
+            if self._linked_cleanup.enabled:
+                lc_wait = self._linked_cleanup.next_retry_wait_seconds()
+                if lc_wait is not None:
+                    wait_s = min(wait_s, max(0.5, lc_wait))
             if self._poller.enabled:
                 wait_s = min(wait_s, max(0.5, self._poller.interval_seconds - (self._clock() - last_poll_at)))
             wake_event.wait(timeout=wait_s)
