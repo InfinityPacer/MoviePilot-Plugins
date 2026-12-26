@@ -11,8 +11,10 @@ import copy
 import json
 import logging
 import os
+import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable
 from unittest.mock import MagicMock, patch
 
@@ -22,14 +24,16 @@ from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from requests.adapters import BaseAdapter
 
+import app.plugins.cirvel as cirvel_mod
 from app.adapters.web.plugin.routes import FastAPIDynamicRouteRegistry
 from app.db.oper.downloadhistory import DownloadHistoryOper
 from app.db.oper.transferhistory import TransferHistoryOper
-from app.plugins.cirvel import Cirvel
+from app.plugins.cirvel import Cirvel, _parse_hook_payload
 from app.plugins.cirvel.client import CirvelHttpClient
 from app.plugins.cirvel.downloader_bridge import DownloaderBridge
 from app.schemas.system import MediaServerConf
 from app.sdk.logging import logger as host_logger
+from app.sdk.security import verify_token
 
 from tests.v3.cirvel.test_linked_cleanup import (
     _FakeDownloaderHelper,
@@ -64,15 +68,19 @@ class _StubAdapter(BaseAdapter):
         pass
 
 
-def _mount_plugin(plugin: Cirvel) -> TestClient:
-    """用宿主真实动态路由注册器挂载插件全部接口，核对 allow_anonymous 与 bear 鉴权边界。"""
+def _mount_plugin(plugin: Cirvel, *, token_user: Any = None) -> TestClient:
+    """用宿主真实动态路由注册器挂载插件全部接口，核对 allow_anonymous 与管理员鉴权边界。"""
     app = FastAPI()
-
-    def reject_token() -> None:
-        raise HTTPException(status_code=403, detail="bear_required")
 
     def reject_apikey() -> None:
         raise HTTPException(status_code=403, detail="apikey_required")
+
+    if token_user is not None:
+        app.dependency_overrides[verify_token] = lambda: token_user
+    else:
+        def _reject_token() -> None:
+            raise HTTPException(status_code=403, detail="bear_required")
+        app.dependency_overrides[verify_token] = _reject_token
 
     registry = FastAPIDynamicRouteRegistry(
         app=app,
@@ -81,7 +89,7 @@ def _mount_plugin(plugin: Cirvel) -> TestClient:
             {**api, "path": f"/Cirvel{api['path']}"}
             for api in plugin.get_api()
         ],
-        verify_token=reject_token,
+        verify_token=verify_token,
         verify_apikey=reject_apikey,
         prefix="/api/v1/plugin",
         log=logging.getLogger("test.cirvel.routes"),
@@ -118,6 +126,9 @@ def _make_runtime_plugin(
     bridge = DownloaderBridge(helper_factory=lambda: helper) if helper is not None else None  # type: ignore[arg-type]
     plugin = Cirvel(http_client=CirvelHttpClient(session_factory=sess_factory), downloader_bridge=bridge, clock=clock)
     plugin.save_data = lambda k, v, plugin_id=None: data_store.__setitem__(k, v)
+    async def _async_save(k: str, v: Any, plugin_id: Any = None) -> None:
+        data_store[k] = v
+    plugin.async_save_data = _async_save  # type: ignore[method-assign]
     plugin.get_data = lambda k=None, plugin_id=None: data_store.get(k) if k else dict(data_store)
     plugin.update_config = lambda cfg, plugin_id=None: saved_cfgs.append(dict(cfg)) or True
     return plugin, data_store, saved_cfgs
@@ -493,7 +504,8 @@ def test_structured_ui_data_all_five_attention_categories_and_merged_recent_acti
         assert {f.name: f.size for f in a2.deleted_files} == {"E01.mkv": 1200, "E02.mkv": 1800, "tvshow.nfo": len(b"<tvshow/>")}
         assert [(t.name, t.downloader) for t in a2.removed_torrents] == [("Office.S01", "qb")]
         assert a2.kept_torrents == []
-        assert "h-pack" not in a2.model_dump_json()  # 不再把种子存成编号
+        page_text = "\n".join(el["props"]["text"] for el in plugin.get_page())
+        assert "h-pack" not in page_text  # 页面不暴露种子编号
 
         # B. 触发全部 5 种待处理类别：protected_tag, torrent_active, disk_offline, manual_check, downloader_offline
         def _ev(eid: str, title: str, sz: int) -> IntegrationEvent:
@@ -559,3 +571,355 @@ def test_structured_ui_data_all_five_attention_categories_and_merged_recent_acti
         assert by_title["DiskM (2024)"] == "disk_offline"
         assert by_title["ManM (2024)"] == "manual_check"
         assert by_title["DlOffM (2024)"] == "downloader_offline"
+
+
+def test_admin_only_routes_reject_regular_user_and_allow_admin() -> None:
+    """五个登录接口仅允许管理员访问，普通用户一律 403，管理员全部放行。"""
+    plugin, _store, _ = _make_runtime_plugin(lambda _h, _p: (404, {}))
+    with patch("app.plugins.cirvel.MediaServerHelper") as mock_ms:
+        mock_ms.return_value.get_configs.return_value = {}
+        plugin.systemconfig = MagicMock()
+        plugin.systemconfig.get.return_value = []
+        plugin.init_plugin({"enabled": True})
+        try:
+            regular_client = _mount_plugin(plugin, token_user=SimpleNamespace(super_user=False))
+            admin_client = _mount_plugin(plugin, token_user=SimpleNamespace(super_user=True))
+
+            cases = [
+                ("GET", "/api/v1/plugin/Cirvel/status", None),
+                ("POST", "/api/v1/plugin/Cirvel/refresh", None),
+                ("POST", "/api/v1/plugin/Cirvel/key/regenerate", None),
+                ("POST", "/api/v1/plugin/Cirvel/tasks/retry", {"task_id": "t1"}),
+                ("POST", "/api/v1/plugin/Cirvel/tasks/ignore", {"task_id": "t1"}),
+            ]
+            for method, url, body in cases:
+                r_user = regular_client.request(method, url, json=body)
+                assert r_user.status_code == 403, f"regular user must get 403 on {method} {url}"
+                r_admin = admin_client.request(method, url, json=body)
+                assert r_admin.status_code == 200, f"admin must get 200 on {method} {url}"
+        finally:
+            plugin.stop_service()
+
+
+def test_contact_uses_async_save_data_and_non_ascii_key_returns_401() -> None:
+    """最近连接时间走 async_save_data 而非同步 save_data；非 ASCII 密钥请求头返回 401 而非 500。"""
+    known_uuid = _FIXTURE["status"]["request"]["server_uuid"]
+    header_name = _FIXTURE["header"]
+    status_path = _FIXTURE["status"]["path"]
+
+    def plex_handler(_h: str, path: str) -> tuple[int, Any]:
+        if path == "/identity":
+            return 200, {"MediaContainer": {"machineIdentifier": known_uuid}}
+        if path == "/library/sections":
+            return 200, {"MediaContainer": {"Directory": []}}
+        return 404, {}
+
+    plugin, store, _ = _make_runtime_plugin(plex_handler)
+    sync_keys: list[str] = []
+    async_keys: list[str] = []
+    plugin.save_data = lambda k, v, plugin_id=None: (sync_keys.append(k), store.__setitem__(k, v))
+
+    async def spy_async_save(k: str, v: Any, plugin_id: Any = None) -> None:
+        async_keys.append(k)
+        store[k] = v
+
+    plugin.async_save_data = spy_async_save  # type: ignore[method-assign]
+    client = _mount_plugin(plugin)
+
+    ms_configs = {"HomePlex": MediaServerConf(name="HomePlex", type="plex", enabled=True, config={"host": "http://plex:32400", "token": "tok"})}
+    with patch("app.plugins.cirvel.MediaServerHelper") as mock_ms:
+        mock_ms.return_value.get_configs.return_value = ms_configs
+        plugin.systemconfig = MagicMock()
+        plugin.systemconfig.get.return_value = []
+        plugin.init_plugin({"enabled": True, "linked_cleanup_enabled": False})
+        try:
+            key = plugin.get_status().connection.plugin_key
+            # 带非 ASCII 字节的密钥请求头必须回 401，不能触发 compare_digest TypeError 变 500
+            non_ascii_hdr = [(header_name.encode("ascii"), "密钥".encode("utf-8"))]
+            assert client.post(status_path, json={"server_uuid": known_uuid}, headers=non_ascii_hdr).status_code == 401
+            assert client.post(
+                _FIXTURE["hook"]["path"],
+                files={"payload": (None, json.dumps(_FIXTURE["hook"]["samples"]["media_deleted_movie"]))},
+                headers=non_ascii_hdr,
+            ).status_code == 401
+
+            assert client.post(status_path, json={"server_uuid": known_uuid}, headers={header_name: key}).status_code == 200
+            assert "cirvel_connection" in async_keys
+            assert "cirvel_connection" not in sync_keys
+        finally:
+            plugin.stop_service()
+
+
+def test_identity_failure_skips_libraries_and_status_refresh_caps_timeout(monkeypatch) -> None:
+    """身份没读到的 Plex 不再读媒体库；测试连接刷新超时按已知快照快速返回 200。"""
+    known_uuid = _FIXTURE["status"]["request"]["server_uuid"]
+    header_name = _FIXTURE["header"]
+    status_path = _FIXTURE["status"]["path"]
+    monkeypatch.setattr(cirvel_mod, "_STATUS_REFRESH_TIMEOUT_SECONDS", 0.15)
+
+    calls: list[tuple[str, str]] = []
+    slow_gate = threading.Event()
+
+    def plex_handler(host: str, path: str) -> tuple[int, Any]:
+        calls.append((host, path))
+        if host == "plex-dead":
+            return 503, {}
+        if host == "plex-slow":
+            slow_gate.wait(timeout=3.0)
+            return 503, {}
+        if path == "/identity":
+            return 200, {"MediaContainer": {"machineIdentifier": known_uuid}}
+        if path == "/library/sections":
+            return 200, {"MediaContainer": {"Directory": []}}
+        return 404, {}
+
+    ms_holder = {
+        "DeadPlex": MediaServerConf(name="DeadPlex", type="plex", enabled=True, config={"host": "http://plex-dead:32400", "token": "tok"}),
+        "GoodPlex": MediaServerConf(name="GoodPlex", type="plex", enabled=True, config={"host": "http://plex-good:32400", "token": "tok"}),
+    }
+    plugin, _store, _ = _make_runtime_plugin(plex_handler)
+
+    with patch("app.plugins.cirvel.MediaServerHelper") as mock_ms, _mount_plugin(plugin) as client:
+        mock_ms.return_value.get_configs.side_effect = lambda: dict(ms_holder)
+        plugin.systemconfig = MagicMock()
+        plugin.systemconfig.get.return_value = []
+        plugin.init_plugin({"enabled": True})
+        try:
+            assert _wait_until(lambda: plugin._initial_sync_done)
+            # 1. DeadPlex /identity 失败后，绝不请求其 /library/sections
+            assert ("plex-dead", "/identity") in calls
+            assert ("plex-dead", "/library/sections") not in calls
+
+            # 2. 新增一台会阻塞的慢 Plex：测试连接对已知在线 Plex 应在超时封顶内按已知缓存返回 200
+            ms_holder["SlowPlex"] = MediaServerConf(name="SlowPlex", type="plex", enabled=True, config={"host": "http://plex-slow:32400", "token": "tok"})
+            key = plugin.get_status().connection.plugin_key
+            t0 = time.monotonic()
+            resp = client.post(status_path, json={"server_uuid": known_uuid}, headers={header_name: key})
+            elapsed = time.monotonic() - t0
+            assert resp.status_code == 200 and resp.json()["server_known"] is True
+            assert elapsed < 1.0
+        finally:
+            slow_gate.set()
+            plugin.stop_service()
+
+
+def test_regenerate_key_persists_before_activating_and_logs_only_error_type() -> None:
+    """换密钥先落盘成功再生效；落盘失败保留旧密钥、告知用户且日志只记录错误类型不带出参数。"""
+    known_uuid = _FIXTURE["status"]["request"]["server_uuid"]
+    header_name = _FIXTURE["header"]
+    status_path = _FIXTURE["status"]["path"]
+
+    def plex_handler(_h: str, path: str) -> tuple[int, Any]:
+        if path == "/identity":
+            return 200, {"MediaContainer": {"machineIdentifier": known_uuid}}
+        return 200, {"MediaContainer": {"Directory": []}}
+
+    plugin, _store, _ = _make_runtime_plugin(plex_handler)
+    client = _mount_plugin(plugin)
+    warn_logs: list[str] = []
+
+    with (
+        patch("app.plugins.cirvel.MediaServerHelper") as mock_ms,
+        patch.object(host_logger, "warning", side_effect=lambda m, *a, **kw: warn_logs.append(str(m))),
+    ):
+        mock_ms.return_value.get_configs.return_value = {
+            "HomePlex": MediaServerConf(name="HomePlex", type="plex", enabled=True, config={"host": "http://plex:32400", "token": "tok"})
+        }
+        plugin.systemconfig = MagicMock()
+        plugin.systemconfig.get.return_value = []
+        plugin.init_plugin({"enabled": True})
+        try:
+            old_key = plugin.get_status().connection.plugin_key
+            assert client.post(status_path, json={"server_uuid": known_uuid}, headers={header_name: old_key}).status_code == 200
+
+            # 模拟落盘返回 False -> 失败且保留旧密钥
+            plugin.update_config = lambda _cfg, plugin_id=None: False
+            r_false = plugin.api_regenerate_key()
+            assert r_false.success is False and plugin.get_status().connection.plugin_key == old_key
+            assert client.post(status_path, json={"server_uuid": known_uuid}, headers={header_name: old_key}).status_code == 200
+
+            # 模拟落盘抛含敏感参数的异常 -> 失败、保留旧密钥、日志只写异常类型
+            def fail_with_secret(cfg: dict[str, Any], plugin_id: Any = None) -> bool:
+                raise RuntimeError(f"db error params=LEAK_SENTINEL_{cfg.get('plugin_key')}")
+
+            plugin.update_config = fail_with_secret
+            r_exc = plugin.api_regenerate_key()
+            assert r_exc.success is False and plugin.get_status().connection.plugin_key == old_key
+            assert client.post(status_path, json={"server_uuid": known_uuid}, headers={header_name: old_key}).status_code == 200
+            assert any("RuntimeError" in line for line in warn_logs)
+            assert all("LEAK_SENTINEL" not in line and old_key not in line for line in warn_logs)
+        finally:
+            plugin.stop_service()
+
+
+def test_same_name_torrents_counted_separately_and_hardlink_freed_bytes_once(tmp_path: Path) -> None:
+    """同下载器同名不同哈希辅种按种子本身计数，页面只显示名称；硬链接只在删最后一份时计入释放空间。"""
+    dl_root = tmp_path / "dl"
+    lib_root = tmp_path / "media"
+    (lib_root / "tv").mkdir(parents=True)
+    (lib_root / "movies").mkdir(parents=True)
+
+    qb = _FakeQbClient()
+    tr = _FakeTrClient()
+    helper = _FakeDownloaderHelper()
+    helper.register("qb", "qbittorrent", qb)
+    helper.register("tr", "transmission", tr)
+
+    plugin, _store, _ = _make_runtime_plugin(lambda _h, _p: (404, {}), helper=helper)
+    plugin._download_roots = (dl_root.as_posix(),)
+    plugin._configured_roots = ((lib_root / "tv").as_posix(), (lib_root / "movies").as_posix())
+    plugin._linked_cleanup.configure(enabled=True, protected_tags=["H&R"])
+
+    from app.plugins.cirvel.schemas import IntegrationEvent, IntegrationEventItem, IntegrationEventPart
+
+    # A. 同下载器 qb 下两个同名不同 hash 的跨站整季辅种 -> 删 2 集后移除 2 个种子，页面只显名字不显 hash
+    pack = dl_root / "shared" / "CrossPack.S01"
+    e1, e2 = pack / "E01.mp4", pack / "E02.mp4"
+    _write_file(e1, b"A" * 1024)
+    _write_file(e2, b"B" * 1536)
+    d1 = lib_root / "tv" / "CrossPack (2025)" / "Season 01" / "CrossPack - S01E01.mp4"
+    d2 = lib_root / "tv" / "CrossPack (2025)" / "Season 01" / "CrossPack - S01E02.mp4"
+    _write_file(d1, b"A" * 1024)
+    _write_file(d2, b"B" * 1536)
+    _seed_history(src=e1, dest=d1, mtype="电视剧", title="CrossPack", year="2025", seasons="S01", episodes="E01", downloader="qb", download_hash="h-site-a")
+    _seed_history(src=e2, dest=d2, mtype="电视剧", title="CrossPack", year="2025", seasons="S01", episodes="E02", downloader="qb", download_hash="h-site-a")
+    d1.unlink()
+    d2.unlink()
+    files_spec = [
+        {"id": 0, "name": "CrossPack.S01/E01.mp4", "size": 1024, "priority": 1},
+        {"id": 1, "name": "CrossPack.S01/E02.mp4", "size": 1536, "priority": 1},
+    ]
+    qb.add_torrent(thash="h-site-a", name="CrossPack.S01", save_path=(dl_root / "shared").as_posix(), files=files_spec)
+    qb.add_torrent(thash="h-site-b", name="CrossPack.S01", save_path=(dl_root / "shared").as_posix(), files=files_spec)
+
+    plugin._linked_cleanup.accept_events("id:srv1", [
+        IntegrationEvent(
+            event_id="ev-dup-1", type="media.deleted", time=1766700000, request_id="req-dup-t",
+            item=IntegrationEventItem(type="episode", title="E01", show_title="CrossPack", year=2025, season=1, episode=1),
+            deleted_parts=[IntegrationEventPart(path="/plex/CrossPack (2025)/Season 01/CrossPack - S01E01.mp4", kind="local", size=1024)],
+        ),
+    ])
+    plugin._linked_cleanup.process_pending()
+    act_mid = plugin.get_status().linked_cleanup.recent_activities[0]
+    assert len(act_mid.kept_torrents) == 2
+
+    plugin._linked_cleanup.accept_events("id:srv1", [
+        IntegrationEvent(
+            event_id="ev-dup-2", type="media.deleted", time=1766700001, request_id="req-dup-t",
+            item=IntegrationEventItem(type="episode", title="E02", show_title="CrossPack", year=2025, season=1, episode=2),
+            deleted_parts=[IntegrationEventPart(path="/plex/CrossPack (2025)/Season 01/CrossPack - S01E02.mp4", kind="local", size=1536)],
+        ),
+    ])
+    plugin._linked_cleanup.process_pending()
+    act_done = plugin.get_status().linked_cleanup.recent_activities[0]
+    assert len(act_done.removed_torrents) == 2 and act_done.kept_torrents == []
+    assert "移除 2 个种子" in act_done.summary
+    page_text = "\n".join(el["props"]["text"] for el in plugin.get_page())
+    assert "h-site-a" not in page_text and "h-site-b" not in page_text
+
+    # B. 硬链接空间释放：2 份硬链接全删 -> 只计 1 份（2048 字节）；若有第 3 份未删 -> 计 0 字节
+    payload = b"H" * 2048
+    hl1 = dl_root / "hl1" / "HardMovie" / "HardMovie.mp4"
+    hl2 = dl_root / "hl2" / "HardMovieCopy" / "hl.mp4"
+    _write_file(hl1, payload)
+    hl2.parent.mkdir(parents=True)
+    os.link(hl1, hl2)
+    dm1 = lib_root / "movies" / "HardMovie (2025)" / "HardMovie (2025).mp4"
+    dm1.parent.mkdir(parents=True)
+    os.link(hl1, dm1)
+    _seed_history(src=hl1, dest=dm1, title="HardMovie", year="2025", downloader="qb", download_hash="h-hl-1")
+    dm1.unlink()
+    qb.add_torrent(thash="h-hl-1", name="HardMovie", save_path=(dl_root / "hl1").as_posix(), files=[{"id": 0, "name": "HardMovie/HardMovie.mp4", "size": 2048, "priority": 1}])
+    tr.add_torrent(thash="h-hl-2", name="HardMovieCopy", download_dir=(dl_root / "hl2").as_posix(), files=[_FakeTrFile(id=0, name="HardMovieCopy/hl.mp4", size=2048)])
+
+    plugin._linked_cleanup.accept_events("id:srv1", [
+        IntegrationEvent(
+            event_id="ev-hl-all", type="media.deleted", time=1766700010, request_id="req-hl-all",
+            item=IntegrationEventItem(type="movie", title="HardMovie", year=2025),
+            deleted_parts=[IntegrationEventPart(path="/plex/HardMovie (2025)/HardMovie (2025).mp4", kind="local", size=2048)],
+        ),
+    ])
+    plugin._linked_cleanup.process_pending()
+    act_hl = plugin.get_status().linked_cleanup.recent_activities[0]
+    assert len(act_hl.deleted_files) == 2
+    assert act_hl.freed_bytes == 2048
+
+    # 额外留第 3 份硬链接在别处 -> 删掉主辅两份后并未真正释放空间，freed_bytes 必须为 0
+    hl_a = dl_root / "hl3a" / "ThirdLink" / "ThirdLink.mp4"
+    hl_b = dl_root / "hl3b" / "ThirdCopy" / "hl.mp4"
+    hl_keep = dl_root / "keep" / "still_pinned.mp4"
+    _write_file(hl_a, payload)
+    hl_b.parent.mkdir(parents=True)
+    hl_keep.parent.mkdir(parents=True)
+    os.link(hl_a, hl_b)
+    os.link(hl_a, hl_keep)
+    dm2 = lib_root / "movies" / "ThirdLink (2025)" / "ThirdLink (2025).mp4"
+    dm2.parent.mkdir(parents=True)
+    os.link(hl_a, dm2)
+    _seed_history(src=hl_a, dest=dm2, title="ThirdLink", year="2025", downloader="qb", download_hash="h-hl-3a")
+    dm2.unlink()
+    qb.add_torrent(thash="h-hl-3a", name="ThirdLink", save_path=(dl_root / "hl3a").as_posix(), files=[{"id": 0, "name": "ThirdLink/ThirdLink.mp4", "size": 2048, "priority": 1}])
+    tr.add_torrent(thash="h-hl-3b", name="ThirdCopy", download_dir=(dl_root / "hl3b").as_posix(), files=[_FakeTrFile(id=0, name="ThirdCopy/hl.mp4", size=2048)])
+
+    plugin._linked_cleanup.accept_events("id:srv1", [
+        IntegrationEvent(
+            event_id="ev-hl-keep", type="media.deleted", time=1766700020, request_id="req-hl-keep",
+            item=IntegrationEventItem(type="movie", title="ThirdLink", year=2025),
+            deleted_parts=[IntegrationEventPart(path="/plex/ThirdLink (2025)/ThirdLink (2025).mp4", kind="local", size=2048)],
+        ),
+    ])
+    plugin._linked_cleanup.process_pending()
+    act_keep = plugin.get_status().linked_cleanup.recent_activities[0]
+    assert len(act_keep.deleted_files) == 2
+    assert act_keep.freed_bytes == 0 and hl_keep.exists()
+
+
+def test_hook_event_type_and_switch_checked_before_plex_identity_and_no_metadata_fallback() -> None:
+    """事件类型与联动清理开关在查 Plex 身份之前判断（身份未就绪也回 200 忽略）；不再从 Metadata 拼条目，上传文件字段回 400。"""
+    header_name = _FIXTURE["header"]
+    sample = _FIXTURE["hook"]["samples"]["media_deleted_movie"]
+
+    # 1. 不再从 Metadata 拼条目：缺少 Extra.item 时 parsed.item 为 None
+    no_item = copy.deepcopy(sample)
+    no_item["Extra"].pop("item")
+    _, _, _, parsed = _parse_hook_payload(no_item)
+    assert parsed is not None and parsed.item is None
+
+    # 2. Plex 身份未读到（server_id=None）：非 media.deleted 与联动清理关闭均直接 200 忽略而非 503
+    plugin, _store, _ = _make_runtime_plugin(lambda _h, _p: (503, {}))
+    client = _mount_plugin(plugin)
+    ms_configs = {"DeadPlex": MediaServerConf(name="DeadPlex", type="plex", enabled=True, config={"host": "http://dead:32400", "token": "tok"})}
+    with patch("app.plugins.cirvel.MediaServerHelper") as mock_ms:
+        mock_ms.return_value.get_configs.return_value = ms_configs
+        plugin.systemconfig = MagicMock()
+        plugin.systemconfig.get.return_value = []
+        plugin.init_plugin({"enabled": True, "linked_cleanup_enabled": False})
+        try:
+            key = plugin.get_status().connection.plugin_key
+            auth = {header_name: key}
+            assert _wait_until(lambda: plugin._initial_sync_done)
+            assert plugin.get_status().servers[0].server_id is None
+
+            # 带 filename 的上传文件字段 -> 400
+            r_upload = client.post(
+                _FIXTURE["hook"]["path"],
+                files={"payload": ("hook.json", json.dumps(sample), "application/json")},
+                headers=auth,
+            )
+            assert r_upload.status_code == 400
+
+            # 联动清理关闭 + Plex 身份未读到 -> 200 忽略（不能回 503 导致事后补做）
+            r_off = _post_hook_multipart(client, sample, headers=auth)
+            assert r_off.status_code == 200 and r_off.json()["reason"] == "linked_cleanup_disabled"
+
+            # 打开联动清理：不认识的事件类型依然直接 200 忽略，media.deleted 才回 503
+            plugin._linked_cleanup.configure(enabled=True, protected_tags=["H&R"])
+            other_ev = copy.deepcopy(sample)
+            other_ev["event"] = "library.new"
+            r_other = _post_hook_multipart(client, other_ev, headers=auth)
+            assert r_other.status_code == 200 and r_other.json()["reason"] == "unsupported_event"
+
+            r_pending = _post_hook_multipart(client, sample, headers=auth)
+            assert r_pending.status_code == 503 and r_pending.json()["error"] == "server_identity_pending"
+        finally:
+            plugin.stop_service()

@@ -70,6 +70,9 @@ def _make_plugin(
     data_store = store if store is not None else {}
     plugin = Cirvel(http_client=CirvelHttpClient(session_factory=factory), clock=clock)
     plugin.save_data = lambda key, val, plugin_id=None: data_store.__setitem__(key, val)
+    async def _async_save(key: str, val: Any, plugin_id: Any = None) -> None:
+        data_store[key] = val
+    plugin.async_save_data = _async_save  # type: ignore[method-assign]
     plugin.get_data = lambda key=None, plugin_id=None: data_store.get(key) if key else dict(data_store)
     return plugin, adapter, data_store
 
@@ -526,7 +529,7 @@ def test_connection_contact_persisted_across_restart_and_async_callbacks() -> No
             assert p1.get_status().linked_cleanup.enabled is False
             assert p1.get_status().linked_cleanup.protected_tags == ["H&R"]
             assert "尚未收到 Cirvel 消息" in "\n".join(el["props"]["text"] for el in p1.get_page())
-            p1._record_cirvel_contact("srv-lc", "MainPlex", force_persist=True)
+            asyncio.run(p1._record_cirvel_contact("srv-lc", "MainPlex", force_persist=True))
             assert p1.get_status().connection.connected is True
             assert p1.get_status().connection.last_message_at == 1766700000.0
         finally:
@@ -627,7 +630,11 @@ def test_task_retry_now_and_ignore_api_endpoints(tmp_path: Path) -> None:
             plugin._linked_cleanup.accept_events("id:srv1", plex_evs)
             plugin._linked_cleanup.enqueue_history_deleted({"history_id": 801, "src": hs1.as_posix(), "src_storage": "local", "download_hash": "h-hgrp", "source_status": "deleted"})
             plugin._linked_cleanup.enqueue_history_deleted({"history_id": 802, "src": hs2.as_posix(), "src_storage": "local", "download_hash": "h-hgrp", "source_status": "deleted"})
-            plugin._linked_cleanup.process_pending()
+            assert _wait_until(
+                lambda: len(plugin.get_status().linked_cleanup.attention_items) == 2
+                and all(t.last_reason for t in plugin.get_status().linked_cleanup.tasks),
+                timeout=5.0,
+            )
 
             st_before = plugin.get_status().linked_cleanup
             assert len(st_before.tasks) == 5

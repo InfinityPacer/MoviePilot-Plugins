@@ -16,7 +16,7 @@ import threading
 import time
 from typing import Any, Dict, List, Literal, Optional, Tuple
 
-from fastapi import Request
+from fastapi import Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from app import schemas as host_schemas
@@ -25,6 +25,7 @@ from app.schemas.types import EventType, SystemConfigKey
 from app.sdk.events import Event, eventmanager
 from app.sdk.logging import logger
 from app.sdk.plugin import _PluginBase
+from app.sdk.security import verify_token
 from app.sdk.services import DownloaderHelper, MediaServerHelper
 
 from .client import (
@@ -44,8 +45,6 @@ from .schemas import (
     CleanupTaskActionRequest,
     HostCompatStatus,
     IntegrationEvent,
-    IntegrationEventItem,
-    IntegrationEventPart,
     PlexServerStatus,
 )
 
@@ -60,8 +59,16 @@ _DATA_KEY_CONNECTION = "cirvel_connection"
 _LOCATE_DEBOUNCE_SECONDS = 2.0
 _CONFIG_CHECK_SECONDS = 60.0
 _PENDING_LIB_REFRESH_COOLDOWN_SECONDS = 15.0
+_STATUS_REFRESH_TIMEOUT_SECONDS = 6.0
 _CONN_PERSIST_MIN_INTERVAL = 5.0
 _PAGE_MAX_ITEMS = 10
+
+
+def require_admin(payload=Depends(verify_token)):
+    """插件状态、密钥与任务管理接口仅允许管理员调用。"""
+    if not payload.super_user:
+        raise HTTPException(status_code=403, detail="用户权限不足")
+    return payload
 
 
 def _generate_plugin_key() -> str:
@@ -70,91 +77,34 @@ def _generate_plugin_key() -> str:
 
 
 def _parse_hook_payload(payload: dict[str, Any]) -> tuple[str, str, Optional[str], Optional[IntegrationEvent]]:
-    """
-    校验并解析 Cirvel 推送的 Plex Webhook 兼容 JSON 载荷。
-
-    结构缺失或类型错误一律抛出 ValueError，由接口层映射为 HTTP 400（绝不返回 500）。
-    """
-    event_type = payload.get("event")
-    if not isinstance(event_type, str) or not event_type.strip():
+    """校验并解析 Cirvel 推送的 Plex Webhook 兼容 JSON 载荷，畸形一律抛出 ValueError 映射为 400。"""
+    if not isinstance(raw_et := payload.get("event"), str) or not (event_type := raw_et.strip()):
         raise ValueError("missing event")
-    event_type = event_type.strip()
-
     server_obj = payload.get("Server")
-    if not isinstance(server_obj, dict):
-        raise ValueError("missing Server")
-    server_uuid = server_obj.get("uuid")
-    if not isinstance(server_uuid, str) or not server_uuid.strip():
+    if not isinstance(server_obj, dict) or not isinstance(raw_uuid := server_obj.get("uuid"), str) or not (server_uuid := raw_uuid.strip()):
         raise ValueError("missing Server.uuid")
-    server_uuid = server_uuid.strip()
-    raw_srv_title = server_obj.get("title")
-    server_title = raw_srv_title.strip() if isinstance(raw_srv_title, str) and raw_srv_title.strip() else None
-
+    server_title = raw_t.strip() or None if isinstance(raw_t := server_obj.get("title"), str) else None
     extra_obj = payload.get("Extra")
-    if not isinstance(extra_obj, dict):
-        raise ValueError("missing Extra")
-    event_id = extra_obj.get("event_id")
-    if not isinstance(event_id, str) or not event_id.strip():
+    if not isinstance(extra_obj, dict) or not isinstance(raw_eid := extra_obj.get("event_id"), str) or not (event_id := raw_eid.strip()):
         raise ValueError("missing Extra.event_id")
-    event_id = event_id.strip()
-
     if event_type != "media.deleted":
         return event_type, server_uuid, server_title, None
 
-    raw_req_id = extra_obj.get("request_id")
-    if raw_req_id is not None and not isinstance(raw_req_id, str):
-        raise ValueError("invalid Extra.request_id")
-    request_id = raw_req_id.strip() if isinstance(raw_req_id, str) and raw_req_id.strip() else None
-
-    raw_time = extra_obj.get("time")
-    if raw_time is not None and (isinstance(raw_time, bool) or not isinstance(raw_time, int)):
-        raise ValueError("invalid Extra.time")
-
-    raw_deleted = extra_obj.get("deleted_parts")
-    raw_remaining = extra_obj.get("remaining_parts")
-    if raw_deleted is not None and not isinstance(raw_deleted, list):
-        raise ValueError("invalid Extra.deleted_parts")
-    if raw_remaining is not None and not isinstance(raw_remaining, list):
-        raise ValueError("invalid Extra.remaining_parts")
-
+    raw_req = extra_obj.get("request_id")
+    request_id = (raw_req.strip() or None) if isinstance(raw_req, str) else raw_req
     try:
-        deleted_parts = [IntegrationEventPart.model_validate(p) for p in (raw_deleted or ())]
-        remaining_parts = [IntegrationEventPart.model_validate(p) for p in (raw_remaining or ())]
+        event = IntegrationEvent.model_validate({
+            "event_id": event_id,
+            "type": event_type,
+            "time": extra_obj.get("time"),
+            "request_id": request_id,
+            "item": extra_obj.get("item"),
+            "deleted_parts": [] if extra_obj.get("deleted_parts") is None else extra_obj.get("deleted_parts"),
+            "remaining_parts": [] if extra_obj.get("remaining_parts") is None else extra_obj.get("remaining_parts"),
+        })
     except Exception as exc:  # noqa: BLE001
-        raise ValueError("invalid parts") from exc
-
-    item: Optional[IntegrationEventItem] = None
-    raw_item = extra_obj.get("item")
-    if raw_item is not None:
-        if not isinstance(raw_item, dict):
-            raise ValueError("invalid Extra.item")
-        try:
-            item = IntegrationEventItem.model_validate(raw_item)
-        except Exception as exc:  # noqa: BLE001
-            raise ValueError("invalid Extra.item") from exc
-    elif isinstance(meta := payload.get("Metadata"), dict) and isinstance(meta.get("type"), str):
-        raw_guids = [g["id"] for g in (meta.get("Guid") or ()) if isinstance(g, dict) and isinstance(g.get("id"), str)]
-        lib_id = str(meta["librarySectionID"]) if meta.get("librarySectionID") is not None else None
-        item = IntegrationEventItem(
-            type=str(meta["type"]),
-            title=str(meta["title"]) if isinstance(meta.get("title"), str) else None,
-            show_title=str(meta["grandparentTitle"]) if isinstance(meta.get("grandparentTitle"), str) else None,
-            year=meta["year"] if isinstance(meta.get("year"), int) and not isinstance(meta.get("year"), bool) else None,
-            season=meta["parentIndex"] if isinstance(meta.get("parentIndex"), int) and not isinstance(meta.get("parentIndex"), bool) else None,
-            episode=meta["index"] if isinstance(meta.get("index"), int) and not isinstance(meta.get("index"), bool) else None,
-            guids=raw_guids,
-            library_id=lib_id,
-        )
-
-    return event_type, server_uuid, server_title, IntegrationEvent(
-        event_id=event_id,
-        type=event_type,
-        time=raw_time,
-        request_id=request_id,
-        item=item,
-        deleted_parts=deleted_parts,
-        remaining_parts=remaining_parts,
-    )
+        raise ValueError("invalid event") from exc
+    return event_type, server_uuid, server_title, event
 
 
 class Cirvel(_PluginBase):
@@ -227,11 +177,12 @@ class Cirvel(_PluginBase):
             clock=self._clock,
         )
 
-    def _persist_plugin_config(self, cfg: dict[str, Any]) -> None:
+    def _persist_plugin_config(self, cfg: dict[str, Any]) -> bool:
         try:
-            self.update_config(cfg)
+            return self.update_config(cfg) is not False
         except Exception as exc:  # noqa: BLE001
-            logger.warning(f"Cirvel 保存插件配置失败：{exc}")
+            logger.warning(f"Cirvel 保存插件配置失败：{type(exc).__name__}")
+            return False
 
     def init_plugin(self, config: Optional[Dict[str, Any]] = None) -> None:
         self._stop_background()
@@ -254,24 +205,23 @@ class Cirvel(_PluginBase):
 
         raw_key = str(cfg.get("plugin_key") or "").strip()
         want_regen = bool(cfg.get("regenerate_key", False))
-        need_save_cfg = False
-        if self._enabled and (not raw_key or want_regen):
-            raw_key = _generate_plugin_key()
-            need_save_cfg = True
-        elif want_regen:
-            need_save_cfg = True
+        candidate_key = _generate_plugin_key() if (self._enabled and (not raw_key or want_regen)) else raw_key
+        candidate_cfg = {
+            **cfg,
+            "enabled": self._enabled,
+            "linked_cleanup_enabled": self._linked_cleanup_enabled,
+            "protected_tags": cfg.get("protected_tags", "H&R"),
+            "plugin_key": candidate_key,
+            "regenerate_key": False,
+        }
+        if candidate_key != raw_key or want_regen:
+            if self._persist_plugin_config(candidate_cfg):
+                raw_key = candidate_key
+            else:
+                candidate_cfg["plugin_key"] = raw_key
         with self._state_lock:
             self._plugin_key = raw_key
-            self._raw_config = {
-                **cfg,
-                "enabled": self._enabled,
-                "linked_cleanup_enabled": self._linked_cleanup_enabled,
-                "protected_tags": cfg.get("protected_tags", "H&R"),
-                "plugin_key": raw_key,
-                "regenerate_key": False,
-            }
-        if need_save_cfg:
-            self._persist_plugin_config(dict(self._raw_config))
+            self._raw_config = candidate_cfg
 
         supported = supports_history_deleted_dest()
         compat_msg = (
@@ -327,12 +277,14 @@ class Cirvel(_PluginBase):
         return []
 
     def get_api(self) -> List[Dict[str, Any]]:
+        admin = [Depends(require_admin)]
         return [
             {
                 "path": "/status",
                 "endpoint": self.api_get_status,
                 "methods": ["GET"],
                 "auth": "bear",
+                "dependencies": list(admin),
                 "summary": "获取 Cirvel 插件状态",
                 "response_model": host_schemas.Response[CirvelStatusData],
             },
@@ -355,6 +307,7 @@ class Cirvel(_PluginBase):
                 "endpoint": self.api_refresh,
                 "methods": ["POST"],
                 "auth": "bear",
+                "dependencies": list(admin),
                 "summary": "立即刷新 Plex 身份与媒体库目录信息",
                 "response_model": host_schemas.Response[CirvelStatusData],
             },
@@ -363,6 +316,7 @@ class Cirvel(_PluginBase):
                 "endpoint": self.api_regenerate_key,
                 "methods": ["POST"],
                 "auth": "bear",
+                "dependencies": list(admin),
                 "summary": "重新生成插件密钥，旧密钥立即失效",
                 "response_model": host_schemas.Response[CirvelStatusData],
             },
@@ -371,6 +325,7 @@ class Cirvel(_PluginBase):
                 "endpoint": self.api_retry_task,
                 "methods": ["POST"],
                 "auth": "bear",
+                "dependencies": list(admin),
                 "summary": "立即重试指定联动清理任务",
                 "response_model": host_schemas.Response[CirvelStatusData],
             },
@@ -379,6 +334,7 @@ class Cirvel(_PluginBase):
                 "endpoint": self.api_ignore_task,
                 "methods": ["POST"],
                 "auth": "bear",
+                "dependencies": list(admin),
                 "summary": "忽略指定联动清理任务或待处理事项",
                 "response_model": host_schemas.Response[CirvelStatusData],
             },
@@ -550,7 +506,7 @@ class Cirvel(_PluginBase):
                 add("info", f"{srv.name}：{lib_text}。")
                 if srv.error:
                     add("warning", f"读取服务器「{srv.name}」的身份标识失败：{srv.error}。请确认服务正常运行且配置无误，插件会自动重试。")
-                if srv.libraries_error:
+                if srv.libraries_error and srv.libraries_error != srv.error:
                     add("warning", f"读取服务器「{srv.name}」的媒体库失败：{srv.libraries_error}。恢复连接前删除本地文件时会保留空文件夹以防误删 STRM。")
 
         if pending := status.delete_sync.pending_cleanups:
@@ -635,7 +591,7 @@ class Cirvel(_PluginBase):
             self._last_server_uuid = raw["last_server_uuid"] if isinstance(raw.get("last_server_uuid"), str) else None
             self._last_server_name = raw["last_server_name"] if isinstance(raw.get("last_server_name"), str) else None
 
-    def _record_cirvel_contact(
+    async def _record_cirvel_contact(
         self,
         server_uuid: Optional[str],
         server_name: Optional[str],
@@ -663,18 +619,18 @@ class Cirvel(_PluginBase):
                 payload = None
         if payload is not None:
             try:
-                self.save_data(_DATA_KEY_CONNECTION, payload)
+                await self.async_save_data(_DATA_KEY_CONNECTION, payload)
             except Exception as exc:  # noqa: BLE001
-                logger.warning(f"Cirvel 保存最近连接时间失败：{exc}")
+                logger.warning(f"Cirvel 保存最近连接时间失败：{type(exc).__name__}")
 
     def _check_cirvel_request_auth(self, request: Request) -> Optional[JSONResponse]:
-        """先判停用返回 404，再用固定时间比对 X-Cirvel-Key，空或错误返回 401。"""
+        """先判停用返回 404，再按 UTF-8 字节做固定时间比对 X-Cirvel-Key，空或错误返回 401。"""
         if self.is_clone or not self._enabled:
             return JSONResponse(status_code=404, content={"error": "plugin_disabled"})
         with self._state_lock:
             expected = self._plugin_key
         provided = (request.headers.get("X-Cirvel-Key") or "").strip()
-        if not expected or not provided or not secrets.compare_digest(provided, expected):
+        if not expected or not provided or not secrets.compare_digest(provided.encode("utf-8"), expected.encode("utf-8")):
             return JSONResponse(status_code=401, content={"error": "unauthorized"})
         return None
 
@@ -687,10 +643,7 @@ class Cirvel(_PluginBase):
             payload = json.loads(raw_body.decode("utf-8")) if raw_body else {}
         except Exception:  # noqa: BLE001
             return JSONResponse(status_code=400, content={"error": "invalid_payload"})
-        if not isinstance(payload, dict):
-            return JSONResponse(status_code=400, content={"error": "invalid_payload"})
-        raw_uuid = payload.get("server_uuid")
-        if raw_uuid is not None and not isinstance(raw_uuid, str):
+        if not isinstance(payload, dict) or ((raw_uuid := payload.get("server_uuid")) is not None and not isinstance(raw_uuid, str)):
             return JSONResponse(status_code=400, content={"error": "invalid_payload"})
         server_uuid = (raw_uuid or "").strip()
 
@@ -700,12 +653,20 @@ class Cirvel(_PluginBase):
         servers = self._get_servers_snapshot()
         matched = next((s for s in servers if server_uuid and s.server_id == server_uuid), None)
         if cfg_changed or (server_uuid and matched is None):
-            # 配置变动或未命中时立即刷新 Plex 身份，保证刚增删 Plex 后测试连接结果准确。
-            await asyncio.to_thread(self.refresh_servers_and_libraries)
+            # 配置变动或未命中时刷新 Plex 身份，整体以 6 秒封顶，超时按已知快照回答。
+            # 不用 asyncio.wait_for(to_thread)，因线程任务不可取消会导致 wait_for 死等线程结束。
+            stop_refresh = threading.Event()
+            refresh_fut = asyncio.get_running_loop().run_in_executor(
+                None, lambda: self.refresh_servers_and_libraries(should_stop=stop_refresh.is_set)
+            )
+            refresh_fut.add_done_callback(lambda f: None if f.cancelled() else f.exception())
+            done, _ = await asyncio.wait({refresh_fut}, timeout=_STATUS_REFRESH_TIMEOUT_SECONDS)
+            if not done:
+                stop_refresh.set()
             servers = self._get_servers_snapshot()
             matched = next((s for s in servers if server_uuid and s.server_id == server_uuid), None)
 
-        self._record_cirvel_contact(server_uuid or None, matched.name if matched is not None else None, force_persist=True)
+        await self._record_cirvel_contact(server_uuid or None, matched.name if matched is not None else None, force_persist=True)
         return JSONResponse(
             status_code=200,
             content={
@@ -728,30 +689,29 @@ class Cirvel(_PluginBase):
         try:
             form = await request.form()
             raw_payload = form.get("payload")
-            if raw_payload is None:
-                return JSONResponse(status_code=400, content={"error": "missing_payload"})
-            if isinstance(raw_payload, str):
-                payload_text = raw_payload
-            elif isinstance(raw_payload, (bytes, bytearray)):
-                payload_text = bytes(raw_payload).decode("utf-8")
-            else:
-                payload_text = (await raw_payload.read()).decode("utf-8")
-            payload = json.loads(payload_text)
+            if not isinstance(raw_payload, str):
+                return JSONResponse(status_code=400, content={"error": "invalid_payload"})
+            payload = json.loads(raw_payload)
             if not isinstance(payload, dict):
                 return JSONResponse(status_code=400, content={"error": "invalid_payload"})
             event_type, server_uuid, server_title, parsed_event = _parse_hook_payload(payload)
         except Exception:  # noqa: BLE001
             return JSONResponse(status_code=400, content={"error": "invalid_payload"})
 
+        servers = self._get_servers_snapshot()
+        matched = next((s for s in servers if s.server_id == server_uuid), None)
+        if event_type != "media.deleted" or parsed_event is None:
+            await self._record_cirvel_contact(server_uuid, matched.name if matched is not None else server_title)
+            return JSONResponse(status_code=200, content={"status": "ignored", "reason": "unsupported_event"})
+        if not self._linked_cleanup.enabled:
+            await self._record_cirvel_contact(server_uuid, matched.name if matched is not None else server_title)
+            return JSONResponse(status_code=200, content={"status": "ignored", "reason": "linked_cleanup_disabled"})
+
         with self._state_lock:
             ready = self._ready
-            initial_done = self._initial_sync_done
-            cfg_err = self._config_read_error
         if not ready:
             return JSONResponse(status_code=503, content={"error": "plugin_not_ready"})
 
-        servers = self._get_servers_snapshot()
-        matched = next((s for s in servers if s.server_id == server_uuid), None)
         if matched is None:
             ok_cfg, *_, sig = await asyncio.to_thread(self._snapshot_host_config)
             with self._state_lock:
@@ -767,19 +727,14 @@ class Cirvel(_PluginBase):
             if not initial_done or cfg_err or any(s.server_id is None for s in servers):
                 self._wake_worker()
                 return JSONResponse(status_code=503, content={"error": "server_identity_pending"})
-            self._record_cirvel_contact(server_uuid, server_title)
+            await self._record_cirvel_contact(server_uuid, server_title)
             return JSONResponse(status_code=200, content={"status": "ignored", "reason": "server_unknown"})
 
-        self._record_cirvel_contact(server_uuid, matched.name or server_title)
-        if event_type != "media.deleted" or parsed_event is None:
-            return JSONResponse(status_code=200, content={"status": "ignored", "reason": "unsupported_event"})
-        if not self._linked_cleanup.enabled:
-            return JSONResponse(status_code=200, content={"status": "ignored", "reason": "linked_cleanup_disabled"})
-
+        await self._record_cirvel_contact(server_uuid, matched.name or server_title)
         try:
             await asyncio.to_thread(self._linked_cleanup.accept_events, f"id:{server_uuid}", [parsed_event])
         except Exception as exc:  # noqa: BLE001
-            logger.warning(f"Cirvel 落盘删除事件任务失败：{exc}")
+            logger.warning(f"Cirvel 落盘删除事件任务失败：{type(exc).__name__}")
             return JSONResponse(status_code=503, content={"error": "storage_unavailable"})
         return JSONResponse(status_code=200, content={"status": "accepted"})
 
@@ -817,10 +772,12 @@ class Cirvel(_PluginBase):
             return host_schemas.Response(success=False, message="插件未启用，无法更换密钥", data=self.get_status())
         new_key = _generate_plugin_key()
         with self._state_lock:
+            candidate = {**self._raw_config, "plugin_key": new_key, "regenerate_key": False}
+        if not self._persist_plugin_config(candidate):
+            return host_schemas.Response(success=False, message="保存新密钥失败，仍保留原密钥，请稍后重试", data=self.get_status())
+        with self._state_lock:
             self._plugin_key = new_key
-            self._raw_config = {**self._raw_config, "plugin_key": new_key, "regenerate_key": False}
-            cfg_copy = dict(self._raw_config)
-        self._persist_plugin_config(cfg_copy)
+            self._raw_config = candidate
         return host_schemas.Response(success=True, message="已生成新密钥，旧密钥立即失效", data=self.get_status())
 
     def api_retry_task(self, request: CleanupTaskActionRequest) -> host_schemas.Response[CirvelStatusData]:
@@ -987,7 +944,9 @@ class Cirvel(_PluginBase):
                     with self._state_lock:
                         prev = self._servers.get(ep.name) or PlexServerStatus(name=ep.name, host=ep.host)
                     libraries, synced_at, lib_err = list(prev.libraries), prev.libraries_synced_at, None
-                    if ep.host and ep.token:
+                    if not (ep.host and ep.token):
+                        lib_err = "Plex 地址或令牌未填写完整"
+                    elif ident.server_id:
                         try:
                             libraries = self._client.fetch_libraries(ep)
                             synced_at = self._clock()
@@ -995,7 +954,7 @@ class Cirvel(_PluginBase):
                             lib_err = str(exc)
                             logger.warning(f"Cirvel 读取 Plex「{ep.name}」媒体库列表失败：{exc}")
                     else:
-                        lib_err = "Plex 地址或令牌未填写完整"
+                        lib_err = ident.error or "无法读取 Plex 身份标识"
 
                     if should_stop():
                         return self.get_status()

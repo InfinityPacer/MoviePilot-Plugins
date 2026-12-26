@@ -517,7 +517,7 @@ class LinkedCleanupManager:
         if item_type != "episode" or len(segs := path_parts(norm := normalize_posix_path(part_path))) < 3:
             return 2
         for srv in self._servers_provider():
-            if server_key and not ((server_key.startswith("id:") and srv.server_id == server_key[3:]) or (server_key.startswith("name:") and srv.name == server_key[5:])):
+            if server_key and not (server_key.startswith("id:") and srv.server_id == server_key[3:]):
                 continue
             for lib in srv.libraries:
                 if (not library_id or lib.id == library_id) and any((nl := normalize_posix_path(loc)) and is_relative_to(norm, nl) and len(segs) - len(path_parts(nl)) == 2 for loc in lib.locations):
@@ -557,6 +557,7 @@ class LinkedCleanupManager:
 
         folder_tail = fold_parts(part_segs[-depth:-1])
         folded_target = fold_parts((query_name,))[0]
+        # 同一目标路径多次成功整理（洗版/重下）时先按最新一条去重，再比对大小。
         latest_by_dest: dict[tuple[str, str], Any] = {}
         for rec in rows:
             if rec.status is not True or (is_local_del and not is_local_storage(rec.dest_storage)):
@@ -684,6 +685,7 @@ class LinkedCleanupManager:
                 if self._has_peer_in_folder(t, all_files, inventory=inventory, removing_keys=set(removing), extra_staying=staying):
                     t_items[idx] = item.model_copy(update={"rmdir_done": True})
                 else:
+                    # 附带文件不含正片：未在源文件清单里的正片视频不删，其整理记录也不动。
                     comp_paths.update(
                         f.mapped_path for f in all_files
                         if f.mapped_path and f.mapped_path not in planned_videos and os.path.exists(f.mapped_path)
@@ -870,6 +872,7 @@ class LinkedCleanupManager:
         _expand_rule4_and_peers(inventory, anchor=anchor, rec_hash=task.history_hash, matched=matched, hit=hit, video_files=copy_files)
 
         if not matched:
+            # 主种编号存在但尚未找到种子与快照时，安静等一次（30 秒）再查，不进需要处理。
             if task.history_hash and not anchor and task.attempts == 0:
                 self._executor.save_task(task.model_copy(update={"attempts": 1, "retry_after": self._clock() + _HISTORY_SNAPSHOT_WAIT_SECONDS, "last_reason": None}))
                 return
