@@ -697,9 +697,6 @@ class LinkedCleanupManager:
             logger.warning(f"Cirvel 处理联动清理任务「{task.task_id}」出错：{exc}")
             self._executor.defer_task(task, "处理联动清理任务时读取数据失败，稍后会自动重试，请检查 MoviePilot 状态", category="manual_check")
 
-    def _query_history(self, flt: TransferHistoryFilter) -> list[Any]:
-        return query_transfer_history(self._list_history_fn, flt)
-
     def _plex_tail_depth(self, server_key: Optional[str], item_type: Optional[str], library_id: Optional[str], part_path: str) -> int:
         if item_type != "episode" or len(segs := path_parts(norm := normalize_posix_path(part_path))) < 3:
             return 2
@@ -1032,7 +1029,7 @@ class LinkedCleanupManager:
 
         seen_h, comp_hists = set(exclude_hids), []
         for path in sorted(comp_paths):
-            for rec in self._query_history(TransferHistoryFilter(status=True, src=path)):
+            for rec in query_transfer_history(self._list_history_fn, TransferHistoryFilter(status=True, src=path)):
                 if rec.id not in seen_h and rec.status is True and is_local_storage(rec.src_storage) and normalize_posix_path(str(rec.src or "")) == path:
                     seen_h.add(rec.id)
                     comp_hists.append(build_history_snapshot(rec))

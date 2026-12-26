@@ -429,6 +429,8 @@ class ReleaseJob(BaseModel):
     files: list[ReleaseGroupFileSpec] = Field(default_factory=list, description="本组全部待释放文件")
     scan_sent_at: Optional[float] = Field(default=None, description="第 1 步局部扫描发出的时间戳")
     last_scan_retry_at: Optional[float] = Field(default=None, description="最近一次补发扫描的时间戳")
+    wait_started_at: Optional[float] = Field(default=None, description="进入等待 Plex 或临时故障重试的起始时间戳")
+    strm_missing_paused: bool = Field(default=False, description="是否因 STRM 暂时未看到而暂停 10 分钟重查")
     source_cleanup_task_ids: list[str] = Field(default_factory=list, description="第 4 步关联的清理任务编号")
     last_error: Optional[str] = Field(default=None, description="等待或重试说明")
     retry_after: float = Field(default=0.0, description="下次推进时间戳")
