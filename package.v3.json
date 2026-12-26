@@ -49,15 +49,15 @@
     },
     "Cirvel": {
         "name": "Cirvel",
-        "description": "配合 Cirvel 使用，复用现有 Plex 配置，整理历史删除时保住混合库 STRM 并触发局部扫描，支持接收 Cirvel 推送联动清理记录、源文件与主辅种。",
-        "labels": "Plex,Cirvel",
+        "description": "为 Plex 提供入库追踪、富文本通知与媒体库联动。",
+        "labels": "Plex,媒体库,通知",
         "version": "0.1.0",
         "icon": "https://raw.githubusercontent.com/InfinityPacer/MoviePilot-Plugins/main/icons/Plex_A.png",
         "author": "InfinityPacer",
         "level": 1,
         "system_version": ">=3.0.0",
         "history": {
-            "v0.1.0": "首次发布。配合 Cirvel 使用，自动复用 MoviePilot 中已启用的全部 Plex 配置，无需填写任何目录，提供插件密钥鉴权的状态查询与 Webhook 接收接口，在整理历史删除后按需保护混合库 STRM 并触发局部扫描，并支持可选联动清理记录、本地源文件与主辅种。"
+            "v0.1.0": "首次发布。需要配合 Cirvel 使用。在 Plex 里删片后，可以自动清理源文件、种子和整理记录。在 MoviePilot 删除本地文件时，网盘版本和播放记录都会保留。"
         },
         "release": true
     },

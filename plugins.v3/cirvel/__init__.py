@@ -161,7 +161,7 @@ class Cirvel(_PluginBase):
     """Cirvel 联动插件：配合 Cirvel 使用，复用现有 Plex 配置，无需填写任何目录。"""
 
     plugin_name = "Cirvel"
-    plugin_desc = "配合 Cirvel 使用，复用现有 Plex 配置，整理历史删除时保住混合库 STRM 并触发局部扫描，支持接收 Cirvel 推送联动清理记录、源文件与主辅种。"
+    plugin_desc = "为 Plex 提供入库追踪、富文本通知与媒体库联动。"
     plugin_icon = "https://raw.githubusercontent.com/InfinityPacer/MoviePilot-Plugins/main/icons/Plex_A.png"
     plugin_version = "0.1.0"
     plugin_author = "InfinityPacer"
