@@ -1101,9 +1101,7 @@ defineExpose({
               <div class="cv-setting-row">
                 <div class="cv-setting-row__copy">
                   <label for="cv-refresh-plex" class="cv-item-title cv-setting-label">整理后刷新 Plex</label>
-                  <div class="cv-desc mt-1">
-                    默认开启。整理完成只刷新新片所在的文件夹，不用全库扫描，装了同类插件可关掉其中一个
-                  </div>
+                  <div class="cv-desc mt-1">默认开启。整理完成只刷新新片所在的文件夹，不用全库扫描</div>
                 </div>
                 <VSwitch id="cv-refresh-plex" v-model="draft.transferRefreshEnabled" color="primary" hide-details />
               </div>
@@ -1112,9 +1110,7 @@ defineExpose({
               <div class="cv-setting-row">
                 <div class="cv-setting-row__copy">
                   <label for="cv-backfill-sub" class="cv-item-title cv-setting-label">已有集数补进订阅</label>
-                  <div class="cv-desc mt-1">
-                    默认开启。把 Plex 里已经有的集数补进剧集订阅，不再重复下载，装了同类插件可关掉其中一个
-                  </div>
+                  <div class="cv-desc mt-1">默认开启。把 Plex 里已经有的集数补进剧集订阅，不再重复下载</div>
                 </div>
                 <VSwitch id="cv-backfill-sub" v-model="draft.subscribeBackfillEnabled" color="primary" hide-details />
               </div>
@@ -1123,9 +1119,7 @@ defineExpose({
               <div class="cv-setting-row cv-setting-row--top">
                 <div class="cv-setting-row__copy">
                   <label for="cv-plexmatch" class="cv-item-title cv-setting-label">生成 .plexmatch</label>
-                  <div class="cv-desc mt-1">
-                    剧集整理后在剧的文件夹写入 .plexmatch，帮 Plex 准确识别。打开后可关掉旧的「PlexMatch」插件
-                  </div>
+                  <div class="cv-desc mt-1">剧集整理后在剧的文件夹写入 .plexmatch，帮 Plex 准确识别</div>
                   <div class="mt-2">
                     <VBtn
                       color="default"
@@ -1158,7 +1152,7 @@ defineExpose({
                     <label for="cv-linked-cleanup" class="cv-item-title cv-setting-label">联动清理</label>
                     <span class="cv-danger-tag">会删文件</span>
                   </div>
-                  <div class="cv-desc mt-1">Plex 删片后自动清理本地源文件、关联种子和整理记录，删除后无法恢复。装了同类插件请只留一个</div>
+                  <div class="cv-desc mt-1">Plex 删片后自动清理本地源文件、关联种子和整理记录，删除后无法恢复</div>
                 </div>
                 <VSwitch id="cv-linked-cleanup" v-model="draft.linkedCleanupEnabled" color="primary" hide-details />
               </div>
@@ -1710,8 +1704,7 @@ defineExpose({
                 <div class="cv-setting-row__copy">
                   <label for="cv-notify-library" class="cv-item-title cv-setting-label">入库通知</label>
                   <div class="cv-desc mt-1">
-                    电影和剧集入库就绪时经 MoviePilot
-                    发通知，同一季多集自动合并。两边都开会收到两条，装了同类插件可关掉其中一个
+                    电影和剧集入库就绪时经 MoviePilot 发通知，同一季多集自动合并。两边都开会收到两条
                   </div>
                 </div>
                 <VSwitch id="cv-notify-library" v-model="draft.ingestNotifyEnabled" color="primary" hide-details />
