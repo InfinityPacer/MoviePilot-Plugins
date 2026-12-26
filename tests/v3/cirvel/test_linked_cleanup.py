@@ -637,6 +637,8 @@ def test_season_pack_episode_by_episode_keeps_torrents_until_last_episode(tmp_pa
         mgr.handle_events("id:srv1", [_make_event(event_id=f"ev-s-{ep}", cursor=idx, plex_path=f"/plex/tv/Show (2024)/Season 01/Show - S01{ep}.mp4", size=len(data), item_type="episode", title=ep, show_title="Show", season=1, episode=idx)])
         assert not srcs_main[ep].exists() and not srcs_copy[ep].exists() and TransferHistoryOper().get(hids[ep]) is None
         assert "h-main" in qb.torrents and "h-same-dir" in tr.torrents and "h-sep-copy" in tr.torrents
+        assert mgr.get_status().attention_items == []
+        assert "E03.mp4" in mgr.get_status().recent_activities[0].summary
 
     ep, data = ep_data[2]
     dests[ep].unlink()
@@ -1176,14 +1178,13 @@ def test_missing_size_matches_by_path_on_dest_and_source(tmp_path: Path) -> None
 
 
 def test_drop_mount_checks_root_only_and_allows_empty_intermediate_dirs(tmp_path: Path) -> None:
-    """规则 6：中间文件夹空了不算掉盘；只有所在的下载目录或媒体库根目录为空或不可读才算掉盘。"""
+    """掉盘边界：中间文件夹空了不算掉盘；媒体库根目录读不到或下载根目录为空且无匹配设备号才算掉盘。"""
     dl_root = tmp_path / "dl"
     lib_root = tmp_path / "media" / "movies"
-    dropped_lib = tmp_path / "dropped-lib"
+    unreadable_lib = tmp_path / "unmounted-lib"  # 根目录不存在（读不到）
     (dl_root / "other").mkdir(parents=True)
     (dl_root / "other" / "keep.bin").write_bytes(b"alive")
     (lib_root / "OtherMovie (2020)").mkdir(parents=True)
-    dropped_lib.mkdir()
 
     # 1. 中间文件夹 SubCat/EmptyMid 空了，但根目录 dl_root 与 lib_root 非空可读 -> 正常清理
     src = dl_root / "SubCat" / "EmptyMid" / "Mid.mp4"
@@ -1196,10 +1197,10 @@ def test_drop_mount_checks_root_only_and_allows_empty_intermediate_dirs(tmp_path
     src.unlink()
     src.parent.rmdir()   # dl_root/SubCat 现在也是空中间文件夹
 
-    # 2. 媒体库根目录 dropped_lib 本身为空（掉盘）-> 拦住并等待重试
+    # 2. 媒体库根目录读不到（未挂载）-> 拦住并等待重试
     src_drop = dl_root / "drop" / "DropLib.mp4"
     _write_file(src_drop, b"drop-lib-bytes")
-    dest_drop = dropped_lib / "DropLib (2024)" / "DropLib (2024).mp4"
+    dest_drop = unreadable_lib / "DropLib (2024)" / "DropLib (2024).mp4"
     hid_drop = _seed_history(
         src=src_drop,
         dest=dest_drop,
@@ -1210,7 +1211,7 @@ def test_drop_mount_checks_root_only_and_allows_empty_intermediate_dirs(tmp_path
     )
 
     helper = _FakeDownloaderHelper()
-    mgr, _ = _make_manager(helper, roots=[dl_root.as_posix(), lib_root.as_posix(), dropped_lib.as_posix()])
+    mgr, _ = _make_manager(helper, roots=[dl_root.as_posix(), lib_root.as_posix(), unreadable_lib.as_posix()])
     mgr.handle_events("id:srv1", [
         _make_event(event_id="ev-mid-empty", cursor=1, plex_path="/plex/Mid (2024)/Mid (2024).mp4", size=len(b"mid-bytes")),
         _make_event(event_id="ev-drop-lib", cursor=2, plex_path="/plex/DropLib (2024)/DropLib (2024).mp4", size=src_drop.stat().st_size),
@@ -1218,6 +1219,172 @@ def test_drop_mount_checks_root_only_and_allows_empty_intermediate_dirs(tmp_path
     assert TransferHistoryOper().get(hid) is None
     assert src_drop.exists() and TransferHistoryOper().get(hid_drop) is not None
     assert len(mgr.get_status().tasks) == 1
+
+
+def test_empty_media_root_allowed_and_empty_download_root_checks_dev(tmp_path: Path) -> None:
+    """修补 4：库里唯一一部片删后媒体库根目录为空照常清理；下载根目录为空时按记录磁盘编号区分正常与掉盘。"""
+    only_lib = tmp_path / "only-lib"
+    only_dl_same = tmp_path / "only-dl-same"
+    only_dl_diff = tmp_path / "only-dl-diff"
+    only_dl_nodev = tmp_path / "only-dl-nodev"
+    for d in (only_lib, only_dl_same, only_dl_diff, only_dl_nodev):
+        d.mkdir()
+    same_dev = os.stat(only_dl_same).st_dev
+    payload = b"single-movie-bytes"
+
+    # A. 媒体库根目录只有一部片，删完后 only_lib 完全为空 -> 仍算不在了，照常清源、清种、清记录
+    src_a = tmp_path / "dl-keep" / "OnlyFilm" / "OnlyFilm.mp4"
+    _write_file(src_a, payload)
+    dest_a = only_lib / "OnlyFilm (2024)" / "OnlyFilm (2024).mp4"
+    _write_file(dest_a, payload)
+    hid_a = _seed_history(src=src_a, dest=dest_a, title="OnlyFilm", downloader="qb", download_hash="h-only-a")
+    dest_a.unlink()
+    dest_a.parent.rmdir()
+    assert list(only_lib.iterdir()) == []
+
+    # B. 下载根目录 only_dl_same 为空，但记录的磁盘编号与该目录一致 -> 算不在了，照常清记录
+    src_b = only_dl_same / "SameDev.mp4"
+    dest_b = only_lib / "SameDev (2024)" / "SameDev (2024).mp4"
+    hid_b = _seed_history(
+        src=src_b,
+        dest=dest_b,
+        src_fileitem={"storage": "local", "path": src_b.as_posix(), "size": len(payload), "fileid": f"{same_dev}:12345"},
+        dest_fileitem={"storage": "local", "path": dest_b.as_posix(), "size": len(payload)},
+        title="SameDev",
+        downloader=None,
+        download_hash=None,
+        add_download_file=False,
+    )
+
+    # C. 下载根目录 only_dl_diff 为空且记录磁盘编号不一致 -> 掉盘，暂停等待
+    src_c = only_dl_diff / "DiffDev.mp4"
+    dest_c = only_lib / "DiffDev (2024)" / "DiffDev (2024).mp4"
+    hid_c = _seed_history(
+        src=src_c,
+        dest=dest_c,
+        src_fileitem={"storage": "local", "path": src_c.as_posix(), "size": len(payload), "fileid": f"{same_dev + 99999}:1"},
+        dest_fileitem={"storage": "local", "path": dest_c.as_posix(), "size": len(payload)},
+        title="DiffDev",
+        downloader=None,
+        download_hash=None,
+        add_download_file=False,
+    )
+
+    # D. 下载根目录 only_dl_nodev 为空且旧记录没有 fileid -> 暂停等待
+    src_d = only_dl_nodev / "NoDev.mp4"
+    dest_d = only_lib / "NoDev (2024)" / "NoDev (2024).mp4"
+    hid_d = _seed_history(
+        src=src_d,
+        dest=dest_d,
+        src_fileitem={"storage": "local", "path": src_d.as_posix(), "size": len(payload)},
+        dest_fileitem={"storage": "local", "path": dest_d.as_posix(), "size": len(payload)},
+        title="NoDev",
+        downloader=None,
+        download_hash=None,
+        add_download_file=False,
+    )
+
+    qb = _FakeQbClient()
+    qb.add_torrent(thash="h-only-a", name="OnlyFilm", save_path=(tmp_path / "dl-keep").as_posix(), files=[{"id": 0, "name": "OnlyFilm/OnlyFilm.mp4", "size": len(payload), "priority": 1}])
+    helper = _FakeDownloaderHelper()
+    helper.register("qb", "qbittorrent", qb)
+    mgr, _ = _make_manager(
+        helper,
+        roots=[only_lib.as_posix(), (tmp_path / "dl-keep").as_posix(), only_dl_same.as_posix(), only_dl_diff.as_posix(), only_dl_nodev.as_posix()],
+    )
+
+    mgr.handle_events("id:srv1", [
+        _make_event(event_id="ev-only-a", cursor=1, plex_path="/plex/OnlyFilm (2024)/OnlyFilm (2024).mp4", size=len(payload)),
+        _make_event(event_id="ev-only-b", cursor=2, plex_path="/plex/SameDev (2024)/SameDev (2024).mp4", size=len(payload)),
+        _make_event(event_id="ev-only-c", cursor=3, plex_path="/plex/DiffDev (2024)/DiffDev (2024).mp4", size=len(payload)),
+        _make_event(event_id="ev-only-d", cursor=4, plex_path="/plex/NoDev (2024)/NoDev (2024).mp4", size=len(payload)),
+    ])
+    assert not src_a.exists() and "h-only-a" not in qb.torrents and TransferHistoryOper().get(hid_a) is None
+    assert TransferHistoryOper().get(hid_b) is None
+    assert TransferHistoryOper().get(hid_c) is not None and TransferHistoryOper().get(hid_d) is not None
+    assert len(mgr.get_status().tasks) == 2
+
+
+def test_strm_delete_in_separate_library_skips_silently_when_local_record_present(tmp_path: Path) -> None:
+    """修补 1：分库删 STRM 且对上的成功记录里有本地目标仍在磁盘时，不动源与种，安静结束不进需要处理也不进动态。"""
+    dl_root = tmp_path / "dl"
+    local_lib = tmp_path / "media" / "local" / "movies"
+    local_lib.mkdir(parents=True)
+    payload = b"separate-lib-video-bytes"
+
+    # Case A: 只有本地一条整理记录（本地目标仍在磁盘）
+    s_a = dl_root / "a" / "OnlyLocalRec.mp4"
+    d_a = local_lib / "OnlyLocalRec (2024)" / "OnlyLocalRec (2024).mp4"
+    _write_file(s_a, payload)
+    _write_file(d_a, payload)
+    hid_a = _seed_history(src=s_a, dest=d_a, title="OnlyLocalRec", downloader="qb", download_hash="h-sep-a")
+
+    # Case B: 同时存在本地记录（目标仍在磁盘）与网盘 u115 记录
+    s_b_loc = dl_root / "b-loc" / "BothRecs.mp4"
+    s_b_cloud = dl_root / "b-cloud" / "BothRecs.mkv"
+    d_b_loc = local_lib / "BothRecs (2024)" / "BothRecs (2024).mp4"
+    _write_file(s_b_loc, payload)
+    _write_file(s_b_cloud, payload)
+    _write_file(d_b_loc, payload)
+    hid_b_loc = _seed_history(src=s_b_loc, dest=d_b_loc, title="BothRecs", downloader="qb", download_hash="h-sep-b-loc")
+    hid_b_cloud = _seed_history(
+        src=s_b_cloud,
+        dest=Path("/115/movies/BothRecs (2024)/BothRecs (2024).mkv"),
+        dest_storage="u115",
+        dest_fileitem={"storage": "u115", "path": "/115/movies/BothRecs (2024)/BothRecs (2024).mkv", "size": len(payload)},
+        title="BothRecs", downloader="qb", download_hash="h-sep-b-cloud",
+    )
+
+    qb = _FakeQbClient()
+    qb.add_torrent(thash="h-sep-a", name="OnlyLocalRec.mp4", save_path=(dl_root / "a").as_posix(), files=[{"id": 0, "name": "OnlyLocalRec.mp4", "size": len(payload), "priority": 1}])
+    qb.add_torrent(thash="h-sep-b-loc", name="BothRecs.mp4", save_path=(dl_root / "b-loc").as_posix(), files=[{"id": 0, "name": "BothRecs.mp4", "size": len(payload), "priority": 1}])
+    qb.add_torrent(thash="h-sep-b-cloud", name="BothRecs.mkv", save_path=(dl_root / "b-cloud").as_posix(), files=[{"id": 0, "name": "BothRecs.mkv", "size": len(payload), "priority": 1}])
+    helper = _FakeDownloaderHelper()
+    helper.register("qb", "qbittorrent", qb)
+    mgr, _ = _make_manager(helper, roots=[dl_root.as_posix(), local_lib.as_posix()])
+
+    # 分库删 STRM 时 Cirvel 的 remaining_parts 为空
+    mgr.handle_events("id:srv1", [
+        _make_event(event_id="ev-sep-a", cursor=1, plex_path="/plex/strm/OnlyLocalRec (2024)/OnlyLocalRec (2024).strm", size=None, kind="strm", remaining_parts=[]),
+        _make_event(event_id="ev-sep-b", cursor=2, plex_path="/plex/strm/BothRecs (2024)/BothRecs (2024).strm", size=len(payload), kind="strm", remaining_parts=[]),
+    ])
+    assert s_a.exists() and d_a.exists() and "h-sep-a" in qb.torrents and TransferHistoryOper().get(hid_a) is not None
+    assert s_b_loc.exists() and s_b_cloud.exists() and d_b_loc.exists()
+    assert "h-sep-b-loc" in qb.torrents and "h-sep-b-cloud" in qb.torrents
+    assert TransferHistoryOper().get(hid_b_loc) is not None and TransferHistoryOper().get(hid_b_cloud) is not None
+    status = mgr.get_status()
+    assert status.tasks == [] and status.attention_items == [] and status.recent_activities == []
+
+
+def test_season_pack_keep_records_remaining_videos_in_recent_without_attention(tmp_path: Path) -> None:
+    """修补 2：整季包删一集留种不进需要处理（无 remain-video 提示），剩余视频名称写入本次最近动态。"""
+    dl_root = tmp_path / "dl"
+    lib_root = tmp_path / "media" / "tv"
+    lib_root.mkdir(parents=True)
+    pack = dl_root / "qb" / "MultiEp.S01"
+    eps = ["E01.mp4", "E02.mp4", "E03.mp4", "E04.mp4", "E05.mp4"]
+    files = []
+    for idx, name in enumerate(eps):
+        p = pack / name
+        _write_file(p, f"body-{idx}".encode() * 200)
+        files.append({"id": idx, "name": f"MultiEp.S01/{name}", "size": p.stat().st_size, "priority": 1})
+    d1 = lib_root / "MultiEp (2025)" / "Season 01" / "MultiEp - S01E01.mp4"
+    _write_file(d1, (pack / "E01.mp4").read_bytes())
+    _seed_history(src=pack / "E01.mp4", dest=d1, mtype="电视剧", title="MultiEp", seasons="S01", episodes="E01", downloader="qb", download_hash="h-mep")
+    d1.unlink()
+
+    qb = _FakeQbClient()
+    qb.add_torrent(thash="h-mep", name="MultiEp.S01", save_path=(dl_root / "qb").as_posix(), files=files)
+    helper = _FakeDownloaderHelper()
+    helper.register("qb", "qbittorrent", qb)
+    mgr, _ = _make_manager(helper, roots=[dl_root.as_posix(), lib_root.as_posix()])
+
+    mgr.handle_events("id:srv1", [_make_event(event_id="ev-mep-1", plex_path="/plex/MultiEp (2025)/Season 01/MultiEp - S01E01.mp4", size=files[0]["size"], item_type="episode", show_title="MultiEp", season=1, episode=1)])
+    status = mgr.get_status()
+    assert status.attention_items == []
+    assert len(status.recent_activities) == 1
+    summary = status.recent_activities[0].summary
+    assert "E02.mp4" in summary and "E03.mp4" in summary and "E04.mp4" in summary and "4 个视频" in summary
 
 
 def test_history_deleted_cleans_rule4_cross_seed_copy_via_download_deleted_snapshot(tmp_path: Path) -> None:
