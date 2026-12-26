@@ -23,6 +23,7 @@ from requests.adapters import BaseAdapter
 import app.plugins.cirvel as cirvel_mod
 from app.plugins.cirvel import Cirvel
 from app.plugins.cirvel.client import CirvelHttpClient
+from app.plugins.cirvel.schemas import CleanupTaskActionRequest, IntegrationEvent, IntegrationEventItem, IntegrationEventPart
 from app.runtime.event.binding import EventHandlerBinding
 from app.runtime.loop import main_loop_registry
 from app.schemas.event import HistoryDeletedEventData
@@ -133,12 +134,19 @@ def test_out_of_box_status_page_copy_and_clone_rejection() -> None:
             if path == "/library/sections":
                 return 401, {}
             return 404, {}
+        if host == "plex-plain":
+            if path == "/identity":
+                return 200, {"MediaContainer": {"machineIdentifier": "id-plain"}}
+            if path == "/library/sections":
+                return 200, {"MediaContainer": {"Directory": []}}
+            return 404, {}
         return 404, {}
 
     plugin, _adapter, _store = _make_plugin(handler)
     ms_configs = {
         "CirvelSrv": MediaServerConf(name="CirvelSrv", type="plex", enabled=True, config={"host": "http://plex-ok:32400/web?X-Plex-Token=URL_SECRET", "token": "SECRET_1"}),
         "LegacySrv": MediaServerConf(name="LegacySrv", type="plex", enabled=True, config={"host": "http://plex-bad:32400", "token": "SECRET_2"}),
+        "PlainPlex": MediaServerConf(name="PlainPlex", type="plex", enabled=True, config={"host": "http://plex-plain:32400", "token": "SECRET_3"}),
     }
 
     with patch("app.plugins.cirvel.MediaServerHelper") as mock_ms:
@@ -151,11 +159,12 @@ def test_out_of_box_status_page_copy_and_clone_rejection() -> None:
             resp = plugin.api_refresh()
             assert resp.success is True and resp.data is not None
             raw_json = resp.model_dump_json()
-            assert "SECRET_1" not in raw_json and "SECRET_2" not in raw_json and "URL_SECRET" not in raw_json
+            assert "SECRET_1" not in raw_json and "SECRET_2" not in raw_json and "SECRET_3" not in raw_json and "URL_SECRET" not in raw_json
 
             page_text = "\n".join(el["props"]["text"] for el in plugin.get_page())
             assert "LegacySrv" in page_text and "令牌" in page_text
-            for forbidden in ("支持事件同步", "请刷新", "点击刷新", "重新刷新", "刷新状态", "手动删除", "脱钩", "卡住", "24 小时", "；", ";"):
+            assert "PlainPlex" in page_text and "需要配合 Cirvel 使用" in page_text
+            for forbidden in ("官方 Plex", "支持事件同步", "请刷新", "点击刷新", "重新刷新", "刷新状态", "手动删除", "脱钩", "卡住", "24 小时", "；", ";"):
                 assert forbidden not in page_text
         finally:
             plugin.stop_service()
@@ -438,7 +447,7 @@ def test_new_plex_protects_before_probe_finishes_directories_error_protects_and_
             # 4. 读目录配置（SystemConfigKey.Directories）抛异常：按不确定照补保护
             ms_holder["configs"] = {}
             plugin.systemconfig.get.side_effect = RuntimeError("db unavailable")
-            ok, _, _, _ = plugin._snapshot_host_config()
+            ok, *_ = plugin._snapshot_host_config()
             assert ok is False
             plugin._sync_configured_servers()
             plugin._publish_context()
@@ -554,7 +563,8 @@ def test_linked_cleanup_toggle_cursor_lifecycle_dedup_and_async_callbacks() -> N
         p2.init_plugin({"enabled": True, "linked_cleanup_enabled": True})
         try:
             assert _wait_until(
-                lambda: shared_store.get("event_cursors", {}).get("id:srv-lc", {}).get("cursor") == 11,
+                lambda: shared_store.get("event_cursors", {}).get("id:srv-lc", {}).get("cursor") == 11
+                and "id:srv-lc:ev-once-11" in marked_keys,
                 timeout=5.0,
             )
             assert marked_keys == ["id:srv-lc:ev-once-11"]
@@ -598,4 +608,78 @@ def test_linked_cleanup_toggle_cursor_lifecycle_dedup_and_async_callbacks() -> N
             assert "；" not in page_text and ";" not in page_text
         finally:
             p4.stop_service()
+
+
+def test_task_retry_now_and_ignore_api_endpoints(tmp_path: Path) -> None:
+    """规则 8：插件暴露 /tasks/retry 与 /tasks/ignore 接口，支持立即重试与忽略待处理任务及提示。"""
+    from app.db.oper.downloadhistory import DownloadHistoryOper
+    from app.db.oper.transferhistory import TransferHistoryOper
+    from app.plugins.cirvel.downloader_bridge import DownloaderBridge
+    from tests.v3.cirvel.test_linked_cleanup import _FakeDownloaderHelper, _FakeQbClient, _seed_history, _write_file
+
+    TransferHistoryOper().truncate()
+    DownloadHistoryOper().truncate_files()
+    DownloadHistoryOper().truncate()
+
+    dl_root, lib_root = tmp_path / "dl", tmp_path / "media" / "movies"
+    lib_root.mkdir(parents=True)
+    s1, d1 = dl_root / "r1" / "RetryFilm.mp4", lib_root / "RetryFilm (2025)" / "RetryFilm (2025).mp4"
+    s2, d2 = dl_root / "r2" / "IgnoreFilm.mp4", lib_root / "IgnoreFilm (2025)" / "IgnoreFilm (2025).mp4"
+    _write_file(s1, b"retry-film-bytes")
+    _write_file(d1, b"retry-film-bytes")
+    _write_file(s2, b"ignore-film-bytes")
+    _write_file(d2, b"ignore-film-bytes")
+    hid1 = _seed_history(src=s1, dest=d1, title="RetryFilm", downloader="qb", download_hash="h-r1")
+    hid2 = _seed_history(src=s2, dest=d2, title="IgnoreFilm", downloader="qb", download_hash="h-r2")
+    d1.unlink()
+    d2.unlink()
+
+    qb = _FakeQbClient()
+    qb.add_torrent(thash="h-r1", name="RetryFilm.mp4", save_path=(dl_root / "r1").as_posix(), files=[{"id": 0, "name": "RetryFilm.mp4", "size": s1.stat().st_size, "priority": 1}], tags="H&R")
+    qb.add_torrent(thash="h-r2", name="IgnoreFilm.mp4", save_path=(dl_root / "r2").as_posix(), files=[{"id": 0, "name": "IgnoreFilm.mp4", "size": s2.stat().st_size, "priority": 1}], tags="H&R")
+    helper = _FakeDownloaderHelper()
+    helper.register("qb", "qbittorrent", qb)
+
+    clock_box = [1000.0]
+    store: dict[str, Any] = {}
+    plugin = Cirvel(downloader_bridge=DownloaderBridge(helper_factory=lambda: helper), clock=lambda: clock_box[0])  # type: ignore[arg-type]
+    plugin.save_data = lambda k, v, plugin_id=None: store.__setitem__(k, v)
+    plugin.get_data = lambda k=None, plugin_id=None: store.get(k) if k else dict(store)
+
+    apis = {a["path"]: a for a in plugin.get_api()}
+    assert apis["/tasks/retry"]["methods"] == ["POST"] and apis["/tasks/retry"]["auth"] == "bear"
+    assert apis["/tasks/ignore"]["methods"] == ["POST"] and apis["/tasks/ignore"]["auth"] == "bear"
+
+    with patch("app.plugins.cirvel.MediaServerHelper") as mock_ms:
+        mock_ms.return_value.get_configs.return_value = {}
+        plugin.systemconfig = MagicMock()
+        plugin.systemconfig.get.return_value = []
+        plugin.init_plugin({"enabled": True, "linked_cleanup_enabled": True})
+        try:
+            ev1 = IntegrationEvent(cursor=1, event_id="ev-api-r1", type="media.deleted", time=1766700000, item=IntegrationEventItem(type="movie", title="RetryFilm"), deleted_parts=[IntegrationEventPart(path="/plex/RetryFilm (2025)/RetryFilm (2025).mp4", kind="local", size=s1.stat().st_size)])
+            ev2 = IntegrationEvent(cursor=2, event_id="ev-api-r2", type="media.deleted", time=1766700000, item=IntegrationEventItem(type="movie", title="IgnoreFilm"), deleted_parts=[IntegrationEventPart(path="/plex/IgnoreFilm (2025)/IgnoreFilm (2025).mp4", kind="local", size=s2.stat().st_size)])
+            plugin._linked_cleanup.handle_events("id:srv1", [ev1, ev2])
+            assert len(plugin.get_status().linked_cleanup.tasks) == 2
+
+            # 1. 立即重试：去掉 H&R 后不推时钟，直接调用 api_retry_task 即可清完
+            qb.torrents["h-r1"]["tags"] = ""
+            res_retry = plugin.api_retry_task(CleanupTaskActionRequest(task_id="task:plex:id:srv1:ev-api-r1:0"))
+            assert res_retry.success is True
+            assert _wait_until(lambda: not s1.exists() and TransferHistoryOper().get(hid1) is None, timeout=5.0)
+            assert "h-r1" not in qb.torrents
+
+            # 2. 忽略：移出任务且标记事件已处理，重放同一事件不再重建，源文件与记录保留
+            res_ignore = plugin.api_ignore_task(CleanupTaskActionRequest(task_id="plex:id:srv1:ev-api-r2:0"))
+            assert res_ignore.success is True
+            assert s2.exists() and "h-r2" in qb.torrents and TransferHistoryOper().get(hid2) is not None
+            assert plugin.get_status().linked_cleanup.tasks == []
+            assert plugin._linked_cleanup.accept_events("id:srv1", [ev2]) == 0
+
+            # 3. 忽略非任务提示与未知标识
+            plugin._linked_cleanup.executor.add_attention(item_id="dl-offline:tr", title="下载器 tr", reason="离线", retryable=False)
+            assert plugin.api_ignore_task(CleanupTaskActionRequest(task_id="dl-offline:tr")).success is True
+            assert plugin.api_retry_task(CleanupTaskActionRequest(task_id="missing-id")).success is False
+            assert plugin.api_ignore_task(CleanupTaskActionRequest(task_id="missing-id")).success is False
+        finally:
+            plugin.stop_service()
 

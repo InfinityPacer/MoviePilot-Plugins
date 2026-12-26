@@ -90,31 +90,100 @@ def test_appended_downloading_episode_with_tmp_ext_keeps_torrent(tmp_path: Path)
 
 
 def test_short_transferred_episode_kept_while_untransferred_extras_cleaned(tmp_path: Path) -> None:
-    """回退反证：大小不到一半但有成功整理记录的短正片必须保留种子；无整理记录的样片/特典不拦移除。"""
+    """规则 7：有成功整理记录的短正片与超十分之一未整理普通视频均保留种子；命中屏蔽词、常见花絮名或不到十分之一的未整理视频不拦移除。"""
     dl_root = tmp_path / "dl"
     lib_root = tmp_path / "media" / "tv"
     lib_root.mkdir(parents=True)
 
+    # 1. 不到十分之一但有成功整理记录的短正片 -> 必须保留种子
     pack = dl_root / "qb" / "ShortEp.S01"
     e1, e2_short = pack / "E01.mp4", pack / "E02.mp4"
     _write_file(e1, b"A" * 4000)
-    _write_file(e2_short, b"B" * 1000)  # < 4000 / 2，但有成功整理记录 -> 仍是正片！
+    _write_file(e2_short, b"B" * 200)  # < 4000 / 10，但有成功整理记录 -> 仍是正片
     d1 = lib_root / "ShortEp (2025)" / "Season 01" / "ShortEp - S01E01.mp4"
     d2 = lib_root / "ShortEp (2025)" / "Season 01" / "ShortEp - S01E02.mp4"
     _write_file(d1, b"A" * 4000)
-    _write_file(d2, b"B" * 1000)
+    _write_file(d2, b"B" * 200)
     _seed_history(src=e1, dest=d1, mtype="电视剧", title="ShortEp", seasons="S01", episodes="E01", downloader="qb", download_hash="h-short")
     _seed_history(src=e2_short, dest=d2, mtype="电视剧", title="ShortEp", seasons="S01", episodes="E02", downloader="qb", download_hash="h-short")
     d1.unlink()
 
+    # 2. 未整理但名字普通且大小占 20%（> 1/10，原 1/2 会误判）-> 现在仍算正片，保留种子
+    pack2 = dl_root / "qb" / "QuarterEp.S01"
+    q1, q2 = pack2 / "E01.mp4", pack2 / "E02.mp4"
+    _write_file(q1, b"Q" * 4000)
+    _write_file(q2, b"R" * 800)  # 20% >= 10%，且名字普通
+    dq1 = lib_root / "QuarterEp (2025)" / "Season 01" / "QuarterEp - S01E01.mp4"
+    _write_file(dq1, b"Q" * 4000)
+    _seed_history(src=q1, dest=dq1, mtype="电视剧", title="QuarterEp", seasons="S01", episodes="E01", downloader="qb", download_hash="h-quarter")
+    dq1.unlink()
+
+    # 3. 命中 TransferExcludeWords、常见花絮目录名与不到十分之一的未整理视频 -> 均不算正片，移除种子并清干净
+    pack3 = dl_root / "qb" / "BonusFilm"
+    bf_main = pack3 / "BonusFilm.mp4"
+    bf_word = pack3 / "BonusFilm.导演访谈.mp4"      # 占 30%，命中用户整理屏蔽词「导演访谈」
+    bf_dir = pack3 / "SPs" / "NCOP01.mkv"           # 占 30%，命中常见花絮目录名 SPs
+    bf_tiny = pack3 / "clip_99.mp4"                 # 占 5%（< 1/10）
+    _write_file(bf_main, b"M" * 4000)
+    _write_file(bf_word, b"W" * 1200)
+    _write_file(bf_dir, b"D" * 1200)
+    _write_file(bf_tiny, b"T" * 200)
+    dbf = lib_root / "BonusFilm (2025)" / "BonusFilm (2025).mp4"
+    _write_file(dbf, b"M" * 4000)
+    _seed_history(src=bf_main, dest=dbf, title="BonusFilm", downloader="qb", download_hash="h-bonus")
+    dbf.unlink()
+
     qb = _FakeQbClient()
-    qb.add_torrent(thash="h-short", name="ShortEp.S01", save_path=(dl_root / "qb").as_posix(), files=[{"id": 0, "name": "ShortEp.S01/E01.mp4", "size": 4000, "priority": 1}, {"id": 1, "name": "ShortEp.S01/E02.mp4", "size": 1000, "priority": 1}])
+    qb.add_torrent(thash="h-short", name="ShortEp.S01", save_path=(dl_root / "qb").as_posix(), files=[{"id": 0, "name": "ShortEp.S01/E01.mp4", "size": 4000, "priority": 1}, {"id": 1, "name": "ShortEp.S01/E02.mp4", "size": 200, "priority": 1}])
+    qb.add_torrent(thash="h-quarter", name="QuarterEp.S01", save_path=(dl_root / "qb").as_posix(), files=[{"id": 0, "name": "QuarterEp.S01/E01.mp4", "size": 4000, "priority": 1}, {"id": 1, "name": "QuarterEp.S01/E02.mp4", "size": 800, "priority": 1}])
+    qb.add_torrent(
+        thash="h-bonus", name="BonusFilm", save_path=(dl_root / "qb").as_posix(),
+        files=[
+            {"id": 0, "name": "BonusFilm/BonusFilm.mp4", "size": 4000, "priority": 1},
+            {"id": 1, "name": "BonusFilm/BonusFilm.导演访谈.mp4", "size": 1200, "priority": 1},
+            {"id": 2, "name": "BonusFilm/SPs/NCOP01.mkv", "size": 1200, "priority": 1},
+            {"id": 3, "name": "BonusFilm/clip_99.mp4", "size": 200, "priority": 1},
+        ],
+    )
     helper = _FakeDownloaderHelper()
     helper.register("qb", "qbittorrent", qb)
+    mgr, _ = _make_manager(helper, exclude_words=["导演访谈"])
+
+    mgr.handle_events("id:srv1", [
+        _make_event(event_id="ev-short", cursor=1, plex_path="/plex/ShortEp (2025)/Season 01/ShortEp - S01E01.mp4", size=4000, item_type="episode", show_title="ShortEp", season=1, episode=1),
+        _make_event(event_id="ev-quarter", cursor=2, plex_path="/plex/QuarterEp (2025)/Season 01/QuarterEp - S01E01.mp4", size=4000, item_type="episode", show_title="QuarterEp", season=1, episode=1),
+        _make_event(event_id="ev-bonus", cursor=3, plex_path="/plex/BonusFilm (2025)/BonusFilm (2025).mp4", size=4000),
+    ])
+    assert not e1.exists() and e2_short.exists() and "h-short" in qb.torrents
+    assert not q1.exists() and q2.exists() and "h-quarter" in qb.torrents
+    assert not pack3.exists() and "h-bonus" not in qb.torrents
+
+
+def test_unmatched_history_goes_to_recent_merged_per_request_not_attention() -> None:
+    """规则 9：没有整理记录的写进最近动态，同一次删除请求合成一条，不进需要处理。"""
+    helper = _FakeDownloaderHelper()
     mgr, _ = _make_manager(helper)
 
-    mgr.handle_events("id:srv1", [_make_event(event_id="ev-short", plex_path="/plex/ShortEp (2025)/Season 01/ShortEp - S01E01.mp4", size=4000, item_type="episode", show_title="ShortEp", season=1, episode=1)])
-    assert not e1.exists() and e2_short.exists() and "h-short" in qb.torrents
+    def mk(ev_id: str, req_id: str, path: str, ep: int) -> IntegrationEvent:
+        return IntegrationEvent(
+            cursor=ep, event_id=ev_id, type="media.deleted", time=1766700000, request_id=req_id,
+            item=IntegrationEventItem(type="episode", title=f"E0{ep}", show_title="UnmatchedShow", season=1, episode=ep, library_id="1"),
+            deleted_parts=[IntegrationEventPart(path=path, kind="local", size=1000)],
+        )
+
+    mgr.handle_events("id:srv1", [
+        mk("ev-u1", "req-season-del", "/plex/UnmatchedShow (2025)/Season 01/S01E01.mp4", 1),
+        mk("ev-u2", "req-season-del", "/plex/UnmatchedShow (2025)/Season 01/S01E02.mp4", 2),
+        mk("ev-u3", "req-season-del", "/plex/UnmatchedShow (2025)/Season 01/S01E03.mp4", 3),
+        mk("ev-u4", "req-other-del", "/plex/OtherUnmatched (2025)/Season 01/S01E01.mp4", 4),
+    ])
+    status = mgr.get_status()
+    assert status.attention_items == []
+    assert len(status.recent_activities) == 2
+    by_req = {a.activity_id: a for a in status.recent_activities}
+    assert by_req["unmatched:id:srv1:req-season-del"].item_count == 3
+    assert "3" in by_req["unmatched:id:srv1:req-season-del"].summary
+    assert by_req["unmatched:id:srv1:req-other-del"].item_count == 1
 
 
 def test_other_downloader_offline_still_cleans_primary_and_notes_offline(tmp_path: Path) -> None:

@@ -1,8 +1,8 @@
 """
 Cirvel MoviePilot V3 插件主入口。
 
-复用 MoviePilot 中已启用的全部 Plex 配置，识别官方 Plex 与 Cirvel，
-在整理历史删除后保护混合库中的 STRM 版本、观看进度、手选海报与自定义信息，
+配合 Cirvel 使用，复用 MoviePilot 中已启用的全部 Plex 配置，
+在整理历史删除后保护混合库中的 STRM 版本、观看进度、手选海报与自定义信息并触发局部扫描，
 并在用户启用「联动清理」后同步清理整理记录、本地源文件与主辅种。
 """
 
@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
 from app import schemas as host_schemas
 from app.schemas.system import MediaServerConf, TransferDirectoryConf
@@ -19,7 +19,7 @@ from app.schemas.types import EventType, SystemConfigKey
 from app.sdk.events import Event, eventmanager
 from app.sdk.logging import logger
 from app.sdk.plugin import _PluginBase
-from app.sdk.services import MediaServerHelper
+from app.sdk.services import DownloaderHelper, MediaServerHelper
 
 from .client import (
     SUPPORTED_SECTION_TYPES,
@@ -33,7 +33,7 @@ from .delete_sync import CachedLibraryContext, DeleteSyncManager, supports_histo
 from .downloader_bridge import DownloaderBridge
 from .event_poller import IntegrationEventPoller
 from .linked_cleanup import DEFAULT_PROTECTED_TAGS, LinkedCleanupManager, format_size, parse_protected_tags
-from .schemas import CirvelStatusData, HostCompatStatus, IntegrationEvent, PlexServerStatus
+from .schemas import CirvelStatusData, CleanupTaskActionRequest, HostCompatStatus, IntegrationEvent, PlexServerStatus
 
 _DATA_KEY_LIBRARY_CACHE = "library_cache"
 _DATA_KEY_PENDING_CLEANUPS = "pending_cleanups"
@@ -50,18 +50,18 @@ _PENDING_LIB_REFRESH_COOLDOWN_SECONDS = 15.0
 _PAGE_MAX_ITEMS = 10
 
 _SERVER_KIND_LABELS: dict[str, str] = {
-    "official_plex": "官方 Plex",
     "cirvel_legacy": "旧版 Cirvel",
     "cirvel_integration": "Cirvel",
+    "not_cirvel": "非 Cirvel 服务",
     "unknown": "暂时无法识别",
 }
 
 
 class Cirvel(_PluginBase):
-    """Cirvel 联动插件：装上即可直接复用现有 Plex 配置，无需填写任何目录。"""
+    """Cirvel 联动插件：配合 Cirvel 使用，复用现有 Plex 配置，无需填写任何目录。"""
 
     plugin_name = "Cirvel"
-    plugin_desc = "复用现有 Plex 配置，整理历史删除时保住混合库 STRM、观看进度与海报，支持可选联动清理记录、源文件与主辅种。"
+    plugin_desc = "配合 Cirvel 使用，复用现有 Plex 配置，整理历史删除时保住混合库 STRM 并触发局部扫描，支持可选联动清理记录、源文件与主辅种。"
     plugin_icon = "https://raw.githubusercontent.com/InfinityPacer/MoviePilot-Plugins/main/icons/Plex_A.png"
     plugin_version = "0.1.0"
     plugin_author = "InfinityPacer"
@@ -90,6 +90,8 @@ class Cirvel(_PluginBase):
         self._servers: dict[str, PlexServerStatus] = {}
         self._endpoints: dict[str, PlexServerEndpoint] = {}
         self._configured_roots: tuple[str, ...] = ()
+        self._download_roots: tuple[str, ...] = ()
+        self._directory_media_types: tuple[tuple[str, Literal["movie", "show"]], ...] = ()
         self._config_read_error = False
         self._last_config_sig: Optional[tuple[Any, ...]] = None
 
@@ -107,10 +109,11 @@ class Cirvel(_PluginBase):
             wake_worker=self._wake_worker,
             clock=self._clock,
         )
-        self._poller.register_consumer(self._accept_cirvel_events)
         self._linked_cleanup = LinkedCleanupManager(
             downloader_bridge=downloader_bridge,
             servers_provider=self._get_servers_snapshot,
+            roots_provider=self._get_cleanup_roots,
+            exclude_words_provider=self._get_transfer_exclude_words,
             save_tasks=lambda payload: self.save_data(_DATA_KEY_CLEANUP_TASKS, payload),
             save_processed_events=lambda payload: self.save_data(_DATA_KEY_PROCESSED_EVENT_IDS, payload),
             save_download_deleted=lambda payload: self.save_data(_DATA_KEY_DOWNLOAD_DELETED, payload),
@@ -214,7 +217,23 @@ class Cirvel(_PluginBase):
                 "endpoint": self.api_refresh,
                 "methods": ["POST"],
                 "auth": "bear",
-                "summary": "立即刷新 Plex 识别与媒体库目录信息",
+                "summary": "立即刷新服务器识别与媒体库目录信息",
+                "response_model": host_schemas.Response[CirvelStatusData],
+            },
+            {
+                "path": "/tasks/retry",
+                "endpoint": self.api_retry_task,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "立即重试指定联动清理任务",
+                "response_model": host_schemas.Response[CirvelStatusData],
+            },
+            {
+                "path": "/tasks/ignore",
+                "endpoint": self.api_ignore_task,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "忽略指定联动清理任务或待处理事项",
                 "response_model": host_schemas.Response[CirvelStatusData],
             },
         ]
@@ -264,7 +283,7 @@ class Cirvel(_PluginBase):
                                         "props": {
                                             "model": "linked_cleanup_enabled",
                                             "label": "联动清理",
-                                            "hint": "在 Plex 删除本地版本后清理整理记录、源文件与主辅种，在历史页删源文件时同步收尾同目录辅种",
+                                            "hint": "在 Plex 删除本地版本或唯一 STRM 后清理整理记录、源文件与主辅种，在历史页删源文件时同步收尾相关辅种",
                                             "persistent-hint": True,
                                         },
                                     }
@@ -330,6 +349,9 @@ class Cirvel(_PluginBase):
                 add("info", "尚未检测到启用的 Plex 服务器。请先在 MoviePilot 的「媒体服务器」设置里添加并启用 Plex，插件会自动识别。")
         else:
             for srv in status.servers:
+                if srv.kind == "not_cirvel":
+                    add("warning", f"{srv.name}：当前连接的不是 Cirvel，本插件需要配合 Cirvel 使用。")
+                    continue
                 label = _SERVER_KIND_LABELS.get(srv.kind, "暂时无法识别")
                 ver = f" {srv.cirvel_version}" if srv.cirvel_version else ""
                 multi = sum(1 for lib in srv.libraries if lib.is_multi_root and lib.type in SUPPORTED_SECTION_TYPES)
@@ -404,6 +426,29 @@ class Cirvel(_PluginBase):
         with self._state_lock:
             return tuple(s.model_copy(deep=True) for s in self._servers.values())
 
+    def _get_cleanup_roots(self) -> tuple[str, ...]:
+        with self._state_lock:
+            combined = list(dict.fromkeys((*self._configured_roots, *self._download_roots)))
+        try:
+            for conf in DownloaderHelper().get_configs().values():
+                for mapping in (conf.path_mapping or ()):
+                    if isinstance(mapping, (list, tuple)) and mapping and isinstance(mapping[0], str):
+                        raw = mapping[0].strip()
+                        if raw.startswith("/") and (norm := normalize_posix_path(raw)) and norm not in combined:
+                            combined.append(norm)
+        except Exception:  # noqa: BLE001
+            pass
+        return tuple(combined)
+
+    def _get_transfer_exclude_words(self) -> list[str]:
+        try:
+            raw = self.systemconfig.get(SystemConfigKey.TransferExcludeWords)
+        except Exception:  # noqa: BLE001
+            return []
+        if isinstance(raw, list):
+            return [str(w).strip() for w in raw if str(w or "").strip()]
+        return []
+
     def _accept_cirvel_events(self, server_key: str, events: list[IntegrationEvent]) -> None:
         self._linked_cleanup.accept_events(server_key, events)
 
@@ -428,6 +473,26 @@ class Cirvel(_PluginBase):
         if not self.is_clone:
             self.refresh_servers_and_libraries()
         return host_schemas.Response(success=True, message="已刷新", data=self.get_status())
+
+    def api_retry_task(self, request: CleanupTaskActionRequest) -> host_schemas.Response[CirvelStatusData]:
+        if self.is_clone or not self._enabled or not self._linked_cleanup.enabled:
+            return host_schemas.Response(success=False, message="联动清理未启用，无法重试", data=self.get_status())
+        ok = self._linked_cleanup.retry_task_now(request.task_id)
+        return host_schemas.Response(
+            success=ok,
+            message="已安排立即重试" if ok else "未找到对应的待处理任务",
+            data=self.get_status(),
+        )
+
+    def api_ignore_task(self, request: CleanupTaskActionRequest) -> host_schemas.Response[CirvelStatusData]:
+        if self.is_clone:
+            return host_schemas.Response(success=False, message="不支持分身操作", data=self.get_status())
+        ok = self._linked_cleanup.ignore_task(request.task_id)
+        return host_schemas.Response(
+            success=ok,
+            message="已忽略该项" if ok else "未找到对应的待处理项",
+            data=self.get_status(),
+        )
 
     @eventmanager.register(EventType.DownloadDeleted)
     async def on_download_deleted(self, event: Event) -> None:
@@ -460,7 +525,9 @@ class Cirvel(_PluginBase):
             except RuntimeError:
                 return
 
-    def _snapshot_host_config(self) -> tuple[bool, list[PlexServerEndpoint], tuple[str, ...], tuple[Any, ...]]:
+    def _snapshot_host_config(
+        self,
+    ) -> tuple[bool, list[PlexServerEndpoint], tuple[str, ...], tuple[str, ...], tuple[tuple[str, Literal["movie", "show"]], ...], tuple[Any, ...]]:
         ok = True
         try:
             raw_ms = MediaServerHelper().get_configs()
@@ -473,6 +540,8 @@ class Cirvel(_PluginBase):
             plex_confs, ok = [], False
 
         roots: list[str] = []
+        dl_roots: list[str] = []
+        dir_types: list[tuple[str, Literal["movie", "show"]]] = []
         try:
             raw_dirs = self.systemconfig.get(SystemConfigKey.Directories) or []
             for item in raw_dirs if isinstance(raw_dirs, list) else ():
@@ -482,8 +551,18 @@ class Cirvel(_PluginBase):
                     continue
                 if conf.library_path and (conf.library_storage or "local").strip() == "local":
                     norm = normalize_posix_path(conf.library_path)
-                    if norm and norm not in roots:
-                        roots.append(norm)
+                    if norm:
+                        if norm not in roots:
+                            roots.append(norm)
+                        mt = str(conf.media_type or "").strip().lower()
+                        if mt in {"电影", "movie"} and (norm, "movie") not in dir_types:
+                            dir_types.append((norm, "movie"))
+                        elif mt in {"电视剧", "show", "tv"} and (norm, "show") not in dir_types:
+                            dir_types.append((norm, "show"))
+                if conf.download_path and (conf.storage or "local").strip() == "local":
+                    dnorm = normalize_posix_path(conf.download_path)
+                    if dnorm and dnorm not in dl_roots:
+                        dl_roots.append(dnorm)
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"Cirvel 读取目录配置失败：{exc}")
             ok = False
@@ -496,17 +575,19 @@ class Cirvel(_PluginBase):
             )
             for c in plex_confs
         ]
-        t_roots = tuple(roots)
-        sig = (ok, tuple((ep.name, ep.host, ep.token) for ep in endpoints), t_roots)
-        return ok, endpoints, t_roots, sig
+        t_roots, t_dl_roots, t_dir_types = tuple(roots), tuple(dl_roots), tuple(dir_types)
+        sig = (ok, tuple((ep.name, ep.host, ep.token) for ep in endpoints), t_roots, t_dl_roots, t_dir_types)
+        return ok, endpoints, t_roots, t_dl_roots, t_dir_types, sig
 
     def _sync_configured_servers(self) -> tuple[bool, list[PlexServerEndpoint]]:
-        ok, endpoints, roots, sig = self._snapshot_host_config()
+        ok, endpoints, roots, dl_roots, dir_types, sig = self._snapshot_host_config()
         with self._state_lock:
             self._config_read_error, self._last_config_sig = not ok, sig
             if not ok:
                 return False, list(self._endpoints.values())
             self._configured_roots = roots
+            self._download_roots = dl_roots
+            self._directory_media_types = dir_types
             active = {ep.name for ep in endpoints}
             for ep in endpoints:
                 self._endpoints[ep.name] = ep
@@ -545,8 +626,9 @@ class Cirvel(_PluginBase):
         with self._state_lock:
             servers = tuple(s.model_copy(deep=True) for s in self._servers.values())
             roots = self._configured_roots
+            dir_types = self._directory_media_types
             cfg_err = self._config_read_error
-        self._delete_sync.update_context(CachedLibraryContext(servers, roots, cfg_err))
+        self._delete_sync.update_context(CachedLibraryContext(servers, roots, cfg_err, dir_types))
 
     def refresh_servers_and_libraries(self, *, should_stop: Any = lambda: False) -> CirvelStatusData:
         """串行刷新全部已启用 Plex 的识别与多目录概况；读完配置立即先发布快照消除空档。"""

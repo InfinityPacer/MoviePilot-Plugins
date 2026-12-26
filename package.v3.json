@@ -49,7 +49,7 @@
     },
     "Cirvel": {
         "name": "Cirvel",
-        "description": "复用现有 Plex 配置，整理历史删除时保住混合库 STRM、观看进度与海报，支持可选联动清理记录、源文件与主辅种。",
+        "description": "配合 Cirvel 使用，复用现有 Plex 配置，整理历史删除时保住混合库 STRM 并触发局部扫描，支持可选联动清理记录、源文件与主辅种。",
         "labels": "Plex,Cirvel",
         "version": "0.1.0",
         "icon": "https://raw.githubusercontent.com/InfinityPacer/MoviePilot-Plugins/main/icons/Plex_A.png",
@@ -57,7 +57,7 @@
         "level": 1,
         "system_version": ">=3.0.0",
         "history": {
-            "v0.1.0": "首次发布。自动复用 MoviePilot 中已启用的全部 Plex 服务器，无需填写任何目录，支持识别官方 Plex 与 Cirvel，在整理历史删除后保护混合库 STRM，并支持可选联动清理记录、本地源文件与主辅种。"
+            "v0.1.0": "首次发布。配合 Cirvel 使用，自动复用 MoviePilot 中已启用的全部 Plex 配置，无需填写任何目录，在整理历史删除后按需保护混合库 STRM 并触发局部扫描，并支持可选联动清理记录、本地源文件与主辅种。"
         },
         "release": true
     },

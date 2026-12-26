@@ -20,6 +20,7 @@ from typing import Any, Optional
 from app.plugins.cirvel.client import ActivePlexPart, PlexClientError, PlexServerEndpoint
 from app.plugins.cirvel.delete_sync import (
     SCAN_SETTLE_SECONDS,
+    UNFOUND_SETTLE_SECONDS,
     CachedLibraryContext,
     DeleteSyncManager,
     match_part_to_mp_dir,
@@ -109,11 +110,13 @@ def _ctx(
     *,
     roots: tuple[str, ...] = (),
     config_read_error: bool = False,
+    dir_types: tuple[tuple[str, Any], ...] = (),
 ) -> CachedLibraryContext:
     return CachedLibraryContext(
         servers=tuple(servers),
         configured_local_roots=roots,
         config_read_error=config_read_error,
+        directory_media_types=dir_types,
     )
 
 
@@ -128,7 +131,7 @@ def _srv(
     return PlexServerStatus(
         name=name,
         host=host,
-        kind="official_plex",
+        kind="cirvel_integration",
         server_id=f"id-{name}",
         libraries=libraries,
         libraries_synced_at=synced_at,
@@ -207,7 +210,7 @@ def test_legacy_history_without_storage_field_defaults_to_local_and_ignores_musi
     mgr = DeleteSyncManager(client=client, save_pending=lambda _: None, wake_worker=lambda: None)  # type: ignore[arg-type]
     mgr.start(active=True)
     try:
-        # 只有单目录影视库、多目录音乐库与多目录照片库：不需要保护
+        # 只有单目录影视库、多目录音乐库与多目录照片库：不补空文件夹，但删除成功仍发局部扫描
         mgr.update_context(
             _ctx(
                 [
@@ -222,11 +225,14 @@ def test_legacy_history_without_storage_field_defaults_to_local_and_ignores_musi
                 ]
             )
         )
-        assert mgr.plan_event({"dest": "/mp/movies/A/A.mp4", "destination_status": "deleted"}) is None
+        plan_single = mgr.plan_event({"dest": "/mp/movies/A/A.mp4", "destination_status": "deleted"})
+        assert plan_single is not None and plan_single.allow_recreate is False
+        assert mgr.plan_event({"dest": "/mp/movies/A/A.mp4", "destination_status": "failed"}) is None
 
         # 读配置出错时按不确定照补
         mgr.update_context(_ctx([], config_read_error=True))
-        assert mgr.plan_event({"dest": "/mp/movies/A/A.mp4", "destination_status": "deleted"}) is not None
+        plan_err = mgr.plan_event({"dest": "/mp/movies/A/A.mp4", "destination_status": "deleted"})
+        assert plan_err is not None and plan_err.allow_recreate is True
 
         # 旧整理记录没有 dest_storage 与 fileitem.storage：缺省按 local 保护
         mgr.update_context(
@@ -436,7 +442,8 @@ def test_removing_plex_server_unblocks_pending_cleanup(tmp_path: Path) -> None:
 
 
 def test_unfound_waits_settle_and_all_multi_root_servers_idle_across_restart(tmp_path: Path) -> None:
-    """规则 3：一开始未找到的空文件夹，需最后一次补回满 2 分钟且所有多目录库读到且均不在扫描才清理。"""
+    """规则 3：一开始未找到的空文件夹，需最后一次补回满 30 秒且所有多目录库读到且整台 Plex 不在扫描才清理。"""
+    assert UNFOUND_SETTLE_SECONDS == 30.0
     clock = _FakeClock(start=10_000.0)
     mp_root = tmp_path / "mp-movies"
     mp_root.mkdir()
@@ -464,17 +471,17 @@ def test_unfound_waits_settle_and_all_multi_root_servers_idle_across_restart(tmp
         assert plan is not None
         mgr1.execute_plan_on_fs_thread(plan)
 
-        # 未满 2 分钟：不删，且安排精确等到满 2 分钟再检查，不提前查扫描状态
+        # 未满 30 秒：不删，且安排精确等到满 30 秒再检查，不提前查扫描状态
         summary = mgr1.process_pending_once({"LabPlex": ep})
         assert mv_dir.is_dir()
-        assert summary.next_poll_seconds == SCAN_SETTLE_SECONDS
+        assert summary.next_poll_seconds == UNFOUND_SETTLE_SECONDS
         assert client.scan_status_calls == []
         assert persisted and persisted[0]["recreated_at"] == 10_000.0
     finally:
         mgr1.stop()
 
-    # 过 100 秒重启：recreated_at 沿用 10_000.0，仍未满 2 分钟
-    clock.advance(100.0)
+    # 过 20 秒重启：recreated_at 沿用 10_000.0，仍未满 30 秒
+    clock.advance(20.0)
     mgr2 = DeleteSyncManager(
         client=client,  # type: ignore[arg-type]
         save_pending=lambda p: (persisted.clear(), persisted.extend(p)),
@@ -487,10 +494,10 @@ def test_unfound_waits_settle_and_all_multi_root_servers_idle_across_restart(tmp
     try:
         summary_pre = mgr2.process_pending_once({"LabPlex": ep})
         assert mv_dir.is_dir()
-        assert summary_pre.next_poll_seconds == 20.0
+        assert summary_pre.next_poll_seconds == 10.0
 
-        # 满 2 分钟，但启用的 Plex 读不到媒体库 -> 留着
-        clock.advance(20.0)
+        # 满 30 秒，但启用的 Plex 读不到媒体库 -> 留着
+        clock.advance(10.0)
         unreadable_ctx = _ctx([_srv("LabPlex", [], synced_at=None, lib_error="连接超时")], roots=(str(mp_root),))
         mgr2.update_context(unreadable_ctx)
         s_unreadable = mgr2.process_pending_once({"LabPlex": ep})
@@ -1029,4 +1036,138 @@ def test_offline_disk_untouched_slow_db_nonblocking_debounce_and_stop_flag(tmp_p
         assert summary.next_poll_seconds is not None and summary.next_poll_seconds > 0.0
     finally:
         db_release.set()
+        mgr.stop()
+
+
+def test_single_episode_and_single_root_always_trigger_local_scan_without_recreating_folder(tmp_path: Path) -> None:
+    """只要删除成功就发局部扫描：单目录库与单集（文件夹仍在磁盘）均不补文件夹，但立即发送局部扫描。"""
+    clock = _FakeClock(start=30_000.0)
+    mp_movies = tmp_path / "mp-movies"
+    mp_tv = tmp_path / "mp-tv"
+    mp_movies.mkdir()
+    season_dir = mp_tv / "Succession (2018)" / "Season 1"
+    season_dir.mkdir(parents=True)
+    # 删掉 E01，E02 还在季目录里 -> 文件夹并未消失
+    (season_dir / "Succession - S01E02.mp4").write_bytes(b"ep2")
+    mv_dir = mp_movies / "SingleRootMovie (2023)"
+
+    client = _ScriptedPlexClient()
+    p_mv = ActivePlexPart("10", "/plex/m/SingleRootMovie (2023)/SingleRootMovie (2023).mp4", "/plex/m/SingleRootMovie (2023)")
+    p_ep = ActivePlexPart("20", "/plex/tv/Succession (2018)/Season 1/Succession - S01E01.mp4", "/plex/tv/Succession (2018)/Season 1")
+    client.section_parts[("LabPlex", "1")] = [p_mv]
+    client.section_parts[("LabPlex", "2")] = [p_ep]
+
+    ep = PlexServerEndpoint("LabPlex", "http://127.0.0.1:32400", "tok")
+    persisted: list[dict[str, Any]] = []
+    mgr = DeleteSyncManager(
+        client=client,  # type: ignore[arg-type]
+        save_pending=lambda p: (persisted.clear(), persisted.extend(p)),
+        wake_worker=lambda: None,
+        clock=clock,
+    )
+    mgr.start(active=True)
+    mgr.update_context(
+        _ctx(
+            [
+                _srv(
+                    "LabPlex",
+                    [
+                        PlexLibraryInfo(id="1", title="Movies", type="movie", locations=["/plex/m"], is_multi_root=False),
+                        PlexLibraryInfo(id="2", title="TV", type="show", locations=["/plex/tv"], is_multi_root=False),
+                    ],
+                )
+            ],
+            roots=(str(mp_movies), str(mp_tv)),
+        )
+    )
+    try:
+        # 1. 单目录库删电影：不补空文件夹，但发局部扫描且不写入持久化待清理目录
+        plan_mv = mgr.plan_event({"dest": str(mv_dir / "SingleRootMovie (2023).mp4"), "dest_storage": "local", "destination_status": "deleted"})
+        assert plan_mv is not None and plan_mv.allow_recreate is False
+        assert mgr.execute_plan_on_fs_thread(plan_mv) is True
+        assert not mv_dir.exists()
+        assert mgr.pending_dirs() == []
+        assert mgr.has_pending() is True
+
+        # 2. 删单集（文件夹仍存在）：不补目录，发局部扫描
+        plan_ep = mgr.plan_event({"dest": str(season_dir / "Succession - S01E01.mp4"), "dest_storage": "local", "destination_status": "deleted"})
+        assert plan_ep is not None and mgr.execute_plan_on_fs_thread(plan_ep) is True
+        assert mgr.pending_dirs() == []
+
+        summary = mgr.process_pending_once({"LabPlex": ep})
+        assert ("LabPlex", "1", "/plex/m/SingleRootMovie (2023)") in client.refresh_calls
+        assert ("LabPlex", "2", "/plex/tv/Succession (2018)/Season 1") in client.refresh_calls
+        assert client.item_calls == [] and client.scan_status_calls == []
+        assert mgr.has_pending() is False
+        assert summary.next_poll_seconds is None
+        assert persisted == []
+    finally:
+        mgr.stop()
+
+
+def test_movie_delete_only_scans_movie_libs_and_show_delete_only_scans_show_libs(tmp_path: Path) -> None:
+    """删电影只查电影库、删剧集只查剧集库，并支持宿主目录媒体类型配置。"""
+    clock = _FakeClock()
+    mp_movies = tmp_path / "mp-movies"
+    mp_tv = tmp_path / "mp-tv"
+    mp_anime = tmp_path / "mp-anime"
+    mp_movies.mkdir()
+    mp_tv.mkdir()
+    mp_anime.mkdir()
+
+    client = _ScriptedPlexClient()
+    client.section_parts[("LabPlex", "5")] = [
+        ActivePlexPart("1", "/plex/m/Oppenheimer (2023)/Oppenheimer (2023).mp4", "/plex/m/Oppenheimer (2023)")
+    ]
+    client.section_parts[("LabPlex", "6")] = [
+        ActivePlexPart("2", "/plex/tv/Shogun (2024)/Season 1/S01E01.mp4", "/plex/tv/Shogun (2024)/Season 1"),
+        ActivePlexPart("3", "/plex/tv/FlatAnime/01.mp4", "/plex/tv/FlatAnime"),
+    ]
+    ep = PlexServerEndpoint("LabPlex", "http://127.0.0.1:32400", "tok")
+    mgr = DeleteSyncManager(client=client, save_pending=lambda _: None, wake_worker=lambda: None, clock=clock)  # type: ignore[arg-type]
+    mgr.start(active=True)
+    mgr.update_context(
+        _ctx(
+            [
+                _srv(
+                    "LabPlex",
+                    [
+                        PlexLibraryInfo(id="5", title="Movies", type="movie", locations=["/plex/m"], is_multi_root=False),
+                        PlexLibraryInfo(id="6", title="TV", type="show", locations=["/plex/tv"], is_multi_root=False),
+                    ],
+                )
+            ],
+            roots=(str(mp_movies), str(mp_tv), str(mp_anime)),
+            dir_types=((str(mp_movies), "movie"), (str(mp_anime), "show")),
+        )
+    )
+    try:
+        # 1. 删电影 -> 只读电影库 5，绝不读剧集库 6
+        p_mv = mgr.plan_event({"dest": str(mp_movies / "Oppenheimer (2023)" / "Oppenheimer (2023).mp4"), "destination_status": "deleted"})
+        assert p_mv is not None and p_mv.media_kind == "movie"
+        mgr.execute_plan_on_fs_thread(p_mv)
+        mgr.process_pending_once({"LabPlex": ep})
+        assert client.section_calls == [("LabPlex", "5")]
+        assert client.refresh_calls == [("LabPlex", "5", "/plex/m/Oppenheimer (2023)")]
+
+        # 2. 删剧集（未配 media_type，按 Season 识别）-> 只读剧集库 6，绝不读电影库 5
+        client.section_calls.clear()
+        client.refresh_calls.clear()
+        p_tv = mgr.plan_event({"dest": str(mp_tv / "Shogun (2024)" / "Season 1" / "S01E01.mp4"), "destination_status": "deleted"})
+        assert p_tv is not None and p_tv.media_kind == "show"
+        mgr.execute_plan_on_fs_thread(p_tv)
+        mgr.process_pending_once({"LabPlex": ep})
+        assert client.section_calls == [("LabPlex", "6")]
+        assert client.refresh_calls == [("LabPlex", "6", "/plex/tv/Shogun (2024)/Season 1")]
+
+        # 3. 无 Season / SxxExx 命名但在目录配置为剧集（mp-anime）-> 只读剧集库 6
+        client.section_calls.clear()
+        client.refresh_calls.clear()
+        p_an = mgr.plan_event({"dest": str(mp_anime / "FlatAnime" / "01.mp4"), "destination_status": "deleted"})
+        assert p_an is not None and p_an.media_kind == "show"
+        mgr.execute_plan_on_fs_thread(p_an)
+        mgr.process_pending_once({"LabPlex": ep})
+        assert client.section_calls == [("LabPlex", "6")]
+        assert client.refresh_calls == [("LabPlex", "6", "/plex/tv/FlatAnime")]
+    finally:
         mgr.stop()

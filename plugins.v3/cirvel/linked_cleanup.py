@@ -7,7 +7,9 @@ Cirvel 联动清理规划与调度模块。
 
 from __future__ import annotations
 
+import hashlib
 import os
+import re
 import stat
 import threading
 import time
@@ -25,7 +27,7 @@ from app.sdk.services import StorageHelper
 
 from .cleanup_executor import (
     DEFAULT_PROTECTED_TAGS,
-    HOURLY_RETRY_SECONDS,
+    RETRY_INTERVAL_SECONDS,
     CleanupExecutor,
     PermanentBlockError,
     RetryableStepError,
@@ -37,12 +39,14 @@ from .cleanup_executor import (
     extract_fileitem_size_and_dev,
     fold_parts,
     format_size,
+    has_valid_size,
     history_matches,
     host_video_extensions,
     is_relative_to,
     is_video_path,
     parse_protected_tags,
     path_parts,
+    sizes_match,
 )
 from .client import normalize_posix_path
 from .downloader_bridge import DownloaderBridge, DownloaderInventory, DownloaderQueryError, TorrentFileEntry, TorrentSnapshot, torrent_rmdir_stop_dir
@@ -60,10 +64,78 @@ from .schemas import (
     TaskTorrentItem,
 )
 
-__all__ = ["DEFAULT_PROTECTED_TAGS", "HOURLY_RETRY_SECONDS", "LinkedCleanupManager", "format_size", "parse_protected_tags"]
+__all__ = ["DEFAULT_PROTECTED_TAGS", "RETRY_INTERVAL_SECONDS", "LinkedCleanupManager", "format_size", "parse_protected_tags"]
 
 _MAX_DD_SNAPSHOTS = 500
 _SORT_DESC = QuerySort(field=QuerySortField.ID, direction=QuerySortDirection.DESC)
+_FALLBACK_VIDEO_EXTS: frozenset[str] = frozenset({
+    ".mp4", ".mkv", ".avi", ".ts", ".mov", ".m2ts", ".iso", ".flv", ".wmv", ".webm", ".rmvb", ".mpg", ".mpeg",
+})
+_EXTRA_DIR_NAMES: frozenset[str] = frozenset({
+    "sample", "samples",
+    "extra", "extras",
+    "bonus", "bonuses", "bonus features",
+    "featurette", "featurettes",
+    "trailer", "trailers",
+    "behind the scenes", "deleted scenes", "interviews", "making of",
+    "menu", "menus", "pv", "cm", "ncop", "nced", "sps",
+    "花絮", "特典", "预告", "预告片", "样片",
+})
+_EXTRA_FILE_RE = re.compile(
+    r"(?:^|[\s._\-\[\(])(?:sample|trailer|ncop|nced|preview|promo|teaser|making[\s._\-]?of|behind[\s._\-]?the[\s._\-]?scenes)(?:$|[\s._\-\]\)\d])",
+    re.IGNORECASE,
+)
+
+
+class _UnmatchedHistorySkip(Exception):
+    """未找到匹配整理记录，写入最近动态而不进入需要处理。"""
+
+
+def _effective_video_exts() -> frozenset[str]:
+    return host_video_extensions() or _FALLBACK_VIDEO_EXTS
+
+
+def _media_stem(filename: str, video_exts: frozenset[str]) -> str:
+    """去掉末尾 .strm（若有）与一层视频扩展名，得到用于比对的主名。"""
+    name = (filename or "").strip()
+    if name.lower().endswith(".strm"):
+        name = name[:-5]
+    p = PurePosixPath(name)
+    return p.stem if p.suffix.lower() in video_exts else name
+
+
+def _matches_exclude_words(targets: Sequence[str], exclude_words: Sequence[str]) -> bool:
+    for raw_word in exclude_words:
+        word = str(raw_word or "").strip()
+        if not word:
+            continue
+        for target in targets:
+            if not target:
+                continue
+            try:
+                if re.search(word, target, re.IGNORECASE):
+                    return True
+            except re.error:
+                if word.casefold() in target.casefold():
+                    return True
+    return False
+
+
+def _is_extra_name(entry: TorrentFileEntry, *, torrent_name: str, exclude_words: Sequence[str]) -> bool:
+    """命中用户整理屏蔽词、常见花絮目录名或样片/预告文件名时返回 True。"""
+    if exclude_words and _matches_exclude_words((entry.mapped_path, entry.raw_name, entry.canonical_rel_path), exclude_words):
+        return True
+    segs = tuple(s for s in PurePosixPath(entry.canonical_rel_path.replace("\\", "/").lstrip("/")).parts if s and s != "/")
+    if len(segs) >= 3:
+        dir_segs = segs[1:-1]
+    elif len(segs) == 2 and segs[0].casefold() != torrent_name.strip().casefold():
+        dir_segs = segs[:1]
+    else:
+        dir_segs = ()
+    if any(seg.strip().casefold() in _EXTRA_DIR_NAMES for seg in dir_segs):
+        return True
+    stem = PurePosixPath(entry.raw_name).stem
+    return bool(stem and _EXTRA_FILE_RE.search(stem))
 
 
 def _ends_with_segments(full_path: str, rel_path: str) -> bool:
@@ -94,7 +166,7 @@ def _event_title(ev: IntegrationEvent, part: IntegrationEventPart) -> str:
 def _verify_source_size(path: str, st: os.stat_result, expected_size: Optional[int]) -> None:
     if not stat.S_ISREG(st.st_mode):
         raise PermanentBlockError("源文件不是普通文件，未自动清理，请手动核对", location=path, size=expected_size)
-    if expected_size is None or st.st_size != expected_size:
+    if has_valid_size(expected_size) and st.st_size != expected_size:
         raise PermanentBlockError("源文件大小与整理记录不一致，可能是重新下载的文件，未自动清理，请手动核对", location=path, size=st.st_size)
 
 
@@ -120,24 +192,27 @@ class LinkedCleanupManager:
         download_history_factory: Callable[[], DownloadHistoryOper] = DownloadHistoryOper,
         is_local_storage: Callable[[Optional[str]], bool] = _default_is_local_storage,
         servers_provider: Callable[[], Sequence[PlexServerStatus]] = lambda: (),
+        roots_provider: Callable[[], Sequence[str]] = lambda: (),
+        exclude_words_provider: Callable[[], Sequence[str]] = lambda: (),
         save_tasks: Callable[[list[dict[str, Any]]], None] = lambda _: None,
         save_processed_events: Callable[[list[str]], None] = lambda _: None,
         save_download_deleted: Callable[[dict[str, dict[str, Any]]], None] = lambda _: None,
         save_state_log: Callable[[dict[str, Any]], None] = lambda _: None,
         wake_worker: Callable[[], None] = lambda: None,
         clock: Callable[[], float] = time.time,
-        hourly_retry_seconds: float = HOURLY_RETRY_SECONDS,
+        retry_interval_seconds: float = RETRY_INTERVAL_SECONDS,
     ) -> None:
         self._downloaders = downloader_bridge or DownloaderBridge()
         self._list_history_fn, self._get_history_fn = list_history_fn, get_history_fn
         self._is_local_storage, self._servers_provider = is_local_storage, servers_provider
+        self._roots_provider, self._exclude_words_provider = roots_provider, exclude_words_provider
         self._save_download_deleted, self._wake_worker, self._clock = save_download_deleted, wake_worker, clock
-        self._hourly = max(1.0, float(hourly_retry_seconds))
+        self._retry_interval = max(1.0, float(retry_interval_seconds))
         self._executor = CleanupExecutor(
             downloader_bridge=self._downloaders, get_history_fn=get_history_fn,
             transfer_history_factory=transfer_history_factory, download_history_factory=download_history_factory,
             save_tasks=save_tasks, save_processed_events=save_processed_events, save_state_log=save_state_log,
-            clock=clock, hourly_retry_seconds=self._hourly,
+            clock=clock, retry_interval_seconds=self._retry_interval,
         )
         self._lock, self._exec_lock = threading.RLock(), threading.Lock()
         self._enabled, self._dd_dirty = False, False
@@ -184,6 +259,19 @@ class LinkedCleanupManager:
                 return 0.0
         return self._executor.next_wait_seconds()
 
+    def retry_task_now(self, task_id: str) -> bool:
+        """立即重试指定任务并唤醒后台线程。"""
+        if not self.enabled:
+            return False
+        ok = self._executor.retry_task_now(task_id)
+        if ok:
+            self._wake_worker()
+        return ok
+
+    def ignore_task(self, task_id: str) -> bool:
+        """忽略指定任务或待处理提示。"""
+        return self._executor.ignore_task(task_id)
+
     def record_download_deleted(self, event_data: Any) -> None:
         if not isinstance(event_data, Mapping):
             event_data = dump() if callable(dump := getattr(event_data, "model_dump", None)) else {}
@@ -224,7 +312,7 @@ class LinkedCleanupManager:
             logger.warning(f"Cirvel 保存下载任务删除快照失败：{exc}")
 
     def enqueue_history_deleted(self, event_data: Any) -> bool:
-        """历史页删源成功后立即建任务并持久化。"""
+        """历史页删源成功后立即建任务并持久化，保留主种哈希与源文件大小供规则 4 查辅种。"""
         if not self.enabled:
             return False
         if not isinstance(event_data, Mapping):
@@ -235,10 +323,13 @@ class LinkedCleanupManager:
         if not src or not self._is_local_storage(str(event_data.get("src_storage") or "").strip() or None):
             return False
         now, hid = self._clock(), coerce_int(event_data.get("history_id"))
+        src_sz, src_dev = extract_fileitem_size_and_dev(event_data.get("src_fileitem"))
+        raw_hash = str(event_data.get("download_hash") or "").strip().lower() or None
+        suffix = hashlib.sha1(src.encode("utf-8")).hexdigest()[:8]
         self._executor.accept_tasks([CleanupTask(
-            task_id=f"hist:{hid or 0}:{int(now * 1000)}:{src}", kind="history_source_cleanup", phase="waiting",
+            task_id=f"hist:{hid or 0}:{int(now * 1000)}:{suffix}", kind="history_source_cleanup", phase="waiting",
             title=PurePosixPath(src).name or src, created_at=now, history_src=src,
-            history_src_dev=extract_fileitem_size_and_dev(event_data.get("src_fileitem"))[1], history_id=hid,
+            history_src_dev=src_dev, history_src_size=src_sz, history_hash=raw_hash, history_id=hid,
         )])
         self._wake_worker()
         return True
@@ -261,12 +352,13 @@ class LinkedCleanupManager:
         return load, lambda: box[0]
 
     def accept_events(self, server_key: str, events: Sequence[IntegrationEvent]) -> int:
-        """收下一批删除事件，为每个本地文件建任务并全部落盘后才返回，不依赖具体取事件方式。"""
+        """收下一批删除事件，为每个本地文件及无本地版本留存的 STRM 建任务并全部落盘后才返回。"""
         if not self.enabled or not events:
             return 0
         new_tasks: list[CleanupTask] = []
         skip_keys: list[str] = []
         seen_keys: set[str] = set()
+        video_exts = _effective_video_exts()
         now = self._clock()
         for ev in events:
             event_key = f"{server_key}:{ev.event_id}"
@@ -276,14 +368,35 @@ class LinkedCleanupManager:
             if ev.type != "media.deleted":
                 skip_keys.append(event_key)
                 continue
+
             local_parts = [p for p in ev.deleted_parts if str(p.kind or "").strip().lower() == "local" and p.path and not p.path.lower().endswith(".strm")]
-            if not local_parts:
+            strm_parts = [p for p in ev.deleted_parts if p.path and (str(p.kind or "").strip().lower() == "strm" or p.path.lower().endswith(".strm"))]
+            has_local_remaining = any(
+                str(p.kind or "").strip().lower() == "local" and p.path and not p.path.lower().endswith(".strm")
+                for p in ev.remaining_parts
+            )
+
+            chosen: list[tuple[IntegrationEventPart, str]] = [(p, "local") for p in local_parts]
+            if not has_local_remaining and strm_parts:
+                local_stems: set[tuple[str, str]] = set()
+                for lp in local_parts:
+                    segs = path_parts(lp.path)
+                    if len(segs) >= 2:
+                        local_stems.add((fold_parts((segs[-2],))[0], fold_parts((_media_stem(segs[-1], video_exts),))[0]))
+                for sp in strm_parts:
+                    segs = path_parts(sp.path)
+                    if len(segs) >= 2 and (fold_parts((segs[-2],))[0], fold_parts((_media_stem(segs[-1], video_exts),))[0]) in local_stems:
+                        continue
+                    chosen.append((sp, "strm"))
+
+            if not chosen:
                 skip_keys.append(event_key)
                 continue
-            for idx, p in enumerate(local_parts):
+            for idx, (p, p_kind) in enumerate(chosen):
                 new_tasks.append(CleanupTask(
                     task_id=f"plex:{event_key}:{idx}", kind="plex_delete", phase="waiting", title=_event_title(ev, p),
-                    created_at=now, event_key=event_key, server_key=server_key, part_path=p.path, part_size=p.size,
+                    created_at=now, event_key=event_key, request_id=ev.request_id, server_key=server_key,
+                    part_path=p.path, part_kind="strm" if p_kind == "strm" else "local", part_size=p.size,
                     item_type=ev.item.type if ev.item is not None else None, library_id=ev.item.library_id if ev.item is not None else None,
                 ))
         if new_tasks:
@@ -322,6 +435,9 @@ class LinkedCleanupManager:
             return
         try:
             (self._advance_plex_task if task.kind == "plex_delete" else self._advance_history_task)(task, get_inv=get_inv, should_stop=should_stop)
+        except _UnmatchedHistorySkip:
+            self._executor.record_unmatched_recent(task)
+            self._executor.finish_task(task)
         except RetryableStepError as exc:
             self._executor.defer_task(task, str(exc), retry_delay_seconds=exc.retry_delay_seconds, location=exc.location, size=exc.size)
         except (PermanentBlockError, TaskInvalidatedError) as exc:
@@ -358,50 +474,90 @@ class LinkedCleanupManager:
         return 3
 
     def _resolve_or_verify_history(self, task: CleanupTask) -> TaskHistoryItem:
+        roots = tuple(self._roots_provider())
         if (bound := task.bound_history) is not None:
             current = self._get_history_fn(bound.history_id)
             if current is None or not history_matches(current, bound):
                 raise TaskInvalidatedError("等待期间整理记录已变化（可能已重新下载并整理），已取消本次清理，无需处理")
-            if (state := check_path_gone(bound.dest, expected_dev=bound.dest_dev)) == "present":
-                raise TaskInvalidatedError("媒体库里的这个文件已重新出现，已取消本次清理，无需处理")
-            if state == "unreadable":
-                raise RetryableStepError("媒体库目录暂时读不到，可能磁盘掉线，恢复后会自动继续，请检查磁盘挂载", location=bound.dest)
+            if self._is_local_storage(bound.dest_storage):
+                if (state := check_path_gone(bound.dest, roots=roots)) == "present":
+                    raise TaskInvalidatedError("媒体库里的这个文件已重新出现，已取消本次清理，无需处理")
+                if state == "unreadable":
+                    raise RetryableStepError("媒体库目录暂时读不到，可能磁盘掉线，恢复后会自动继续，请检查磁盘挂载", location=bound.dest)
             return bound
 
         part_segs = path_parts(task.part_path or "")
-        if len(part_segs) < 2 or task.part_size is None or task.part_size <= 0:
-            raise PermanentBlockError("删除事件缺少有效路径或大小，无法匹配整理记录，未自动清理，请手动核对", location=task.part_path)
+        if len(part_segs) < 2:
+            raise PermanentBlockError("删除事件缺少有效路径，无法匹配整理记录，未自动清理，请手动核对", location=task.part_path)
         depth = max(2, self._plex_tail_depth(task.server_key, task.item_type, task.library_id, task.part_path or ""))
         if len(part_segs) < depth:
             raise PermanentBlockError("删除事件里的文件路径层级不足，无法匹配整理记录，未自动清理，请手动核对", location=task.part_path)
-        tail = fold_parts(part_segs[-depth:])
-        nfc, nfd = unicodedata.normalize("NFC", part_segs[-1]), unicodedata.normalize("NFD", part_segs[-1])
-        rows = self._query_history(TransferHistoryFilter(status=True, text=nfc))
-        if nfd != nfc:
-            seen = {r.id for r in rows}
-            rows.extend(r for r in self._query_history(TransferHistoryFilter(status=True, text=nfd)) if r.id not in seen)
 
-        matched = [
-            rec for rec in rows
-            if rec.status is True and self._is_local_storage(rec.dest_storage)
-            and len(rs := path_parts(str(rec.dest or ""))) >= depth and fold_parts(rs[-depth:]) == tail
-            and (ds if (ds := extract_fileitem_size_and_dev(rec.dest_fileitem)[0]) is not None else extract_fileitem_size_and_dev(rec.src_fileitem)[0]) == task.part_size
-        ]
+        video_exts = _effective_video_exts()
+        if task.part_kind == "strm":
+            stem = _media_stem(part_segs[-1], video_exts)
+            if not stem:
+                raise _UnmatchedHistorySkip()
+            nfc, nfd = unicodedata.normalize("NFC", stem), unicodedata.normalize("NFD", stem)
+            rows = self._query_history(TransferHistoryFilter(status=True, text=nfc))
+            if nfd != nfc:
+                seen = {r.id for r in rows}
+                rows.extend(r for r in self._query_history(TransferHistoryFilter(status=True, text=nfd)) if r.id not in seen)
+            folder_tail = fold_parts(part_segs[-depth:-1])
+            folded_stem = fold_parts((stem,))[0]
+            matched = []
+            for rec in rows:
+                if rec.status is not True:
+                    continue
+                rs = path_parts(str(rec.dest or ""))
+                if len(rs) < depth or fold_parts(rs[-depth:-1]) != folder_tail:
+                    continue
+                if fold_parts((_media_stem(rs[-1], video_exts),))[0] != folded_stem:
+                    continue
+                dest_sz = extract_fileitem_size_and_dev(rec.dest_fileitem)[0]
+                src_sz = extract_fileitem_size_and_dev(rec.src_fileitem)[0]
+                rec_sz = src_sz if (str(rec.dest or "").lower().endswith(".strm") and has_valid_size(src_sz)) else (dest_sz if has_valid_size(dest_sz) else src_sz)
+                if sizes_match(rec_sz, task.part_size):
+                    matched.append(rec)
+        else:
+            tail = fold_parts(part_segs[-depth:])
+            nfc, nfd = unicodedata.normalize("NFC", part_segs[-1]), unicodedata.normalize("NFD", part_segs[-1])
+            rows = self._query_history(TransferHistoryFilter(status=True, text=nfc))
+            if nfd != nfc:
+                seen = {r.id for r in rows}
+                rows.extend(r for r in self._query_history(TransferHistoryFilter(status=True, text=nfd)) if r.id not in seen)
+            matched = []
+            for rec in rows:
+                if rec.status is not True or not self._is_local_storage(rec.dest_storage):
+                    continue
+                rs = path_parts(str(rec.dest or ""))
+                if len(rs) < depth or fold_parts(rs[-depth:]) != tail:
+                    continue
+                dest_sz = extract_fileitem_size_and_dev(rec.dest_fileitem)[0]
+                src_sz = extract_fileitem_size_and_dev(rec.src_fileitem)[0]
+                rec_sz = dest_sz if has_valid_size(dest_sz) else src_sz
+                if sizes_match(rec_sz, task.part_size):
+                    matched.append(rec)
+
         if not matched:
-            raise PermanentBlockError("在 MoviePilot 整理历史里没有找到匹配的本地记录，未自动清理，如果不是通过 MoviePilot 整理的请忽略，否则请手动清理", location=task.part_path, size=task.part_size)
+            raise _UnmatchedHistorySkip()
 
         gone, present, unreadable = [], [], []
         for rec in matched:
-            st = check_path_gone(str(rec.dest or ""), expected_dev=extract_fileitem_size_and_dev(rec.dest_fileitem)[1])
+            if task.part_kind == "strm" and not self._is_local_storage(rec.dest_storage):
+                gone.append(rec)
+                continue
+            st = check_path_gone(str(rec.dest or ""), roots=roots)
             (gone if st == "gone" else present if st == "present" else unreadable).append(rec)
         if unreadable:
             raise RetryableStepError("媒体库目录暂时读不到，可能磁盘掉线，恢复后会自动继续，请检查磁盘挂载")
         if not gone:
             raise PermanentBlockError("媒体库里的这个文件还在磁盘上，未自动清理，确认要删时请重新删除", location=str(present[0].dest or ""), size=task.part_size)
         if len(gone) > 1:
-            raise PermanentBlockError(f"找到 {len(gone)} 条大小相同且文件都已消失的整理记录，无法确定对应哪一条，未自动清理，请在整理历史里手动核对", location="、".join(str(r.dest or "") for r in gone), size=task.part_size)
+            raise PermanentBlockError(f"找到 {len(gone)} 条路径匹配且文件都已消失的整理记录，无法确定对应哪一条，未自动清理，请在整理历史里手动核对", location="、".join(str(r.dest or "") for r in gone), size=task.part_size)
 
-        bound = build_history_snapshot(gone[0], fallback_dest_size=task.part_size)
+        fallback_dest_size = task.part_size if task.part_kind == "local" and has_valid_size(task.part_size) else None
+        bound = build_history_snapshot(gone[0], fallback_dest_size=fallback_dest_size)
         task.bound_history = bound
         self._executor.save_task(task)
         return bound
@@ -441,13 +597,20 @@ class LinkedCleanupManager:
                 return True
         return False
 
+    def _is_non_main_feature(self, f: TorrentFileEntry, *, torrent_name: str, ref_sz: int, exclude_words: Sequence[str]) -> bool:
+        """无成功整理记录且命中整理屏蔽词/常见花絮目录名，或不到所删视频十分之一时不算正片。"""
+        if not (_is_extra_name(f, torrent_name=torrent_name, exclude_words=exclude_words) or (ref_sz > 0 and f.size * 10 < ref_sz)):
+            return False
+        return not (f.mapped_path and self._list_history_fn(TransferHistoryFilter(status=True, src=f.mapped_path), QueryPageRequest(page=1, count=1, sort=_SORT_DESC)).items)
+
     def _finalize_and_run(
         self, task: CleanupTask, *, matched: dict[tuple[str, str], TorrentSnapshot], file_ids: dict[tuple[str, str], set[int]],
         del_sizes: dict[tuple[str, str], int], staying: Sequence[TorrentSnapshot], inventory: DownloaderInventory,
         source_files: list[TaskFileItem], base_histories: list[TaskHistoryItem], exclude_hids: set[int],
         should_stop: Callable[[], bool], on_complete: Optional[Callable[[CleanupTask, RecentCleanupActivity], None]] = None,
     ) -> None:
-        video_exts = host_video_extensions()
+        video_exts = _effective_video_exts()
+        exclude_words = tuple(self._exclude_words_provider())
         removing: dict[tuple[str, str], tuple[TorrentSnapshot, list[TorrentFileEntry]]] = {}
         t_items: list[TaskTorrentItem] = []
         for key in sorted(matched):
@@ -457,7 +620,7 @@ class LinkedCleanupManager:
             remaining = [
                 f for f in all_files
                 if f.wanted and is_video_path(f.raw_name, video_exts) and f.file_id not in del_ids
-                and not (ref_sz > 0 and f.size * 2 < ref_sz and not (f.mapped_path and self._list_history_fn(TransferHistoryFilter(status=True, src=f.mapped_path), QueryPageRequest(page=1, count=1, sort=_SORT_DESC)).items))
+                and not self._is_non_main_feature(f, torrent_name=t.name, ref_sz=ref_sz, exclude_words=exclude_words)
             ]
             if has_video and not remaining:
                 removing[key] = (t, all_files)
@@ -499,17 +662,17 @@ class LinkedCleanupManager:
             self._executor.finish_task(task)
             return
 
+        roots = tuple(self._roots_provider())
         inventory = get_inv()
         rec_dl, rec_hash = bound.downloader, bound.download_hash
-        if rec_dl:
-            if rec_dl not in inventory.enabled_configs:
-                raise RetryableStepError(f"下载器「{rec_dl}」已停用，暂时不删，每小时会自动重查，重新启用后会自动继续", retry_delay_seconds=self._hourly)
-            if rec_dl in inventory.unavailable_downloaders:
-                raise RetryableStepError(inventory.unavailable_downloaders[rec_dl])
-        self._note_offline(inventory, exclude=rec_dl)
+        rec_dl_active = bool(rec_dl and rec_dl in inventory.enabled_configs)
+        if rec_dl_active and rec_dl in inventory.unavailable_downloaders:
+            raise RetryableStepError(inventory.unavailable_downloaders[rec_dl])
+        self._note_offline(inventory, exclude=rec_dl if rec_dl_active else None)
+        req_dl = rec_dl if rec_dl_active else None
 
         src_path = bound.src
-        exp_sz = bound.src_size if bound.src_size is not None else (bound.dest_size if bound.dest_size is not None else task.part_size)
+        src_exp_sz = bound.src_size if has_valid_size(bound.src_size) else (bound.dest_size if (task.part_kind == "local" and has_valid_size(bound.dest_size)) else None)
         primary_path, primary_stat = None, None
         video_files: dict[str, int] = {}
         matched: dict[tuple[str, str], TorrentSnapshot] = {}
@@ -521,7 +684,7 @@ class LinkedCleanupManager:
             k = (t.downloader, t.hash)
             matched[k] = t
             matched_file.setdefault(k, f)
-            del_sizes[k] = max(del_sizes.get(k, 0), f.size or (exp_sz or 0))
+            del_sizes[k] = max(del_sizes.get(k, 0), f.size or (src_exp_sz or 0))
             if f.file_id is not None:
                 file_ids.setdefault(k, set()).add(f.file_id)
 
@@ -536,13 +699,16 @@ class LinkedCleanupManager:
                 raise RetryableStepError("暂时读不到源文件，恢复后会自动继续，请检查磁盘挂载", location=src_path) from exc
 
             if src_st is not None:
-                _verify_source_size(src_path, src_st, exp_sz)
+                _verify_source_size(src_path, src_st, src_exp_sz)
                 primary_path, primary_stat, video_files[src_path] = src_path, src_st, src_st.st_size
             else:
-                if rec_dl and rec_hash and exp_sz is not None and (cand := inventory.find_torrent(rec_dl, rec_hash)) is not None:
-                    r3 = [f for f in (_safe_files(inventory, cand, required_dl=rec_dl) or ()) if f.size == exp_sz and _ends_with_segments(src_path, f.canonical_rel_path)]
+                if rec_dl_active and rec_hash and (cand := inventory.find_torrent(rec_dl, rec_hash)) is not None:
+                    r3 = [
+                        f for f in (_safe_files(inventory, cand, required_dl=req_dl) or ())
+                        if sizes_match(f.size, src_exp_sz) and _ends_with_segments(src_path, f.canonical_rel_path)
+                    ]
                     if len(r3) > 1:
-                        raise PermanentBlockError(f"种子「{cand.name}」里有多个末尾路径与大小都相同的文件，无法确定删哪一个，请手动核对", location=cand.mapped_save_path, size=cand.total_size)
+                        raise PermanentBlockError(f"种子「{cand.name}」里有多个末尾路径匹配的文件，无法确定删哪一个，请手动核对", location=cand.mapped_save_path, size=cand.total_size)
                     if len(r3) == 1:
                         hit(cand, r3[0])
                         if cand.mapped_save_path and r3[0].mapped_path:
@@ -551,15 +717,15 @@ class LinkedCleanupManager:
                             except (FileNotFoundError, NotADirectoryError):
                                 hst = None
                             if hst is not None:
-                                _verify_source_size(r3[0].mapped_path, hst, exp_sz)
+                                _verify_source_size(r3[0].mapped_path, hst, src_exp_sz)
                                 primary_path, primary_stat, video_files[r3[0].mapped_path] = r3[0].mapped_path, hst, hst.st_size
-                if primary_path is None and check_path_gone(src_path, expected_dev=bound.src_dev) == "unreadable":
+                if primary_path is None and check_path_gone(src_path, roots=roots) == "unreadable":
                     raise RetryableStepError("下载目录暂时读不到，可能磁盘掉线，恢复后会自动继续，请检查磁盘挂载", location=src_path)
 
         # 2. 规则 1（同路径）与规则 2（硬链接）
         base_paths = {p for p in (src_path, primary_path) if p}
         for t in inventory.candidates_for_paths(list(base_paths)):
-            for f in (_safe_files(inventory, t, required_dl=rec_dl) or ()):
+            for f in (_safe_files(inventory, t, required_dl=req_dl) or ()):
                 if f.mapped_path in base_paths and (f.wanted or t.hash == rec_hash):
                     hit(t, f)
 
@@ -567,7 +733,7 @@ class LinkedCleanupManager:
             for t in inventory.candidates_for_hardlink(file_size=primary_stat.st_size, file_dev=primary_stat.st_dev, file_ino=primary_stat.st_ino):
                 if (t.downloader, t.hash) in matched:
                     continue
-                for f in (_safe_files(inventory, t, required_dl=rec_dl) or ()):
+                for f in (_safe_files(inventory, t, required_dl=req_dl) or ()):
                     if f.wanted and f.mapped_path:
                         try:
                             fst = os.lstat(f.mapped_path)
@@ -578,18 +744,19 @@ class LinkedCleanupManager:
                             video_files[f.mapped_path] = fst.st_size
 
         # 3. 规则 4（同名同总大小辅种，含 DownloadDeleted 快照；空种子也算相关）
-        anchor: Optional[tuple[str, int, str, int]] = None
+        anchor: Optional[tuple[str, int, str, Optional[int]]] = None
+        actual_sz = primary_stat.st_size if primary_stat is not None else src_exp_sz
         if rec_hash:
             for k, t in matched.items():
-                if t.hash == rec_hash and (not rec_dl or t.downloader == rec_dl):
+                if t.hash == rec_hash and (not rec_dl_active or t.downloader == rec_dl):
                     anchor = (t.name, t.total_size, matched_file[k].canonical_rel_path, matched_file[k].size)
                     break
-            if anchor is None and exp_sz is not None:
+            if anchor is None:
                 with self._lock:
                     snap = self._download_deleted.get(rec_hash)
                 if snap is not None and (not rec_dl or not snap.downloader or snap.downloader == rec_dl) and (rel := self._derive_rel(snap, src_path)):
-                    anchor = (snap.title, snap.total_size, rel, exp_sz)
-        elif matched:
+                    anchor = (snap.title, snap.total_size, rel, actual_sz)
+        if anchor is None and matched:
             fk = next(iter(matched))
             anchor = (matched[fk].name, matched[fk].total_size, matched_file[fk].canonical_rel_path, matched_file[fk].size)
 
@@ -598,7 +765,10 @@ class LinkedCleanupManager:
             for t in inventory.by_total_size(a_total):
                 if (t.downloader, t.hash) in matched or t.name != a_name or not (t_files := _safe_files(inventory, t)):
                     continue
-                r4 = [f for f in t_files if f.canonical_rel_path == a_rel and f.size == a_fsize] or [f for f in t_files if f.size == a_fsize]
+                if has_valid_size(a_fsize):
+                    r4 = [f for f in t_files if f.canonical_rel_path == a_rel and f.size == a_fsize] or [f for f in t_files if f.size == a_fsize]
+                else:
+                    r4 = [f for f in t_files if f.canonical_rel_path == a_rel]
                 if len(r4) != 1:
                     continue
                 hit(t, r4[0])
@@ -607,13 +777,13 @@ class LinkedCleanupManager:
                         hst = os.lstat(r4[0].mapped_path)
                     except OSError:
                         hst = None
-                    if hst is not None and stat.S_ISREG(hst.st_mode) and hst.st_size == a_fsize:
+                    if hst is not None and stat.S_ISREG(hst.st_mode) and sizes_match(hst.st_size, a_fsize):
                         video_files[r4[0].mapped_path] = hst.st_size
 
         # 4. 全部相关种子过单一守卫后落盘执行
         protected = self._executor.protected_tags_folded
         for key in sorted(matched):
-            check_torrent_guard(matched[key], protected_tags_folded=protected, hourly_retry_seconds=self._hourly)
+            check_torrent_guard(matched[key], protected_tags_folded=protected, retry_interval_seconds=self._retry_interval)
         self._finalize_and_run(
             task, matched=matched, file_ids=file_ids, del_sizes=del_sizes, staying=(), inventory=inventory,
             source_files=[TaskFileItem(path=p, role="source", size=sz) for p, sz in sorted(video_files.items())],
@@ -624,7 +794,8 @@ class LinkedCleanupManager:
         if not (src_path := normalize_posix_path(task.history_src or "")):
             self._executor.finish_task(task)
             return
-        if (state := check_path_gone(src_path, expected_dev=task.history_src_dev)) == "present":
+        roots = tuple(self._roots_provider())
+        if (state := check_path_gone(src_path, roots=roots)) == "present":
             self._executor.finish_task(task)
             return
         if state == "unreadable":
@@ -639,6 +810,8 @@ class LinkedCleanupManager:
         el_ids: dict[tuple[str, str], set[int]] = {}
         el_sizes: dict[tuple[str, str], int] = {}
         blocked: list[TorrentSnapshot] = []
+        blocked_paths: set[str] = set()
+        same_path_hits: dict[tuple[str, str], tuple[TorrentSnapshot, TorrentFileEntry]] = {}
         defer_exc: Optional[RetryableStepError] = None
         protected = self._executor.protected_tags_folded
 
@@ -646,20 +819,83 @@ class LinkedCleanupManager:
             hits = [f for f in (_safe_files(inventory, t) or ()) if f.mapped_path == src_path]
             if not hits:
                 continue
+            k = (t.downloader, t.hash)
+            same_path_hits[k] = (t, hits[0])
             try:
-                check_torrent_guard(t, protected_tags_folded=protected, hourly_retry_seconds=self._hourly)
+                check_torrent_guard(t, protected_tags_folded=protected, retry_interval_seconds=self._retry_interval)
             except RetryableStepError as exc:
                 blocked.append(t)
+                blocked_paths.update(f.mapped_path for f in hits if f.mapped_path)
                 defer_exc = defer_exc or exc
                 continue
-            k = (t.downloader, t.hash)
             eligible[k], el_ids[k], el_sizes[k] = t, {f.file_id for f in hits if f.wanted and f.file_id is not None}, max(f.size for f in hits)
+
+        # 规则 4：按主种（仍在下载器内或 DownloadDeleted 快照）的名称与总字节数找别处的另存辅种
+        anchor: Optional[tuple[str, int, str, Optional[int]]] = None
+        if task.history_hash:
+            for t, hf in same_path_hits.values():
+                if t.hash == task.history_hash:
+                    anchor = (t.name, t.total_size, hf.canonical_rel_path, hf.size)
+                    break
+            if anchor is None:
+                with self._lock:
+                    snap = self._download_deleted.get(task.history_hash)
+                if snap is not None and (rel := self._derive_rel(snap, src_path)):
+                    anchor = (snap.title, snap.total_size, rel, task.history_src_size)
+        if anchor is None and same_path_hits:
+            t, hf = next(iter(same_path_hits.values()))
+            anchor = (t.name, t.total_size, hf.canonical_rel_path, hf.size)
+        if anchor is None and task.anchor_name and task.anchor_total_size and task.anchor_rel_path:
+            anchor = (task.anchor_name, task.anchor_total_size, task.anchor_rel_path, task.history_src_size)
+
+        if anchor and anchor[0] and anchor[1] > 0:
+            task.anchor_name, task.anchor_total_size, task.anchor_rel_path = anchor[0], anchor[1], anchor[2]
+
+        r4_copy_candidates: list[tuple[str, Optional[int]]] = []
+        if anchor and anchor[0] and anchor[1] > 0:
+            a_name, a_total, a_rel, a_fsize = anchor
+            for t in inventory.by_total_size(a_total):
+                k = (t.downloader, t.hash)
+                if k in same_path_hits or t.name != a_name or not (t_files := _safe_files(inventory, t)):
+                    continue
+                if has_valid_size(a_fsize):
+                    r4 = [f for f in t_files if f.canonical_rel_path == a_rel and f.size == a_fsize] or [f for f in t_files if f.size == a_fsize]
+                else:
+                    r4 = [f for f in t_files if f.canonical_rel_path == a_rel]
+                if len(r4) != 1:
+                    continue
+                try:
+                    check_torrent_guard(t, protected_tags_folded=protected, retry_interval_seconds=self._retry_interval)
+                except RetryableStepError as exc:
+                    blocked.append(t)
+                    if r4[0].mapped_path:
+                        blocked_paths.add(r4[0].mapped_path)
+                    defer_exc = defer_exc or exc
+                    continue
+                eligible[k] = t
+                el_ids[k] = {r4[0].file_id} if (r4[0].wanted and r4[0].file_id is not None) else set()
+                el_sizes[k] = r4[0].size or (a_fsize or 0)
+                if t.mapped_save_path and r4[0].mapped_path:
+                    r4_copy_candidates.append((r4[0].mapped_path, a_fsize))
 
         if not eligible:
             if defer_exc is not None:
                 raise defer_exc
             self._executor.finish_task(task)
             return
+
+        r4_source_files: list[TaskFileItem] = []
+        seen_r4_paths: set[str] = set()
+        for cp, fsize in r4_copy_candidates:
+            if cp in blocked_paths or cp in seen_r4_paths:
+                continue
+            try:
+                hst = os.lstat(cp)
+            except OSError:
+                continue
+            if stat.S_ISREG(hst.st_mode) and sizes_match(hst.st_size, fsize):
+                seen_r4_paths.add(cp)
+                r4_source_files.append(TaskFileItem(path=cp, role="source", size=hst.st_size))
 
         def _after_eligible(done_task: CleanupTask, activity: RecentCleanupActivity) -> None:
             self._executor.add_recent(activity)
@@ -670,6 +906,6 @@ class LinkedCleanupManager:
 
         self._finalize_and_run(
             task, matched=eligible, file_ids=el_ids, del_sizes=el_sizes, staying=blocked, inventory=inventory,
-            source_files=[], base_histories=[], exclude_hids={task.history_id} if task.history_id is not None else set(),
+            source_files=r4_source_files, base_histories=[], exclude_hids={task.history_id} if task.history_id is not None else set(),
             should_stop=should_stop, on_complete=_after_eligible,
         )

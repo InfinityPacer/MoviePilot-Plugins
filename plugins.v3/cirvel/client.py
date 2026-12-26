@@ -213,7 +213,7 @@ class CirvelHttpClient:
         return None
 
     @classmethod
-    def _parse_media_container(cls, response: requests.Response, action: str) -> tuple[int, list[Any]]:
+    def _parse_media_container(cls, response: requests.Response, action: str, *, start: int = 0) -> tuple[int, list[Any]]:
         """校验 Plex 分页应答的 MediaContainer、totalSize、size 与 Metadata 列表。"""
         if response.status_code != 200:
             raise cls._http_error(response, action)
@@ -229,6 +229,8 @@ class CirvelHttpClient:
             if raw_meta not in (None, []):
                 raise PlexClientError(f"Plex 返回的{action}条数与总数不一致")
             return 0, []
+        if start >= total_size and raw_meta in (None, []):
+            return total_size, []
         if not isinstance(raw_meta, list) or not raw_meta:
             raise PlexClientError(f"Plex 返回的{action}内容不完整")
         declared = container.get("size")
@@ -242,7 +244,7 @@ class CirvelHttpClient:
         *,
         seen_keys: Optional[set[str]] = None,
     ) -> dict[str, list[ActivePlexPart]]:
-        """提取有效文件路径；单条缺少 Media 按无文件跳过，传 seen_keys 时校验编号不重复。"""
+        """提取有效文件路径；单条缺少 Media 按无文件跳过，翻页遇到重复编号时直接去重跳过。"""
         by_key: dict[str, list[ActivePlexPart]] = {}
         for item in metadata_list:
             if not isinstance(item, dict):
@@ -252,7 +254,7 @@ class CirvelHttpClient:
                 raise PlexClientError("Plex 返回的条目缺少编号，稍后重新确认")
             if seen_keys is not None:
                 if rk in seen_keys:
-                    raise PlexClientError("读取媒体库期间条目顺序发生变化，稍后重新确认")
+                    continue
                 seen_keys.add(rk)
             media_list = item.get("Media")
             if media_list is None:
@@ -281,7 +283,7 @@ class CirvelHttpClient:
         return by_key
 
     def probe_server(self, endpoint: PlexServerEndpoint) -> ServerProbeResult:
-        """只读识别官方 Plex、旧版 Cirvel、支持 integration/v1 的 Cirvel 或未知。"""
+        """只读识别 Cirvel（新版集成或旧版）、非 Cirvel 服务或未知状态。"""
         if not endpoint.host or not endpoint.token:
             return ServerProbeResult(kind="unknown", error="Plex 地址或令牌未填写完整")
 
@@ -328,7 +330,7 @@ class CirvelHttpClient:
                 return ServerProbeResult(kind="unknown", error=str(exc))
             mid = self._parse_identity(id_resp)
             if mid:
-                return ServerProbeResult("official_plex", mid)
+                return ServerProbeResult("not_cirvel", mid, error="当前连接的不是 Cirvel，需要配合 Cirvel 使用")
             return ServerProbeResult(kind="unknown", error=str(self._http_error(id_resp, "确认 Plex 身份")))
 
     def fetch_libraries(self, endpoint: PlexServerEndpoint) -> list[PlexLibraryInfo]:
@@ -374,7 +376,7 @@ class CirvelHttpClient:
         *,
         page_size: int = 500,
     ) -> list[ActivePlexPart]:
-        """分页读取单个电影/剧集库的有效文件记录，校验总数稳定且条目编号不重复。"""
+        """分页读取单个电影/剧集库的有效文件记录，翻页中总数或顺序变化不作废，翻到最后一页即视为完整。"""
         media_type = SUPPORTED_SECTION_TYPES.get(section_type)
         if media_type is None:
             raise PlexClientError(f"媒体库类型 {section_type} 不在查询范围内")
@@ -382,7 +384,6 @@ class CirvelHttpClient:
         parts: list[ActivePlexPart] = []
         seen_keys: set[str] = set()
         start = 0
-        expected_total: Optional[int] = None
 
         with self._http_scope(use_session=True) as http:
             while True:
@@ -398,19 +399,13 @@ class CirvelHttpClient:
                     },
                     http=http,
                 )
-                total_size, raw_meta = self._parse_media_container(response, "媒体库内容")
-                if expected_total is None:
-                    expected_total = total_size
-                elif total_size != expected_total:
-                    raise PlexClientError("读取媒体库期间条目总数发生变化，稍后重新确认")
-                if expected_total == 0:
-                    return []
+                total_size, raw_meta = self._parse_media_container(response, "媒体库内容", start=start)
+                if total_size == 0 or not raw_meta:
+                    return parts
                 for item_parts in self._extract_active_parts(raw_meta, seen_keys=seen_keys).values():
                     parts.extend(item_parts)
                 start += len(raw_meta)
-                if start >= expected_total:
-                    if len(seen_keys) != expected_total:
-                        raise PlexClientError("Plex 返回的媒体库条数与总数不一致")
+                if start >= total_size:
                     return parts
 
     def fetch_section_items_active_parts(
