@@ -1298,14 +1298,14 @@ class CloudDeleteManager:
             note = f"已从 Plex 移除 STRM 版本，保留{'与'.join(kept)}" if kept else "已从 Plex 移除 STRM 版本"
             rev_act_id: Optional[str] = None
             if item.section_type == "show":
-                show_name, show_year = split_title_year(item.show_title or item.title or task.title, item.year if item.year is not None else task.year)
+                show_name, show_year = split_title_year(item.show_title or item.title or task.title, task.year if task.year is not None else item.year)
                 label = format_season_label(item.season)
                 task.media_title = f"{show_name} · {label}" if label else show_name
                 task.year, task.media_type = show_year, "tv"
                 if show_name and item.season is not None:
                     rev_act_id = f"win:rev:{task.server_key or srv.name}:{fold_name(show_name)}:{item.season}"
             else:
-                mv_title, mv_year = split_title_year(item.title or task.title, item.year if item.year is not None else task.year)
+                mv_title, mv_year = split_title_year(item.title or task.title, task.year if task.year is not None else item.year)
                 task.media_title, task.year, task.media_type = mv_title, mv_year, "movie"
             last_activity = build_task_activity(task, now=self._clock(), activity_id=rev_act_id, kept_notes=[note])
         return True, last_activity
