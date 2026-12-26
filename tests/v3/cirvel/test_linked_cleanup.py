@@ -235,6 +235,7 @@ class _FakeTrClient:
 class _FakeDownloaderHelper:
     def __init__(self) -> None:
         self._configs: dict[str, DownloaderConf] = {}
+        self._all_configs: dict[str, DownloaderConf] = {}
         self._services: dict[str, ServiceInfo] = {}
         self._host_mapper = _HostPathMapper(self._configs)
 
@@ -250,6 +251,7 @@ class _FakeDownloaderHelper:
         module: Any = ...,
     ) -> None:
         conf = DownloaderConf(name=name, type=dl_type, enabled=enabled, path_mapping=list(path_mapping or []))
+        self._all_configs[name] = conf
         if enabled:
             self._configs[name] = conf
         else:
@@ -260,8 +262,13 @@ class _FakeDownloaderHelper:
         else:
             self._services.pop(name, None)
 
+    def remove(self, name: str) -> None:
+        self._all_configs.pop(name, None)
+        self._configs.pop(name, None)
+        self._services.pop(name, None)
+
     def get_configs(self, include_disabled: bool = False) -> dict[str, DownloaderConf]:
-        return dict(self._configs)
+        return dict(self._all_configs if include_disabled else self._configs)
 
     def get_services(self, type_filter: Optional[str] = None, name_filters: Optional[list[str]] = None) -> dict[str, ServiceInfo]:
         return dict(self._services)

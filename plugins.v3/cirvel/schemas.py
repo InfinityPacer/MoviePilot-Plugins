@@ -392,8 +392,6 @@ class ReleaseGroupFileSpec(BaseModel):
     local_plex_path: str = Field(description="Plex 视角的本地文件路径")
     local_size: int = Field(ge=0, description="本地媒体库文件字节大小")
     src_path: Optional[str] = Field(default=None, description="本地源文件路径（移动整理时为空）")
-    src_storage: str = Field(default="local", description="源存储标识")
-    mode: str = Field(default="link", description="整理方式")
     downloader: Optional[str] = Field(default=None, description="记录关联下载器")
     download_hash: Optional[str] = Field(default=None, description="记录关联种子哈希")
     plex_server_name: str = Field(description="所属 Plex 服务器名称")
@@ -407,9 +405,7 @@ class ReleaseGroupFileSpec(BaseModel):
     strm_rating_key: str = Field(description="STRM 版本条目编号")
     strm_part_id: int = Field(gt=0, description="Plex 中 STRM 文件的 Part 编号")
     strm_path: str = Field(description="Plex 中 STRM 路径")
-    cloud_checked_size: Optional[int] = Field(default=None, description="Cirvel 检查确认的网盘文件大小")
     media_deleted: bool = Field(default=False, description="第 1 步本地媒体库视频是否已删除")
-    plex_local_gone: bool = Field(default=False, description="第 2 步是否已确认 Plex 移除本地版本且 STRM 仍在")
     companions_cleaned: bool = Field(default=False, description="第 3 步附属文件与空目录是否已清理")
 
 
@@ -450,6 +446,7 @@ class ReleaseSmallConfirmItem(BaseModel):
     cloud_size: int = Field(ge=0, description="网盘文件总字节大小")
     checked_at: int = Field(description="Cirvel 检查时间戳")
     strm_sizes: dict[str, int] = Field(default_factory=dict, description="按 strm_part_id 记录的网盘文件大小")
+    local_paths: list[str] = Field(default_factory=list, description="组内本地媒体库文件路径列表")
     reason: str = Field(description="中文原因说明")
     created_at: float = Field(description="记录时间戳")
 

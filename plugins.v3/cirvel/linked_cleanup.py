@@ -173,19 +173,11 @@ def _match_hardlink_torrents(
     hit: Callable[[TorrentSnapshot, TorrentFileEntry], None],
     video_files: dict[str, int],
 ) -> None:
-    """复用 candidates_for_hardlink 找出同设备同编号的硬链接辅种并登记其路径。"""
-    for t in inventory.candidates_for_hardlink(file_size=file_size, file_dev=file_dev, file_ino=file_ino):
-        if (t.downloader, t.hash) in matched:
-            continue
-        for f in inventory.get_files(t):
-            if f.wanted and f.mapped_path:
-                try:
-                    fst = os.lstat(f.mapped_path)
-                except OSError:
-                    continue
-                if stat.S_ISREG(fst.st_mode) and (fst.st_dev, fst.st_ino) == (file_dev, file_ino):
-                    hit(t, f)
-                    video_files[f.mapped_path] = fst.st_size
+    """复用按设备一次性构建的硬链接索引找出同设备同编号的硬链接辅种并登记其路径。"""
+    for t, f in inventory.find_hardlink_matches(file_size=file_size, file_dev=file_dev, file_ino=file_ino):
+        if (t.downloader, t.hash) not in matched:
+            hit(t, f)
+            video_files[f.mapped_path] = file_size
 
 
 def _expand_rule4_and_peers(
@@ -512,21 +504,7 @@ class LinkedCleanupManager:
         return True
 
     def _new_batch_loader(self) -> tuple[Callable[[], DownloaderInventory], Callable[[], Optional[DownloaderInventory]]]:
-        box: list[Optional[DownloaderInventory]] = [None]
-        err: list[Optional[Exception]] = [None]
-
-        def load() -> DownloaderInventory:
-            if err[0] is not None:
-                raise err[0]
-            if box[0] is None:
-                try:
-                    box[0] = self._downloaders.inspect_all()
-                except DownloaderQueryError as exc:
-                    err[0] = RetryableStepError(str(exc), category="downloader_offline")
-                    raise err[0] from exc
-            return box[0]
-
-        return load, lambda: box[0]
+        return self._downloaders.make_batch_loader(wrap_error=lambda exc: RetryableStepError(str(exc), category="downloader_offline"))
 
     def accept_events(self, server_key: str, events: Sequence[IntegrationEvent]) -> int:
         """收下一批删除事件，按已开开关为本地清理与网盘删除建任务并全部落盘后才返回。"""
@@ -1016,7 +994,6 @@ class LinkedCleanupManager:
             media_kind=mkind,  # type: ignore[arg-type]
             roots=tuple(self._media_roots_provider()),
             delete_sync=self._delete_sync,
-            direct_rmdir=False,
         )
 
     def build_cleanup_plan_parts(
@@ -1105,12 +1082,9 @@ class LinkedCleanupManager:
         roots = tuple(self._roots_provider())
         inventory = get_inv()
         rec_dl, rec_hash = bound.downloader, bound.download_hash
-        rec_dl_active = bool(rec_dl and rec_dl in inventory.enabled_configs)
-        if rec_dl_active and rec_dl in inventory.unavailable_downloaders:
-            raise RetryableStepError(inventory.unavailable_downloaders[rec_dl], category="downloader_offline")
-        if not rec_dl and inventory.enabled_configs and len(inventory.unavailable_downloaders) == len(inventory.enabled_configs):
-            raise RetryableStepError("已启用的下载器当前都连不上，恢复后会自动继续，请检查下载器状态", category="downloader_offline")
-        offline_dls = sorted(dl for dl in inventory.unavailable_downloaders if dl != (rec_dl if rec_dl_active else None))
+        block_reason, offline_dls = inventory.check_record_downloader(rec_dl)
+        if block_reason:
+            raise RetryableStepError(block_reason, category="downloader_offline")
 
         src_path = bound.src
         src_exp_sz = bound.src_size if has_valid_size(bound.src_size) else (bound.dest_size if (task.part_kind == "local" and has_valid_size(bound.dest_size)) else None)

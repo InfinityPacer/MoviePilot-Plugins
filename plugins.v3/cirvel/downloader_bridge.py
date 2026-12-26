@@ -59,7 +59,7 @@ class TorrentSnapshot:
 
 _QB_DOWNLOADING_STATES = frozenset({
     "downloading", "metadl", "forceddl", "queueddl", "stalleddl", "allocating",
-    "checkingdl", "checkingup", "checkingresumedata", "error", "missingfiles",
+    "checkingdl", "checkingup", "checkingresumedata",
 })
 _TR_DOWNLOADING_STATES = frozenset({"downloading", "download pending", "checking", "check pending"})
 
@@ -107,14 +107,18 @@ def _tr_field(raw: Any, *names: str) -> Any:
     return _field(fields, *names) if isinstance(fields, Mapping) else None
 
 
+def _lstat_reg(path: str) -> Optional[os.stat_result]:
+    try:
+        st = os.lstat(path)
+        return st if stat.S_ISREG(st.st_mode) else None
+    except OSError:
+        return None
+
+
 def _split_tags(raw: Any) -> tuple[str, ...]:
     if raw is None:
         return ()
     return tuple(s for x in (raw if isinstance(raw, (list, tuple, set)) else str(raw).split(",")) if (s := str(x).strip()))
-
-
-def _has_completed(val: Any) -> bool:
-    return (val.timestamp() > 0) if isinstance(val, datetime) else (isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0)
 
 
 def map_downloader_return_path(raw_path: str, *, downloader_name: str, service: ServiceInfo) -> str:
@@ -166,7 +170,7 @@ def _parse_torrent(name: str, dl_type: str, service: ServiceInfo, raw: Any) -> O
         has_remaining = (int(left_val) > 0) if left_val is not None else (float(pct_val) < 1.0 if pct_val is not None else False)
         status_str = str(_tr_field(raw, "status") or "").strip().lower()
         err_code = int(_tr_field(raw, "error") or 0)
-        is_downloading = has_remaining or status_str in _TR_DOWNLOADING_STATES or err_code != 0
+        is_downloading = has_remaining or status_str in _TR_DOWNLOADING_STATES or err_code == 3
         tags = _split_tags(_tr_field(raw, "labels"))
     elif dl_type in {"qbittorrent", "rtorrent"}:
         raw_hash = str(_field(raw, "hash") or "").strip()
@@ -207,29 +211,60 @@ def _parse_torrent(name: str, dl_type: str, service: ServiceInfo, raw: Any) -> O
 class DownloaderInventory:
     """单次巡检中全部已启用下载器的只读视图、索引缓存与按需文件清单缓存。"""
 
-    def __init__(self, *, enabled_configs: dict[str, DownloaderConf], services: dict[str, ServiceInfo], torrents_by_downloader: dict[str, list[TorrentSnapshot]], unavailable_downloaders: Optional[dict[str, str]] = None) -> None:
+    def __init__(
+        self,
+        *,
+        enabled_configs: dict[str, DownloaderConf],
+        services: dict[str, ServiceInfo],
+        torrents_by_downloader: dict[str, list[TorrentSnapshot]],
+        unavailable_downloaders: Optional[dict[str, str]] = None,
+        disabled_downloaders: Sequence[str] = (),
+    ) -> None:
         self.enabled_configs, self.services = enabled_configs, services
         self.torrents_by_downloader = torrents_by_downloader
         self.unavailable_downloaders: dict[str, str] = dict(unavailable_downloaders or {})
+        self.disabled_downloaders: frozenset[str] = frozenset(disabled_downloaders)
         self._by_size: Optional[dict[int, list[TorrentSnapshot]]] = None
-        self._by_save: Optional[dict[str, list[TorrentSnapshot]]] = None
         self._by_content: Optional[dict[str, list[TorrentSnapshot]]] = None
+        self._save_fallback: Optional[dict[str, list[TorrentSnapshot]]] = None
         self._save_devs: dict[str, Optional[int]] = {}
+        self._hl_by_dev: dict[int, dict[tuple[int, int], list[tuple[TorrentSnapshot, TorrentFileEntry]]]] = {}
+        self._hl_pending: dict[int, list[TorrentSnapshot]] = {}
+        self._hl_singles: dict[int, dict[tuple[int, int], list[TorrentSnapshot]]] = {}
+
+    def _reset_caches(self) -> None:
+        self._by_size = self._by_content = self._save_fallback = None
+        self._hl_by_dev.clear()
+        self._hl_pending.clear()
+        self._hl_singles.clear()
+
+    def check_record_downloader(self, rec_dl: Optional[str], *, block_disabled: bool = False) -> tuple[Optional[str], list[str]]:
+        """核对整理记录所属下载器可用性，返回 (阻断原因, 其他离线下载器名列表)。"""
+        if rec_dl:
+            if block_disabled and rec_dl in self.disabled_downloaders:
+                return f"下载器「{rec_dl}」已停用，暂时无法确认种子状态，请重新启用或移除配置后再试", []
+            if rec_dl in self.enabled_configs and rec_dl in self.unavailable_downloaders:
+                return self.unavailable_downloaders[rec_dl], []
+            return None, sorted(d for d in self.unavailable_downloaders if d != rec_dl)
+        if self.enabled_configs and len(self.unavailable_downloaders) == len(self.enabled_configs):
+            return "已启用的下载器当前都连不上，恢复后会自动继续，请检查下载器状态", []
+        return None, sorted(self.unavailable_downloaders)
 
     def _ensure_indexes(self) -> None:
         if self._by_size is not None:
             return
         by_size: dict[int, list[TorrentSnapshot]] = {}
-        by_save: dict[str, list[TorrentSnapshot]] = {}
         by_content: dict[str, list[TorrentSnapshot]] = {}
+        save_fallback: dict[str, list[TorrentSnapshot]] = {}
         for items in self.torrents_by_downloader.values():
             for t in items:
                 by_size.setdefault(t.total_size, []).append(t)
-                if t.mapped_save_path:
-                    by_save.setdefault(t.mapped_save_path, []).append(t)
-                if t.mapped_content_path:
-                    by_content.setdefault(t.mapped_content_path, []).append(t)
-        self._by_size, self._by_save, self._by_content = by_size, by_save, by_content
+                cp, sp = t.mapped_content_path, t.mapped_save_path
+                if cp:
+                    by_content.setdefault(cp, []).append(t)
+                if sp and (not cp or cp == sp or not os.path.exists(cp)):
+                    save_fallback.setdefault(sp, []).append(t)
+        self._by_size, self._by_content, self._save_fallback = by_size, by_content, save_fallback
 
     def _save_dir_dev(self, save_dir: str) -> Optional[int]:
         if save_dir not in self._save_devs:
@@ -248,43 +283,66 @@ class DownloaderInventory:
         self._ensure_indexes()
         if not (norm_paths := [p for raw in paths if (p := normalize_posix_path(raw))]):
             return []
+        by_content, save_fb = self._by_content or {}, self._save_fallback or {}
         seen: set[tuple[str, str]] = set()
         hits: list[TorrentSnapshot] = []
-        for p in norm_paths:
-            for t in (self._by_content or {}).get(p, ()):
+
+        def add_all(torrents: Sequence[TorrentSnapshot]) -> None:
+            for t in torrents:
                 if (k := (t.downloader, t.hash)) not in seen:
                     seen.add(k)
                     hits.append(t)
-        for save_dir, torrents in (self._by_save or {}).items():
+
+        # 按路径及上级目录 O(depth) 命中 content_path 索引，仅对无有效独立 content_path 的种子查 save_fallback。
+        for p in norm_paths:
+            cur = PurePosixPath(p)
+            while True:
+                if (c_hits := by_content.get(cs := cur.as_posix())):
+                    add_all(c_hits)
+                if cur.parent == cur:
+                    break
+                cur = cur.parent
+            prefix = "/" if p == "/" else p + "/"
+            for cp, torrents in by_content.items():
+                if cp.startswith(prefix):
+                    add_all(torrents)
+        for save_dir, torrents in save_fb.items():
             prefix = "/" if save_dir == "/" else save_dir + "/"
-            if not (matching := [p for p in norm_paths if p == save_dir or p.startswith(prefix)]):
-                continue
-            for t in torrents:
-                if (k := (t.downloader, t.hash)) in seen:
-                    continue
-                if (cp := t.mapped_content_path) and cp != save_dir:
-                    cp_pre = "/" if cp == "/" else cp + "/"
-                    if not any(p == cp or p.startswith(cp_pre) or cp.startswith(p + "/") for p in matching) and os.path.exists(cp):
-                        continue
-                seen.add(k)
-                hits.append(t)
+            if any(p == save_dir or p.startswith(prefix) for p in norm_paths):
+                add_all(torrents)
         return hits
 
-    def candidates_for_hardlink(self, *, file_size: int, file_dev: int, file_ino: int) -> list[TorrentSnapshot]:
-        """查硬链接前按总大小、所在磁盘及单文件 inode 过滤，减少 get_files 请求。"""
-        hits: list[TorrentSnapshot] = []
-        for items in self.torrents_by_downloader.values():
-            for t in items:
-                if not t.mapped_save_path or t.total_size < file_size or self._save_dir_dev(t.mapped_save_path) != file_dev:
-                    continue
-                if t.mapped_content_path and t.mapped_content_path != t.mapped_save_path:
-                    try:
-                        cst = os.lstat(t.mapped_content_path)
-                    except OSError:
-                        cst = None
-                    if cst is not None and stat.S_ISREG(cst.st_mode) and (cst.st_dev, cst.st_ino) != (file_dev, file_ino):
+    def find_hardlink_matches(self, *, file_size: int, file_dev: int, file_ino: int) -> list[tuple[TorrentSnapshot, TorrentFileEntry]]:
+        """按设备一次性建立 (dev, ino) 索引：单文件种子先用 content_path 懒过滤，多文件种子每批只建一次。"""
+        if file_dev not in self._hl_by_dev:
+            self._hl_by_dev[file_dev], self._hl_singles[file_dev], pending = {}, {}, []
+            for items in self.torrents_by_downloader.values():
+                for t in items:
+                    if not t.mapped_save_path or self._save_dir_dev(t.mapped_save_path) != file_dev:
                         continue
-                hits.append(t)
+                    if t.mapped_content_path and t.mapped_content_path != t.mapped_save_path and (cst := _lstat_reg(t.mapped_content_path)):
+                        self._hl_singles[file_dev].setdefault((cst.st_dev, cst.st_ino), []).append(t)
+                    else:
+                        pending.append(t)
+            self._hl_pending[file_dev] = pending
+
+        idx, still_pending = self._hl_by_dev[file_dev], []
+        for t in self._hl_pending[file_dev]:
+            if t.total_size < file_size:
+                still_pending.append(t)
+                continue
+            for f in self.get_files(t):
+                if f.wanted and f.mapped_path and (fst := _lstat_reg(f.mapped_path)):
+                    idx.setdefault((fst.st_dev, fst.st_ino), []).append((t, f))
+        self._hl_pending[file_dev] = still_pending
+
+        hits = list(idx.get((file_dev, file_ino), ()))
+        for t in self._hl_singles[file_dev].get((file_dev, file_ino), ()):
+            if t.total_size >= file_size:
+                hits.extend(
+                    (t, f) for f in self.get_files(t)
+                    if f.wanted and f.mapped_path and (fst := _lstat_reg(f.mapped_path)) and (fst.st_dev, fst.st_ino) == (file_dev, file_ino)
+                )
         return hits
 
     def find_torrent(self, downloader: str, torrent_hash: str) -> Optional[TorrentSnapshot]:
@@ -295,12 +353,13 @@ class DownloaderInventory:
         target = torrent_hash.strip().lower()
         if (items := self.torrents_by_downloader.get(downloader)) is not None:
             self.torrents_by_downloader[downloader] = [t for t in items if t.hash != target]
-            self._by_size = self._by_save = self._by_content = None
+            self._reset_caches()
 
     def mark_files_unwanted(self, downloader: str, torrent_hash: str, file_ids: Sequence[int]) -> None:
         id_set = set(file_ids)
         if id_set and (t := self.find_torrent(downloader, torrent_hash)) is not None and t._files is not None:
             t._files = [TorrentFileEntry(f.file_id, f.raw_name, f.canonical_rel_path, f.mapped_path, f.size, False if f.file_id in id_set else f.wanted) for f in t._files]
+            self._reset_caches()
 
     def get_files(self, torrent: TorrentSnapshot) -> list[TorrentFileEntry]:
         if torrent._files is not None:
@@ -354,15 +413,40 @@ class DownloaderBridge:
                 raise DownloaderQueryError(f"下载器「{name}」当前未连接，请检查下载器是否在线")
         return service
 
+    def make_batch_loader(
+        self,
+        *,
+        wrap_error: Optional[Callable[[DownloaderQueryError], Exception]] = None,
+    ) -> tuple[Callable[[], DownloaderInventory], Callable[[], Optional[DownloaderInventory]]]:
+        """单批处理内懒加载并复用一次 inspect_all 快照。"""
+        box: list[Optional[DownloaderInventory]] = [None]
+        err: list[Optional[Exception]] = [None]
+
+        def load() -> DownloaderInventory:
+            if err[0] is not None:
+                raise err[0]
+            if box[0] is None:
+                try:
+                    box[0] = self.inspect_all()
+                except DownloaderQueryError as exc:
+                    err[0] = wrap_error(exc) if wrap_error is not None else exc
+                    raise err[0] from exc
+            return box[0]
+
+        return load, lambda: box[0]
+
     def inspect_all(self) -> DownloaderInventory:
-        """查询全部已启用下载器；单台离线记入 unavailable_downloaders，不阻断其他下载器。"""
+        """查询全部已启用下载器；单台离线记入 unavailable_downloaders，停用配置记入 disabled_downloaders。"""
         try:
             helper = self._helper_factory()
-            enabled_configs, running_services = helper.get_configs(), helper.get_services()
+            all_configs = helper.get_configs(include_disabled=True)
+            running_services = helper.get_services()
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"Cirvel 读取下载器配置失败：{exc}")
             raise DownloaderQueryError("暂时无法读取下载器配置，恢复后会自动继续") from exc
 
+        enabled_configs = {n: c for n, c in all_configs.items() if c.enabled}
+        disabled_names = [n for n, c in all_configs.items() if not c.enabled]
         services: dict[str, ServiceInfo] = {}
         torrents_by_dl: dict[str, list[TorrentSnapshot]] = {}
         unavailable: dict[str, str] = {}
@@ -380,7 +464,10 @@ class DownloaderBridge:
             except Exception as exc:  # noqa: BLE001
                 logger.warning(f"Cirvel 查询下载器「{name}」失败：{exc}")
                 unavailable[name] = f"下载器「{name}」暂时连不上或查询出错，请检查下载器是否在线"
-        return DownloaderInventory(enabled_configs=enabled_configs, services=services, torrents_by_downloader=torrents_by_dl, unavailable_downloaders=unavailable)
+        return DownloaderInventory(
+            enabled_configs=enabled_configs, services=services, torrents_by_downloader=torrents_by_dl,
+            unavailable_downloaders=unavailable, disabled_downloaders=disabled_names,
+        )
 
     def _get_client(self, downloader: str) -> tuple[Any, str]:
         try:
