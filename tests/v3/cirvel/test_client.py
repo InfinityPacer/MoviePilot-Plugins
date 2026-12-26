@@ -1,13 +1,16 @@
 """
-Cirvel HTTP 客户端单测：服务器三态识别、令牌头隔离、媒体库采样、局部扫描与 deletedAt 判定。
+Cirvel HTTP 客户端单测：URL 脱敏、内网 HTTPS verify=False、只读探测、大库分页与残缺应答防御。
 """
 
 from __future__ import annotations
 
 import json
+from typing import Any, Callable
+from urllib.parse import parse_qs, urlsplit
 
-import httpx2
 import pytest
+import requests
+from requests.adapters import BaseAdapter
 
 from app.plugins.cirvel.client import (
     CirvelHttpClient,
@@ -18,295 +21,278 @@ from app.plugins.cirvel.client import (
 )
 
 
-def _make_client(handler) -> CirvelHttpClient:
-    return CirvelHttpClient(transport=httpx2.MockTransport(handler))
+class _RecordedRequest:
+    def __init__(self, req: requests.PreparedRequest, verify: Any, timeout: Any) -> None:
+        self.method = req.method or "GET"
+        self.url = req.url or ""
+        parts = urlsplit(self.url)
+        self.scheme = parts.scheme
+        self.host = parts.hostname or ""
+        self.port = parts.port
+        self.path = parts.path
+        self.query = {k: v[0] if len(v) == 1 else v for k, v in parse_qs(parts.query).items()}
+        self.headers = dict(req.headers)
+        self.verify = verify
+        self.timeout = timeout
 
 
-def test_endpoint_redacts_token_and_normalizes_host() -> None:
-    endpoint = PlexServerEndpoint(name="LabPlex", host="[::1]:32400/", token="secret-token-xyz")
-    assert endpoint.host == "http://[::1]:32400"
-    assert "secret-token-xyz" not in repr(endpoint)
-    assert normalize_host("https://plex.example:32400/") == "https://plex.example:32400"
-    assert normalize_posix_path("/plex-media//hybrid\\tv-local/") == "/plex-media/hybrid/tv-local"
+class _MockAdapter(BaseAdapter):
+    def __init__(self, handler: Callable[[_RecordedRequest], tuple[int, Any] | requests.Response]) -> None:
+        super().__init__()
+        self._handler = handler
+        self.calls: list[_RecordedRequest] = []
+
+    def send(self, request, stream=False, timeout=None, verify=True, cert=None, proxies=None):
+        rec = _RecordedRequest(request, verify=verify, timeout=timeout)
+        self.calls.append(rec)
+        result = self._handler(rec)
+        if isinstance(result, requests.Response):
+            return result
+        status, body = result
+        resp = requests.Response()
+        resp.status_code = status
+        resp.url = request.url or ""
+        if isinstance(body, (dict, list)):
+            resp._content = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            resp.headers["Content-Type"] = "application/json"
+        elif isinstance(body, bytes):
+            resp._content = body
+        elif isinstance(body, str):
+            resp._content = body.encode("utf-8")
+        else:
+            resp._content = b""
+        return resp
+
+    def close(self) -> None:
+        pass
+
+
+def _make_client(
+    handler: Callable[[_RecordedRequest], tuple[int, Any] | requests.Response],
+) -> tuple[CirvelHttpClient, _MockAdapter]:
+    adapter = _MockAdapter(handler)
+
+    def factory() -> requests.Session:
+        session = requests.Session()
+        session.mount("http://", adapter)
+        session.mount("https://", adapter)
+        return session
+
+    return CirvelHttpClient(session_factory=factory), adapter
+
+
+def test_normalize_host_strips_userinfo_path_query_and_preserves_ipv6() -> None:
+    assert normalize_host("http://user:pass@192.168.1.10:32400/web/index.html?X-Plex-Token=SECRET#top") == "http://192.168.1.10:32400"
+    assert normalize_host("https://plex.local/plex/?token=abc") == "https://plex.local"
+    assert normalize_host("http://[::1]:32400/web") == "http://[::1]:32400"
+    assert normalize_host("127.0.0.1:32400/") == "http://127.0.0.1:32400"
+    assert normalize_host("http://bad:99999") == ""
+    assert normalize_host("") == ""
+
+
+def test_normalize_posix_path() -> None:
+    assert normalize_posix_path("///mp-data//media/./movies/") == "/mp-data/media/movies"
+    assert normalize_posix_path("C:\\media\\shows\\") == "C:/media/shows"
     assert normalize_posix_path("/") == "/"
+    assert normalize_posix_path("") == ""
 
 
-def test_probe_identifies_cirvel_integration_and_sends_token_only_in_header() -> None:
-    seen_requests: list[httpx2.Request] = []
+def test_lan_https_uses_host_request_utils_with_verify_false_and_header_only_token() -> None:
+    client, adapter = _make_client(
+        lambda req: (200, {"MediaContainer": {"machineIdentifier": "lan-plex-id"}})
+        if req.path == "/identity"
+        else (404, {})
+    )
+    ep = PlexServerEndpoint(name="LanPlex", host="https://192.168.10.20:32400/web?X-Plex-Token=LEAKED", token="SUPER_SECRET")
+    assert ep.host == "https://192.168.10.20:32400"
+    assert "SUPER_SECRET" not in repr(ep)
+    assert "LEAKED" not in ep.host
 
-    def handler(request: httpx2.Request) -> httpx2.Response:
-        seen_requests.append(request)
-        assert "X-Plex-Token" not in str(request.url)
-        assert request.headers.get("X-Plex-Token") == "admin-token"
-        if request.url.path == "/cirvel/api/runtime/integration/v1/info":
-            return httpx2.Response(
-                200,
-                json={
-                    "api_version": 1,
-                    "server_id": "machine-0155",
-                    "version": "0.1.55",
-                    "boot_id": "boot-abc",
-                    "latest_cursor": 42,
-                    "features": ["media.deleted"],
-                    "future_field": "ignored",
-                },
-            )
-        return httpx2.Response(404)
-
-    client = _make_client(handler)
     try:
-        endpoint = PlexServerEndpoint(name="CirvelNew", host="http://127.0.0.1:32400", token="admin-token")
-        result = client.probe_server(endpoint)
-        assert result.kind == "cirvel_integration"
-        assert result.server_id == "machine-0155"
-        assert result.cirvel_version == "0.1.55"
-        assert result.api_version == 1
-        assert result.boot_id == "boot-abc"
-        assert result.latest_cursor == 42
-        assert result.features == ("media.deleted",)
-        assert len(seen_requests) == 1
+        res = client.probe_server(ep)
     finally:
         client.close()
 
-
-def test_probe_identifies_legacy_cirvel_without_integration_v1() -> None:
-    def handler(request: httpx2.Request) -> httpx2.Response:
-        if request.url.path == "/cirvel/api/runtime/integration/v1/info":
-            return httpx2.Response(404, json={"error": "not_found"})
-        if request.url.path == "/cirvel/health":
-            return httpx2.Response(200, json={"status": "ok", "plexWeb": "4.160.0"})
-        if request.url.path == "/identity":
-            return httpx2.Response(
-                200,
-                json={"MediaContainer": {"machineIdentifier": "machine-0151", "version": "1.43.6"}},
-            )
-        return httpx2.Response(500)
-
-    client = _make_client(handler)
-    try:
-        endpoint = PlexServerEndpoint(name="CirvelOld", host="http://[::1]:32400", token="tok")
-        result = client.probe_server(endpoint)
-        assert result.kind == "cirvel_legacy"
-        assert result.server_id == "machine-0151"
-        assert result.plex_version == "1.43.6"
-        assert result.error is None
-    finally:
-        client.close()
+    assert res.kind == "official_plex"
+    assert res.server_id == "lan-plex-id"
+    assert adapter.calls
+    for call in adapter.calls:
+        assert call.method == "GET"
+        assert call.verify is False
+        assert call.headers.get("X-Plex-Token") == "SUPER_SECRET"
+        assert "SUPER_SECRET" not in call.url
+        assert "LEAKED" not in call.url
 
 
-def test_probe_identifies_official_plex_json_and_xml_identity() -> None:
-    xml_body = '<?xml version="1.0" encoding="UTF-8"?><MediaContainer machineIdentifier="plex-xml-id" version="1.43.6"/>'
+def test_probe_distinguishes_official_legacy_integration_and_unknown() -> None:
+    # 1. Cirvel 0.1.55+（含未知扩展字段，应忽略）
+    client1, _ = _make_client(
+        lambda req: (
+            200,
+            {
+                "api_version": 1,
+                "server_id": "srv-int",
+                "version": "0.1.55",
+                "boot_id": "boot-1",
+                "latest_cursor": 12,
+                "features": ["media.deleted"],
+                "future_field": "ignored",
+            },
+        )
+        if req.path == "/cirvel/api/runtime/integration/v1/info"
+        else (404, {})
+    )
+    res1 = client1.probe_server(PlexServerEndpoint("S1", "http://127.0.0.1:32400", "tok"))
+    assert res1.kind == "cirvel_integration"
+    assert res1.server_id == "srv-int"
+    assert res1.cirvel_version == "0.1.55"
 
-    def handler(request: httpx2.Request) -> httpx2.Response:
-        if request.url.path in {"/cirvel/api/runtime/integration/v1/info", "/cirvel/health"}:
-            return httpx2.Response(404, text="<html><body>404 Not Found</body></html>")
-        if request.url.path == "/identity":
-            return httpx2.Response(200, text=xml_body, headers={"Content-Type": "application/xml"})
-        return httpx2.Response(500)
+    # 2. 旧版 Cirvel（无 integration/v1，有 /cirvel/health）
+    def legacy_handler(req: _RecordedRequest):
+        if req.path == "/cirvel/health":
+            return 200, {"status": "ok"}
+        if req.path == "/identity":
+            return 200, '<MediaContainer machineIdentifier="srv-legacy"/>'
+        return 404, {}
 
-    client = _make_client(handler)
-    try:
-        endpoint = PlexServerEndpoint(name="Official", host="http://127.0.0.1:32400", token="tok")
-        result = client.probe_server(endpoint)
-        assert result.kind == "official_plex"
-        assert result.server_id == "plex-xml-id"
-        assert result.plex_version == "1.43.6"
-    finally:
-        client.close()
+    client2, _ = _make_client(legacy_handler)
+    res2 = client2.probe_server(PlexServerEndpoint("S2", "http://127.0.0.1:32400", "tok"))
+    assert res2.kind == "cirvel_legacy"
+    assert res2.server_id == "srv-legacy"
+
+    # 3. 403 unclaimed -> unknown（不泄露令牌）
+    client3, _ = _make_client(lambda _req: (403, {"error": "unclaimed"}))
+    res3 = client3.probe_server(PlexServerEndpoint("S3", "http://127.0.0.1:32400", "SECRET_TOK"))
+    assert res3.kind == "unknown"
+    assert res3.error and "认领" in res3.error
+    assert "SECRET_TOK" not in res3.error
+
+    # 4. 连接异常 -> unknown
+    def fail_conn(_req: _RecordedRequest):
+        raise requests.exceptions.ConnectionError("refused")
+
+    client4, _ = _make_client(fail_conn)
+    res4 = client4.probe_server(PlexServerEndpoint("S4", "http://127.0.0.1:32400", "tok"))
+    assert res4.kind == "unknown"
+    assert res4.error
+
+
+def test_fetch_section_active_parts_large_paginated_library_skips_deleted_at() -> None:
+    total_strm = 3050
+    items: list[dict[str, Any]] = [
+        {
+            "ratingKey": str(i),
+            "Media": [{"id": i, "Part": [{"file": f"/plex/strm/Movie {i:04d}/Movie {i:04d}.strm"}]}],
+        }
+        for i in range(1, total_strm + 1)
+    ]
+    items.append(
+        {
+            "ratingKey": "9001",
+            "Media": [
+                {"id": 90011, "Part": [{"file": "/plex/local/Target A (2020)/Target A (2020).mp4"}]},
+                {"id": 90012, "deletedAt": 1798000000, "Part": [{"file": "/plex/local/SoftDel (2020)/SoftDel.mp4"}]},
+            ],
+        }
+    )
+
+    def handler(req: _RecordedRequest):
+        assert req.path == "/library/sections/5/all"
+        assert "excludeElements" in req.query
+        assert "excludeFields" in req.query
+        start = int(req.query["X-Plex-Container-Start"])
+        size = int(req.query["X-Plex-Container-Size"])
+        chunk = items[start : start + size]
+        return 200, {"MediaContainer": {"totalSize": len(items), "size": len(chunk), "Metadata": chunk}}
+
+    client, adapter = _make_client(handler)
+    ep = PlexServerEndpoint("Plex", "http://127.0.0.1:32400", "tok")
+    parts = client.fetch_section_active_parts(ep, "5", "movie", page_size=500)
+
+    assert len(adapter.calls) == 7  # 3051 items / 500 = 7 pages
+    files = {p.part_file for p in parts}
+    assert "/plex/local/Target A (2020)/Target A (2020).mp4" in files
+    assert "/plex/local/SoftDel (2020)/SoftDel.mp4" not in files
+    assert len(files) == total_strm + 1
 
 
 @pytest.mark.parametrize(
-    "status_code,body,expected_substr",
+    "case",
     [
-        (403, {"error": "unclaimed", "message": "服务器还没有认领"}, "unclaimed"),
-        (401, {"error": "admin_required", "message": "需要管理员权限"}, "admin_required"),
-        (403, {"error": "secure_required"}, "secure_required"),
-        (503, {"error": "plex_unavailable"}, "plex_unavailable"),
+        "empty_with_positive_total",
+        "missing_metadata_with_positive_total",
+        "total_changes_mid_pagination",
+        "size_mismatch",
+        "missing_total_size",
+        "item_missing_media",
+        "media_missing_part",
+        "http_500",
     ],
 )
-def test_probe_returns_unknown_on_auth_unclaimed_or_server_errors(
-    status_code: int,
-    body: dict,
-    expected_substr: str,
-) -> None:
-    def handler(request: httpx2.Request) -> httpx2.Response:
-        return httpx2.Response(status_code, json=body)
+def test_fetch_section_active_parts_rejects_incomplete_or_mutating_responses(case: str) -> None:
+    page_calls = {"n": 0}
 
-    client = _make_client(handler)
-    try:
-        endpoint = PlexServerEndpoint(name="S", host="http://127.0.0.1:32400", token="tok")
-        result = client.probe_server(endpoint)
-        assert result.kind == "unknown"
-        assert result.error and expected_substr in result.error
-    finally:
-        client.close()
+    def handler(req: _RecordedRequest):
+        page_calls["n"] += 1
+        if case == "empty_with_positive_total":
+            return 200, {"MediaContainer": {"totalSize": 900, "size": 0, "Metadata": []}}
+        if case == "missing_metadata_with_positive_total":
+            return 200, {"MediaContainer": {"totalSize": 900, "size": 0}}
+        if case == "total_changes_mid_pagination":
+            if page_calls["n"] == 1:
+                meta = [{"ratingKey": "1", "Media": [{"Part": [{"file": "/a/1.mp4"}]}]}]
+                return 200, {"MediaContainer": {"totalSize": 2, "size": 1, "Metadata": meta}}
+            meta = [{"ratingKey": "2", "Media": [{"Part": [{"file": "/a/2.mp4"}]}]}]
+            return 200, {"MediaContainer": {"totalSize": 3, "size": 1, "Metadata": meta}}
+        if case == "size_mismatch":
+            meta = [{"ratingKey": "1", "Media": [{"Part": [{"file": "/a/1.mp4"}]}]}]
+            return 200, {"MediaContainer": {"totalSize": 2, "size": 2, "Metadata": meta}}
+        if case == "missing_total_size":
+            return 200, {"MediaContainer": {"size": 0, "Metadata": []}}
+        if case == "item_missing_media":
+            return 200, {"MediaContainer": {"totalSize": 1, "size": 1, "Metadata": [{"ratingKey": "1"}]}}
+        if case == "media_missing_part":
+            return 200, {"MediaContainer": {"totalSize": 1, "size": 1, "Metadata": [{"ratingKey": "1", "Media": [{}]}]}}
+        return 500, {"error": "boom"}
 
-
-def test_probe_returns_unknown_on_network_error_or_broken_proxy() -> None:
-    def net_fail(request: httpx2.Request) -> httpx2.Response:
-        raise httpx2.ConnectError("connection refused", request=request)
-
-    client = _make_client(net_fail)
-    try:
-        endpoint = PlexServerEndpoint(name="Down", host="http://127.0.0.1:32400", token="tok")
-        result = client.probe_server(endpoint)
-        assert result.kind == "unknown"
-        assert result.error is not None
-    finally:
-        client.close()
-
-    # 全部路径均 404（非存活 Plex 实例）不得误判为官方 Plex。
-    broken = _make_client(lambda _req: httpx2.Response(404))
-    try:
-        res = broken.probe_server(PlexServerEndpoint(name="Broken", host="http://127.0.0.1:32400", token="tok"))
-        assert res.kind == "unknown"
-    finally:
-        broken.close()
+    client, _ = _make_client(handler)
+    ep = PlexServerEndpoint("Plex", "http://127.0.0.1:32400", "tok")
+    with pytest.raises(PlexClientError):
+        client.fetch_section_active_parts(ep, "5", "movie", page_size=1)
 
 
-def test_fetch_libraries_and_samples_skip_deleted_media() -> None:
-    def handler(request: httpx2.Request) -> httpx2.Response:
-        if request.url.path == "/library/sections":
-            return httpx2.Response(
-                200,
-                json={
-                    "MediaContainer": {
-                        "Directory": [
-                            {
-                                "key": "1",
-                                "title": "Local Movies",
-                                "type": "movie",
-                                "Location": [{"path": "/plex-media/local/movies"}],
-                            },
-                            {
-                                "key": "5",
-                                "title": "Hybrid Movies",
-                                "type": "movie",
-                                "Location": [
-                                    {"path": "/plex-media/hybrid/movies-local"},
-                                    {"path": "/plex-media/hybrid/movies-strm"},
-                                ],
-                            },
-                        ]
-                    }
-                },
-            )
-        if request.url.path == "/library/sections/5/all":
-            return httpx2.Response(
-                200,
-                json={
-                    "MediaContainer": {
-                        "totalSize": 1,
-                        "Metadata": [
-                            {
-                                "ratingKey": "10",
-                                "Media": [
-                                    {
-                                        "id": 100,
-                                        "deletedAt": 1798234698,
-                                        "Part": [{"file": "/plex-media/hybrid/movies-local/Old/Old.mp4", "size": 111}],
-                                    },
-                                    {
-                                        "id": 101,
-                                        "Part": [{"file": "/plex-media/hybrid/movies-local/Active/Active.mp4", "size": 222}],
-                                    },
-                                    {
-                                        "id": 102,
-                                        "Part": [{"file": "/plex-media/hybrid/movies-strm/Active/Active.strm", "size": 99999}],
-                                    },
-                                ],
-                            }
-                        ],
-                    }
-                },
-            )
-        return httpx2.Response(404)
+def test_fetch_metadata_active_parts_parses_check_files_and_handles_404_and_corruption() -> None:
+    def handler(req: _RecordedRequest):
+        if req.path == "/library/metadata/10,11":
+            assert req.query.get("checkFiles") == "1"
+            return 200, {
+                "MediaContainer": {
+                    "size": 1,
+                    "Metadata": [
+                        {
+                            "ratingKey": "10",
+                            "Media": [
+                                {"id": 1, "Part": [{"file": "/plex/a/Show/Season 1/e1.mp4", "exists": False}]},
+                                {"id": 2, "Part": [{"file": "/plex/b/Show/Season 1/e1.mp4", "exists": True}]},
+                            ],
+                        }
+                    ],
+                }
+            }
+        if req.path == "/library/metadata/99":
+            return 404, {}
+        return 200, {"MediaContainer": {"size": 2, "Metadata": [{"ratingKey": "50", "Media": [{"Part": []}]}]}}
 
-    client = _make_client(handler)
-    try:
-        ep = PlexServerEndpoint(name="LabPlex", host="http://127.0.0.1:32400", token="tok")
-        libs = client.fetch_libraries(ep)
-        assert len(libs) == 2
-        assert libs[0].is_multi_root is False
-        assert libs[1].is_multi_root is True
+    client, _ = _make_client(handler)
+    ep = PlexServerEndpoint("Plex", "http://127.0.0.1:32400", "tok")
 
-        samples = client.fetch_section_samples(ep, "5", "movie", libs[1].locations)
-        local_samples = samples["/plex-media/hybrid/movies-local"]
-        strm_samples = samples["/plex-media/hybrid/movies-strm"]
-        assert [s.rel_path for s in local_samples] == ["Active/Active.mp4"]
-        assert local_samples[0].size == 222
-        assert local_samples[0].is_strm is False
-        assert [s.rel_path for s in strm_samples] == ["Active/Active.strm"]
-        assert strm_samples[0].is_strm is True
-    finally:
-        client.close()
+    res = client.fetch_metadata_active_parts(ep, ["10", "11"], check_files=True)
+    assert set(res.keys()) == {"10"}
+    by_file = {p.part_file: p.exists for p in res["10"]}
+    assert by_file["/plex/a/Show/Season 1/e1.mp4"] is False
+    assert by_file["/plex/b/Show/Season 1/e1.mp4"] is True
 
+    assert client.fetch_metadata_active_parts(ep, ["99"]) == {}
 
-def test_has_active_local_media_handles_deleted_at_and_raises_on_error() -> None:
-    mode = {"state": "active"}
-
-    def handler(request: httpx2.Request) -> httpx2.Response:
-        if mode["state"] == "error":
-            return httpx2.Response(503, json={"error": "plex_unavailable"})
-        if mode["state"] == "active":
-            media = [
-                {"id": 1, "Part": [{"file": "/plex-media/hybrid/tv-local/Show/Season 1/E01.mp4"}]},
-                {"id": 2, "Part": [{"file": "/plex-media/hybrid/tv-strm/Show/Season 1/E01.strm"}]},
-            ]
-        elif mode["state"] == "soft_deleted":
-            media = [
-                {
-                    "id": 1,
-                    "deletedAt": 1798234698,
-                    "Part": [{"file": "/plex-media/hybrid/tv-local/Show/Season 1/E01.mp4"}],
-                },
-                {"id": 2, "Part": [{"file": "/plex-media/hybrid/tv-strm/Show/Season 1/E01.strm"}]},
-            ]
-        else:
-            media = [
-                {"id": 2, "Part": [{"file": "/plex-media/hybrid/tv-strm/Show/Season 1/E01.strm"}]},
-            ]
-        return httpx2.Response(
-            200,
-            json={"MediaContainer": {"totalSize": 1, "Metadata": [{"ratingKey": "1", "Media": media}]}},
-        )
-
-    client = _make_client(handler)
-    ep = PlexServerEndpoint(name="LabPlex", host="http://127.0.0.1:32400", token="tok")
-    try:
-        assert client.has_active_local_media(ep, "6", "show", "/plex-media/hybrid/tv-local/Show/Season 1") is True
-
-        mode["state"] = "soft_deleted"
-        assert client.has_active_local_media(ep, "6", "show", "/plex-media/hybrid/tv-local/Show/Season 1") is False
-
-        mode["state"] = "hard_deleted"
-        assert client.has_active_local_media(ep, "6", "show", "/plex-media/hybrid/tv-local/Show/Season 1") is False
-
-        mode["state"] = "error"
-        with pytest.raises(PlexClientError):
-            client.has_active_local_media(ep, "6", "show", "/plex-media/hybrid/tv-local/Show/Season 1")
-
-        # close 后按需重建，避免重载时持有已关闭连接池。
-        client.close()
-        mode["state"] = "hard_deleted"
-        assert client.has_active_local_media(ep, "6", "show", "/plex-media/hybrid/tv-local/Show/Season 1") is False
-    finally:
-        client.close()
-
-
-def test_refresh_section_path_sends_encoded_path_param() -> None:
-    captured: list[httpx2.Request] = []
-
-    def handler(request: httpx2.Request) -> httpx2.Response:
-        captured.append(request)
-        return httpx2.Response(200, text=json.dumps({}))
-
-    client = _make_client(handler)
-    try:
-        ep = PlexServerEndpoint(name="LabPlex", host="http://127.0.0.1:32400", token="tok")
-        client.refresh_section_path(ep, "6", "/plex-media/hybrid/tv-local/琅琊榜 (2015)/Season 1")
-        assert len(captured) == 1
-        assert captured[0].url.path == "/library/sections/6/refresh"
-        assert captured[0].url.params.get("path") == "/plex-media/hybrid/tv-local/琅琊榜 (2015)/Season 1"
-    finally:
-        client.close()
+    with pytest.raises(PlexClientError):
+        client.fetch_metadata_active_parts(ep, ["50"])

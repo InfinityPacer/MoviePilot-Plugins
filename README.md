@@ -108,8 +108,8 @@ PLUGIN_MARKET=https://github.com/jxxghp/MoviePilot-Plugins/,https://github.com/I
 
 #### [Cirvel](https://github.com/InfinityPacer/MoviePilot-Plugins/blob/main/plugins.v3/cirvel/README.md)
 
-- 复用 MoviePilot 现有 Plex 配置，支持同时接入多个 Plex 服务器，只读识别官方 Plex、旧版 Cirvel 与支持 `integration/v1` 的 Cirvel。
-- 自动比对真实磁盘文件推导 MoviePilot 与 Plex 的目录前缀对应，并在整理历史删除后保护混合库中的 STRM 版本、观看进度、手选海报与自定义元数据。
+- 复用 MoviePilot 现有 Plex 配置，无需填写任何目录，支持同时接入多个 Plex 服务器，只读识别官方 Plex、旧版 Cirvel 与支持事件同步的 Cirvel。
+- 在整理历史删除本地文件后，保护混合库中的 STRM 版本、观看进度、手选海报与自定义信息，确认 Plex 移除本地版本后自动清理临时空文件夹。
 
 #### [Plex演职人员刮削](https://github.com/InfinityPacer/MoviePilot-Plugins/blob/main/plugins.v3/plexpersonmeta/README.md)
 

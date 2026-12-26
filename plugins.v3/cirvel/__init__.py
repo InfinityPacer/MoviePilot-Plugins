@@ -1,8 +1,8 @@
 """
 Cirvel MoviePilot V3 插件主入口。
 
-复用 MoviePilot 现有 Plex 媒体服务器配置，自动探测服务器形态、推导目录映射、
-提供 integration/v1 事件拉取骨架，并在整理历史删除后保护混合库中的 STRM 版本与元数据。
+复用 MoviePilot 中已启用的全部 Plex 配置，识别官方 Plex、旧版 Cirvel 与支持事件接口的 Cirvel，
+在整理历史删除后保护混合库中的 STRM 版本、观看进度、手选海报与自定义信息，并提供事件拉取骨架。
 """
 
 from __future__ import annotations
@@ -18,75 +18,43 @@ from app.schemas.types import EventType, SystemConfigKey
 from app.sdk.events import Event, eventmanager
 from app.sdk.logging import logger
 from app.sdk.plugin import _PluginBase
-from app.sdk.queries import (
-    QueryPageRequest,
-    QuerySort,
-    QuerySortDirection,
-    QuerySortField,
-    TransferHistoryFilter,
-    list_transfer_history,
-)
 from app.sdk.services import MediaServerHelper, StorageHelper
 
 from .client import (
+    SUPPORTED_SECTION_TYPES,
     CirvelHttpClient,
     PlexClientError,
-    PlexFileSample,
     PlexServerEndpoint,
     normalize_host,
     normalize_posix_path,
 )
-from .delete_sync import (
-    CachedLibraryContext,
-    DeleteSyncManager,
-    supports_history_deleted_dest,
-)
+from .delete_sync import CachedLibraryContext, DeleteSyncManager, supports_history_deleted_dest
 from .event_poller import IntegrationEventPoller
-from .path_mapping import (
-    LocalFileSystem,
-    ManualPathMapping,
-    OsLocalFileSystem,
-    infer_server_path_mappings,
-    parse_manual_mappings,
-)
-from .schemas import (
-    CirvelStatusData,
-    HostCompatStatus,
-    PathMappingStatus,
-    PlexLibraryInfo,
-    PlexServerStatus,
-    ResolvedPathMapping,
-    UnresolvedPathMapping,
-)
+from .schemas import CirvelStatusData, HostCompatStatus, PlexServerStatus
 
 _DATA_KEY_LIBRARY_CACHE = "library_cache"
 _DATA_KEY_PENDING_CLEANUPS = "pending_cleanups"
 _DATA_KEY_EVENT_CURSORS = "event_cursors"
 
-_HISTORY_SAMPLE_PAGES = 5
-_HISTORY_PAGE_SIZE = 200
-_FAST_CLEANUP_INTERVAL_SECONDS = 0.5
-_SLOW_CLEANUP_INTERVAL_SECONDS = 2.0
-_STUCK_RECHECK_INTERVAL_SECONDS = 60.0
-_UNKNOWN_RETRY_INITIAL_SECONDS = 30.0
-_UNKNOWN_RETRY_MAX_SECONDS = 300.0
-_HOURLY_REFRESH_SECONDS = 3600.0
+# 已定位到条目后每 2 秒检查对应条目；查库失败每 5 秒重试；超时后每 30 秒复查。
+_LOCATED_POLL_SECONDS = 2.0
+_UNLOCATED_RETRY_SECONDS = 5.0
+_STUCK_RECHECK_SECONDS = 30.0
+_PENDING_LIB_REFRESH_COOLDOWN_SECONDS = 15.0
 
 _SERVER_KIND_LABELS: dict[str, str] = {
     "official_plex": "官方 Plex",
-    "cirvel_legacy": "旧版 Cirvel（无 integration/v1）",
-    "cirvel_integration": "Cirvel 0.1.55+（支持 integration/v1）",
-    "unknown": "未知（稍后重试）",
+    "cirvel_legacy": "旧版 Cirvel（可保护删除后的 STRM，暂不支持事件同步）",
+    "cirvel_integration": "Cirvel（支持删除保护与事件同步）",
+    "unknown": "暂时无法识别",
 }
 
 
 class Cirvel(_PluginBase):
-    """
-    Cirvel 联动插件：复用 MoviePilot 现有 Plex 配置，在历史删除时保住混合库 STRM，并为后续双向同步提供基础能力。
-    """
+    """Cirvel 联动插件：装上即可直接复用现有 Plex 配置，无需填写任何目录。"""
 
     plugin_name = "Cirvel"
-    plugin_desc = "复用现有 Plex 配置，整理历史删除时保住混合库 STRM、观看进度与海报，并提供 Cirvel 服务探测与目录映射。"
+    plugin_desc = "复用现有 Plex 配置，整理历史删除时保住混合库 STRM、观看进度与海报，并提供 Cirvel 服务探测与事件同步基础能力。"
     plugin_icon = "https://raw.githubusercontent.com/InfinityPacer/MoviePilot-Plugins/main/icons/Plex_A.png"
     plugin_version = "0.1.0"
     plugin_author = "InfinityPacer"
@@ -95,44 +63,28 @@ class Cirvel(_PluginBase):
     plugin_order = 15
     auth_level = 1
 
-    def __init__(
-        self,
-        *,
-        http_client: Optional[CirvelHttpClient] = None,
-        local_fs: Optional[LocalFileSystem] = None,
-        clock: Any = time.time,
-    ) -> None:
+    def __init__(self, *, http_client: Optional[CirvelHttpClient] = None, clock: Any = time.time) -> None:
         super().__init__()
         self._clock = clock
-        self._local_fs: LocalFileSystem = local_fs or OsLocalFileSystem()
         self._owns_client = http_client is None
         self._client = http_client or CirvelHttpClient()
 
         self._state_lock = threading.RLock()
+        self._refresh_lock = threading.Lock()
         self._enabled = True
-        self._manual_mappings_raw: Any = ""
-        self._manual_mappings: list[ManualPathMapping] = []
         self._host_compat = HostCompatStatus(history_deleted_supported=False, message=None)
-
         self._servers: dict[str, PlexServerStatus] = {}
         self._endpoints: dict[str, PlexServerEndpoint] = {}
-        self._resolved_mappings: list[ResolvedPathMapping] = []
-        self._unresolved_mappings: list[UnresolvedPathMapping] = []
 
-        self._stop_event = threading.Event()
-        self._wake_event = threading.Event()
+        # 每次启动后台线程新建独立 stop/wake 事件，配置重载后旧线程绝不继续运行。
+        self._worker_stop: Optional[threading.Event] = None
+        self._worker_wake: Optional[threading.Event] = None
         self._worker_thread: Optional[threading.Thread] = None
-        self._refresh_requested = False
-        self._unknown_retry_delay = _UNKNOWN_RETRY_INITIAL_SECONDS
-        self._next_unknown_retry_at: Optional[float] = None
-        self._last_full_refresh_at: Optional[float] = None
-        self._last_stuck_recheck_at: float = 0.0
-        self._last_event_poll_at: float = 0.0
+        self._force_stuck_recheck = False
 
         self._poller = IntegrationEventPoller(
             client=self._client,
             save_cursors=lambda payload: self.save_data(_DATA_KEY_EVENT_CURSORS, payload),
-            clock=self._clock,
         )
         self._delete_sync = DeleteSyncManager(
             client=self._client,
@@ -142,77 +94,59 @@ class Cirvel(_PluginBase):
         )
 
     def init_plugin(self, config: Optional[Dict[str, Any]] = None) -> None:
-        """
-        加载配置与持久化状态，检查宿主事件契约并启动后台同步与收尾循环。
-
-        首次安装无配置时默认启用，无需用户额外填写 Plex 地址与令牌即可直接生效。
-        """
+        """加载持久化状态、检查宿主兼容性并按启用状态启动后台线程。"""
         self._stop_background()
 
         cfg = config if isinstance(config, dict) else {}
         self._enabled = True if not cfg else bool(cfg.get("enabled", True))
-        self._manual_mappings_raw = cfg.get("manual_mappings", "")
-        self._manual_mappings = parse_manual_mappings(self._manual_mappings_raw)
 
         supported = supports_history_deleted_dest()
         compat_msg = (
             None
             if supported
-            else "当前 MoviePilot 版本的 HistoryDeletedEventData 缺少 dest 字段，已停用整理历史删除同步，请升级 MoviePilot。"
+            else "当前 MoviePilot 版本较旧，暂不支持整理历史删除后的 STRM 保护，请升级 MoviePilot 到最新版本。"
         )
-        self._host_compat = HostCompatStatus(
-            history_deleted_supported=supported,
-            message=compat_msg,
-        )
+        self._host_compat = HostCompatStatus(history_deleted_supported=supported, message=compat_msg)
         if not supported:
             logger.warning(f"Cirvel: {compat_msg}")
 
-        # 恢复持久化缓存（各库根目录、待收尾空目录、事件游标）。
         self._load_library_cache()
         self._delete_sync.load_pending(self.get_data(_DATA_KEY_PENDING_CLEANUPS))
         self._poller.load_cursors(self.get_data(_DATA_KEY_EVENT_CURSORS))
-        # 本阶段尚无事件消费者，拉取默认不启动。
         self._poller.stop()
 
-        # 先按宿主当前配置同步服务器列表与内存缓存快照（纯本地配置读取，不阻塞启动）。
-        self._sync_configured_servers_metadata()
-        self._publish_delete_sync_context()
+        self._sync_configured_servers()
+        self._publish_context()
 
         if not self._enabled:
             self._delete_sync.stop()
+            leftovers = self._delete_sync.pending_dirs()
+            if leftovers:
+                logger.warning(f"Cirvel 插件已停用，磁盘上仍有 {len(leftovers)} 个待清理空文件夹：{leftovers}")
             return
 
-        self._stop_event.clear()
-        self._wake_event.clear()
-        self._refresh_requested = True
-        self._unknown_retry_delay = _UNKNOWN_RETRY_INITIAL_SECONDS
-        self._next_unknown_retry_at = None
-        self._delete_sync.start(active=supported)
+        stop_event, wake_event = threading.Event(), threading.Event()
+        with self._state_lock:
+            self._worker_stop, self._worker_wake = stop_event, wake_event
 
-        self._worker_thread = threading.Thread(
+        self._delete_sync.start(active=supported)
+        worker = threading.Thread(
             target=self._background_loop,
+            args=(stop_event, wake_event),
             name=f"{self.__class__.__name__.lower()}-worker",
             daemon=True,
         )
-        self._worker_thread.start()
+        self._worker_thread = worker
+        worker.start()
 
     def get_state(self) -> bool:
-        """
-        返回插件是否启用。
-        """
         return self._enabled
 
     @staticmethod
     def get_command() -> List[Dict[str, Any]]:
-        """
-        当前不注册远程命令。
-        """
         return []
 
     def get_api(self) -> List[Dict[str, Any]]:
-        """
-        暴露最简状态查询与手动刷新接口，供后续页面和诊断调用。
-        """
         return [
             {
                 "path": "/status",
@@ -227,21 +161,19 @@ class Cirvel(_PluginBase):
                 "endpoint": self.api_refresh,
                 "methods": ["POST"],
                 "auth": "bear",
-                "summary": "刷新 Plex 探测、媒体库根目录与目录映射",
+                "summary": "立即刷新 Plex 识别与媒体库目录信息",
                 "response_model": host_schemas.Response[CirvelStatusData],
             },
         ]
 
     def get_service(self) -> List[Dict[str, Any]]:
-        """
-        每小时更新一次 Plex 探测状态、各库根目录与目录映射。
-        """
+        """仅经宿主定时任务每小时更新一次各 Plex 的多目录概况。"""
         if not self.get_state():
             return []
         return [
             {
                 "id": f"{self.__class__.__name__}.refresh",
-                "name": "Cirvel 媒体库目录与服务状态刷新",
+                "name": "Cirvel 媒体库信息刷新",
                 "trigger": "interval",
                 "func": self.refresh_servers_and_libraries,
                 "kwargs": {"hours": 1},
@@ -249,9 +181,6 @@ class Cirvel(_PluginBase):
         ]
 
     def get_form(self) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
-        """
-        返回最简配置表单：复用 MoviePilot 已有 Plex 配置，不让用户重复填写地址和令牌。
-        """
         return [
             {
                 "component": "VForm",
@@ -268,211 +197,141 @@ class Cirvel(_PluginBase):
                                         "props": {
                                             "model": "enabled",
                                             "label": "启用插件",
-                                            "hint": "自动复用 MoviePilot 中已启用的全部 Plex 媒体服务器配置，无需重复填写地址和令牌",
+                                            "hint": "自动读取 MoviePilot 中已启用的全部 Plex，无需填写地址、令牌或目录",
                                             "persistent-hint": True,
                                         },
                                     }
                                 ],
                             }
                         ],
-                    },
-                    {
-                        "component": "VRow",
-                        "content": [
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12},
-                                "content": [
-                                    {
-                                        "component": "VTextarea",
-                                        "props": {
-                                            "model": "manual_mappings",
-                                            "label": "手动补充目录映射",
-                                            "rows": 4,
-                                            "placeholder": "/plex-media/hybrid/movies-local => /mp-data/media/hybrid/movies-local\nPlex名称 | /plex-media/tv => /mp-data/media/tv",
-                                            "hint": "自动推导无法确定时在此补充，每行一条「Plex目录 => MoviePilot目录」。多台 Plex 同路径冲突时可在行首加「服务器名 | 」",
-                                            "persistent-hint": True,
-                                        },
-                                    }
-                                ],
-                            }
-                        ],
-                    },
+                    }
                 ],
             }
-        ], {
-            "enabled": True,
-            "manual_mappings": "",
-        }
+        ], {"enabled": True}
 
     def get_page(self) -> List[Dict[str, Any]]:
-        """
-        返回最简状态摘要页，展示宿主兼容性、Plex 探测结果、目录映射与待收尾空目录。
-        """
+        """返回面向普通用户的最简状态页，不出现内部术语，异常时写明原因和处理办法。"""
         status = self.get_status()
-        elements: List[Dict[str, Any]] = []
+        alerts: List[Dict[str, Any]] = []
+
+        def add(kind: str, text: str) -> None:
+            alerts.append(
+                {"component": "VAlert", "props": {"type": kind, "variant": "tonal", "class": "mb-3", "text": text}}
+            )
 
         if not status.host_compat.history_deleted_supported:
-            elements.append(
-                {
-                    "component": "VAlert",
-                    "props": {
-                        "type": "warning",
-                        "variant": "tonal",
-                        "class": "mb-3",
-                        "text": status.host_compat.message
-                        or "当前 MoviePilot 版本不支持历史删除同步，请升级 MoviePilot。",
-                    },
-                }
-            )
+            add("warning", status.host_compat.message or "当前 MoviePilot 版本较旧，请升级 MoviePilot。")
+
+        if not status.enabled:
+            leftovers = [i.mp_dir for i in status.delete_sync.pending_cleanups + status.delete_sync.stuck_cleanups]
+            if leftovers:
+                add(
+                    "warning",
+                    f"插件已停用，磁盘上还有 {len(leftovers)} 个临时保留的空文件夹尚未自动清理：{'、'.join(leftovers)}。"
+                    "重新启用插件后会自动清理，也可以确认 Plex 更新完成后手动删除。",
+                )
+            else:
+                add("info", "插件当前已停用，需要时可在配置页重新开启。")
+            return alerts
 
         if not status.servers:
-            elements.append(
-                {
-                    "component": "VAlert",
-                    "props": {
-                        "type": "info",
-                        "variant": "tonal",
-                        "class": "mb-3",
-                        "text": "当前未检测到启用的 Plex 媒体服务器，请先在 MoviePilot 系统设置中添加并启用 Plex。",
-                    },
-                }
-            )
+            add("info", "尚未检测到启用的 Plex 服务器。请先在 MoviePilot 的「媒体服务器」设置里添加并启用 Plex，完成后刷新状态。")
         else:
-            for server in status.servers:
-                label = _SERVER_KIND_LABELS.get(server.kind, server.kind)
-                ver = f" {server.cirvel_version}" if server.cirvel_version else ""
-                err = f"（{server.error}）" if server.error else ""
-                lib_count = len(server.libraries)
-                multi_count = sum(1 for lib in server.libraries if lib.is_multi_root)
-                elements.append(
-                    {
-                        "component": "VAlert",
-                        "props": {
-                            "type": "info",
-                            "variant": "tonal",
-                            "class": "mb-3",
-                            "text": f"{server.name}，{label}{ver}，媒体库 {lib_count} 个（多根目录 {multi_count} 个）{err}",
-                        },
-                    }
+            for srv in status.servers:
+                label = _SERVER_KIND_LABELS.get(srv.kind, "暂时无法识别")
+                ver = f" {srv.cirvel_version}" if srv.cirvel_version else ""
+                multi = sum(1 for lib in srv.libraries if lib.is_multi_root and lib.type in SUPPORTED_SECTION_TYPES)
+                lib_text = (
+                    f"共 {len(srv.libraries)} 个媒体库，其中 {multi} 个包含多个目录"
+                    if srv.libraries_synced_at is not None and not srv.libraries_error
+                    else "媒体库列表暂未获取成功"
                 )
+                add("info", f"{srv.name}：{label}{ver}，{lib_text}。")
+                if srv.error:
+                    add("warning", f"服务器「{srv.name}」识别未完成：{srv.error}。请确认服务正常运行且配置无误后重新刷新。")
+                if srv.libraries_error:
+                    add(
+                        "warning",
+                        f"读取服务器「{srv.name}」的媒体库失败：{srv.libraries_error}。恢复连接前删除本地文件时会先保留空文件夹以防误删 STRM。",
+                    )
 
-        if status.path_mappings.unresolved:
-            for item in status.path_mappings.unresolved:
-                elements.append(
-                    {
-                        "component": "VAlert",
-                        "props": {
-                            "type": "warning",
-                            "variant": "tonal",
-                            "class": "mb-3",
-                            "text": f"待补充目录映射：{item.server_name} {item.plex_root}，{item.detail}",
-                        },
-                    }
-                )
+        if status.delete_sync.pending_cleanups:
+            add("info", f"正在等待 Plex 确认本地版本移除，完成后会自动清理 {len(status.delete_sync.pending_cleanups)} 个临时空文件夹。")
 
-        if status.delete_sync.stuck_cleanups:
-            for item in status.delete_sync.stuck_cleanups:
-                elements.append(
-                    {
-                        "component": "VAlert",
-                        "props": {
-                            "type": "warning",
-                            "variant": "tonal",
-                            "class": "mb-3",
-                            "text": f"已保留未确认脱钩的空目录：{item.mp_dir}（{item.last_error or '暂未确认本地版本移除'}）",
-                        },
-                    }
-                )
+        for item in status.delete_sync.stuck_cleanups:
+            reason = item.last_error or "暂时无法确认 Plex 是否已移除本地版本"
+            add(
+                "warning",
+                f"已暂时保留空文件夹：{item.mp_dir}。原因：{reason}。"
+                "请检查 Plex 是否在线并能正常访问媒体库，恢复后会自动清理，也可以在 Plex 确认本地版本已消失后手动删除。",
+            )
 
-        return elements
+        if status.event_polling.enabled:
+            for name, err in status.event_polling.pending_errors.items():
+                add("warning", f"暂时无法获取「{name}」的最新事件位置：{err}。稍后会自动重试。")
+            for cur in status.event_polling.cursors:
+                if cur.notice:
+                    add("info", f"{cur.server_name}：{cur.notice}。")
+                if cur.last_error:
+                    add("warning", f"读取「{cur.server_name}」的事件失败：{cur.last_error}。稍后会自动重试。")
+
+        return alerts
 
     def stop_service(self) -> None:
-        """
-        释放后台工作线程、磁盘单线程与连接池，支持重复调用。
-        """
         self._stop_background()
         if self._owns_client:
-            try:
-                self._client.close()
-            except Exception:  # noqa: BLE001
-                pass
+            self._client.close()
 
     def _stop_background(self) -> None:
-        self._stop_event.set()
-        self._wake_event.set()
+        with self._state_lock:
+            stop_ev, wake_ev, worker = self._worker_stop, self._worker_wake, self._worker_thread
+            self._worker_stop = self._worker_wake = self._worker_thread = None
+        if stop_ev is not None:
+            stop_ev.set()
+        if wake_ev is not None:
+            wake_ev.set()
         self._poller.stop()
-        worker = self._worker_thread
-        self._worker_thread = None
+        self._delete_sync.stop()
         if worker is not None and worker.is_alive() and worker is not threading.current_thread():
             worker.join(timeout=5.0)
-        self._delete_sync.stop()
 
     def _wake_worker(self) -> None:
-        self._wake_event.set()
-
-    # ---------------- 公开接口与测试挂点 ----------------
+        with self._state_lock:
+            wake_ev = self._worker_wake
+        if wake_ev is not None:
+            wake_ev.set()
 
     def get_status(self) -> CirvelStatusData:
-        """
-        构建当前插件脱敏运行状态快照。
-        """
         with self._state_lock:
-            servers = sorted(
-                (item.model_copy(deep=True) for item in self._servers.values()),
-                key=lambda item: item.name,
-            )
-            path_mappings = PathMappingStatus(
-                resolved=[item.model_copy(deep=True) for item in self._resolved_mappings],
-                unresolved=[item.model_copy(deep=True) for item in self._unresolved_mappings],
-            )
-            compat = self._host_compat.model_copy(deep=True)
-            enabled = self._enabled
-
+            servers = sorted((s.model_copy(deep=True) for s in self._servers.values()), key=lambda s: s.name)
+            compat, enabled = self._host_compat.model_copy(deep=True), self._enabled
         return CirvelStatusData(
             plugin_version=self.plugin_version,
             enabled=enabled,
             host_compat=compat,
             servers=servers,
-            path_mappings=path_mappings,
             event_polling=self._poller.get_status(),
             delete_sync=self._delete_sync.get_status(),
         )
 
     def api_get_status(self) -> host_schemas.Response[CirvelStatusData]:
-        """
-        HTTP 接口：返回当前状态快照。
-        """
         return host_schemas.Response(success=True, message="", data=self.get_status())
 
     def api_refresh(self) -> host_schemas.Response[CirvelStatusData]:
-        """
-        HTTP 接口：立即执行一轮服务器探测、媒体库根目录同步与目录映射推导。
-        """
         self.refresh_servers_and_libraries()
         return host_schemas.Response(success=True, message="已刷新", data=self.get_status())
 
     @property
     def event_poller(self) -> IntegrationEventPoller:
-        """
-        返回事件拉取骨架实例，供后续模块注册消费者与启停轮询。
-        """
         return self._poller
 
     @property
     def delete_sync_manager(self) -> DeleteSyncManager:
-        """
-        返回历史删除同步管理器。
-        """
         return self._delete_sync
-
-    # ---------------- HistoryDeleted 异步事件入口 ----------------
 
     @eventmanager.register(EventType.HistoryDeleted)
     async def on_history_deleted(self, event: Event) -> None:
-        """
-        在主事件循环异步接收 HistoryDeleted，跳过宿主共享线程池，把磁盘补目录交给插件独立单线程。
-        """
+        """异步接收整理历史删除事件，跳过宿主共享线程池，在插件独立单线程补回空目录。"""
         if not self._enabled or not self._host_compat.history_deleted_supported:
             return
         plan = self._delete_sync.plan_event(event.event_data)
@@ -482,26 +341,17 @@ class Cirvel(_PluginBase):
         if executor is None:
             self._delete_sync.execute_plan_on_fs_thread(plan)
             return
-        loop = asyncio.get_running_loop()
-        await loop.run_in_executor(executor, self._delete_sync.execute_plan_on_fs_thread, plan)
-
-    # ---------------- Plex 配置读取、探测与目录映射 ----------------
+        await asyncio.get_running_loop().run_in_executor(executor, self._delete_sync.execute_plan_on_fs_thread, plan)
 
     def _read_plex_configs(self) -> list[MediaServerConf]:
-        """
-        从 MoviePilot 现有媒体服务器配置读取全部已启用的 Plex 实例。
-        """
         try:
             configs = MediaServerHelper().get_configs()
         except Exception as exc:  # noqa: BLE001
-            logger.warning(f"Cirvel 读取 MoviePilot 媒体服务器配置失败：{exc}")
+            logger.warning(f"Cirvel 读取媒体服务器配置失败：{exc}")
             return []
-        plex_configs: list[MediaServerConf] = []
-        for conf in configs.values():
-            if str(conf.type or "").strip().lower() == "plex" and conf.name:
-                plex_configs.append(conf)
-        plex_configs.sort(key=lambda item: item.name or "")
-        return plex_configs
+        items = [c for c in configs.values() if str(c.type or "").strip().lower() == "plex" and c.name]
+        items.sort(key=lambda c: c.name or "")
+        return items
 
     def _read_local_storage_ids(self) -> frozenset[str]:
         ids = {"local"}
@@ -509,384 +359,198 @@ class Cirvel(_PluginBase):
             for item in StorageHelper().get_storagies():
                 if str(item.type or "").strip().lower() == "local" and item.id:
                     ids.add(str(item.id).strip())
-        except Exception as exc:  # noqa: BLE001
-            logger.debug(f"Cirvel 读取存储实例列表失败，沿用默认 local：{exc}")
+        except Exception:  # noqa: BLE001
+            pass
         return frozenset(ids)
 
-    def _read_configured_local_library_roots(self, local_storage_ids: frozenset[str]) -> list[str]:
-        """
-        读取 MoviePilot 目录设置中全部本地存储的媒体库路径。
-        """
+    def _read_configured_local_roots(self, local_ids: frozenset[str]) -> tuple[str, ...]:
+        """读取本地媒体库路径仅作补目录向上止步边界，不扫描目录内容。"""
         try:
             raw_dirs = self.systemconfig.get(SystemConfigKey.Directories) or []
-        except Exception as exc:  # noqa: BLE001
-            logger.debug(f"Cirvel 读取目录配置失败：{exc}")
-            return []
+        except Exception:  # noqa: BLE001
+            return ()
         roots: list[str] = []
-        seen: set[str] = set()
-        if not isinstance(raw_dirs, list):
-            return roots
-        for item in raw_dirs:
+        for item in raw_dirs if isinstance(raw_dirs, list) else ():
             try:
                 conf = item if isinstance(item, TransferDirectoryConf) else TransferDirectoryConf(**item)
             except Exception:  # noqa: BLE001
                 continue
-            if not conf.library_path:
-                continue
-            storage = (conf.library_storage or "local").strip()
-            if storage not in local_storage_ids:
-                continue
-            normalized = normalize_posix_path(conf.library_path)
-            if normalized and normalized not in seen:
-                seen.add(normalized)
-                roots.append(normalized)
-        return roots
+            if conf.library_path and (conf.library_storage or "local").strip() in local_ids:
+                norm = normalize_posix_path(conf.library_path)
+                if norm and norm not in roots:
+                    roots.append(norm)
+        return tuple(roots)
 
-    def _read_recent_local_history_dests(self, local_storage_ids: frozenset[str]) -> list[str]:
-        """
-        经只读查询 SDK 拉取近期成功的本地整理目标路径，用于辅助自动推导目录前缀。
-        """
-        dests: list[str] = []
-        seen: set[str] = set()
-        for page_num in range(1, _HISTORY_SAMPLE_PAGES + 1):
-            try:
-                page = list_transfer_history(
-                    TransferHistoryFilter(status=True),
-                    QueryPageRequest(
-                        page=page_num,
-                        count=_HISTORY_PAGE_SIZE,
-                        sort=QuerySort(
-                            field=QuerySortField.ID,
-                            direction=QuerySortDirection.DESC,
-                        ),
-                    ),
-                )
-            except Exception as exc:  # noqa: BLE001
-                logger.debug(f"Cirvel 查询整理历史样本失败：{exc}")
-                break
-            for item in page.items:
-                storage = (item.dest_storage or "local").strip()
-                if storage not in local_storage_ids or not item.dest:
-                    continue
-                normalized = normalize_posix_path(item.dest)
-                if normalized and normalized not in seen:
-                    seen.add(normalized)
-                    dests.append(normalized)
-            if not page.has_next:
-                break
-        return dests
-
-    def _sync_configured_servers_metadata(self) -> list[PlexServerEndpoint]:
-        """
-        将 MoviePilot 当前启用的 Plex 配置同步到内存服务器表，保留已有缓存字段并移除已停用项。
-        """
+    def _sync_configured_servers(self) -> list[PlexServerEndpoint]:
         configs = self._read_plex_configs()
         endpoints: list[PlexServerEndpoint] = []
         active_names: set[str] = set()
-
         with self._state_lock:
             for conf in configs:
                 name = str(conf.name)
                 active_names.add(name)
-                raw_cfg = conf.config if isinstance(conf.config, dict) else {}
-                host = normalize_host(str(raw_cfg.get("host") or ""))
-                token = str(raw_cfg.get("token") or "").strip()
-                endpoint = PlexServerEndpoint(name=name, host=host, token=token)
-                self._endpoints[name] = endpoint
-                endpoints.append(endpoint)
-
-                existing = self._servers.get(name)
-                if existing is None:
+                raw = conf.config if isinstance(conf.config, dict) else {}
+                host = normalize_host(str(raw.get("host") or ""))
+                token = str(raw.get("token") or "").strip()
+                ep = PlexServerEndpoint(name=name, host=host, token=token)
+                self._endpoints[name] = ep
+                endpoints.append(ep)
+                if name not in self._servers or self._servers[name].host != host:
                     self._servers[name] = PlexServerStatus(name=name, host=host)
-                elif existing.host != host:
-                    # 地址变更后清空旧探测与旧库缓存，等待新一轮同步。
-                    self._servers[name] = PlexServerStatus(name=name, host=host)
-
-            for stale_name in [key for key in self._servers if key not in active_names]:
-                del self._servers[stale_name]
-                self._endpoints.pop(stale_name, None)
-
+            for stale in [k for k in self._servers if k not in active_names]:
+                del self._servers[stale]
+                self._endpoints.pop(stale, None)
         return endpoints
 
     def _load_library_cache(self) -> None:
         raw = self.get_data(_DATA_KEY_LIBRARY_CACHE)
         if not isinstance(raw, dict):
             return
-        loaded_servers: dict[str, PlexServerStatus] = {}
+        loaded: dict[str, PlexServerStatus] = {}
         for item in raw.get("servers") or []:
-            if not isinstance(item, dict):
-                continue
-            try:
-                status = PlexServerStatus.model_validate(item)
-            except Exception:  # noqa: BLE001
-                continue
-            loaded_servers[status.name] = status
-
-        loaded_resolved: list[ResolvedPathMapping] = []
-        for item in raw.get("resolved_mappings") or []:
-            if not isinstance(item, dict):
-                continue
-            try:
-                loaded_resolved.append(ResolvedPathMapping.model_validate(item))
-            except Exception:  # noqa: BLE001
-                continue
-
-        loaded_unresolved: list[UnresolvedPathMapping] = []
-        for item in raw.get("unresolved_mappings") or []:
-            if not isinstance(item, dict):
-                continue
-            try:
-                loaded_unresolved.append(UnresolvedPathMapping.model_validate(item))
-            except Exception:  # noqa: BLE001
-                continue
-
+            if isinstance(item, dict):
+                try:
+                    status = PlexServerStatus.model_validate(item)
+                    loaded[status.name] = status.model_copy(update={"host": normalize_host(status.host)})
+                except Exception:  # noqa: BLE001
+                    continue
         with self._state_lock:
-            self._servers = loaded_servers
-            self._resolved_mappings = loaded_resolved
-            self._unresolved_mappings = loaded_unresolved
+            self._servers = loaded
 
     def _save_library_cache(self) -> None:
         with self._state_lock:
-            payload = {
-                "servers": [item.model_dump(mode="json") for item in self._servers.values()],
-                "resolved_mappings": [item.model_dump(mode="json") for item in self._resolved_mappings],
-                "unresolved_mappings": [item.model_dump(mode="json") for item in self._unresolved_mappings],
-            }
+            payload = {"servers": [s.model_dump(mode="json") for s in self._servers.values()]}
         try:
             self.save_data(_DATA_KEY_LIBRARY_CACHE, payload)
         except Exception as exc:  # noqa: BLE001
-            logger.warning(f"Cirvel 保存媒体库目录缓存失败：{exc}")
+            logger.warning(f"Cirvel 保存媒体库缓存失败：{exc}")
 
-    def _publish_delete_sync_context(self) -> None:
-        local_storage_ids = self._read_local_storage_ids()
-        configured_roots = tuple(self._read_configured_local_library_roots(local_storage_ids))
+    def _publish_context(self) -> None:
+        local_ids = self._read_local_storage_ids()
+        roots = self._read_configured_local_roots(local_ids)
         with self._state_lock:
-            servers = tuple(item.model_copy(deep=True) for item in self._servers.values())
-            libraries_by_server = {
-                name: [lib.model_copy(deep=True) for lib in status.libraries]
-                for name, status in self._servers.items()
-                if status.libraries_synced_at is not None
-            }
-            resolved = tuple(item.model_copy(deep=True) for item in self._resolved_mappings)
-            unresolved = tuple(item.model_copy(deep=True) for item in self._unresolved_mappings)
-
+            servers = tuple(s.model_copy(deep=True) for s in self._servers.values())
         self._delete_sync.update_context(
-            CachedLibraryContext(
-                servers=servers,
-                libraries_by_server=libraries_by_server,
-                resolved_mappings=resolved,
-                unresolved_mappings=unresolved,
-                configured_local_roots=configured_roots,
-                local_storage_ids=local_storage_ids,
-            )
+            CachedLibraryContext(servers=servers, configured_local_roots=roots, local_storage_ids=local_ids)
         )
 
     def refresh_servers_and_libraries(self) -> CirvelStatusData:
-        """
-        探测全部 Plex 服务器形态、更新各媒体库根目录缓存并重新推导目录映射。
-        """
-        endpoints = self._sync_configured_servers_metadata()
-        local_storage_ids = self._read_local_storage_ids()
-        configured_local_roots = self._read_configured_local_library_roots(local_storage_ids)
-        history_local_dests = self._read_recent_local_history_dests(local_storage_ids)
-        now = self._clock()
-
-        all_resolved: list[ResolvedPathMapping] = []
-        all_unresolved: list[UnresolvedPathMapping] = []
-        any_unknown_or_unsynced = False
-
-        for endpoint in endpoints:
-            probe = self._client.probe_server(endpoint)
-            if probe.kind == "unknown":
-                any_unknown_or_unsynced = True
-
-            with self._state_lock:
-                prev = self._servers.get(endpoint.name) or PlexServerStatus(
-                    name=endpoint.name,
-                    host=endpoint.host,
-                )
-
-            libraries = list(prev.libraries)
-            libraries_synced_at = prev.libraries_synced_at
-            libraries_error: Optional[str] = None
-            samples_by_root: dict[str, list[PlexFileSample]] = {}
-
-            if endpoint.host and endpoint.token:
-                try:
-                    libraries = self._client.fetch_libraries(endpoint)
-                    libraries_synced_at = self._clock()
-                    libraries_error = None
-                except PlexClientError as exc:
-                    libraries_error = str(exc)
-                    any_unknown_or_unsynced = True
-                    logger.warning(f"Cirvel 读取 Plex「{endpoint.name}」媒体库目录失败：{exc}")
+        """串行刷新全部已启用 Plex 的识别状态与多目录媒体库概况。"""
+        with self._refresh_lock:
+            endpoints = self._sync_configured_servers()
+            for ep in endpoints:
+                probe = self._client.probe_server(ep)
+                with self._state_lock:
+                    prev = self._servers.get(ep.name) or PlexServerStatus(name=ep.name, host=ep.host)
+                libraries, synced_at, lib_err = list(prev.libraries), prev.libraries_synced_at, None
+                if ep.host and ep.token:
+                    try:
+                        libraries = self._client.fetch_libraries(ep)
+                        synced_at = self._clock()
+                    except PlexClientError as exc:
+                        lib_err = str(exc)
+                        logger.warning(f"Cirvel 读取 Plex「{ep.name}」媒体库列表失败：{exc}")
                 else:
-                    for lib in libraries:
-                        try:
-                            lib_samples = self._client.fetch_section_samples(
-                                endpoint,
-                                lib.id,
-                                lib.type,
-                                lib.locations,
-                            )
-                        except PlexClientError as exc:
-                            logger.debug(f"Cirvel 采样媒体库 {endpoint.name}/{lib.title} 失败：{exc}")
-                            continue
-                        for root, items in lib_samples.items():
-                            bucket = samples_by_root.setdefault(root, [])
-                            seen_files = {sample.plex_file for sample in bucket}
-                            for sample in items:
-                                if sample.plex_file not in seen_files:
-                                    seen_files.add(sample.plex_file)
-                                    bucket.append(sample)
-            else:
-                libraries_error = "Plex 地址或令牌未配置"
-                any_unknown_or_unsynced = True
+                    lib_err = "Plex 地址或令牌未填写完整"
 
-            updated_server = PlexServerStatus(
-                name=endpoint.name,
-                host=endpoint.host,
-                kind=probe.kind,
-                server_id=probe.server_id or prev.server_id,
-                cirvel_version=probe.cirvel_version,
-                plex_version=probe.plex_version or prev.plex_version,
-                api_version=probe.api_version,
-                boot_id=probe.boot_id,
-                features=list(probe.features),
-                last_probed_at=now,
-                error=probe.error,
-                libraries=libraries,
-                libraries_synced_at=libraries_synced_at,
-                libraries_error=libraries_error,
-            )
-
-            with self._state_lock:
-                self._servers[endpoint.name] = updated_server
-                manual_mappings = list(self._manual_mappings)
-
-            if libraries:
-                if libraries_error is None:
-                    resolved, unresolved = infer_server_path_mappings(
-                        server_name=endpoint.name,
-                        libraries=libraries,
-                        samples_by_root=samples_by_root,
-                        configured_local_roots=configured_local_roots,
-                        history_local_dests=history_local_dests,
-                        manual_mappings=manual_mappings,
-                        fs=self._local_fs,
-                    )
-                    all_resolved.extend(resolved)
-                    all_unresolved.extend(unresolved)
-                else:
-                    # 本轮拉库失败时保留该服务器上一次已缓存的映射结果，避免瞬时抖动抹掉可用映射。
-                    with self._state_lock:
-                        all_resolved.extend(
-                            item for item in self._resolved_mappings if item.server_name == endpoint.name
-                        )
-                        all_unresolved.extend(
-                            item for item in self._unresolved_mappings if item.server_name == endpoint.name
-                        )
-
-        with self._state_lock:
-            self._resolved_mappings = all_resolved
-            self._unresolved_mappings = all_unresolved
-            self._last_full_refresh_at = now
-            if any_unknown_or_unsynced:
-                self._next_unknown_retry_at = now + self._unknown_retry_delay
-                self._unknown_retry_delay = min(
-                    self._unknown_retry_delay * 2.0,
-                    _UNKNOWN_RETRY_MAX_SECONDS,
+                updated = PlexServerStatus(
+                    name=ep.name,
+                    host=ep.host,
+                    kind=probe.kind,
+                    server_id=probe.server_id or prev.server_id,
+                    cirvel_version=probe.cirvel_version,
+                    error=probe.error,
+                    libraries=libraries,
+                    libraries_synced_at=synced_at,
+                    libraries_error=lib_err,
                 )
-            else:
-                self._unknown_retry_delay = _UNKNOWN_RETRY_INITIAL_SECONDS
-                self._next_unknown_retry_at = None
+                with self._state_lock:
+                    self._servers[ep.name] = updated
 
-        self._save_library_cache()
-        self._publish_delete_sync_context()
-        self._last_stuck_recheck_at = 0.0
-        self._wake_worker()
-        return self.get_status()
+            self._save_library_cache()
+            self._publish_context()
+            self._force_stuck_recheck = True
+            self._wake_worker()
+            return self.get_status()
 
-    # ---------------- 后台协调循环 ----------------
-
-    def _poll_integration_events_once(self) -> None:
+    def _poll_events_once(self, stop_event: threading.Event) -> None:
         if not self._poller.enabled:
             return
         with self._state_lock:
             targets = [
-                (self._endpoints[name], server.server_id)
-                for name, server in self._servers.items()
-                if server.kind == "cirvel_integration" and name in self._endpoints
+                (self._endpoints[name], srv.server_id)
+                for name, srv in self._servers.items()
+                if srv.kind == "cirvel_integration" and name in self._endpoints
             ]
-        for endpoint, server_id in targets:
-            if self._stop_event.is_set():
+        for ep, srv_id in targets:
+            if stop_event.is_set():
                 return
-            self._poller.poll_server(endpoint, server_id=server_id)
+            self._poller.poll_server(ep, server_id=srv_id)
 
-    def _background_loop(self) -> None:
-        """
-        统一后台循环：启动与定期刷新 Plex 状态、驱动待收尾空目录轮询，以及按需驱动 10 秒事件拉取骨架。
-        """
-        while not self._stop_event.is_set():
-            now = self._clock()
-            need_refresh = self._refresh_requested
-            if self._next_unknown_retry_at is not None and now >= self._next_unknown_retry_at:
-                need_refresh = True
-            if (
-                self._last_full_refresh_at is not None
-                and (now - self._last_full_refresh_at) >= _HOURLY_REFRESH_SECONDS
-            ):
-                need_refresh = True
+    def _background_loop(self, stop_event: threading.Event, wake_event: threading.Event) -> None:
+        """启动后同步一次、推进待清理空文件夹确认，以及开启后按 10 秒拉取事件；小时刷新由宿主定时负责。"""
+        did_startup = False
+        last_stuck_at = 0.0
+        last_lib_retry_at = 0.0
+        last_poll_at = 0.0
 
-            if need_refresh:
-                self._refresh_requested = False
+        while not stop_event.is_set():
+            if not did_startup:
+                did_startup = True
                 try:
                     self.refresh_servers_and_libraries()
+                    last_lib_retry_at = self._clock()
                 except Exception as exc:  # noqa: BLE001
-                    logger.warning(f"Cirvel 后台刷新 Plex 状态失败：{exc}")
-
-            if self._stop_event.is_set():
+                    logger.warning(f"Cirvel 启动刷新 Plex 信息失败：{exc}")
+            if stop_event.is_set():
                 break
 
-            # 推进待收尾空目录清理；stuck 条目每 60 秒复查一次以便服务恢复后自动收尾。
-            include_stuck = (self._clock() - self._last_stuck_recheck_at) >= _STUCK_RECHECK_INTERVAL_SECONDS
+            summary = None
             if self._delete_sync.has_pending():
+                now = self._clock()
+                force = self._force_stuck_recheck
+                self._force_stuck_recheck = False
+                include_stuck = force or (now - last_stuck_at) >= _STUCK_RECHECK_SECONDS
                 with self._state_lock:
                     endpoints = dict(self._endpoints)
                 try:
-                    self._delete_sync.process_pending_once(endpoints, include_stuck=include_stuck)
+                    summary = self._delete_sync.process_pending_once(endpoints, include_stuck=include_stuck)
                     if include_stuck:
-                        self._last_stuck_recheck_at = self._clock()
+                        last_stuck_at = self._clock()
                 except Exception as exc:  # noqa: BLE001
-                    logger.warning(f"Cirvel 后台收尾空目录出错：{exc}")
+                    logger.warning(f"Cirvel 后台确认空文件夹状态失败：{exc}")
 
-            if self._stop_event.is_set():
+                if (
+                    summary is not None
+                    and summary.needs_library_refresh
+                    and not stop_event.is_set()
+                    and (self._clock() - last_lib_retry_at) >= _PENDING_LIB_REFRESH_COOLDOWN_SECONDS
+                ):
+                    last_lib_retry_at = self._clock()
+                    try:
+                        self.refresh_servers_and_libraries()
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(f"Cirvel 补刷 Plex 媒体库列表失败：{exc}")
+
+            if stop_event.is_set():
                 break
 
-            # 事件拉取骨架默认关闭；开启后每 10 秒拉取一次。
-            if self._poller.enabled:
-                if (self._clock() - self._last_event_poll_at) >= self._poller.interval_seconds:
-                    self._last_event_poll_at = self._clock()
-                    try:
-                        self._poll_integration_events_once()
-                    except Exception as exc:  # noqa: BLE001
-                        logger.warning(f"Cirvel 拉取事件出错：{exc}")
+            if self._poller.enabled and (self._clock() - last_poll_at) >= self._poller.interval_seconds:
+                last_poll_at = self._clock()
+                try:
+                    self._poll_events_once(stop_event)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(f"Cirvel 拉取事件出错：{exc}")
 
-            # 计算下次唤醒等待时长。
-            wait_seconds = 30.0
-            if self._delete_sync.has_active_pending():
-                wait_seconds = min(wait_seconds, _FAST_CLEANUP_INTERVAL_SECONDS)
+            wait_s = 60.0
+            if summary is not None and summary.has_located_pending:
+                wait_s = min(wait_s, _LOCATED_POLL_SECONDS)
+            elif summary is not None and summary.has_unlocated_pending:
+                wait_s = min(wait_s, _UNLOCATED_RETRY_SECONDS)
             elif self._delete_sync.has_pending():
-                wait_seconds = min(wait_seconds, _SLOW_CLEANUP_INTERVAL_SECONDS)
+                wait_s = min(wait_s, _STUCK_RECHECK_SECONDS)
             if self._poller.enabled:
-                remaining_poll = max(
-                    0.5,
-                    self._poller.interval_seconds - (self._clock() - self._last_event_poll_at),
-                )
-                wait_seconds = min(wait_seconds, remaining_poll)
-            if self._next_unknown_retry_at is not None:
-                remaining_retry = max(0.5, self._next_unknown_retry_at - self._clock())
-                wait_seconds = min(wait_seconds, remaining_retry)
+                wait_s = min(wait_s, max(0.5, self._poller.interval_seconds - (self._clock() - last_poll_at)))
 
-            self._wake_event.wait(timeout=wait_seconds)
-            self._wake_event.clear()
+            wake_event.wait(timeout=wait_s)
+            wake_event.clear()
