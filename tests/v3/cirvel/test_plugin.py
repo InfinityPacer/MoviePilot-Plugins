@@ -129,19 +129,29 @@ def test_out_of_box_status_page_copy_and_clone_rejection() -> None:
             assert resp.data.connection.connected is False
             assert saved_cfgs and saved_cfgs[-1]["plugin_key"] == resp.data.connection.plugin_key
             assert Cirvel.plugin_desc == "删片联动清理、释放本地空间、入库同步与通知"
+            assert Cirvel.get_render_mode() == ("vue", "frontend/dist/assets")
             assert plugin.get_page() is None
+            from app.foundation.reflection import ObjectUtils
+
+            assert ObjectUtils.check_method(plugin.get_page) is True
+            nav = plugin.get_sidebar_nav()
+            assert len(nav) == 1 and nav[0]["section"] == "start" and nav[0]["nav_key"] == "main" and nav[0]["permission"] == "admin"
+            dash = plugin.get_dashboard()
+            assert dash is not None and dash[1]["title"] == "Cirvel" and dash[2] == []
             srv_by_name = {s.name: s for s in resp.data.servers}
             assert "BadTokenPlex" in srv_by_name and srv_by_name["BadTokenPlex"].libraries_error and "令牌" in srv_by_name["BadTokenPlex"].libraries_error
             assert resp.data.connection.connected is False
         finally:
             plugin.stop_service()
 
-    # 分身实例不启动后台、状态关闭、接口拒绝分身操作
+    # 停用实例与分身实例不启动后台，侧栏入口与仪表盘小组件自动收起
     clone, _a2, _s2 = _make_plugin(handler)
     clone.is_clone = True
     clone.init_plugin({"enabled": True})
     assert clone.get_state() is False
     assert clone.get_service() == []
+    assert clone.get_sidebar_nav() == []
+    assert clone.get_dashboard() is None
     assert clone._worker_thread is None
     assert clone.get_page() is None
     assert clone.api_regenerate_key().success is False
