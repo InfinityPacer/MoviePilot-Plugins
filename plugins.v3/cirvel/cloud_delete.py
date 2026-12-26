@@ -1,29 +1,26 @@
 """
-按整理记录或目录对应安全删除网盘视频文件（1F）。
+按目录对应或整理记录安全删除网盘视频文件。
 
 职责与边界：
-- 整理记录里已有非本地网盘路径的直接按记录精查并核对大小，不要求先配目录对应；
-- 外部工具生成的 STRM 走用户确认保存的目录对应：带视频扩展名的用 get_file_item_strict，
-  不带扩展名的仅列目标文件所在这一层目录（同一目录一批只列一次，绝不递归）；
-- 严禁调用 StorageChain.delete_media_file，只用 StorageChain.delete_file 删除唯一命中的单个文件；
-- 区分「确认不存在」与「查询出错 / 列表为空 / 限流」，遇限流立即停止同存储当批后续请求；
-- 绝不打开 STRM 文件，过滤 /cirvel/vlib/ 虚拟库，向前端提供两边目录候选、保存前试算与保存。
+- 建任务时先用目录对应定下来源：命中目录对应的严格按该条对应执行，未命中的才走整理记录，定下后不切换；
+- 带视频扩展名或整理记录走 get_file_item_strict，不带扩展名先严查目录项再列单层目录（同目录同批缓存，绝不递归）；
+- 严禁调用 StorageChain.delete_media_file，只用 StorageChain.delete_file 删除唯一命中的单个普通文件；
+- 排除 .strm 候选，核对同条目留存 STRM、文件大小与重新整理记录，遇连续查询或删除失败按存储维度冷却 10 分钟；
+- 绝不打开 STRM 文件，过滤 /cirvel/vlib/ 虚拟库，提供两边目录候选、保存前试算与保存。
 """
 
 from __future__ import annotations
 
 import hashlib
-import json
-import re
-import unicodedata
+import threading
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, Optional
 
 from app.chain.storage import StorageChain
-from app.schemas.exception import StorageQueryError
 from app.schemas.file import FileItem
-from app.schemas.query import MAX_QUERY_PAGE_SIZE, QueryPageRequest, QuerySort, QuerySortDirection, QuerySortField, TransferHistoryFilter
+from app.schemas.query import TransferHistoryFilter
 from app.sdk.logging import logger
 from app.sdk.services import StorageHelper
 
@@ -38,15 +35,19 @@ from .cleanup_executor import (
     host_video_extensions,
     is_local_storage,
     parse_optional_int,
-    sizes_match,
+    parse_transfer_date,
+    query_transfer_history,
+    query_transfer_history_by_text,
 )
 from .client import (
     SUPPORTED_SECTION_TYPES,
     CirvelHttpClient,
     PlexClientError,
     PlexServerEndpoint,
+    fold_name,
     fold_parts,
     is_relative_to,
+    is_vlib_path,
     normalize_posix_path,
     path_parts,
 )
@@ -61,45 +62,32 @@ from .schemas import (
     CloudPathMapping,
     CloudPathMappingInput,
     CloudStorageInfo,
+    IntegrationEventPart,
     PlexDirectoryCandidate,
     PlexServerStatus,
     RecentCleanupActivity,
 )
 
-_VLIB_PREFIX = "/cirvel/vlib"
-_SORT_DESC = QuerySort(field=QuerySortField.ID, direction=QuerySortDirection.DESC)
-_RATE_LIMIT_RE = re.compile(
-    r"(?:429|限流|风控|访问上限|too\s+many\s+requests|rate[\s_-]?limit|too\s+frequent|throttl)",
-    re.IGNORECASE,
-)
+_PLEX_DIR_CACHE_TTL_SECONDS = 600.0
+_EMPTY_DIR_MAX_ROUNDS = 3
+_STORAGE_FAIL_PAUSE_THRESHOLD = 2
 
 
 class CloudRateLimitError(RetryableStepError):
-    """网盘接口触发限流或风控冷却，当批立即停手，稍后自动继续。"""
+    """网盘存储连续无法确认状态，按存储维度暂停 10 分钟，稍后自动继续。"""
 
-    def __init__(self, message: str, *, storage: str, location: Optional[str] = None, retry_delay_seconds: float = RETRY_INTERVAL_SECONDS) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        storage: str,
+        location: Optional[str] = None,
+        retry_delay_seconds: float = RETRY_INTERVAL_SECONDS,
+        paused_skip: bool = False,
+    ) -> None:
         super().__init__(message, category="cloud_rate_limit", retry_delay_seconds=retry_delay_seconds, location=location)
         self.storage = storage
-
-
-def is_vlib_path(path: str) -> bool:
-    norm = normalize_posix_path(path)
-    return norm == _VLIB_PREFIX or norm.startswith(f"{_VLIB_PREFIX}/")
-
-
-def is_rate_limit_error(exc: BaseException) -> bool:
-    return bool(_RATE_LIMIT_RE.search(str(exc or "")))
-
-
-def compute_mappings_revision(mappings: Sequence[CloudPathMapping]) -> str:
-    """计算目录对应集合的稳定修订号，任意增删改都会改变修订号。"""
-    if not mappings:
-        return ""
-    canonical = sorted(
-        (m.server_id or "", m.plex_prefix, m.storage, m.cloud_prefix)
-        for m in mappings
-    )
-    return hashlib.sha256(json.dumps(canonical, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
+        self.paused_skip = paused_skip
 
 
 def _mapping_id(server_id: Optional[str], plex_prefix: str, storage: str, cloud_prefix: str) -> str:
@@ -111,14 +99,15 @@ def _strip_strm_suffix(name: str) -> str:
     return name[:-5] if name.lower().endswith(".strm") else name
 
 
+def _cloud_video_extensions() -> frozenset[str]:
+    """网盘视频候选扩展名集合，固定排除 .strm 以免误删网盘里的 STRM 或触发重名冲突。"""
+    return host_video_extensions() - {".strm"}
+
+
 def _video_stem(filename: str, video_exts: frozenset[str]) -> Optional[str]:
-    """仅当文件带已知视频扩展名时返回去掉扩展名后的主名，否则返回 None。"""
+    """仅当文件带真实视频扩展名时返回去掉扩展名后的主名，否则返回 None。"""
     p = PurePosixPath(filename)
     return p.stem if p.suffix.lower() in video_exts else None
-
-
-def _fold_name(name: str) -> str:
-    return unicodedata.normalize("NFC", name).casefold()
 
 
 def _join_posix(prefix: str, rel: str) -> str:
@@ -129,8 +118,31 @@ def _join_posix(prefix: str, rel: str) -> str:
     return f"/{tail}" if base == "/" else f"{base}/{tail}"
 
 
+def _cloud_sizes_compatible(
+    actual_size: Optional[int],
+    *,
+    strm_size: Optional[int],
+    history_sizes: Sequence[int] = (),
+) -> bool:
+    """任一侧缺有效大小时放行；两侧都有时，网盘大小与 STRM 大小或记录源/目标大小任一相等即一致。"""
+    if not has_valid_size(actual_size):
+        return True
+    expected = [sz for sz in (*history_sizes, strm_size) if has_valid_size(sz)]
+    return not expected or actual_size in expected
+
+
+@dataclass(frozen=True, slots=True)
+class _CloudHistoryCandidate:
+    storage: str
+    dest: str
+    sizes: tuple[int, ...]
+    image: Optional[str]
+    title: Optional[str]
+    year: Optional[int]
+
+
 class CloudStorageAdapter:
-    """对宿主 StorageChain 与 StorageHelper 的薄封装，便于单测注入并强制约束调用面。"""
+    """对宿主 StorageChain 与 StorageHelper 的薄封装，约束公开调用面。"""
 
     def __init__(
         self,
@@ -156,9 +168,6 @@ class CloudStorageAdapter:
         target = storage_id.strip()
         if not target or is_local_storage(target):
             return None
-        for item in self.list_cloud_storages():
-            if item.id == target:
-                return item
         conf = self._helper_factory().get_storage(target)
         if conf is None or is_local_storage(conf.id) or conf.type == "local":
             return None
@@ -168,17 +177,32 @@ class CloudStorageAdapter:
     def get_file_item_strict(self, storage: str, path: str) -> Optional[FileItem]:
         return self._chain_factory().get_file_item_strict(storage=storage, path=Path(path))
 
-    def list_dir_once(self, storage: str, dir_path: str) -> Optional[list[FileItem]]:
-        """仅列举目标目录这一层（不递归）。"""
+    def list_dir_once(
+        self,
+        storage: str,
+        dir_path: str,
+    ) -> tuple[Literal["ok", "not_found", "not_dir", "empty"], list[FileItem]]:
+        """
+        列举单层目录（绝不递归）。
+
+        非根目录先经 get_file_item_strict 取得带远端标识的目录项再交给 StorageChain.list_files，
+        既解决阿里云盘非根目录缺少 fileid/drive_id 的问题，也能在父目录已不存在时直接确认。
+        """
         norm = normalize_posix_path(dir_path) or "/"
-        folder_path = "/" if norm == "/" else f"{norm}/"
-        dir_item = FileItem(
-            storage=storage,
-            type="dir",
-            path=folder_path,
-            name=PurePosixPath(norm).name or "/",
-        )
-        return self._chain_factory().list_files(dir_item, recursion=False)
+        chain = self._chain_factory()
+        if norm == "/":
+            dir_item = FileItem(storage=storage, type="dir", path="/", name="/")
+        else:
+            found = chain.get_file_item_strict(storage=storage, path=Path(norm))
+            if found is None:
+                return "not_found", []
+            if found.type != "dir":
+                return "not_dir", []
+            dir_item = found
+        entries = chain.list_files(dir_item, recursion=False)
+        if not entries:
+            return "empty", []
+        return "ok", list(entries)
 
     def delete_single_file(self, item: FileItem) -> bool:
         """硬边界：只允许删除单个普通文件，绝不调用 delete_media_file，绝不删除文件夹。"""
@@ -188,22 +212,22 @@ class CloudStorageAdapter:
 
 
 class CloudDeleteBatchState:
-    """单次 process_pending 批次内的网盘目录缓存与限流状态。"""
+    """单次 process_pending 批次内的网盘目录缓存（含已确认不存在与当批列为空的目录）。"""
 
     def __init__(self) -> None:
-        self.dir_cache: dict[tuple[str, str], list[FileItem]] = {}
-        self.rate_limited_storages: set[str] = set()
+        self.dir_cache: dict[tuple[str, str], Optional[list[FileItem]]] = {}
+        self.empty_dirs: set[tuple[str, str]] = set()
 
     def evict_deleted(self, storage: str, deleted_path: str) -> None:
         norm = normalize_posix_path(deleted_path)
         parent = normalize_posix_path(PurePosixPath(norm).parent.as_posix()) or "/"
         key = (storage, parent)
-        if key in self.dir_cache:
-            self.dir_cache[key] = [it for it in self.dir_cache[key] if normalize_posix_path(it.path or "") != norm]
+        if (entries := self.dir_cache.get(key)) is not None:
+            self.dir_cache[key] = [it for it in entries if normalize_posix_path(it.path or "") != norm]
 
 
 class CloudDeleteManager:
-    """管理网盘目录对应配置、候选与试算、以及 STRM 删除时的网盘单文件安全清理。"""
+    """管理网盘目录对应配置、候选与试算，以及 STRM 删除时的网盘单文件安全清理。"""
 
     def __init__(
         self,
@@ -225,16 +249,77 @@ class CloudDeleteManager:
         self._save_mappings = save_mappings
         self._clock = clock
         self._retry_interval = max(1.0, float(retry_interval_seconds))
+        self._lock = threading.RLock()
         self._mappings: list[CloudPathMapping] = []
-        self._revision: str = ""
-
-    @property
-    def revision(self) -> str:
-        return self._revision
+        # 连续失败计数与冷却截止时间保存在管理器中，跨逐条推送生效且按存储彼此隔离。
+        self._storage_fail_streak: dict[str, int] = {}
+        self._storage_paused_until: dict[str, float] = {}
+        self._plex_dirs_cache: dict[tuple[str, str, str], tuple[float, frozenset[str]]] = {}
 
     @property
     def mappings(self) -> list[CloudPathMapping]:
-        return [m.model_copy(deep=True) for m in self._mappings]
+        with self._lock:
+            return [m.model_copy(deep=True) for m in self._mappings]
+
+    def get_mapping_by_id(self, mapping_id: Optional[str]) -> Optional[CloudPathMapping]:
+        if not mapping_id:
+            return None
+        with self._lock:
+            for m in self._mappings:
+                if m.mapping_id == mapping_id:
+                    return m.model_copy(deep=True)
+        return None
+
+    def resolve_storage_id(self, storage_ref: Optional[str]) -> str:
+        raw = str(storage_ref or "").strip()
+        if not raw or is_local_storage(raw):
+            return "local"
+        info = self._storage.get_storage_info(raw)
+        return info.id if info is not None else raw
+
+    def storage_paused_remaining(self, storage: Optional[str]) -> Optional[float]:
+        if not storage:
+            return None
+        now = self._clock()
+        with self._lock:
+            until = self._storage_paused_until.get(storage)
+            if until is None:
+                return None
+            if until > now:
+                return max(1.0, until - now)
+            self._storage_paused_until.pop(storage, None)
+            self._storage_fail_streak.pop(storage, None)
+            return None
+
+    def _check_storage_paused(self, storage: str, *, location: Optional[str] = None) -> None:
+        if (rem := self.storage_paused_remaining(storage)) is not None:
+            raise CloudRateLimitError(
+                f"网盘存储「{storage}」连续查询失败，已暂停 10 分钟，稍后会自动继续",
+                storage=storage, location=location, retry_delay_seconds=rem, paused_skip=True,
+            )
+
+    def _record_storage_success(self, storage: str) -> None:
+        with self._lock:
+            self._storage_fail_streak.pop(storage, None)
+            self._storage_paused_until.pop(storage, None)
+
+    def _record_storage_failure(self, storage: str, *, reason: str, location: Optional[str] = None) -> None:
+        now = self._clock()
+        with self._lock:
+            streak = self._storage_fail_streak.get(storage, 0) + 1
+            if streak >= _STORAGE_FAIL_PAUSE_THRESHOLD:
+                self._storage_fail_streak.pop(storage, None)
+                self._storage_paused_until[storage] = now + self._retry_interval
+                paused = True
+            else:
+                self._storage_fail_streak[storage] = streak
+                paused = False
+        if paused:
+            raise CloudRateLimitError(
+                f"网盘存储「{storage}」连续无法确认状态，已暂停 10 分钟，稍后会自动继续",
+                storage=storage, location=location, retry_delay_seconds=self._retry_interval,
+            )
+        raise RetryableStepError(reason, category="disk_offline", location=location)
 
     def load_persisted(self, raw: Any) -> None:
         items_raw = raw.get("mappings") if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
@@ -260,33 +345,62 @@ class CloudDeleteManager:
                 cloud_prefix=cloud_prefix,
                 server_id=sid,
             ))
-        self._mappings = loaded
-        self._revision = compute_mappings_revision(loaded)
+        with self._lock:
+            self._mappings = loaded
 
-    def save_mappings(self, inputs: Sequence[CloudPathMappingInput]) -> tuple[list[CloudPathMapping], str, bool]:
-        """校验并保存完整目录对应列表，返回 (映射列表, 新版本号, 版本号是否变化)。"""
+    def _validate_mapping_input(
+        self,
+        *,
+        plex_prefix: str,
+        cloud_prefix: str,
+        storage: str,
+        server_id: Optional[str],
+        require_server_if_multi: bool = False,
+    ) -> tuple[str, str, CloudStorageInfo, Optional[str]]:
+        norm_plex = normalize_posix_path(plex_prefix)
+        norm_cloud = normalize_posix_path(cloud_prefix)
+        storage_ref = (storage or "").strip()
+        clean_sid = (server_id or "").strip() or None
+        if not norm_plex or not norm_plex.startswith("/"):
+            raise ValueError("Plex 目录路径必须是有效的绝对路径")
+        if is_vlib_path(norm_plex):
+            raise ValueError("虚拟库目录（/cirvel/vlib/）不支持配置网盘目录对应")
+        if not norm_cloud or not norm_cloud.startswith("/"):
+            raise ValueError("网盘目录路径必须是有效的绝对路径")
+        storage_info = self._storage.get_storage_info(storage_ref)
+        if storage_info is None:
+            raise ValueError(f"网盘存储「{storage_ref or '空'}」不存在或不是非本地存储")
+        if require_server_if_multi and not clean_sid and len(list(self._servers_provider())) >= 2:
+            raise ValueError("当前配置了多台 Plex 服务器，保存目录对应时必须指定所属服务器")
+        return norm_plex, norm_cloud, storage_info, clean_sid
+
+    def save_mappings(self, inputs: Sequence[CloudPathMappingInput]) -> tuple[list[CloudPathMapping], set[str]]:
+        """校验并保存完整目录对应列表，保持未改动项的 mapping_id 不变，返回 (最新列表, 被改删的 mapping_id 集合)。"""
+        with self._lock:
+            old_mappings = list(self._mappings)
+        existing_id_by_tuple = {
+            (m.server_id or "", m.plex_prefix, m.storage, m.cloud_prefix): m.mapping_id
+            for m in old_mappings
+        }
+
         normalized: list[CloudPathMapping] = []
         seen_keys: set[tuple[str, str]] = set()
         for raw in inputs:
-            plex_prefix = normalize_posix_path(raw.plex_prefix)
-            cloud_prefix = normalize_posix_path(raw.cloud_prefix)
-            storage_ref = (raw.storage or "").strip()
-            server_id = (raw.server_id or "").strip() or None
-            if not plex_prefix or not plex_prefix.startswith("/"):
-                raise ValueError("Plex 目录路径必须是有效的绝对路径")
-            if is_vlib_path(plex_prefix):
-                raise ValueError("虚拟库目录（/cirvel/vlib/）不支持配置网盘目录对应")
-            if not cloud_prefix or not cloud_prefix.startswith("/"):
-                raise ValueError("网盘目录路径必须是有效的绝对路径")
-            storage_info = self._storage.get_storage_info(storage_ref)
-            if storage_info is None:
-                raise ValueError(f"网盘存储「{storage_ref or '空'}」不存在或不是非本地存储")
-            dedup_key = (server_id or "", _fold_name(plex_prefix))
+            plex_prefix, cloud_prefix, storage_info, server_id = self._validate_mapping_input(
+                plex_prefix=raw.plex_prefix,
+                cloud_prefix=raw.cloud_prefix,
+                storage=raw.storage,
+                server_id=raw.server_id,
+                require_server_if_multi=True,
+            )
+            dedup_key = (server_id or "", fold_name(plex_prefix))
             if dedup_key in seen_keys:
                 raise ValueError(f"Plex 目录「{plex_prefix}」存在重复的目录对应，请去掉重复项")
             seen_keys.add(dedup_key)
+            tuple_key = (server_id or "", plex_prefix, storage_info.id, cloud_prefix)
+            mid = existing_id_by_tuple.get(tuple_key) or _mapping_id(server_id, plex_prefix, storage_info.id, cloud_prefix)
             normalized.append(CloudPathMapping(
-                mapping_id=_mapping_id(server_id, plex_prefix, storage_info.id, cloud_prefix),
+                mapping_id=mid,
                 plex_prefix=plex_prefix,
                 storage=storage_info.id,
                 storage_name=storage_info.name,
@@ -294,13 +408,23 @@ class CloudDeleteManager:
                 server_id=server_id,
             ))
 
-        new_rev = compute_mappings_revision(normalized)
-        changed = new_rev != self._revision
-        payload = {"revision": new_rev, "mappings": [m.model_dump(mode="json") for m in normalized]}
-        self._save_mappings(payload)
-        self._mappings = normalized
-        self._revision = new_rev
-        return self.mappings, new_rev, changed
+        removed_or_changed = {m.mapping_id for m in old_mappings} - {m.mapping_id for m in normalized}
+        self._save_mappings({"mappings": [m.model_dump(mode="json") for m in normalized]})
+        with self._lock:
+            self._mappings = normalized
+        return self.mappings, removed_or_changed
+
+    def _get_cached_plex_strm_dirs(self, ep: PlexServerEndpoint, section_id: str, section_type: str) -> frozenset[str]:
+        key = (ep.host, section_id, section_type)
+        now = self._clock()
+        with self._lock:
+            cached = self._plex_dirs_cache.get(key)
+            if cached is not None and (now - cached[0]) < _PLEX_DIR_CACHE_TTL_SECONDS:
+                return cached[1]
+        dirs = self._http_client.collect_section_strm_dirs(ep, section_id, section_type)
+        with self._lock:
+            self._plex_dirs_cache[key] = (self._clock(), dirs)
+        return dirs
 
     def list_candidates(
         self,
@@ -311,7 +435,7 @@ class CloudDeleteManager:
         storage: Optional[str] = None,
         cloud_parent: Optional[str] = None,
     ) -> CloudMappingCandidatesData:
-        """返回两边可选目录：Plex 根目录（排除虚拟库）、可选 Plex 子目录、网盘存储与可选网盘子目录。"""
+        """返回两边可选目录：Plex 根目录（排除虚拟库）、按库缓存的 Plex 子目录、网盘存储与网盘子目录。"""
         servers = list(self._servers_provider())
         plex_roots: list[PlexDirectoryCandidate] = []
         for srv in servers:
@@ -332,6 +456,7 @@ class CloudDeleteManager:
                     ))
 
         plex_subdirs: list[str] = []
+        plex_error: Optional[str] = None
         if plex_section_id and plex_parent:
             norm_parent = normalize_posix_path(plex_parent)
             if norm_parent and not is_vlib_path(norm_parent):
@@ -344,15 +469,24 @@ class CloudDeleteManager:
                     ),
                     None,
                 )
-                if target_srv is not None and (ep := endpoints.get(target_srv.name)) is not None:
+                if target_srv is None or (ep := endpoints.get(target_srv.name)) is None:
+                    plex_error = "未找到对应的 Plex 服务器连接配置"
+                else:
                     lib_obj = next((lib for lib in target_srv.libraries if lib.id == plex_section_id), None)
                     if lib_obj is not None and lib_obj.type in SUPPORTED_SECTION_TYPES:
                         try:
-                            plex_subdirs = self._http_client.list_section_strm_subdirs(
-                                ep, lib_obj.id, lib_obj.type, parent_path=norm_parent
-                            )
+                            all_dirs = self._get_cached_plex_strm_dirs(ep, lib_obj.id, lib_obj.type)
+                            parent_len = len(path_parts(norm_parent))
+                            found_sub: set[str] = set()
+                            for d in all_dirs:
+                                if is_relative_to(d, norm_parent, strict=True):
+                                    segs = path_parts(d)
+                                    if len(segs) >= parent_len + 1:
+                                        found_sub.add("/" + "/".join(segs[: parent_len + 1]))
+                            plex_subdirs = sorted(found_sub)
                         except PlexClientError as exc:
                             logger.warning(f"Cirvel 读取 Plex 子目录候选失败：{exc}")
+                            plex_error = f"读取 Plex 目录失败：{exc}"
 
         storages = self._storage.list_cloud_storages()
         cloud_dirs: list[CloudDirectoryCandidate] = []
@@ -364,10 +498,12 @@ class CloudDeleteManager:
             else:
                 target_parent = normalize_posix_path(cloud_parent or "/") or "/"
                 try:
-                    entries = self._storage.list_dir_once(s_info.id, target_parent)
-                    if entries is None:
-                        cloud_error = f"存储「{s_info.name}」不支持列举目录或当前不可用"
-                    else:
+                    status, entries = self._storage.list_dir_once(s_info.id, target_parent)
+                    if status == "not_found":
+                        cloud_error = f"网盘目录「{target_parent}」不存在"
+                    elif status == "not_dir":
+                        cloud_error = f"网盘路径「{target_parent}」不是文件夹"
+                    elif status == "ok":
                         cloud_dirs = sorted(
                             (
                                 CloudDirectoryCandidate(
@@ -385,26 +521,21 @@ class CloudDeleteManager:
         return CloudMappingCandidatesData(
             plex_roots=plex_roots,
             plex_subdirs=plex_subdirs,
+            plex_error=plex_error,
             storages=storages,
             cloud_dirs=cloud_dirs,
             cloud_error=cloud_error,
         )
 
     def preview_mapping(self, req: CloudMappingPreviewRequest) -> CloudMappingPreviewData:
-        """保存前抽取现有 STRM 样本并走同一套解析逻辑试算网盘对应结果，绝不打开 STRM、绝不删除。"""
-        plex_prefix = normalize_posix_path(req.plex_prefix)
-        cloud_prefix = normalize_posix_path(req.cloud_prefix)
-        if not plex_prefix or not plex_prefix.startswith("/"):
-            raise ValueError("Plex 目录路径必须是有效的绝对路径")
-        if is_vlib_path(plex_prefix):
-            raise ValueError("虚拟库目录（/cirvel/vlib/）不支持配置网盘目录对应")
-        if not cloud_prefix or not cloud_prefix.startswith("/"):
-            raise ValueError("网盘目录路径必须是有效的绝对路径")
-        storage_info = self._storage.get_storage_info(req.storage)
-        if storage_info is None:
-            raise ValueError(f"网盘存储「{req.storage}」不存在或不是非本地存储")
-
-        server_id = (req.server_id or "").strip() or None
+        """保存前抽取现有 STRM 样本并按同一套解析逻辑试算网盘结果，绝不打开 STRM、绝不删除。"""
+        plex_prefix, cloud_prefix, storage_info, server_id = self._validate_mapping_input(
+            plex_prefix=req.plex_prefix,
+            cloud_prefix=req.cloud_prefix,
+            storage=req.storage,
+            server_id=req.server_id,
+            require_server_if_multi=False,
+        )
         mapping = CloudPathMapping(
             mapping_id="preview",
             plex_prefix=plex_prefix,
@@ -414,8 +545,8 @@ class CloudDeleteManager:
             server_id=server_id,
         )
 
-        # 从匹配该前缀的 Plex 媒体库抽样现有 STRM 路径
         samples: list[str] = []
+        plex_errors: list[str] = []
         endpoints = self._endpoints_provider()
         for srv in self._servers_provider():
             if server_id and srv.server_id != server_id:
@@ -444,23 +575,29 @@ class CloudDeleteManager:
                             samples.append(p)
                             if len(samples) >= req.sample_limit:
                                 break
-                except PlexClientError:
-                    continue
+                except PlexClientError as exc:
+                    plex_errors.append(f"读取 Plex「{srv.name}」媒体库「{lib.title}」失败：{exc}")
 
         batch = CloudDeleteBatchState()
-        video_exts = host_video_extensions()
+        video_exts = _cloud_video_extensions()
         items: list[CloudMappingPreviewItem] = []
         matched_count = 0
         for strm_path in samples:
-            mapped_hint = self._mapped_hint(mapping, strm_path, video_exts)
+            mapped_hint = self.mapped_cloud_path(mapping, strm_path)
             try:
-                found = self._resolve_by_mapping(mapping, strm_path, video_exts=video_exts, batch=batch)
-                if found is None:
+                status, found = self._resolve_by_mapping(mapping, strm_path, video_exts=video_exts, batch=batch, track_cooldown=False)
+                if status == "not_found":
                     items.append(CloudMappingPreviewItem(
                         plex_path=strm_path, mapped_cloud_path=mapped_hint, status="missing",
                         message="网盘里没有找到对应视频文件",
                     ))
+                elif status == "empty_dir":
+                    items.append(CloudMappingPreviewItem(
+                        plex_path=strm_path, mapped_cloud_path=mapped_hint, status="error",
+                        message="网盘目录列表为空或暂时读不到，无法确认文件",
+                    ))
                 else:
+                    assert found is not None
                     matched_count += 1
                     items.append(CloudMappingPreviewItem(
                         plex_path=strm_path, mapped_cloud_path=mapped_hint, status="matched",
@@ -488,23 +625,22 @@ class CloudDeleteManager:
             sample_count=len(samples),
             matched_count=matched_count,
             items=items,
+            plex_error="，".join(plex_errors) if plex_errors else None,
         )
 
     def match_mapping(self, strm_path: str, *, server_id: Optional[str] = None) -> Optional[CloudPathMapping]:
-        """按最长目录前缀匹配；同一路径同深度若存在多条冲突映射，抛出歧义错误绝不猜测。"""
+        """按最长目录前缀匹配；同深度同特异性冲突时抛歧义错误，绝不猜测。"""
         norm = normalize_posix_path(strm_path)
         if not norm or is_vlib_path(norm):
             return None
         candidates: list[tuple[int, int, CloudPathMapping]] = []
-        for m in self._mappings:
-            if m.server_id and server_id and m.server_id != server_id:
-                continue
-            if m.server_id and not server_id:
+        with self._lock:
+            current = list(self._mappings)
+        for m in current:
+            if m.server_id and (not server_id or m.server_id != server_id):
                 continue
             if is_relative_to(norm, m.plex_prefix, strict=True):
-                depth = len(path_parts(m.plex_prefix))
-                specificity = 1 if m.server_id else 0
-                candidates.append((depth, specificity, m))
+                candidates.append((len(path_parts(m.plex_prefix)), 1 if m.server_id else 0, m))
         if not candidates:
             return None
         candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
@@ -515,85 +651,79 @@ class CloudDeleteManager:
                 f"同一 STRM 目录命中了 {len(tied)} 条同等层级的网盘目录对应，无法确定删哪一个，未删除，请检查目录对应配置",
                 category="cloud_ambiguous", location=norm,
             )
-        return best
+        return best.model_copy(deep=True)
 
     @staticmethod
-    def _mapped_hint(mapping: CloudPathMapping, strm_path: str, video_exts: frozenset[str]) -> str:
+    def mapped_cloud_path(mapping: CloudPathMapping, strm_path: str) -> str:
+        """把 STRM 绝对路径按目录对应换算为网盘路径（去掉末尾 .strm，不发请求）。"""
         norm = normalize_posix_path(strm_path)
         rel = PurePosixPath(norm).relative_to(PurePosixPath(mapping.plex_prefix)).as_posix()
-        stripped = _strip_strm_suffix(rel)
-        return _join_posix(mapping.cloud_prefix, stripped)
+        return _join_posix(mapping.cloud_prefix, _strip_strm_suffix(rel))
 
-    def _list_dir_cached(self, storage: str, parent_dir: str, *, batch: CloudDeleteBatchState) -> list[FileItem]:
-        """不递归列目录，同一目录一批只列一次；列表为空或报错均按查询失败重试，识别限流并止步。"""
+    def _list_dir_cached(
+        self,
+        storage: str,
+        parent_dir: str,
+        *,
+        batch: CloudDeleteBatchState,
+        track_cooldown: bool,
+    ) -> tuple[Literal["ok", "not_found", "empty"], list[FileItem]]:
+        """单层列目录并按批缓存：非根目录先严查目录项，目录不在直接确认，列空由外层累计轮数与冷却。"""
         norm_parent = normalize_posix_path(parent_dir) or "/"
         key = (storage, norm_parent)
         if key in batch.dir_cache:
-            return batch.dir_cache[key]
-        if storage in batch.rate_limited_storages:
-            raise CloudRateLimitError(
-                f"网盘存储「{storage}」已触发限流，本批暂停删除，稍后会自动继续",
-                storage=storage, location=norm_parent, retry_delay_seconds=self._retry_interval,
-            )
+            cached = batch.dir_cache[key]
+            return ("not_found", []) if cached is None else ("ok", cached)
+        if key in batch.empty_dirs:
+            return "empty", []
+        if track_cooldown:
+            self._check_storage_paused(storage, location=norm_parent)
         try:
-            entries = self._storage.list_dir_once(storage, norm_parent)
-        except FileNotFoundError as exc:
-            # 115 限流或列目录检索出错时会抛出 FileNotFoundError，一律按查询出错稍后重试。
-            if is_rate_limit_error(exc) or "115" in str(exc):
-                batch.rate_limited_storages.add(storage)
-                raise CloudRateLimitError(
-                    f"列举网盘目录「{norm_parent}」出错（可能触发网盘限流），已暂停本批，稍后会自动重试",
-                    storage=storage, location=norm_parent, retry_delay_seconds=self._retry_interval,
-                ) from exc
-            raise RetryableStepError(
-                f"列举网盘目录「{norm_parent}」出错，暂时无法确认文件，稍后会自动重试",
-                category="disk_offline", location=norm_parent,
-            ) from exc
+            status, entries = self._storage.list_dir_once(storage, norm_parent)
         except Exception as exc:  # noqa: BLE001
-            if is_rate_limit_error(exc):
-                batch.rate_limited_storages.add(storage)
-                raise CloudRateLimitError(
-                    f"网盘存储「{storage}」触发限流，已暂停本批，稍后会自动继续",
-                    storage=storage, location=norm_parent, retry_delay_seconds=self._retry_interval,
-                ) from exc
-            raise RetryableStepError(
-                f"列举网盘目录「{norm_parent}」失败，暂时无法确认文件，稍后会自动重试",
-                category="disk_offline", location=norm_parent,
-            ) from exc
+            reason = f"列举网盘目录「{norm_parent}」失败，暂时无法确认状态，稍后会自动重试"
+            if track_cooldown:
+                self._record_storage_failure(storage, reason=reason, location=norm_parent)
+            raise RetryableStepError(reason, category="disk_offline", location=norm_parent) from exc
 
-        # 列表为空算没读到：OpenList 与 rclone 列目录失败也会返回空列表，绝不误判为文件不存在。
-        if not entries:
-            raise RetryableStepError(
-                f"网盘目录「{norm_parent}」列表为空或暂时读不到，无法确认文件，稍后会自动重试",
-                category="disk_offline", location=norm_parent,
+        if status == "not_found":
+            batch.dir_cache[key] = None
+            return "not_found", []
+        if status == "not_dir":
+            if track_cooldown:
+                self._record_storage_success(storage)
+            raise PermanentBlockError(
+                f"网盘路径「{norm_parent}」不是文件夹，未删除，请手动核对",
+                category="manual_check", location=norm_parent,
             )
-        batch.dir_cache[key] = list(entries)
-        return batch.dir_cache[key]
+        if status == "empty":
+            return "empty", []
+        batch.dir_cache[key] = entries
+        return "ok", entries
 
-    def _get_strict_file(self, storage: str, cloud_path: str, *, batch: CloudDeleteBatchState) -> Optional[FileItem]:
-        """精确查询单个网盘路径，区分不存在与查询出错/限流，并拒绝文件夹。"""
+    def _get_strict_file(
+        self,
+        storage: str,
+        cloud_path: str,
+        *,
+        track_cooldown: bool,
+    ) -> Optional[FileItem]:
+        """精确查询单个网盘路径：返回 None 表示确认不存在，查到文件夹拒删，异常按状态无法确认处理。"""
         norm = normalize_posix_path(cloud_path)
-        if storage in batch.rate_limited_storages:
-            raise CloudRateLimitError(
-                f"网盘存储「{storage}」已触发限流，本批暂停删除，稍后会自动继续",
-                storage=storage, location=norm, retry_delay_seconds=self._retry_interval,
-            )
+        if track_cooldown:
+            self._check_storage_paused(storage, location=norm)
         try:
             item = self._storage.get_file_item_strict(storage, norm)
-        except (StorageQueryError, Exception) as exc:  # noqa: BLE001
-            if is_rate_limit_error(exc):
-                batch.rate_limited_storages.add(storage)
-                raise CloudRateLimitError(
-                    f"网盘存储「{storage}」触发限流，已暂停本批，稍后会自动继续",
-                    storage=storage, location=norm, retry_delay_seconds=self._retry_interval,
-                ) from exc
-            raise RetryableStepError(
-                f"查询网盘文件「{norm}」失败，暂时无法确认状态，稍后会自动重试",
-                category="disk_offline", location=norm,
-            ) from exc
+        except Exception as exc:  # noqa: BLE001
+            reason = f"查询网盘文件「{norm}」失败，暂时无法确认状态，稍后会自动重试"
+            if track_cooldown:
+                self._record_storage_failure(storage, reason=reason, location=norm)
+            raise RetryableStepError(reason, category="disk_offline", location=norm) from exc
         if item is None:
             return None
         if item.type != "file":
+            if track_cooldown:
+                self._record_storage_success(storage)
             raise PermanentBlockError(
                 f"网盘路径「{norm}」对应的是文件夹而不是文件，未删除，请手动核对",
                 category="manual_check", location=norm,
@@ -607,7 +737,8 @@ class CloudDeleteManager:
         *,
         video_exts: frozenset[str],
         batch: CloudDeleteBatchState,
-    ) -> Optional[FileItem]:
+        track_cooldown: bool,
+    ) -> tuple[Literal["found", "not_found", "empty_dir"], Optional[FileItem]]:
         norm = normalize_posix_path(strm_path)
         rel = PurePosixPath(norm).relative_to(PurePosixPath(mapping.plex_prefix)).as_posix()
         rel_path = PurePosixPath(rel)
@@ -617,10 +748,18 @@ class CloudDeleteManager:
 
         if _video_stem(stripped_leaf, video_exts) is not None:
             full_cloud_path = _join_posix(target_parent, stripped_leaf)
-            return self._get_strict_file(mapping.storage, full_cloud_path, batch=batch)
+            item = self._get_strict_file(mapping.storage, full_cloud_path, track_cooldown=track_cooldown)
+            return ("not_found", None) if item is None else ("found", item)
 
-        entries = self._list_dir_cached(mapping.storage, target_parent, batch=batch)
-        target_folded = _fold_name(stripped_leaf)
+        dir_status, entries = self._list_dir_cached(
+            mapping.storage, target_parent, batch=batch, track_cooldown=track_cooldown
+        )
+        if dir_status == "not_found":
+            return "not_found", None
+        if dir_status == "empty":
+            return "empty_dir", None
+
+        target_folded = fold_name(stripped_leaf)
         matched_videos: list[FileItem] = []
         matched_dir: Optional[FileItem] = None
         for entry in entries:
@@ -628,99 +767,203 @@ class CloudDeleteManager:
             if not entry_name:
                 continue
             if entry.type == "dir":
-                if _fold_name(entry_name) == target_folded:
+                if fold_name(entry_name) == target_folded:
                     matched_dir = entry
                 continue
             if entry.type != "file":
                 continue
             stem = _video_stem(entry_name, video_exts)
-            if stem is not None and _fold_name(stem) == target_folded:
+            if stem is not None and fold_name(stem) == target_folded:
                 matched_videos.append(entry)
 
         if len(matched_videos) > 1:
+            if track_cooldown:
+                self._record_storage_success(mapping.storage)
             names = "、".join(it.name or it.path or "" for it in matched_videos[:4])
             raise PermanentBlockError(
                 f"网盘目录里有 {len(matched_videos)} 个同名视频文件（{names}），无法确定删哪一个，未删除，请手动核对",
                 category="cloud_ambiguous", location=target_parent,
             )
         if len(matched_videos) == 1:
-            return matched_videos[0]
+            return "found", matched_videos[0]
         if matched_dir is not None:
+            if track_cooldown:
+                self._record_storage_success(mapping.storage)
             raise PermanentBlockError(
                 f"网盘路径「{matched_dir.path}」是文件夹而不是文件，未删除，请手动核对",
                 category="manual_check", location=matched_dir.path,
             )
-        return None
+        return "not_found", None
 
-    def _query_cloud_history(self, task: CleanupTask, *, depth: int, video_exts: frozenset[str]) -> Optional[tuple[str, str, Optional[int], Optional[str], Optional[str], Optional[int]]]:
-        """R8 补充：优先从成功整理记录里查网盘目标路径，正好 1 条返回 (storage, dest, expected_size, image, title, year)。"""
+    def _mapping_remaining_strm_conflict(
+        self,
+        mapping: CloudPathMapping,
+        strm_path: str,
+        remaining_strms: Sequence[IntegrationEventPart],
+        *,
+        server_id: Optional[str],
+        video_exts: frozenset[str],
+    ) -> bool:
+        """纯路径换算判断留存 STRM 是否指向同一网盘文件，绝不发网盘请求。"""
+        if not remaining_strms:
+            return False
+        target_full = self.mapped_cloud_path(mapping, strm_path)
+        target_dir = fold_parts(path_parts(PurePosixPath(target_full).parent.as_posix()))
+        target_leaf = PurePosixPath(target_full).name
+        target_stem = _video_stem(target_leaf, video_exts)
+
+        for rem in remaining_strms:
+            if not rem.path or is_vlib_path(rem.path):
+                continue
+            try:
+                rem_map = self.match_mapping(rem.path, server_id=server_id)
+            except PermanentBlockError:
+                continue
+            if rem_map is None or rem_map.storage != mapping.storage:
+                continue
+            rem_full = self.mapped_cloud_path(rem_map, rem.path)
+            rem_dir = fold_parts(path_parts(PurePosixPath(rem_full).parent.as_posix()))
+            if rem_dir != target_dir:
+                continue
+            rem_leaf = PurePosixPath(rem_full).name
+            rem_stem = _video_stem(rem_leaf, video_exts)
+            if target_stem is not None and rem_stem is not None:
+                if fold_name(target_leaf) == fold_name(rem_leaf):
+                    return True
+            else:
+                if fold_name(target_stem or target_leaf) == fold_name(rem_stem or rem_leaf):
+                    return True
+        return False
+
+    @staticmethod
+    def _check_history_remaining_conflict(
+        target_dest: str,
+        history_sizes: Sequence[int],
+        task: CleanupTask,
+        *,
+        depth: int,
+        video_exts: frozenset[str],
+    ) -> None:
+        """走整理记录时，若同条目留存 STRM 的末尾目录与主名也对得上且大小无明确差异，拒删并提示配目录对应。"""
+        if not task.remaining_strms:
+            return
+        dest_segs = path_parts(target_dest)
+        if len(dest_segs) < depth:
+            return
+        dest_folder = fold_parts(dest_segs[-depth:-1])
+        dest_stem = fold_name(_video_stem(dest_segs[-1], video_exts) or dest_segs[-1])
+        expected_sizes = [sz for sz in (*history_sizes, task.part_size) if has_valid_size(sz)]
+
+        for rem in task.remaining_strms:
+            if not rem.path or is_vlib_path(rem.path):
+                continue
+            r_segs = path_parts(rem.path)
+            if len(r_segs) < depth or fold_parts(r_segs[-depth:-1]) != dest_folder:
+                continue
+            r_stripped = _strip_strm_suffix(r_segs[-1])
+            r_stem = fold_name(_video_stem(r_stripped, video_exts) or r_stripped)
+            if r_stem != dest_stem:
+                continue
+            if has_valid_size(rem.size) and expected_sizes and rem.size not in expected_sizes:
+                continue
+            raise PermanentBlockError(
+                "同一条目下还留着同名 STRM，无法确认是否共用这份网盘文件，未删除，请配置网盘目录对应",
+                category="cloud_ambiguous", location=target_dest, size=task.part_size,
+            )
+
+    def _query_cloud_history_candidates(
+        self,
+        task: CleanupTask,
+        *,
+        depth: int,
+        video_exts: frozenset[str],
+    ) -> list[_CloudHistoryCandidate]:
+        """从成功整理记录里查全部匹配的网盘目标候选，排除 .strm 目标并保留完整文件名与多大小语义。"""
         part_segs = path_parts(task.part_path or "")
         if len(part_segs) < depth:
-            return None
+            return []
         leaf_stripped = _strip_strm_suffix(part_segs[-1])
-        stem = _video_stem(leaf_stripped, video_exts) or leaf_stripped
-        if not stem:
-            return None
+        explicit_stem = _video_stem(leaf_stripped, video_exts)
+        has_explicit_ext = explicit_stem is not None
+        query_text = leaf_stripped if has_explicit_ext else leaf_stripped
+        if not query_text:
+            return []
 
-        nfc, nfd = unicodedata.normalize("NFC", stem), unicodedata.normalize("NFD", stem)
-        seen_ids: set[int] = set()
-        rows: list[Any] = []
-        for qtext in (nfc, nfd) if nfd != nfc else (nfc,):
-            page_num = 1
-            while True:
-                page = self._list_history_fn(
-                    TransferHistoryFilter(status=True, text=qtext),
-                    QueryPageRequest(page=page_num, count=MAX_QUERY_PAGE_SIZE, sort=_SORT_DESC),
-                )
-                for r in page.items:
-                    if r.id not in seen_ids:
-                        seen_ids.add(r.id)
-                        rows.append(r)
-                if not page.items or page_num * MAX_QUERY_PAGE_SIZE >= page.total:
-                    break
-                page_num += 1
-
+        rows = query_transfer_history_by_text(self._list_history_fn, query_text)
         folder_tail = fold_parts(part_segs[-depth:-1])
-        folded_stem = _fold_name(stem)
+        target_name_folded = fold_name(leaf_stripped)
         latest_by_dest: dict[tuple[str, str], Any] = {}
         for rec in rows:
             if rec.status is not True or is_local_storage(rec.dest_storage):
                 continue
             dest_norm = normalize_posix_path(str(rec.dest or ""))
+            if not dest_norm or dest_norm.lower().endswith(".strm"):
+                continue
             rs = path_parts(dest_norm)
             if len(rs) < depth or fold_parts(rs[-depth:-1]) != folder_tail:
                 continue
-            rec_stem = _video_stem(_strip_strm_suffix(rs[-1]), video_exts) or _strip_strm_suffix(rs[-1])
-            if _fold_name(rec_stem) != folded_stem:
-                continue
-            dkey = (str(rec.dest_storage or "").strip(), dest_norm)
-            latest_by_dest.setdefault(dkey, rec)
+            if has_explicit_ext:
+                if fold_name(rs[-1]) != target_name_folded:
+                    continue
+            else:
+                rec_stem = _video_stem(rs[-1], video_exts)
+                if rec_stem is None or fold_name(rec_stem) != target_name_folded:
+                    continue
+            storage_id = self.resolve_storage_id(rec.dest_storage)
+            latest_by_dest.setdefault((storage_id, dest_norm), rec)
 
-        matched: list[tuple[Any, Optional[int]]] = []
-        for rec in latest_by_dest.values():
+        candidates: list[_CloudHistoryCandidate] = []
+        for (storage_id, dest_norm), rec in latest_by_dest.items():
             dest_sz = extract_fileitem_meta(rec.dest_fileitem)[0]
             src_sz = extract_fileitem_meta(rec.src_fileitem)[0]
-            rec_sz = dest_sz if has_valid_size(dest_sz) else src_sz
-            if sizes_match(rec_sz, task.part_size):
-                matched.append((rec, rec_sz))
+            rec_sizes = tuple(dict.fromkeys(sz for sz in (src_sz, dest_sz) if has_valid_size(sz)))
+            if has_valid_size(task.part_size) and rec_sizes and task.part_size not in rec_sizes:
+                continue
+            candidates.append(_CloudHistoryCandidate(
+                storage=storage_id,
+                dest=dest_norm,
+                sizes=rec_sizes,
+                image=str(rec.image or "").strip() or None,
+                title=str(rec.title or "").strip() or None,
+                year=parse_optional_int(rec.year),
+            ))
+        return candidates
 
-        if not matched:
-            return None
-        if len(matched) > 1:
-            locs = "、".join(f"{r.dest_storage}:{r.dest}" for r, _ in matched[:4])
-            raise PermanentBlockError(
-                f"找到 {len(matched)} 条匹配的网盘整理记录（{locs}），无法确定删哪一个，未删除，请手动核对",
-                category="cloud_ambiguous", location=locs, size=task.part_size,
-            )
-        rec, rec_sz = matched[0]
-        return (
-            str(rec.dest_storage).strip(),
-            normalize_posix_path(str(rec.dest or "")),
-            rec_sz,
-            str(rec.image or "").strip() or None,
-            str(rec.title or "").strip() or None,
-            parse_optional_int(rec.year),
-        )
+    def _has_newer_transfer(self, *, storage: str, target_path: str, after_ts: float) -> bool:
+        """检查同一网盘存储、同一目标路径是否存在晚于删除时刻的成功整理记录。"""
+        norm_dest = normalize_posix_path(target_path)
+        if not norm_dest:
+            return False
+        target_id = self.resolve_storage_id(storage)
+        for rec in query_transfer_history(self._list_history_fn, TransferHistoryFilter(status=True, dest=norm_dest)):
+            if rec.status is not True or is_local_storage(rec.dest_storage):
+                continue
+            if self.resolve_storage_id(rec.dest_storage) != target_id:
+                continue
+            rec_ts = parse_transfer_date(rec.date)
+            if rec_ts is not None and rec_ts > after_ts:
+                return True
+        return False
+
+    @staticmethod
+    def _bind_history_candidate(
+        task: CleanupTask,
+        cand: _CloudHistoryCandidate,
+        *,
+        on_task_bound: Callable[[CleanupTask], bool],
+    ) -> bool:
+        if cand.image and not task.poster:
+            task.poster = cand.image
+        if cand.title and not task.media_title:
+            task.media_title = cand.title
+        if cand.year is not None and task.year is None:
+            task.year = cand.year
+        task.cloud_source = "history"
+        task.cloud_storage = cand.storage
+        task.cloud_path = cand.dest
+        task.cloud_history_sizes = list(cand.sizes)
+        task.last_size = cand.sizes[0] if cand.sizes else task.part_size
+        return on_task_bound(task)
 
     def execute_cloud_task(
         self,
@@ -728,132 +971,162 @@ class CloudDeleteManager:
         *,
         depth: int,
         batch: CloudDeleteBatchState,
-        on_task_bound: Callable[[CleanupTask], None] = lambda _: None,
+        on_task_bound: Callable[[CleanupTask], bool] = lambda _: True,
+        should_stop: Callable[[], bool] = lambda: False,
+        is_task_active: Callable[[str], bool] = lambda _: True,
     ) -> Optional[RecentCleanupActivity]:
-        """执行单条删网盘任务；返回最近动态表示已完成，或抛出 Retryable/Permanent/Invalidated 异常。"""
+        """
+        执行单条删网盘任务。
+
+        返回 RecentCleanupActivity 表示任务结束；返回 None 表示因停止信号或任务已被移除而提前中止；
+        遇到可重试故障、永久阻断或作废条件时抛出对应异常。
+        """
         strm_path = normalize_posix_path(task.part_path or "")
         if not strm_path or is_vlib_path(strm_path):
             return build_task_activity(task, now=self._clock(), kept_notes=["虚拟库或无效 STRM 路径，未删除网盘文件"])
 
-        video_exts = host_video_extensions()
-        target_storage: Optional[str] = None
+        video_exts = _cloud_video_extensions()
+        server_id = task.server_key[3:] if (task.server_key and task.server_key.startswith("id:")) else None
+
+        # 兼容升级前落盘、尚未定源的旧任务：按目录对应优先一次性定下来源并落盘，此后不再切换。
+        if task.cloud_source is None:
+            matched_map = self.match_mapping(strm_path, server_id=server_id)
+            if matched_map is not None:
+                task.cloud_source = "mapping"
+                task.mapping_id = matched_map.mapping_id
+                task.cloud_storage = matched_map.storage
+            else:
+                task.cloud_source = "history"
+            if not on_task_bound(task):
+                return None
+
+        target_storage: str
         target_item: Optional[FileItem] = None
-        expected_size: Optional[int] = task.part_size
-        from_history = False
+        history_sizes: tuple[int, ...] = ()
+        source_note: str
 
-        # 1. R8 补充：已绑定的整理记录网盘路径直接复用（即使联动清理已先核销整理记录），否则查整理记录并立即绑定。
-        if task.cloud_source == "history" and task.cloud_storage and task.cloud_path:
-            from_history = True
-            h_storage, h_dest = task.cloud_storage, task.cloud_path
-            expected_size = task.last_size if has_valid_size(task.last_size) else task.part_size
-            target_storage = h_storage
-            target_item = self._get_strict_file(h_storage, h_dest, batch=batch)
-            if target_item is None:
-                raise PermanentBlockError(
-                    f"网盘上没有找到整理记录对应的文件「{h_dest}」，未删除，请手动核对",
-                    category="cloud_ambiguous", location=h_dest, size=expected_size,
-                )
-            actual_sz = parse_optional_int(target_item.size)
-            if has_valid_size(expected_size) and (not has_valid_size(actual_sz) or actual_sz != expected_size):
-                raise PermanentBlockError(
-                    f"网盘文件「{h_dest}」大小与整理记录不一致，未删除，请手动核对",
-                    category="manual_check", location=h_dest, size=actual_sz,
-                )
-        elif (hist_hit := self._query_cloud_history(task, depth=depth, video_exts=video_exts)) is not None:
-            from_history = True
-            h_storage, h_dest, h_size, h_img, h_title, h_year = hist_hit
-            target_storage = h_storage
-            if h_img and not task.poster:
-                task.poster = h_img
-            if h_title and not task.media_title:
-                task.media_title = h_title
-            if h_year is not None and task.year is None:
-                task.year = h_year
-            expected_size = h_size if has_valid_size(h_size) else task.part_size
-            task.cloud_source = "history"
-            task.cloud_storage = h_storage
-            task.cloud_path = h_dest
-            task.last_size = expected_size
-            on_task_bound(task)
-            target_item = self._get_strict_file(h_storage, h_dest, batch=batch)
-            if target_item is None:
-                raise PermanentBlockError(
-                    f"网盘上没有找到整理记录对应的文件「{h_dest}」，未删除，请手动核对",
-                    category="cloud_ambiguous", location=h_dest, size=expected_size,
-                )
-            actual_sz = parse_optional_int(target_item.size)
-            if has_valid_size(expected_size) and (not has_valid_size(actual_sz) or actual_sz != expected_size):
-                raise PermanentBlockError(
-                    f"网盘文件「{h_dest}」大小与整理记录不一致，未删除，请手动核对",
-                    category="manual_check", location=h_dest, size=actual_sz,
-                )
-        else:
-            # 2. 按目录对应换算：若映射已修改，按旧映射记下的待办立即作废。
-            if task.mapping_revision is not None and task.mapping_revision != self._revision:
-                raise TaskInvalidatedError("网盘目录对应已修改，按旧对应记下的删网盘待办已取消，无需处理")
-            task.cloud_source = "mapping"
-            server_id = task.server_key[3:] if (task.server_key and task.server_key.startswith("id:")) else None
-            mapping = self.match_mapping(strm_path, server_id=server_id)
+        if task.cloud_source == "mapping":
+            mapping = self.get_mapping_by_id(task.mapping_id)
             if mapping is None:
-                return build_task_activity(
-                    task, now=self._clock(),
-                    kept_notes=["未找到网盘整理记录，也没有匹配的网盘目录对应，未删除网盘文件"],
-                )
+                raise TaskInvalidatedError("网盘目录对应已修改或删除，网盘文件未删除")
+            if self._mapping_remaining_strm_conflict(mapping, strm_path, task.remaining_strms, server_id=server_id, video_exts=video_exts):
+                return build_task_activity(task, now=self._clock(), kept_notes=["另一个版本还在用这份网盘文件"])
+            if task.cloud_storage != mapping.storage:
+                task.cloud_storage = mapping.storage
+                if not on_task_bound(task):
+                    return None
             target_storage = mapping.storage
-            task.cloud_storage = target_storage
-            on_task_bound(task)
-            target_item = self._resolve_by_mapping(mapping, strm_path, video_exts=video_exts, batch=batch)
+            status, target_item = self._resolve_by_mapping(mapping, strm_path, video_exts=video_exts, batch=batch, track_cooldown=True)
+            if status == "not_found":
+                self._record_storage_success(target_storage)
+                return build_task_activity(task, now=self._clock(), kept_notes=["网盘文件已不存在"])
+            if status == "empty_dir":
+                task.empty_dir_rounds += 1
+                if task.empty_dir_rounds >= _EMPTY_DIR_MAX_ROUNDS:
+                    return build_task_activity(task, now=self._clock(), kept_notes=["网盘文件已不存在"])
+                if not on_task_bound(task):
+                    return None
+                norm_parent = normalize_posix_path(PurePosixPath(self.mapped_cloud_path(mapping, strm_path)).parent.as_posix()) or "/"
+                cache_key = (target_storage, norm_parent)
+                reason = f"网盘目录「{norm_parent}」列表为空或暂时读不到，无法确认文件，稍后会自动重试"
+                if cache_key not in batch.empty_dirs:
+                    batch.empty_dirs.add(cache_key)
+                    self._record_storage_failure(target_storage, reason=reason, location=norm_parent)
+                self._check_storage_paused(target_storage, location=norm_parent)
+                raise RetryableStepError(reason, category="disk_offline", location=norm_parent)
+            task.empty_dir_rounds = 0
+            source_note = "按目录对应清理网盘文件"
+        else:
+            if not (task.cloud_storage and task.cloud_path):
+                candidates = self._query_cloud_history_candidates(task, depth=depth, video_exts=video_exts)
+                if not candidates:
+                    return build_task_activity(
+                        task, now=self._clock(),
+                        kept_notes=["未找到网盘整理记录，也没有匹配的网盘目录对应，未删除网盘文件"],
+                    )
+                if len(candidates) == 1:
+                    cand = candidates[0]
+                    self._check_history_remaining_conflict(cand.dest, cand.sizes, task, depth=depth, video_exts=video_exts)
+                    if not self._bind_history_candidate(task, cand, on_task_bound=on_task_bound):
+                        return None
+                else:
+                    existing: list[tuple[_CloudHistoryCandidate, FileItem]] = []
+                    for cand in candidates:
+                        item = self._get_strict_file(cand.storage, cand.dest, track_cooldown=True)
+                        if item is not None:
+                            existing.append((cand, item))
+                    if not existing:
+                        for st in {c.storage for c in candidates}:
+                            self._record_storage_success(st)
+                        return build_task_activity(task, now=self._clock(), kept_notes=["网盘文件已不存在"])
+                    if len(existing) > 1:
+                        for st in {c.storage for c in candidates}:
+                            self._record_storage_success(st)
+                        locs = "、".join(f"{c.storage}:{c.dest}" for c, _ in existing[:4])
+                        raise PermanentBlockError(
+                            f"网盘上仍有 {len(existing)} 个匹配整理记录的文件（{locs}），无法确定删哪一个，未删除，请手动核对",
+                            category="cloud_ambiguous", location=locs, size=task.part_size,
+                        )
+                    cand, target_item = existing[0]
+                    self._check_history_remaining_conflict(cand.dest, cand.sizes, task, depth=depth, video_exts=video_exts)
+                    if not self._bind_history_candidate(task, cand, on_task_bound=on_task_bound):
+                        return None
+
+            assert task.cloud_storage and task.cloud_path
+            target_storage = task.cloud_storage
+            history_sizes = tuple(task.cloud_history_sizes) if task.cloud_history_sizes else (
+                (task.last_size,) if has_valid_size(task.last_size) else ()
+            )
             if target_item is None:
-                raise PermanentBlockError(
-                    "网盘上没有找到对应的视频文件，未删除，请手动核对",
-                    category="cloud_ambiguous", location=self._mapped_hint(mapping, strm_path, video_exts),
-                )
-            actual_sz = parse_optional_int(target_item.size)
-            if has_valid_size(task.part_size) and has_valid_size(actual_sz) and actual_sz != task.part_size:
-                raise PermanentBlockError(
-                    f"网盘文件「{target_item.path}」大小与 STRM 记录不一致，未删除，请手动核对",
-                    category="manual_check", location=target_item.path, size=actual_sz,
-                )
+                self._check_history_remaining_conflict(task.cloud_path, history_sizes, task, depth=depth, video_exts=video_exts)
+                target_item = self._get_strict_file(target_storage, task.cloud_path, track_cooldown=True)
+                if target_item is None:
+                    self._record_storage_success(target_storage)
+                    return build_task_activity(task, now=self._clock(), kept_notes=["网盘文件已不存在"])
+            source_note = "按整理记录清理网盘文件"
 
-        assert target_item is not None and target_storage is not None
-        if target_item.type != "file":
+        assert target_item is not None
+        norm_target = normalize_posix_path(target_item.path or "")
+        actual_sz = parse_optional_int(target_item.size)
+        if not _cloud_sizes_compatible(actual_sz, strm_size=task.part_size, history_sizes=history_sizes):
+            self._record_storage_success(target_storage)
             raise PermanentBlockError(
-                f"网盘路径「{target_item.path}」是文件夹而不是文件，未删除，请手动核对",
-                category="manual_check", location=target_item.path,
+                f"网盘文件「{norm_target}」大小不一致，未删除，请手动核对",
+                category="manual_check", location=norm_target, size=actual_sz,
             )
 
-        if target_storage in batch.rate_limited_storages:
-            raise CloudRateLimitError(
-                f"网盘存储「{target_storage}」已触发限流，本批暂停删除，稍后会自动继续",
-                storage=target_storage, location=target_item.path, retry_delay_seconds=self._retry_interval,
-            )
+        cutoff_ts = task.event_time if task.event_time is not None else task.created_at
+        if self._has_newer_transfer(storage=target_storage, target_path=norm_target, after_ts=cutoff_ts):
+            self._record_storage_success(target_storage)
+            raise TaskInvalidatedError("已重新整理，未删除")
+
+        if should_stop() or not is_task_active(task.task_id):
+            return None
+        if task.cloud_source == "mapping" and self.get_mapping_by_id(task.mapping_id) is None:
+            raise TaskInvalidatedError("网盘目录对应已修改或删除，网盘文件未删除")
 
         try:
             ok = self._storage.delete_single_file(target_item)
         except PermanentBlockError:
+            self._record_storage_success(target_storage)
             raise
         except Exception as exc:  # noqa: BLE001
-            if is_rate_limit_error(exc):
-                batch.rate_limited_storages.add(target_storage)
-                raise CloudRateLimitError(
-                    f"删除网盘文件时触发限流，已暂停本批，稍后会自动继续",
-                    storage=target_storage, location=target_item.path, retry_delay_seconds=self._retry_interval,
-                ) from exc
-            raise RetryableStepError(
-                f"删除网盘文件「{target_item.path}」失败，稍后会自动重试，请检查网盘连接",
-                category="disk_offline", location=target_item.path,
-            ) from exc
+            self._record_storage_failure(
+                target_storage,
+                reason=f"删除网盘文件「{norm_target}」失败，稍后会自动重试，请检查网盘连接",
+                location=norm_target,
+            )
+            raise exc  # unreachable
 
         if not ok:
-            raise RetryableStepError(
-                f"删除网盘文件「{target_item.path}」未成功，稍后会自动重试，请检查网盘连接与权限",
-                category="disk_offline", location=target_item.path,
+            self._record_storage_failure(
+                target_storage,
+                reason=f"删除网盘文件「{norm_target}」未成功，稍后会自动重试，请检查网盘连接与权限",
+                location=norm_target,
             )
 
-        norm_target = normalize_posix_path(target_item.path or "")
+        self._record_storage_success(target_storage)
         batch.evict_deleted(target_storage, norm_target)
-        file_size = parse_optional_int(target_item.size)
-        source_note = "按整理记录清理网盘文件" if from_history else "按目录对应清理网盘文件"
         return build_task_activity(
             task,
             now=self._clock(),
@@ -862,8 +1135,8 @@ class CloudDeleteManager:
                     name=target_item.name or PurePosixPath(norm_target).name or norm_target,
                     path=norm_target,
                     storage=target_storage,
-                    size=file_size,
-                    freed_size=file_size or 0,
+                    size=actual_sz,
+                    freed_size=actual_sz or 0,
                 )
             ],
             kept_notes=[source_note],

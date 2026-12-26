@@ -163,10 +163,14 @@ class CleanupTask(BaseModel):
     part_size: Optional[int] = Field(default=None, description="Plex 被删文件大小")
     item_type: Optional[str] = Field(default=None, description="媒体条目类型，如 movie 或 episode")
     library_id: Optional[str] = Field(default=None, description="所属 Plex 媒体库编号")
-    mapping_revision: Optional[str] = Field(default=None, description="创建删网盘任务时的目录对应版本")
+    event_time: Optional[float] = Field(default=None, description="删除事件发生时间戳")
+    remaining_strms: list[IntegrationEventPart] = Field(default_factory=list, description="同条目留存的 STRM 版本")
+    mapping_id: Optional[str] = Field(default=None, description="创建删网盘任务时命中的目录对应标识")
     cloud_source: Optional[Literal["history", "mapping"]] = Field(default=None, description="网盘目标来源：整理记录或目录对应")
     cloud_storage: Optional[str] = Field(default=None, description="目标网盘存储标识")
     cloud_path: Optional[str] = Field(default=None, description="目标网盘文件路径")
+    cloud_history_sizes: list[int] = Field(default_factory=list, description="绑定整理记录可供核对的有效大小列表")
+    empty_dir_rounds: int = Field(default=0, ge=0, description="网盘目录存在但列举为空的连续轮数")
     history_src: Optional[str] = Field(default=None, description="历史页删除的源文件路径")
     history_src_dev: Optional[int] = Field(default=None, description="历史页源文件设备号")
     history_src_ino: Optional[int] = Field(default=None, description="历史页源文件编号")
@@ -245,6 +249,7 @@ class RecentCleanupActivity(BaseModel):
     media_type: Optional[MediaTypeKind] = Field(default=None, description="电影或剧集")
     poster: Optional[str] = Field(default=None, description="整理记录里已有的海报地址")
     item_count: int = Field(default=1, ge=1, description="同一次删除合并的条目数")
+    counted_item_keys: list[str] = Field(default_factory=list, description="已计入合并条数的去重条目键")
     summary: str = Field(description="简明中文结果说明")
     deleted_files: list[CleanupFileRecord] = Field(default_factory=list, description="已删除的本地文件列表")
     removed_torrents: list[CleanupTorrentRecord] = Field(default_factory=list, description="已移除的种子列表")
@@ -300,10 +305,9 @@ class SaveCloudMappingsRequest(BaseModel):
 
 
 class CloudMappingsData(BaseModel):
-    """当前网盘删除开关、目录对应列表与修订号。"""
+    """删网盘文件开关状态与当前生效的目录对应列表。"""
 
     enabled: bool = Field(default=False, description="是否启用删网盘文件")
-    revision: str = Field(default="", description="当前目录对应版本号")
     mappings: list[CloudPathMapping] = Field(default_factory=list, description="当前生效的目录对应列表")
 
 
@@ -338,6 +342,7 @@ class CloudMappingCandidatesData(BaseModel):
 
     plex_roots: list[PlexDirectoryCandidate] = Field(default_factory=list, description="Plex 媒体库根目录（已过滤虚拟库）")
     plex_subdirs: list[str] = Field(default_factory=list, description="指定 Plex 目录下的直接子目录")
+    plex_error: Optional[str] = Field(default=None, description="读取 Plex 目录失败时的中文提示")
     storages: list[CloudStorageInfo] = Field(default_factory=list, description="已配置的非本地存储列表")
     cloud_dirs: list[CloudDirectoryCandidate] = Field(default_factory=list, description="指定网盘目录下的直接子目录")
     cloud_error: Optional[str] = Field(default=None, description="读取网盘目录失败时的中文提示")
@@ -374,14 +379,7 @@ class CloudMappingPreviewData(BaseModel):
     sample_count: int = Field(default=0, ge=0, description="实际抽到的 STRM 样本条数")
     matched_count: int = Field(default=0, ge=0, description="唯一命中网盘文件的条数")
     items: list[CloudMappingPreviewItem] = Field(default_factory=list, description="逐条试算明细")
-
-
-class CloudDeleteStatus(BaseModel):
-    """删网盘文件功能开关与目录对应状态。"""
-
-    enabled: bool = Field(default=False, description="是否启用删网盘文件")
-    revision: str = Field(default="", description="当前目录对应版本号")
-    mappings: list[CloudPathMapping] = Field(default_factory=list, description="当前生效的目录对应列表")
+    plex_error: Optional[str] = Field(default=None, description="读取 Plex 媒体库失败时的中文提示")
 
 
 class ReleaseGroupFileSpec(BaseModel):
@@ -516,5 +514,5 @@ class CirvelStatusData(BaseModel):
     servers: list[PlexServerStatus] = Field(default_factory=list, description="已配置的 Plex 服务器状态")
     delete_sync: DeleteSyncStatus = Field(default_factory=DeleteSyncStatus, description="整理历史删除保护状态")
     linked_cleanup: LinkedCleanupStatus = Field(default_factory=LinkedCleanupStatus, description="联动清理状态")
-    cloud_delete: CloudDeleteStatus = Field(default_factory=CloudDeleteStatus, description="删网盘文件状态")
+    cloud_delete: CloudMappingsData = Field(default_factory=CloudMappingsData, description="删网盘文件状态")
     release_local: ReleaseLocalStatus = Field(default_factory=ReleaseLocalStatus, description="释放本地状态")

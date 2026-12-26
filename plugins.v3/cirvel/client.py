@@ -71,8 +71,21 @@ def path_parts(path: str) -> tuple[str, ...]:
     return tuple(s for s in PurePosixPath(norm).parts if s and s != "/") if norm else ()
 
 
+_VLIB_PREFIX = "/cirvel/vlib"
+
+
+def is_vlib_path(path: str) -> bool:
+    """判断路径是否位于 Cirvel 虚拟库下。"""
+    norm = normalize_posix_path(path)
+    return norm == _VLIB_PREFIX or norm.startswith(f"{_VLIB_PREFIX}/")
+
+
+def fold_name(name: str) -> str:
+    return name.casefold() if name.isascii() else unicodedata.normalize("NFC", name).casefold()
+
+
 def fold_parts(parts: Sequence[str]) -> tuple[str, ...]:
-    return tuple(s.casefold() if s.isascii() else unicodedata.normalize("NFC", s).casefold() for s in parts)
+    return tuple(fold_name(s) for s in parts)
 
 
 def is_relative_to(path: str, ancestor: str, *, strict: bool = False) -> bool:
@@ -370,23 +383,20 @@ class CirvelHttpClient:
             )
         return libraries
 
-    def fetch_section_active_parts(
+    def _iter_section_active_pages(
         self,
         endpoint: PlexServerEndpoint,
         section_id: str,
         section_type: str,
         *,
         page_size: int = 500,
-    ) -> list[ActivePlexPart]:
-        """分页读取单个电影/剧集库的有效文件记录，翻页中总数或顺序变化不作废，翻到最后一页即视为完整。"""
+    ) -> Iterator[tuple[list[Any], dict[str, list[ActivePlexPart]]]]:
+        """按页流式读取单个电影/剧集库的有效文件记录，不把全库条目一次囤进内存。"""
         media_type = SUPPORTED_SECTION_TYPES.get(section_type)
         if media_type is None:
             raise PlexClientError(f"媒体库类型 {section_type} 不在查询范围内")
-
-        parts: list[ActivePlexPart] = []
         seen_keys: set[str] = set()
         start = 0
-
         with self._http_scope(use_session=True) as http:
             while True:
                 response = self._get(
@@ -403,12 +413,26 @@ class CirvelHttpClient:
                 )
                 total_size, raw_meta = self._parse_media_container(response, "媒体库内容", start=start)
                 if total_size == 0 or not raw_meta:
-                    return parts
-                for item_parts in self._extract_active_parts(raw_meta, seen_keys=seen_keys).values():
-                    parts.extend(item_parts)
+                    return
+                yield raw_meta, self._extract_active_parts(raw_meta, seen_keys=seen_keys)
                 start += len(raw_meta)
                 if start >= total_size:
-                    return parts
+                    return
+
+    def fetch_section_active_parts(
+        self,
+        endpoint: PlexServerEndpoint,
+        section_id: str,
+        section_type: str,
+        *,
+        page_size: int = 500,
+    ) -> list[ActivePlexPart]:
+        """分页读取单个电影/剧集库的有效文件记录，翻页中总数或顺序变化不作废，翻到最后一页即视为完整。"""
+        parts: list[ActivePlexPart] = []
+        for _raw_meta, page_parts in self._iter_section_active_pages(endpoint, section_id, section_type, page_size=page_size):
+            for item_parts in page_parts.values():
+                parts.extend(item_parts)
+        return parts
 
     def sample_section_strm_paths(
         self,
@@ -420,47 +444,65 @@ class CirvelHttpClient:
         limit: int = 5,
         page_size: int = 200,
     ) -> list[str]:
-        """分页抽样指定目录前缀下的 `.strm` 路径，凑够即停，绝不打开 STRM 且跳过虚拟库。"""
-        media_type = SUPPORTED_SECTION_TYPES.get(section_type)
+        """按页抽样指定目录前缀下的 `.strm` 路径，每部剧或每部电影只取一条，凑够即停。"""
         norm_prefix = normalize_posix_path(prefix)
-        if media_type is None or not norm_prefix:
+        if section_type not in SUPPORTED_SECTION_TYPES or not norm_prefix or is_vlib_path(norm_prefix):
             return []
 
         found: list[str] = []
+        seen_works: set[str] = set()
         seen_paths: set[str] = set()
-        seen_keys: set[str] = set()
-        start = 0
-        with self._http_scope(use_session=True) as http:
-            while len(found) < limit:
-                response = self._get(
-                    endpoint,
-                    f"/library/sections/{section_id}/all",
-                    params={
-                        "type": media_type,
-                        "X-Plex-Container-Start": start,
-                        "X-Plex-Container-Size": page_size,
-                        "excludeElements": _PLEX_EXCLUDE_ELEMENTS,
-                        "excludeFields": _PLEX_EXCLUDE_FIELDS,
-                    },
-                    http=http,
-                )
-                total_size, raw_meta = self._parse_media_container(response, "媒体库内容", start=start)
-                if total_size == 0 or not raw_meta:
-                    break
-                for item_parts in self._extract_active_parts(raw_meta, seen_keys=seen_keys).values():
-                    for part in item_parts:
-                        norm = part.part_file
-                        if not norm or not norm.lower().endswith(".strm") or norm == "/cirvel/vlib" or norm.startswith("/cirvel/vlib/"):
-                            continue
-                        if is_relative_to(norm, norm_prefix, strict=True) and norm not in seen_paths:
-                            seen_paths.add(norm)
-                            found.append(norm)
-                            if len(found) >= limit:
-                                return found
-                start += len(raw_meta)
-                if start >= total_size:
-                    break
+        for raw_meta, page_parts in self._iter_section_active_pages(endpoint, section_id, section_type, page_size=page_size):
+            work_by_rk: dict[str, str] = {}
+            if section_type == "show":
+                for raw in raw_meta:
+                    if isinstance(raw, dict) and (rk := str(raw.get("ratingKey") or "").strip()):
+                        wk = str(
+                            raw.get("grandparentRatingKey")
+                            or raw.get("grandparentTitle")
+                            or raw.get("parentRatingKey")
+                            or rk
+                        ).strip()
+                        work_by_rk[rk] = wk or rk
+            for rk, item_parts in page_parts.items():
+                work_key = work_by_rk.get(rk, rk) if section_type == "show" else rk
+                if work_key in seen_works:
+                    continue
+                for part in item_parts:
+                    norm = part.part_file
+                    if not norm or not norm.lower().endswith(".strm") or is_vlib_path(norm):
+                        continue
+                    if is_relative_to(norm, norm_prefix, strict=True) and norm not in seen_paths:
+                        seen_works.add(work_key)
+                        seen_paths.add(norm)
+                        found.append(norm)
+                        if len(found) >= limit:
+                            return found
+                        break
         return found
+
+    def collect_section_strm_dirs(
+        self,
+        endpoint: PlexServerEndpoint,
+        section_id: str,
+        section_type: str,
+        *,
+        page_size: int = 500,
+    ) -> frozenset[str]:
+        """按页流式扫描单个库内所有非虚拟库 `.strm` 所在目录，仅保留目录路径不囤文件对象。"""
+        if section_type not in SUPPORTED_SECTION_TYPES:
+            return frozenset()
+        dirs: set[str] = set()
+        for _raw_meta, page_parts in self._iter_section_active_pages(endpoint, section_id, section_type, page_size=page_size):
+            for item_parts in page_parts.values():
+                for part in item_parts:
+                    norm = part.part_file
+                    if not norm or not norm.lower().endswith(".strm") or is_vlib_path(norm):
+                        continue
+                    parent = normalize_posix_path(PurePosixPath(norm).parent.as_posix())
+                    if parent:
+                        dirs.add(parent)
+        return frozenset(dirs)
 
     def list_section_strm_subdirs(
         self,
@@ -471,23 +513,17 @@ class CirvelHttpClient:
         parent_path: str,
         page_size: int = 500,
     ) -> list[str]:
-        """从 Plex 媒体库已登记的文件路径中提取指定父目录下的直接子目录（仅用于选目录，不访问磁盘）。"""
+        """提取指定父目录下的直接子目录（仅用于选目录，不访问磁盘）。"""
         norm_parent = normalize_posix_path(parent_path)
-        if not norm_parent or norm_parent == "/cirvel/vlib" or norm_parent.startswith("/cirvel/vlib/"):
+        if not norm_parent or is_vlib_path(norm_parent):
             return []
         parent_len = len(path_parts(norm_parent))
         subdirs: set[str] = set()
-        for part in self.fetch_section_active_parts(endpoint, section_id, section_type, page_size=page_size):
-            norm = part.part_file
-            if not norm or not norm.lower().endswith(".strm") or norm == "/cirvel/vlib" or norm.startswith("/cirvel/vlib/"):
-                continue
-            if not is_relative_to(norm, norm_parent, strict=True):
-                continue
-            segs = path_parts(norm)
-            # 末尾段是文件名，至少比父目录多 2 段才存在直接子目录。
-            if len(segs) >= parent_len + 2:
-                child = "/" + "/".join(segs[: parent_len + 1])
-                subdirs.add(child)
+        for d in self.collect_section_strm_dirs(endpoint, section_id, section_type, page_size=page_size):
+            if is_relative_to(d, norm_parent, strict=True):
+                segs = path_parts(d)
+                if len(segs) >= parent_len + 1:
+                    subdirs.add("/" + "/".join(segs[: parent_len + 1]))
         return sorted(subdirs)
 
     @staticmethod

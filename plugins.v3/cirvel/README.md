@@ -38,17 +38,17 @@
 
 | 类型 | 标识 | 说明 |
 | --- | --- | --- |
-| API | `GET /api/v1/plugin/Cirvel/status` | 查看连接状态、媒体库概况、待清理空文件夹与联动清理状态，需要登录鉴权（`bear`） |
+| API | `GET /api/v1/plugin/Cirvel/status` | 查看连接状态、媒体库概况、待清理空文件夹与联动清理状态，仅管理员可调用 |
 | API | `POST /api/v1/plugin/Cirvel/status` | 供 Cirvel 测试连接并查询插件版本、服务器匹配结果与功能开关，使用 `X-Cirvel-Key` 请求头鉴权 |
 | API | `POST /api/v1/plugin/Cirvel/hook` | 接收 Cirvel 推送的 Plex 兼容 `multipart/form-data` 事件，使用 `X-Cirvel-Key` 请求头鉴权 |
-| API | `POST /api/v1/plugin/Cirvel/refresh` | 立即刷新 Plex 身份与媒体库目录信息，需要登录鉴权（`bear`） |
-| API | `POST /api/v1/plugin/Cirvel/key/regenerate` | 重新生成插件密钥（旧密钥立即失效），需要登录鉴权（`bear`） |
-| API | `POST /api/v1/plugin/Cirvel/tasks/retry` | 立即重试指定的待处理联动清理任务（同组整组生效），需要登录鉴权（`bear`） |
+| API | `POST /api/v1/plugin/Cirvel/refresh` | 立即刷新 Plex 身份与媒体库目录信息，仅管理员可调用 |
+| API | `POST /api/v1/plugin/Cirvel/key/regenerate` | 重新生成插件密钥（旧密钥立即失效），仅管理员可调用 |
+| API | `POST /api/v1/plugin/Cirvel/tasks/retry` | 立即重试指定的待处理联动清理任务（同组整组生效），仅管理员可调用 |
 | API | `POST /api/v1/plugin/Cirvel/tasks/ignore` | 忽略指定的待处理联动清理任务或提示事项（同组整组生效），仅管理员可调用 |
-| API | `GET /api/v1/plugin/Cirvel/cloud-mappings` | 获取当前网盘目录对应配置与修订号，仅管理员可调用 |
+| API | `GET /api/v1/plugin/Cirvel/cloud-mappings` | 获取当前网盘目录对应配置，仅管理员可调用 |
 | API | `GET /api/v1/plugin/Cirvel/cloud-mappings/candidates` | 获取 Plex 与网盘两边的可选目录列表（自动排除虚拟库），仅管理员可调用 |
 | API | `POST /api/v1/plugin/Cirvel/cloud-mappings/preview` | 用现有 STRM 样本试算网盘目录对应结果，仅管理员可调用 |
-| API | `PUT /api/v1/plugin/Cirvel/cloud-mappings` | 保存网盘目录对应并作废按旧对应记下的待办，仅管理员可调用 |
+| API | `PUT /api/v1/plugin/Cirvel/cloud-mappings` | 保存网盘目录对应并仅作废受改删对应影响的待办，仅管理员可调用 |
 | API | `POST /api/v1/plugin/Cirvel/release/list` | 供 Cirvel 拉取符合条件的释放本地待校验清单，使用 `X-Cirvel-Key` 请求头鉴权 |
 | API | `POST /api/v1/plugin/Cirvel/release/result` | 接收 Cirvel 返回的 STRM 校验结果并推进释放本地，使用 `X-Cirvel-Key` 请求头鉴权 |
 | API | `GET /api/v1/plugin/Cirvel/release/preview` | 查看释放本地首次清单与预计腾出空间（不访问网盘），仅管理员可调用 |
@@ -81,6 +81,7 @@
 - 本插件需要配合 Cirvel 使用，请在 Cirvel 侧边栏「集成」下的 MoviePilot 页完成对接配置
 - 仅对在 MoviePilot 整理历史里删除本地文件或经 Cirvel 推送的 Plex 删除生效，洗版、重新整理或直接在磁盘上删文件不会触发删除清理
 - 只删除 STRM 版本而本地版本仍在（含分库场景）时，源文件与种子保持不动。源文件位于网盘存储时不动文件并保留整理记录，不列进「需要处理」
+- 未配置网盘目录对应且 STRM 大小未知时，分属两个 Plex 条目的同名外部 STRM 与整理记录无法仅凭名称区分，建议多版本库先配置网盘目录对应
 - 整理记录对应的下载器仍启用但离线或查询出错，或相关种子带保护标签、尚未下载完成、根目录掉盘时，任务会暂停并每 10 分钟自动重查一次。记录里的旧下载器已停用或删除时不会等待，直接从当前启用的下载器中查找。其他下载器离线不影响正常清理，该下载器里的辅种会保留并在本次清理动态里说明
 - 两个种子的名称、总字节数与文件大小都相同而内容不同时，会被当成同一份的辅种一起清理
 - 用户自己在下载器之外删过整季包里的几集时，下载器里这些集仍是选中的，种子会保留并在最近动态列出剩余视频

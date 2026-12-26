@@ -12,14 +12,17 @@ import re
 import stat
 import threading
 import time
+import unicodedata
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime
 from pathlib import PurePosixPath
 from typing import Any, Literal, Optional
 
 from app.db.oper.downloadhistory import DownloadHistoryOper
 from app.db.oper.transferhistory import TransferHistoryOper
 from app.schemas.file import FileURI
+from app.schemas.query import MAX_QUERY_PAGE_SIZE, QueryPageRequest, QuerySort, QuerySortDirection, QuerySortField, TransferHistoryFilter
 from app.sdk.config import settings as host_settings
 from app.sdk.logging import logger
 from app.sdk.queries import get_transfer_history
@@ -47,6 +50,55 @@ _MAX_LOG_ITEMS = 100
 _TAG_SPLIT_RE = re.compile(r"[,，;；\r\n]+")
 _EP_TITLE_RE = re.compile(r"S\d{1,2}E\d{1,3}", re.IGNORECASE)
 _UNMATCHED_NOTE_RE = re.compile(r"^(?:共 (\d+) 个文件)?没有找到对应的整理记录，未改动源文件和种子$")
+_HISTORY_SORT_DESC = QuerySort(field=QuerySortField.ID, direction=QuerySortDirection.DESC)
+
+
+def query_transfer_history(list_history_fn: Callable[..., Any], flt: TransferHistoryFilter) -> list[Any]:
+    """按 ID 降序翻页查询符合条件的全部整理记录并按 ID 去重。"""
+    seen: set[int] = set()
+    out: list[Any] = []
+    page_num = 1
+    while True:
+        page = list_history_fn(flt, QueryPageRequest(page=page_num, count=MAX_QUERY_PAGE_SIZE, sort=_HISTORY_SORT_DESC))
+        for rec in page.items:
+            if rec.id not in seen:
+                seen.add(rec.id)
+                out.append(rec)
+        if not page.items or page_num * MAX_QUERY_PAGE_SIZE >= page.total:
+            break
+        page_num += 1
+    return out
+
+
+def query_transfer_history_by_text(list_history_fn: Callable[..., Any], text: str) -> list[Any]:
+    """兼容 NFC 与 NFD 文件名翻页查询成功整理记录并去重。"""
+    nfc = unicodedata.normalize("NFC", text)
+    nfd = unicodedata.normalize("NFD", text)
+    rows = query_transfer_history(list_history_fn, TransferHistoryFilter(status=True, text=nfc))
+    if nfd != nfc:
+        seen = {r.id for r in rows}
+        rows.extend(r for r in query_transfer_history(list_history_fn, TransferHistoryFilter(status=True, text=nfd)) if r.id not in seen)
+    return rows
+
+
+def parse_transfer_date(raw_date: Any) -> Optional[float]:
+    """解析整理记录日期字段为本地 Unix 时间戳。"""
+    if raw_date is None:
+        return None
+    if isinstance(raw_date, datetime):
+        return raw_date.timestamp()
+    text = str(raw_date).strip()
+    if not text:
+        return None
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(text, fmt).timestamp()
+        except ValueError:
+            continue
+    try:
+        return datetime.fromisoformat(text).timestamp()
+    except ValueError:
+        return None
 
 
 class _TaskError(RuntimeError):
@@ -371,6 +423,13 @@ def _merge_activities(existing: RecentCleanupActivity, incoming: RecentCleanupAc
     merged_notes = _merge_kept_notes(existing.kept_notes, incoming.kept_notes)
     freed = sum(f.freed_size for f in merged_files)
 
+    merged_keys = list(dict.fromkeys([*existing.counted_item_keys, *incoming.counted_item_keys]))
+    merged_count = (
+        len(merged_keys)
+        if (existing.counted_item_keys and incoming.counted_item_keys)
+        else existing.item_count + incoming.item_count
+    )
+
     merged = RecentCleanupActivity(
         activity_id=existing.activity_id,
         kind="release_local" if (existing.kind == "release_local" or incoming.kind == "release_local") else existing.kind,
@@ -378,7 +437,8 @@ def _merge_activities(existing: RecentCleanupActivity, incoming: RecentCleanupAc
         year=existing.year if existing.year is not None else incoming.year,
         media_type=existing.media_type or incoming.media_type,
         poster=existing.poster or incoming.poster,
-        item_count=existing.item_count + incoming.item_count,
+        item_count=merged_count,
+        counted_item_keys=merged_keys,
         summary="",
         deleted_files=merged_files,
         removed_torrents=list(rem_by_key.values()),
@@ -408,6 +468,7 @@ def build_task_activity(
     act_id = gk if gk else f"done:{task.task_id}:{int(now * 1000)}"
     hids = list(dict.fromkeys(deleted_history_ids))
     files = list(deleted_files)
+    item_key = f"ev:{task.event_key}" if task.event_key else f"task:{task.task_id}"
     act = RecentCleanupActivity(
         activity_id=act_id,
         kind="release_local" if task.kind == "release_source" else task.kind,
@@ -416,6 +477,7 @@ def build_task_activity(
         media_type=task.media_type,
         poster=task.poster,
         item_count=1,
+        counted_item_keys=[item_key],
         summary="",
         deleted_files=files,
         removed_torrents=list(removed_torrents),
@@ -510,9 +572,12 @@ class CleanupExecutor:
     def due_task_ids(self, *, kinds: Optional[frozenset[str]] = None) -> list[str]:
         now = self._clock()
         with self._lock:
-            # 同一次删除同时存在删网盘与本地清理时，先跑删网盘以读取并绑定整理记录里的网盘路径。
+            # 删网盘任务先于本地清理执行，且网盘任务按已尝试次数少的优先，避免反复失败的任务挡在前面。
             return [
-                t.task_id for t in sorted(self._tasks.values(), key=lambda x: (x.created_at, 0 if x.kind == "cloud_delete" else 1))
+                t.task_id for t in sorted(
+                    self._tasks.values(),
+                    key=lambda x: (0 if x.kind == "cloud_delete" else 1, x.attempts if x.kind == "cloud_delete" else 0, x.created_at),
+                )
                 if t.retry_after <= now and (kinds is None or t.kind in kinds)
             ]
 
@@ -636,15 +701,37 @@ class CleanupExecutor:
         retry_delay_seconds: Optional[float] = None,
         location: Optional[str] = None,
         size: Optional[int] = None,
+        increment_attempts: bool = True,
     ) -> bool:
-        attempts = task.attempts + 1
-        delay = retry_delay_seconds if retry_delay_seconds is not None else _RETRY_BACKOFF[min(attempts - 1, len(_RETRY_BACKOFF) - 1)]
+        attempts = task.attempts + 1 if increment_attempts else task.attempts
+        delay = retry_delay_seconds if retry_delay_seconds is not None else _RETRY_BACKOFF[min(max(0, attempts - 1), len(_RETRY_BACKOFF) - 1)]
         return self.save_task(task.model_copy(update={
             "last_category": category, "last_reason": reason,
             "last_location": location if location is not None else task.last_location,
             "last_size": size if size is not None else task.last_size,
             "attempts": attempts, "retry_after": self._clock() + delay,
         }))
+
+    def cancel_tasks(self, predicate: Callable[[CleanupTask], bool]) -> list[CleanupTask]:
+        """原子移除满足条件的待办任务，并在无剩余同事件子任务时标事件已处理，返回被取消任务列表。"""
+        removed: list[CleanupTask] = []
+
+        def _pop(d: dict[str, CleanupTask]) -> bool:
+            removed.clear()
+            victims = [t for t in d.values() if predicate(t)]
+            if not victims:
+                return False
+            victim_ids = {t.task_id for t in victims}
+            for ek in dict.fromkeys(t.event_key for t in victims if t.event_key):
+                if not any(t.event_key == ek and t.task_id not in victim_ids for t in d.values()):
+                    self.mark_event_processed(ek)
+            for vid in victim_ids:
+                d.pop(vid, None)
+            removed.extend(sorted(victims, key=lambda x: x.created_at))
+            return True
+
+        self._commit_tasks(_pop)
+        return removed
 
     def finish_task(self, task: CleanupTask, *, notice: Optional[AttentionItem] = None, activity: Optional[RecentCleanupActivity] = None) -> bool:
         def _pop(d: dict[str, CleanupTask]) -> bool:
