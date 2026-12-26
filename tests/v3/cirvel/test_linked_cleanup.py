@@ -1041,22 +1041,51 @@ def test_history_deleted_cross_seed_unwant_remove_and_protected_retry(tmp_path: 
 
     assert mgr.enqueue_history_deleted({"history_id": 1, "src": e1.as_posix(), "src_storage": "local", "source_status": "not_requested"}) is False
     assert mgr.enqueue_history_deleted({"history_id": 2, "src": e1.as_posix(), "src_storage": "local", "source_status": "failed"}) is False
-    assert mgr.enqueue_history_deleted({"history_id": 101, "src": e1.as_posix(), "src_storage": "local", "source_status": "deleted"}) is True
+    assert mgr.enqueue_history_deleted({
+        "history_id": 101, "src": e1.as_posix(), "src_storage": "local",
+        "dest": "/media/tv/HistSeason (2024)/Season 01/HistSeason - S01E01.mp4", "dest_storage": "local",
+        "download_hash": "h-hs-qb", "source_status": "deleted", "history_deleted": True,
+    }) is True
     mgr.process_pending()
     assert qb.set_files_calls == [("h-hs-qb", [0], 0)] and tr.unwanted_calls == []
     assert "h-hs-qb" in qb.torrents and "h-hs-tr" in tr.torrents and jpg.exists()
 
     # 删完最后一集 E02（source_status=already_missing 与 deleted 同样清理辅种）：无标签 qB 移除，H&R 留在同目录保护 poster.jpg
     e2.unlink()
-    assert mgr.enqueue_history_deleted({"history_id": 102, "src": e2.as_posix(), "src_storage": "local", "source_status": "already_missing"}) is True
+    assert mgr.enqueue_history_deleted({
+        "history_id": 102, "src": e2.as_posix(), "src_storage": "local",
+        "dest": "/media/tv/HistSeason (2024)/Season 01/HistSeason - S01E02.mp4", "dest_storage": "local",
+        "download_hash": "h-hs-qb", "source_status": "already_missing", "history_deleted": True,
+    }) is True
     mgr.process_pending()
     assert "h-hs-qb" not in qb.torrents and "h-hs-tr" in tr.torrents and jpg.exists()
 
-    # 去掉 H&R 并推进 1 小时 -> TR 也移除、poster.jpg 删掉、空目录清掉、poster 整理记录清掉
+    # 去掉 H&R 并推进 1 小时 -> TR 也移除、poster.jpg 删掉、空目录清掉、poster 整理记录清掉；动态标题显示「剧名 · 第 1 季」与年份
     tr.torrents["h-hs-tr"].labels = []
     clock_box[0] += 3600.0
     mgr.process_pending()
     assert not jpg.exists() and not pack.exists() and tr.torrents == {} and TransferHistoryOper().get(hid_jpg) is None and lib_jpg.exists()
+    hs_acts = [a for a in mgr.get_status().recent_activities if a.kind == "history_source_cleanup"]
+    assert hs_acts and hs_acts[0].title == "HistSeason · 第 1 季" and hs_acts[0].year == 2024 and hs_acts[0].media_type == "tv"
+
+    # 电影历史删源（记录已删，仅带原始文件名 src 与整理目标 dest）：动态显示作品名与年份而非原始文件名；无任何线索时退回文件名
+    arr_src = save_dir / "Arrival.2016.1080p.WEB-DL-LAB.mp4"
+    qb.add_torrent(thash="h-arr", name="Arrival.2016", save_path=save_dir.as_posix(), files=[{"id": 0, "name": "Arrival.2016.1080p.WEB-DL-LAB.mp4", "size": 500, "priority": 1}])
+    assert mgr.enqueue_history_deleted({
+        "history_id": 103, "src": arr_src.as_posix(), "src_storage": "local",
+        "dest": "/media/movies/Arrival (2016)/Arrival (2016).mp4", "dest_storage": "local",
+        "download_hash": "h-arr", "source_status": "deleted", "history_deleted": True,
+    }) is True
+    raw_src = save_dir / "RawOnly.1080p.mp4"
+    qb.add_torrent(thash="h-raw", name="RawOnly", save_path=save_dir.as_posix(), files=[{"id": 0, "name": "RawOnly.1080p.mp4", "size": 500, "priority": 1}])
+    assert mgr.enqueue_history_deleted({
+        "history_id": 104, "src": raw_src.as_posix(), "src_storage": "local",
+        "download_hash": "h-raw", "source_status": "deleted", "history_deleted": True,
+    }) is True
+    mgr.process_pending()
+    by_act_title = {a.title: a for a in mgr.get_status().recent_activities if a.kind == "history_source_cleanup"}
+    assert "Arrival" in by_act_title and by_act_title["Arrival"].year == 2016 and by_act_title["Arrival"].media_type == "movie"
+    assert "RawOnly.1080p.mp4" in by_act_title
 
 
 def test_kept_torrent_unwants_after_unlink_retries_and_no_repeat_on_restart(tmp_path: Path) -> None:
@@ -1508,9 +1537,15 @@ def test_history_deleted_cleans_rule4_cross_seed_copy_via_download_deleted_snaps
             "save_path": (dl_root / "qb").as_posix(), "content_path": qb_pack.as_posix(),
         }],
     })
+    # 历史记录里还有同主种未删集时优先从整理记录取作品名、年份与海报，后续同批集数复用已有元数据
+    _seed_history(
+        src=qb_pack / "E02.mp4", dest=tmp_path / "media" / "tv" / "CrossShow (2023)" / "Season 01" / "E02.mp4",
+        mtype="电视剧", title="CrossShow", year="2023", seasons="S01", episodes="E02",
+        image="https://image.tmdb.org/t/p/w500/cross.jpg", downloader="qb", download_hash="h-qb-main",
+    )
     assert mgr.enqueue_history_deleted({
         "history_id": 501, "src": (qb_pack / "E01.mp4").as_posix(), "src_storage": "local",
-        "src_fileitem": {"size": 1200}, "download_hash": "h-qb-main", "source_status": "deleted",
+        "src_fileitem": {"size": 1200}, "download_hash": "h-qb-main", "source_status": "deleted", "history_deleted": True,
     }) is True
     mgr.process_pending()
 
@@ -1519,14 +1554,18 @@ def test_history_deleted_cleans_rule4_cross_seed_copy_via_download_deleted_snaps
     assert "h-tr-r4" in tr.torrents and tr.unwanted_calls == [("h-tr-r4", [0])]
     assert (hr_pack / "E01.mp4").exists() and "h-tr-hr" in tr.torrents
 
-    # 删 E02：无标签的 TR 另存辅种删净移除并清掉空目录
+    # 删 E02（此时整理记录也已删掉）：从同批已有动态复用「CrossShow · 第 1 季」、年份与海报并合并
+    TransferHistoryOper().truncate()
     assert mgr.enqueue_history_deleted({
         "history_id": 502, "src": (qb_pack / "E02.mp4").as_posix(), "src_storage": "local",
-        "src_fileitem": {"size": 1800}, "download_hash": "h-qb-main", "source_status": "deleted",
+        "src_fileitem": {"size": 1800}, "download_hash": "h-qb-main", "source_status": "deleted", "history_deleted": True,
     }) is True
     mgr.process_pending()
     assert not tr_pack.exists() and "h-tr-r4" not in tr.torrents
     assert (hr_pack / "E02.mp4").exists() and "h-tr-hr" in tr.torrents
+    cs_acts = [a for a in mgr.get_status().recent_activities if a.kind == "history_source_cleanup"]
+    assert len(cs_acts) == 1 and cs_acts[0].title == "CrossShow · 第 1 季" and cs_acts[0].year == 2023
+    assert cs_acts[0].poster == "https://image.tmdb.org/t/p/w500/cross.jpg" and cs_acts[0].item_count == 2
 
     # 去掉 H&R 标签（即便快照与主种都已不在），满 10 分钟后仍凭任务内缓存的主种锚点自动收尾
     mgr._download_deleted.clear()

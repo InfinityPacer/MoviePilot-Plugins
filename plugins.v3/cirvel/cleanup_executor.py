@@ -568,6 +568,14 @@ def _activity_summary(act: RecentCleanupActivity) -> str:
         kept_text = ""
     local_count = sum(1 for f in act.deleted_files if is_local_storage(f.storage))
     cloud_count = len(act.deleted_files) - local_count
+    notes = [
+        (
+            n.replace("已从 Plex 移除 STRM 版本", f"已从 Plex 移除 {act.item_count} 集 STRM 版本", 1)
+            if (act.item_count > 1 and act.media_type == "tv" and n.startswith("已从 Plex 移除 STRM 版本"))
+            else n
+        )
+        for n in act.kept_notes
+    ]
     parts = [p for p in (
         f"删除 {local_count} 个本地文件" if local_count else "",
         f"删除 {cloud_count} 个网盘文件" if cloud_count else "",
@@ -575,7 +583,7 @@ def _activity_summary(act: RecentCleanupActivity) -> str:
         kept_text,
         f"清理 {len(act.removed_dirs)} 个空文件夹" if act.removed_dirs else "",
         f"清理 {act.deleted_history_count} 条整理记录" if act.deleted_history_count > 1 else ("清理整理记录" if act.deleted_history_count == 1 else ""),
-        *act.kept_notes,
+        *notes,
     ) if p]
     return "，".join(parts) if parts else "已完成核对，无需删除额外内容"
 
@@ -656,6 +664,7 @@ def build_task_activity(
     task: CleanupTask,
     *,
     now: float,
+    activity_id: Optional[str] = None,
     deleted_files: Sequence[CleanupFileRecord] = (),
     removed_torrents: Sequence[CleanupTorrentRecord] = (),
     kept_torrents: Sequence[CleanupTorrentRecord] = (),
@@ -664,7 +673,7 @@ def build_task_activity(
     deleted_history_ids: Sequence[int] = (),
 ) -> RecentCleanupActivity:
     gk = _task_group_key(task)
-    act_id = gk if gk else f"done:{task.task_id}:{int(now * 1000)}"
+    act_id = activity_id or gk or f"done:{task.task_id}:{int(now * 1000)}"
     hids = list(dict.fromkeys(deleted_history_ids))
     files = list(deleted_files)
     if task.kind == "release_source" and task.request_id:
@@ -799,6 +808,18 @@ class CleanupExecutor:
         with self._lock:
             return task_id in self._tasks
 
+    def find_hash_peer_meta(self, history_hash: str) -> Optional[tuple[Optional[str], Optional[int], Optional[MediaTypeKind], Optional[str]]]:
+        """从同主种哈希的已有任务或近期动态复用作品名、年份、类型与海报。"""
+        with self._lock:
+            for t in self._tasks.values():
+                if t.history_hash == history_hash and t.media_title:
+                    return t.media_title, t.year, t.media_type, t.poster
+            target_act = f"hash:{history_hash}"
+            for a in reversed(self._recent):
+                if a.activity_id == target_act and (a.year is not None or a.media_type is not None or a.poster):
+                    return a.title, a.year, a.media_type, a.poster
+        return None
+
     def is_event_known(self, event_key: str) -> bool:
         with self._lock:
             return bool(event_key) and (event_key in self._processed_set or any(t.event_key == event_key for t in self._tasks.values()))
@@ -925,9 +946,9 @@ class CleanupExecutor:
             self._persist_log()
 
     def add_recent(self, activity: RecentCleanupActivity) -> bool:
-        """按同一次删除合并写入最近动态（Plex 按 request_id，历史页按短时间内的同主种哈希，入库与故障按 event_id 去重），并按天累加统计。"""
+        """按同一次删除合并写入最近动态（Plex 按 request_id，历史页按短时间内的同主种哈希或同剧同季，入库与故障按 event_id 去重），并按天累加统计。"""
         mergeable_req = activity.activity_id.startswith("req:")
-        mergeable_hash = activity.activity_id.startswith("hash:")
+        mergeable_win = activity.activity_id.startswith(("hash:", "win:"))
         dedup_exact = activity.activity_id.startswith(("ingest:", "alert:"))
         with self._lock:
             if dedup_exact and any(item.activity_id == activity.activity_id for item in self._recent):
@@ -936,7 +957,7 @@ class CleanupExecutor:
             kept: list[RecentCleanupActivity] = []
             for item in self._recent:
                 same_id = item.activity_id == activity.activity_id
-                if same_id and (mergeable_req or (mergeable_hash and abs(activity.completed_at - item.completed_at) <= _HIST_ACTIVITY_MERGE_WINDOW)):
+                if same_id and (mergeable_req or (mergeable_win and abs(activity.completed_at - item.completed_at) <= _HIST_ACTIVITY_MERGE_WINDOW)):
                     existing = item
                 else:
                     kept.append(item)
