@@ -12,7 +12,6 @@ import re
 import stat
 import threading
 import time
-import unicodedata
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import PurePosixPath
@@ -26,7 +25,7 @@ from app.sdk.logging import logger
 from app.sdk.queries import get_transfer_history
 from app.sdk.string import StringUtils
 
-from .client import normalize_posix_path
+from .client import is_relative_to, normalize_posix_path, path_parts
 from .downloader_bridge import DownloaderBridge, DownloaderInventory, DownloaderQueryError, TorrentSnapshot
 from .schemas import AttentionItem, CleanupTask, RecentCleanupActivity, TaskHistoryItem
 
@@ -36,6 +35,7 @@ _RETRY_BACKOFF: tuple[float, ...] = (15.0, 30.0, 60.0, 120.0, 300.0, 600.0)
 _MAX_PROCESSED_EVENTS = 2048
 _MAX_LOG_ITEMS = 100
 _TAG_SPLIT_RE = re.compile(r"[,，;；\r\n]+")
+_EP_TITLE_RE = re.compile(r"S\d{1,2}E\d{1,3}", re.IGNORECASE)
 
 
 class _TaskError(RuntimeError):
@@ -53,7 +53,7 @@ class PermanentBlockError(_TaskError):
 
 
 class TaskInvalidatedError(_TaskError):
-    """等待或续做期间整理记录变化，取消本次自动清理。"""
+    """等待或续做期间整理记录变化或文件重新出现，取消本次自动清理并记入最近动态。"""
 
 
 def parse_protected_tags(raw: Any) -> list[str]:
@@ -68,38 +68,36 @@ def format_size(size: Optional[int]) -> str:
     return "未知大小" if (size is None or size < 0) else StringUtils.format_size(int(size))
 
 
-def path_parts(path: str) -> tuple[str, ...]:
-    norm = normalize_posix_path(path)
-    return tuple(s for s in PurePosixPath(norm).parts if s and s != "/") if norm else ()
+def is_local_storage(storage: Optional[str]) -> bool:
+    """宿主规定本地存储实例编号恒为 local，空值按 local 处理。"""
+    return not (s := str(storage or "").strip()) or s == "local"
 
 
-def fold_parts(parts: Sequence[str]) -> tuple[str, ...]:
-    return tuple(s.casefold() if s.isascii() else unicodedata.normalize("NFC", s).casefold() for s in parts)
-
-
-def is_relative_to(path: str, ancestor: str) -> bool:
-    p, a = normalize_posix_path(path), normalize_posix_path(ancestor)
-    return bool(p and a and (p.startswith("/") if a == "/" else (p == a or p.startswith(a + "/"))))
-
-
-def coerce_int(value: Any) -> Optional[int]:
+def parse_optional_int(value: Any) -> Optional[int]:
+    """用宿主 StringUtils.str_int 解析非负整数文本，非法或空值返回 None。"""
     if value is None or isinstance(value, bool):
         return None
-    try:
-        return int(value) if isinstance(value, (int, float)) else int(float(str(value).strip()))
-    except ValueError:
+    text = str(value).strip()
+    if not text:
         return None
+    head = text.split(".", 1)[0]
+    return StringUtils.str_int(head) if head.isdigit() else None
 
 
-def extract_fileitem_size_and_dev(fileitem: Any) -> tuple[Optional[int], Optional[int]]:
+def extract_fileitem_meta(fileitem: Any) -> tuple[Optional[int], Optional[int], Optional[int]]:
+    """提取文件项快照中的 (size, dev, ino)。"""
     if not isinstance(fileitem, Mapping):
-        return None, None
+        return None, None, None
+    sz = parse_optional_int(fileitem.get("size"))
     fid = fileitem.get("fileid")
-    return coerce_int(fileitem.get("size")), coerce_int(fid.partition(":")[0]) if isinstance(fid, str) and ":" in fid else None
+    if isinstance(fid, str) and ":" in fid:
+        d_s, _, i_s = fid.partition(":")
+        return sz, parse_optional_int(d_s), parse_optional_int(i_s)
+    return sz, None, None
 
 
 def host_video_extensions() -> frozenset[str]:
-    return frozenset((t if t.startswith(".") else f".{t}") for item in (getattr(host_settings, "RMT_MEDIAEXT", None) or ()) if (t := str(item or "").strip().lower()))
+    return frozenset((t if t.startswith(".") else f".{t}") for item in (host_settings.RMT_MEDIAEXT or ()) if (t := str(item or "").strip().lower()))
 
 
 def is_video_path(path: str, video_exts: frozenset[str]) -> bool:
@@ -140,9 +138,8 @@ def check_path_gone(
 ) -> Literal["present", "gone", "unreadable"]:
     """
     判断文件是否已从磁盘消失。
-    媒体库一侧（allow_empty_root=True）所在根目录读得到即算不在了，空的也行；
-    下载目录一侧（allow_empty_root=False）所在根目录可读且非空算不在了，为空时
-    须根目录磁盘编号与记录一致才算不在了，不一致或无记录则按掉盘等待。
+    删本地时的媒体库一侧（allow_empty_root=True）根目录可读即算不在了，空的也行；
+    下载目录或删 STRM 时的本地媒体库根目录为空时，须根目录磁盘编号与记录一致才算不在了。
     """
     if not (norm := normalize_posix_path(path)):
         return "unreadable"
@@ -154,10 +151,7 @@ def check_path_gone(
     except OSError:
         return "unreadable"
 
-    matched_roots = [
-        r for raw in roots
-        if (r := normalize_posix_path(raw)) and r != "/" and norm != r and is_relative_to(norm, r)
-    ]
+    matched_roots = [r for raw in roots if (r := normalize_posix_path(raw)) and r != "/" and is_relative_to(norm, r, strict=True)]
     if matched_roots:
         root = max(matched_roots, key=lambda r: len(path_parts(r)))
         state, dev = _probe_dir(root)
@@ -183,9 +177,7 @@ def check_path_gone(
         if cur.parent == cur:
             break
         cur = cur.parent
-    if first_empty_dev is not None and expected_dev is not None and first_empty_dev == expected_dev:
-        return "gone"
-    return "unreadable"
+    return "gone" if (first_empty_dev is not None and expected_dev is not None and first_empty_dev == expected_dev) else "unreadable"
 
 
 def check_torrent_guard(torrent: TorrentSnapshot, *, protected_tags_folded: frozenset[str], retry_interval_seconds: float = RETRY_INTERVAL_SECONDS) -> None:
@@ -200,8 +192,8 @@ def check_torrent_guard(torrent: TorrentSnapshot, *, protected_tags_folded: froz
 
 
 def build_history_snapshot(record: Any, *, fallback_dest_size: Optional[int] = None) -> TaskHistoryItem:
-    src_sz, src_dev = extract_fileitem_size_and_dev(record.src_fileitem)
-    dest_sz, dest_dev = extract_fileitem_size_and_dev(record.dest_fileitem)
+    src_sz, src_dev, _ = extract_fileitem_meta(record.src_fileitem)
+    dest_sz, dest_dev, _ = extract_fileitem_meta(record.dest_fileitem)
     return TaskHistoryItem(
         history_id=int(record.id), src=normalize_posix_path(str(record.src or "")),
         src_storage=str(record.src_storage or "local").strip() or "local",
@@ -225,7 +217,7 @@ def history_matches(current: Any, snapshot: TaskHistoryItem) -> bool:
 
 
 def rmdir_empty_torrent_dirs(file_paths: Sequence[str], stop_dir: str) -> list[str]:
-    """种子移除后从里往外只删空文件夹，严格止于 stop_dir，不递归。"""
+    """从里往外只删空文件夹，严格止于 stop_dir，不递归。"""
     if not (norm_stop := normalize_posix_path(stop_dir)):
         return []
     stop_path, candidates = PurePosixPath(norm_stop), set()
@@ -249,6 +241,28 @@ def rmdir_empty_torrent_dirs(file_paths: Sequence[str], stop_dir: str) -> list[s
     return removed
 
 
+def _task_group_key(task: CleanupTask) -> Optional[str]:
+    if task.request_id:
+        return f"req:{task.server_key or ''}:{task.request_id}"
+    if task.kind == "history_source_cleanup" and task.history_hash:
+        return f"hash:{task.history_hash}"
+    return None
+
+
+def _same_attention_group(cand: CleanupTask, target: CleanupTask) -> bool:
+    if cand.task_id == target.task_id:
+        return True
+    gk = _task_group_key(target)
+    return bool(gk and target.last_reason and _task_group_key(cand) == gk and cand.last_reason == target.last_reason)
+
+
+def _group_title(group: list[CleanupTask]) -> str:
+    if len(group) == 1:
+        return group[0].title
+    unit = "集" if any(t.item_type == "episode" or _EP_TITLE_RE.search(t.title) for t in group) else "项"
+    return f"{group[0].title} 等 {len(group)} {unit}"
+
+
 class CleanupExecutor:
     """统一清理任务持久化与五步执行器，可供后续清理流程直接调用。"""
 
@@ -270,6 +284,7 @@ class CleanupExecutor:
         self._save_tasks, self._save_processed_events, self._save_state_log = save_tasks, save_processed_events, save_state_log
         self._clock, self._retry_interval = clock, max(1.0, float(retry_interval_seconds))
         self._lock = threading.RLock()
+        self._task_commit_lock = threading.Lock()
         self._protected_tags: list[str] = list(DEFAULT_PROTECTED_TAGS)
         self._protected_tags_folded: frozenset[str] = frozenset(t.casefold() for t in DEFAULT_PROTECTED_TAGS)
         self._tasks: dict[str, CleanupTask] = {}
@@ -311,7 +326,7 @@ class CleanupExecutor:
                 order.append(key)
                 pset.add(key)
         log = raw_state_log if isinstance(raw_state_log, dict) else {}
-        with self._lock:
+        with self._task_commit_lock, self._lock:
             self._tasks = {t.task_id: t for t in _valid(CleanupTask, raw_tasks)}
             self._processed_order, self._processed_set = order, pset
             self._notices = {a.item_id: a for a in _valid(AttentionItem, log.get("attention_items"))}
@@ -320,6 +335,10 @@ class CleanupExecutor:
     def has_tasks(self) -> bool:
         with self._lock:
             return bool(self._tasks)
+
+    def is_task_active(self, task_id: str) -> bool:
+        with self._lock:
+            return task_id in self._tasks
 
     def is_event_known(self, event_key: str) -> bool:
         with self._lock:
@@ -343,13 +362,19 @@ class CleanupExecutor:
         with self._lock:
             tasks = sorted((t.model_copy(deep=True) for t in self._tasks.values()), key=lambda t: t.created_at)
             merged = {k: v.model_copy(deep=True) for k, v in self._notices.items()}
+            grouped: dict[Any, list[CleanupTask]] = {}
             for t in tasks:
                 if t.last_reason:
-                    merged[f"task:{t.task_id}"] = AttentionItem(
-                        item_id=f"task:{t.task_id}", title=t.title, reason=t.last_reason,
-                        location=t.last_location or t.part_path or t.history_src,
-                        size=t.last_size if t.last_size is not None else t.part_size, retryable=True, created_at=t.created_at,
-                    )
+                    gk = _task_group_key(t)
+                    grouped.setdefault((gk, t.last_reason) if gk else ("id", t.task_id), []).append(t)
+            for group in grouped.values():
+                head = group[0]
+                merged[f"task:{head.task_id}"] = AttentionItem(
+                    item_id=f"task:{head.task_id}", title=_group_title(group), reason=head.last_reason or "",
+                    location=head.last_location or head.part_path or head.history_src,
+                    size=(head.last_size if head.last_size is not None else head.part_size) if len(group) == 1 else None,
+                    retryable=True, created_at=head.created_at,
+                )
             return tasks, sorted(merged.values(), key=lambda a: a.created_at, reverse=True), list(reversed([a.model_copy(deep=True) for a in self._recent]))
 
     def _persist_log(self) -> None:
@@ -374,10 +399,6 @@ class CleanupExecutor:
         if removed is not None:
             self._persist_log()
 
-    def notice_ids_with_prefix(self, prefix: str) -> list[str]:
-        with self._lock:
-            return [k for k in self._notices if k.startswith(prefix)]
-
     def add_recent(self, activity: RecentCleanupActivity) -> None:
         with self._lock:
             self._recent.append(activity)
@@ -385,72 +406,23 @@ class CleanupExecutor:
 
     def record_unmatched_recent(self, task: CleanupTask) -> None:
         """没有整理记录的删除记入最近动态，同一次删除请求（同 request_id）合成一条。"""
-        group_key = (
-            f"unmatched:{task.server_key or ''}:{task.request_id}"
-            if task.request_id
-            else f"unmatched:{task.event_key or task.task_id}"
-        )
+        group_key = f"unmatched:{task.server_key or ''}:{task.request_id}" if task.request_id else f"unmatched:{task.event_key or task.task_id}"
         now = self._clock()
         with self._lock:
-            existing: Optional[RecentCleanupActivity] = None
-            kept: list[RecentCleanupActivity] = []
+            existing, kept = None, []
             for item in self._recent:
                 if item.activity_id == group_key:
                     existing = item
                 else:
                     kept.append(item)
-            if existing is not None:
-                count = existing.item_count + 1
-                merged = RecentCleanupActivity(
-                    activity_id=group_key,
-                    kind=task.kind,
-                    title=existing.title,
-                    summary=f"共 {count} 个文件没有找到对应的整理记录，未改动源文件和种子",
-                    item_count=count,
-                    completed_at=now,
-                )
-            else:
-                merged = RecentCleanupActivity(
-                    activity_id=group_key,
-                    kind=task.kind,
-                    title=task.title,
-                    summary="没有找到对应的整理记录，未改动源文件和种子",
-                    item_count=1,
-                    completed_at=now,
-                )
-            kept.append(merged)
+            count = (existing.item_count + 1) if existing is not None else 1
+            kept.append(RecentCleanupActivity(
+                activity_id=group_key, kind=task.kind, title=existing.title if existing is not None else task.title,
+                summary=f"共 {count} 个文件没有找到对应的整理记录，未改动源文件和种子" if count > 1 else "没有找到对应的整理记录，未改动源文件和种子",
+                item_count=count, completed_at=now,
+            ))
             self._recent = deque(kept[-_MAX_LOG_ITEMS:], maxlen=_MAX_LOG_ITEMS)
         self._persist_log()
-
-    def retry_task_now(self, task_id: str) -> bool:
-        """把指定待重试任务的下次执行时间清零，供立即重试动作调用。"""
-        tid = task_id.strip().removeprefix("task:")
-        if not tid:
-            return False
-        with self._lock:
-            task = self._tasks.get(tid)
-        if task is None:
-            return False
-        self.save_task(task.model_copy(update={"retry_after": 0.0}))
-        return True
-
-    def ignore_task(self, task_id: str) -> bool:
-        """忽略指定待处理任务（标记事件已处理并移出）或清除对应提示事项。"""
-        raw = task_id.strip()
-        if not raw:
-            return False
-        tid = raw.removeprefix("task:")
-        with self._lock:
-            task = self._tasks.get(tid)
-        if task is not None:
-            self.finish_task(task)
-            return True
-        with self._lock:
-            has_notice = raw in self._notices
-        if has_notice:
-            self.clear_attention(raw)
-            return True
-        return False
 
     def mark_event_processed(self, event_key: Optional[str]) -> None:
         if not event_key:
@@ -467,51 +439,109 @@ class CleanupExecutor:
                 self._processed_order.append(event_key)
                 self._processed_set.add(event_key)
 
-    def _commit_tasks(self, mutate: Callable[[dict[str, CleanupTask]], None]) -> None:
-        """先持久化副本再更新内存，保存失败时绝不把未落盘状态留在内存里。"""
-        with self._lock:
-            cand = dict(self._tasks)
-            mutate(cand)
-            payload = [t.model_dump(mode="json") for t in cand.values()]
-        self._save_tasks(payload)
-        with self._lock:
-            self._tasks = cand
+    def _commit_tasks(self, mutate: Callable[[dict[str, CleanupTask]], bool]) -> bool:
+        """存库与换表串行在同一把提交锁内，避免并发收任务与执行任务互相覆盖；落盘失败不改内存。"""
+        with self._task_commit_lock:
+            with self._lock:
+                cand = dict(self._tasks)
+            if not mutate(cand):
+                return False
+            self._save_tasks([t.model_dump(mode="json") for t in cand.values()])
+            with self._lock:
+                self._tasks = cand
+            return True
 
     def accept_tasks(self, tasks: Sequence[CleanupTask]) -> None:
         if tasks:
-            self._commit_tasks(lambda d: d.update({t.task_id: t for t in tasks}))
+            self._commit_tasks(lambda d: (d.update({t.task_id: t for t in tasks}), True)[1])
 
-    def save_task(self, task: CleanupTask) -> None:
-        self._commit_tasks(lambda d: d.__setitem__(task.task_id, task))
+    def save_task(self, task: CleanupTask) -> bool:
+        """仅更新仍在表中的任务，已忽略或已结束的任务绝不被旧副本写回。"""
+        def _upd(d: dict[str, CleanupTask]) -> bool:
+            if task.task_id not in d:
+                return False
+            d[task.task_id] = task
+            return True
+        return self._commit_tasks(_upd)
 
-    def defer_task(self, task: CleanupTask, reason: str, *, retry_delay_seconds: Optional[float] = None, location: Optional[str] = None, size: Optional[int] = None) -> None:
+    def defer_task(self, task: CleanupTask, reason: str, *, retry_delay_seconds: Optional[float] = None, location: Optional[str] = None, size: Optional[int] = None) -> bool:
         attempts = task.attempts + 1
         delay = retry_delay_seconds if retry_delay_seconds is not None else _RETRY_BACKOFF[min(attempts - 1, len(_RETRY_BACKOFF) - 1)]
-        self.save_task(task.model_copy(update={"last_reason": reason, "last_location": location if location is not None else task.last_location, "last_size": size if size is not None else task.last_size, "attempts": attempts, "retry_after": self._clock() + delay}))
+        return self.save_task(task.model_copy(update={"last_reason": reason, "last_location": location if location is not None else task.last_location, "last_size": size if size is not None else task.last_size, "attempts": attempts, "retry_after": self._clock() + delay}))
 
-    def finish_task(self, task: CleanupTask, *, notice: Optional[AttentionItem] = None, activity: Optional[RecentCleanupActivity] = None) -> None:
-        if task.event_key:
-            with self._lock:
-                has_sibling = any(t.event_key == task.event_key and t.task_id != task.task_id for t in self._tasks.values())
-            if not has_sibling:
+    def finish_task(self, task: CleanupTask, *, notice: Optional[AttentionItem] = None, activity: Optional[RecentCleanupActivity] = None) -> bool:
+        def _pop(d: dict[str, CleanupTask]) -> bool:
+            if task.task_id not in d:
+                return False
+            if task.event_key and not any(t.event_key == task.event_key and t.task_id != task.task_id for t in d.values()):
                 self.mark_event_processed(task.event_key)
-        self._commit_tasks(lambda d: d.pop(task.task_id, None))
+            d.pop(task.task_id, None)
+            return True
+
+        if not self._commit_tasks(_pop):
+            return False
         if notice is not None:
             self.add_attention(item_id=notice.item_id, title=notice.title, reason=notice.reason, location=notice.location, size=notice.size, retryable=notice.retryable)
         if activity is not None:
             self.add_recent(activity)
+        return True
+
+    def retry_task_now(self, task_id: str) -> bool:
+        """立即重试指定任务及其同组同原因的待处理任务。"""
+        tid = task_id.strip().removeprefix("task:")
+        if not tid:
+            return False
+
+        def _retry(d: dict[str, CleanupTask]) -> bool:
+            if (target := d.get(tid)) is None:
+                return False
+            for t in list(d.values()):
+                if _same_attention_group(t, target):
+                    d[t.task_id] = t.model_copy(update={"retry_after": 0.0})
+            return True
+
+        return self._commit_tasks(_retry)
+
+    def ignore_task(self, task_id: str) -> bool:
+        """忽略指定待处理任务（含同组同原因整组）或清除对应提示事项。"""
+        raw = task_id.strip()
+        if not raw:
+            return False
+        tid = raw.removeprefix("task:")
+
+        def _ignore(d: dict[str, CleanupTask]) -> bool:
+            if (target := d.get(tid)) is None:
+                return False
+            victims = [t for t in d.values() if _same_attention_group(t, target)]
+            victim_ids = {t.task_id for t in victims}
+            for ek in dict.fromkeys(t.event_key for t in victims if t.event_key):
+                if not any(t.event_key == ek and t.task_id not in victim_ids for t in d.values()):
+                    self.mark_event_processed(ek)
+            for vid in victim_ids:
+                d.pop(vid, None)
+            return True
+
+        if self._commit_tasks(_ignore):
+            return True
+        with self._lock:
+            has_notice = raw in self._notices
+        if has_notice:
+            self.clear_attention(raw)
+            return True
+        return False
 
     def _delete_files(self, task: CleanupTask, *, role: Literal["source", "companion"], should_stop: Callable[[], bool]) -> Literal["ok", "paused", "invalid"]:
         for idx, entry in enumerate(task.files):
             if entry.role != role or entry.done:
                 continue
-            if should_stop():
+            if should_stop() or not self.is_task_active(task.task_id):
                 return "paused"
             try:
                 st = os.lstat(entry.path)
             except (FileNotFoundError, NotADirectoryError):
                 task.files[idx] = entry.model_copy(update={"done": True})
-                self.save_task(task)
+                if not self.save_task(task):
+                    return "paused"
                 continue
             except OSError as exc:
                 logger.warning(f"Cirvel 检查待删文件「{entry.path}」失败：{exc}")
@@ -530,10 +560,11 @@ class CleanupExecutor:
                     self.defer_task(task, "删除本地文件失败，源文件与整理记录已保留，稍后会自动重试，请检查文件权限", location=entry.path)
                     return "paused"
             task.files[idx] = entry.model_copy(update={"done": True})
-            self.save_task(task)
+            if not self.save_task(task):
+                return "paused"
         return "ok"
 
-    def execute_task(self, task: CleanupTask, *, batch_inventory: Optional[DownloaderInventory] = None, should_stop: Callable[[], bool] = lambda: False, on_complete: Optional[Callable[[CleanupTask, RecentCleanupActivity], None]] = None) -> bool:
+    def execute_task(self, task: CleanupTask, *, batch_inventory: Optional[DownloaderInventory] = None, should_stop: Callable[[], bool] = lambda: False) -> bool:
         """按五步顺序执行已落盘任务，每步划掉并持久化，返回是否已结束。"""
         if (res := self._delete_files(task, role="source", should_stop=should_stop)) != "ok":
             return res == "invalid"
@@ -541,39 +572,56 @@ class CleanupExecutor:
         for idx, entry in enumerate(task.torrents):
             if entry.torrent_done:
                 continue
-            if should_stop():
+            if should_stop() or not self.is_task_active(task.task_id):
                 return False
+            ref_hash = entry.raw_hash or entry.hash
             try:
                 if entry.action == "keep":
-                    if entry.unwanted_file_ids:
-                        if not self._downloaders.set_files_unwanted(entry.downloader, entry.raw_hash or entry.hash, entry.unwanted_file_ids):
+                    ok = True if not entry.unwanted_file_ids else self._downloaders.set_files_unwanted(entry.downloader, ref_hash, entry.unwanted_file_ids)
+                    if not ok:
+                        if self._downloaders.torrent_exists(entry.downloader, ref_hash) is False:
+                            if batch_inventory is not None:
+                                batch_inventory.mark_removed(entry.downloader, entry.hash)
+                        else:
                             self.defer_task(task, f"在下载器「{entry.downloader}」里取消已删文件勾选失败，稍后会自动重试，请检查下载器连接")
                             return False
-                        if batch_inventory is not None:
-                            batch_inventory.mark_files_unwanted(entry.downloader, entry.hash, entry.unwanted_file_ids)
+                    elif entry.unwanted_file_ids and batch_inventory is not None:
+                        batch_inventory.mark_files_unwanted(entry.downloader, entry.hash, entry.unwanted_file_ids)
                     task.torrents[idx] = entry.model_copy(update={"torrent_done": True, "rmdir_done": True})
                 else:
-                    if not self._downloaders.remove_torrent_keep_data(entry.downloader, entry.raw_hash or entry.hash):
-                        self.defer_task(task, f"从下载器「{entry.downloader}」移除种子失败，稍后会自动重试，请检查下载器连接")
-                        return False
+                    if not self._downloaders.remove_torrent_keep_data(entry.downloader, ref_hash):
+                        if self._downloaders.torrent_exists(entry.downloader, ref_hash) is not False:
+                            self.defer_task(task, f"从下载器「{entry.downloader}」移除种子失败，稍后会自动重试，请检查下载器连接")
+                            return False
                     if batch_inventory is not None:
                         batch_inventory.mark_removed(entry.downloader, entry.hash)
                     task.torrents[idx] = entry.model_copy(update={"torrent_done": True})
             except DownloaderQueryError as exc:
-                self.defer_task(task, str(exc))
+                if self._downloaders.torrent_exists(entry.downloader, ref_hash) is False:
+                    if batch_inventory is not None:
+                        batch_inventory.mark_removed(entry.downloader, entry.hash)
+                    task.torrents[idx] = entry.model_copy(update={"torrent_done": True, "rmdir_done": entry.action == "keep"})
+                else:
+                    self.defer_task(task, str(exc))
+                    return False
+            if not self.save_task(task):
                 return False
-            self.save_task(task)
 
         if self._delete_files(task, role="companion", should_stop=should_stop) != "ok":
             return False
         removed_dirs: list[str] = []
         for idx, entry in enumerate(task.torrents):
             if entry.action == "remove" and not entry.rmdir_done:
-                if should_stop():
+                if should_stop() or not self.is_task_active(task.task_id):
                     return False
                 removed_dirs.extend(rmdir_empty_torrent_dirs(entry.torrent_file_paths, entry.cleanup_stop_dir or entry.save_path))
                 task.torrents[idx] = entry.model_copy(update={"rmdir_done": True})
-                self.save_task(task)
+                if not self.save_task(task):
+                    return False
+        if not task.torrents and task.source_cleanup_stop_dir:
+            if should_stop() or not self.is_task_active(task.task_id):
+                return False
+            removed_dirs.extend(rmdir_empty_torrent_dirs([f.path for f in task.files if f.role == "source"], task.source_cleanup_stop_dir))
 
         deleted_hids: list[int] = []
         h_oper, d_oper = self._transfer_history_factory(), self._download_history_factory()
@@ -581,12 +629,15 @@ class CleanupExecutor:
             if h.done:
                 deleted_hids.append(h.history_id)
                 continue
-            if should_stop():
+            if should_stop() or not self.is_task_active(task.task_id):
                 return False
             try:
                 if (current := self._get_history_fn(h.history_id)) is not None:
                     if not history_matches(current, h):
-                        self.finish_task(task, notice=AttentionItem(item_id=f"invalid:{task.task_id}", title=task.title, reason="整理记录已发生变动（可能已重新下载并整理），已取消本次自动清理，无需处理", location=h.src, retryable=False, created_at=self._clock()))
+                        self.finish_task(task, activity=RecentCleanupActivity(
+                            activity_id=f"cancel:{task.task_id}:{int(self._clock() * 1000)}", kind=task.kind, title=task.title,
+                            summary="整理记录已发生变动（可能已重新下载并整理），已取消本次自动清理，无需处理", completed_at=self._clock(),
+                        ))
                         return True
                     h_oper.delete(h.history_id)
                 for fp in dict.fromkeys(p for p in ([h.src] + ([f.path for f in task.files if f.role == "source"] if idx == 0 else [])) if p):
@@ -597,23 +648,20 @@ class CleanupExecutor:
                 return False
             task.histories[idx] = h.model_copy(update={"done": True})
             deleted_hids.append(h.history_id)
-            self.save_task(task)
+            if not self.save_task(task):
+                return False
 
         deleted_files = [f.path for f in task.files]
         rem_t = [f"{t.downloader}/{t.hash}" for t in task.torrents if t.action == "remove"]
         kept_t = [f"{t.downloader}/{t.hash}" for t in task.torrents if t.action == "keep"]
-        remain_videos = list(dict.fromkeys(
-            name for t in task.torrents if t.action == "keep" for name in t.remaining_videos if name
-        ))
-        if kept_t:
-            if len(remain_videos) > 3:
-                kept_text = f"保留 {len(kept_t)} 个种子（还剩 {'、'.join(remain_videos[:3])} 等 {len(remain_videos)} 个视频）"
-            elif remain_videos:
-                kept_text = f"保留 {len(kept_t)} 个种子（还剩 {'、'.join(remain_videos)}）"
-            else:
-                kept_text = f"保留 {len(kept_t)} 个种子"
-        else:
-            kept_text = ""
+        remain_videos = list(dict.fromkeys(name for t in task.torrents if t.action == "keep" for name in t.remaining_videos if name))
+        kept_text = (
+            f"保留 {len(kept_t)} 个种子（还剩 {'、'.join(remain_videos[:3])} 等 {len(remain_videos)} 个视频）"
+            if len(remain_videos) > 3
+            else f"保留 {len(kept_t)} 个种子（还剩 {'、'.join(remain_videos)}）"
+            if remain_videos
+            else f"保留 {len(kept_t)} 个种子"
+        ) if kept_t else ""
         unique_dirs = list(dict.fromkeys(removed_dirs))
         parts = [p for p in (
             f"删除 {len(deleted_files)} 个本地文件" if deleted_files else "",
@@ -621,11 +669,22 @@ class CleanupExecutor:
             kept_text,
             f"清理 {len(unique_dirs)} 个空文件夹" if unique_dirs else "",
             f"清理 {len(deleted_hids)} 条整理记录" if len(deleted_hids) > 1 else ("清理整理记录" if deleted_hids else ""),
+            f"下载器（{'、'.join(task.offline_downloaders)}）当前离线，那里的辅种未处理" if task.offline_downloaders else "",
         ) if p]
         activity = RecentCleanupActivity(
             activity_id=f"done:{task.task_id}:{int(self._clock() * 1000)}", kind=task.kind, title=task.title,
             summary="，".join(parts) if parts else "已完成核对，无需删除额外内容", deleted_files=deleted_files,
             removed_torrents=rem_t, kept_torrents=kept_t, removed_dirs=unique_dirs, deleted_history_ids=deleted_hids, completed_at=self._clock(),
         )
-        (on_complete(task, activity) if on_complete is not None else self.finish_task(task, activity=activity))
+        if task.post_exec_defer:
+            if not self.is_task_active(task.task_id):
+                return False
+            self.add_recent(activity)
+            d = task.post_exec_defer
+            self.defer_task(
+                task.model_copy(update={"phase": "waiting", "files": [], "torrents": [], "histories": [], "offline_downloaders": [], "post_exec_defer": None}),
+                str(d["reason"]), retry_delay_seconds=d.get("delay"), location=d.get("location"), size=d.get("size"),
+            )
+        else:
+            self.finish_task(task, activity=activity)
         return True

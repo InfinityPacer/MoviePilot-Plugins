@@ -17,13 +17,13 @@ import unicodedata
 from pathlib import Path
 from typing import Any, Optional
 
-from app.plugins.cirvel.client import ActivePlexPart, PlexClientError, PlexServerEndpoint
+from app.plugins.cirvel.client import ActivePlexPart, PlexClientError, PlexServerEndpoint, fold_parts, path_parts
 from app.plugins.cirvel.delete_sync import (
     SCAN_SETTLE_SECONDS,
     UNFOUND_SETTLE_SECONDS,
     CachedLibraryContext,
     DeleteSyncManager,
-    match_part_to_mp_dir,
+    _build_section_folder_index,
 )
 from app.plugins.cirvel.schemas import PlexLibraryInfo, PlexServerStatus
 from app.schemas.event import HistoryDeletedEventData
@@ -140,13 +140,23 @@ def _srv(
 
 
 def test_folder_matching_normalizes_unicode_nfc_and_case_and_skips_strm() -> None:
+    def _lookup(part_file: str, *, section_type: str, locations: list[str], mp_dir: str) -> Optional[str]:
+        local = [ActivePlexPart("1", part_file, part_file.rsplit("/", 1)[0])] if not part_file.lower().endswith(".strm") else []
+        key_to_dirs, _ = _build_section_folder_index(local, section_type=section_type, locations=locations)
+        folded_mp = fold_parts(path_parts(mp_dir))
+        hits: set[str] = set()
+        if section_type == "show" and len(folded_mp) >= 2:
+            hits.update(key_to_dirs.get(folded_mp[-2:], ()))
+        hits.update(key_to_dirs.get(folded_mp[-1:], ()))
+        return sorted(hits)[0] if hits else None
+
     nfd_name = unicodedata.normalize("NFD", "ドラえもん (2020)")
     nfc_name = unicodedata.normalize("NFC", "ドラえもん (2020)")
     assert nfd_name != nfc_name
 
     # Unicode NFD/NFC 与大小写差异应命中
     assert (
-        match_part_to_mp_dir(
+        _lookup(
             f"/plex/tv/{nfd_name}/SEASON 1/ep01.mp4",
             section_type="show",
             locations=["/plex/tv", "/plex/tv-strm"],
@@ -156,7 +166,7 @@ def test_folder_matching_normalizes_unicode_nfc_and_case_and_skips_strm() -> Non
     )
     # 忽略 .strm，只认本地登记
     assert (
-        match_part_to_mp_dir(
+        _lookup(
             f"/plex/tv-strm/{nfc_name}/Season 1/ep01.strm",
             section_type="show",
             locations=["/plex/tv", "/plex/tv-strm"],
@@ -166,7 +176,7 @@ def test_folder_matching_normalizes_unicode_nfc_and_case_and_skips_strm() -> Non
     )
     # 不同剧的相同 Season 1 不会误中
     assert (
-        match_part_to_mp_dir(
+        _lookup(
             "/plex/tv/Other Show (2020)/Season 1/ep01.mp4",
             section_type="show",
             locations=["/plex/tv", "/plex/tv-strm"],
@@ -176,7 +186,7 @@ def test_folder_matching_normalizes_unicode_nfc_and_case_and_skips_strm() -> Non
     )
     # 电影原盘目录可穿透 BDMV/STREAM 匹配到电影文件夹
     assert (
-        match_part_to_mp_dir(
+        _lookup(
             "/plex/movies/Avatar (2009)/BDMV/STREAM/00000.m2ts",
             section_type="movie",
             locations=["/plex/movies", "/plex/movies-strm"],
@@ -186,7 +196,7 @@ def test_folder_matching_normalizes_unicode_nfc_and_case_and_skips_strm() -> Non
     )
     # Windows Plex 盘符路径不得错误拼接前导斜杠
     assert (
-        match_part_to_mp_dir(
+        _lookup(
             "D:/Media/Movies/Matrix (1999)/Matrix (1999).mp4",
             section_type="movie",
             locations=["D:/Media/Movies", "D:/Media/STRM"],
@@ -195,7 +205,7 @@ def test_folder_matching_normalizes_unicode_nfc_and_case_and_skips_strm() -> Non
         == "D:/Media/Movies/Matrix (1999)"
     )
     assert (
-        match_part_to_mp_dir(
+        _lookup(
             "E:/Shows/Breaking Bad (2008)/Season 1/S01E01.mp4",
             section_type="show",
             locations=["E:/Shows", "E:/Shows-STRM"],
@@ -442,7 +452,7 @@ def test_removing_plex_server_unblocks_pending_cleanup(tmp_path: Path) -> None:
 
 
 def test_unfound_waits_settle_and_all_multi_root_servers_idle_across_restart(tmp_path: Path) -> None:
-    """规则 3：一开始未找到的空文件夹，需最后一次补回满 30 秒且所有多目录库读到且整台 Plex 不在扫描才清理。"""
+    """一开始未找到的空文件夹，需最后一次补回满 30 秒且所有多目录库读到且整台 Plex 不在扫描才清理。"""
     assert UNFOUND_SETTLE_SECONDS == 30.0
     clock = _FakeClock(start=10_000.0)
     mp_root = tmp_path / "mp-movies"
@@ -522,7 +532,7 @@ def test_unfound_waits_settle_and_all_multi_root_servers_idle_across_restart(tmp
 
 
 def test_found_still_registered_requires_scan_sent_settle_idle_then_query(tmp_path: Path) -> None:
-    """规则 2 阻断测试：找到但扫描刚发出/未满 2 分钟/仍在扫描/发扫失败均不得删，扫完且之后查过一次才删。"""
+    """找到但扫描刚发出、未满 2 分钟、仍在扫描或发扫失败均不得删，扫完且之后查过一次才删。"""
     clock = _FakeClock(start=20_000.0)
     mp_root = tmp_path / "mp-movies"
     mp_root.mkdir()
@@ -688,7 +698,7 @@ def test_plex_outage_and_plugin_disable_recovery_never_delete_before_scan(tmp_pa
 
 
 def test_concurrent_season2_mkdir_recovers_when_background_rmdir_deletes_show_dir(tmp_path: Path, monkeypatch) -> None:
-    """C-B1 阻断测试（可控时序）：后台删完第一季正要删剧目录时前台补第二季，不丢第二季且不误删剧目录。"""
+    """后台删完第一季正要删剧目录时前台补第二季，不丢第二季且不误删剧目录。"""
     clock = _FakeClock()
     mp_root = tmp_path / "mp-tv"
     mp_root.mkdir()
@@ -1106,14 +1116,14 @@ def test_single_episode_and_single_root_always_trigger_local_scan_without_recrea
 
 
 def test_movie_delete_only_scans_movie_libs_and_show_delete_only_scans_show_libs(tmp_path: Path) -> None:
-    """删电影只查电影库、删剧集只查剧集库，并支持宿主目录媒体类型配置。"""
+    """删电影只查电影库、删剧集只查剧集库，无法判断类型时查两类库。"""
     clock = _FakeClock()
     mp_movies = tmp_path / "mp-movies"
     mp_tv = tmp_path / "mp-tv"
     mp_anime = tmp_path / "mp-anime"
-    mp_movies.mkdir()
-    mp_tv.mkdir()
-    mp_anime.mkdir()
+    mp_untyped = tmp_path / "mp-untyped"
+    for d in (mp_movies, mp_tv, mp_anime, mp_untyped):
+        d.mkdir()
 
     client = _ScriptedPlexClient()
     client.section_parts[("LabPlex", "5")] = [
@@ -1122,6 +1132,7 @@ def test_movie_delete_only_scans_movie_libs_and_show_delete_only_scans_show_libs
     client.section_parts[("LabPlex", "6")] = [
         ActivePlexPart("2", "/plex/tv/Shogun (2024)/Season 1/S01E01.mp4", "/plex/tv/Shogun (2024)/Season 1"),
         ActivePlexPart("3", "/plex/tv/FlatAnime/01.mp4", "/plex/tv/FlatAnime"),
+        ActivePlexPart("4", "/plex/tv/FlatShow/01.mp4", "/plex/tv/FlatShow"),
     ]
     ep = PlexServerEndpoint("LabPlex", "http://127.0.0.1:32400", "tok")
     mgr = DeleteSyncManager(client=client, save_pending=lambda _: None, wake_worker=lambda: None, clock=clock)  # type: ignore[arg-type]
@@ -1137,7 +1148,7 @@ def test_movie_delete_only_scans_movie_libs_and_show_delete_only_scans_show_libs
                     ],
                 )
             ],
-            roots=(str(mp_movies), str(mp_tv), str(mp_anime)),
+            roots=(str(mp_movies), str(mp_tv), str(mp_anime), str(mp_untyped)),
             dir_types=((str(mp_movies), "movie"), (str(mp_anime), "show")),
         )
     )
@@ -1169,5 +1180,15 @@ def test_movie_delete_only_scans_movie_libs_and_show_delete_only_scans_show_libs
         mgr.process_pending_once({"LabPlex": ep})
         assert client.section_calls == [("LabPlex", "6")]
         assert client.refresh_calls == [("LabPlex", "6", "/plex/tv/FlatAnime")]
+
+        # 4. 既未配目录类型也无季集命名（mp-untyped）-> media_kind 为 None，两类库都查并命中无季剧集
+        client.section_calls.clear()
+        client.refresh_calls.clear()
+        p_unk = mgr.plan_event({"dest": str(mp_untyped / "FlatShow" / "01.mp4"), "destination_status": "deleted"})
+        assert p_unk is not None and p_unk.media_kind is None
+        mgr.execute_plan_on_fs_thread(p_unk)
+        mgr.process_pending_once({"LabPlex": ep})
+        assert set(client.section_calls) == {("LabPlex", "5"), ("LabPlex", "6")}
+        assert client.refresh_calls == [("LabPlex", "6", "/plex/tv/FlatShow")]
     finally:
         mgr.stop()

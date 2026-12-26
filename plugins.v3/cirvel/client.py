@@ -6,6 +6,7 @@ Plex 与 Cirvel 只读探测、媒体库查询、局部扫描与 integration/v1 
 
 from __future__ import annotations
 
+import unicodedata
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
@@ -62,6 +63,22 @@ def normalize_posix_path(path: str) -> str:
     if not raw:
         return ""
     return PurePosixPath("/" + raw.lstrip("/")).as_posix() if raw.startswith("/") else PurePosixPath(raw).as_posix()
+
+
+def path_parts(path: str) -> tuple[str, ...]:
+    norm = normalize_posix_path(path)
+    return tuple(s for s in PurePosixPath(norm).parts if s and s != "/") if norm else ()
+
+
+def fold_parts(parts: Sequence[str]) -> tuple[str, ...]:
+    return tuple(s.casefold() if s.isascii() else unicodedata.normalize("NFC", s).casefold() for s in parts)
+
+
+def is_relative_to(path: str, ancestor: str, *, strict: bool = False) -> bool:
+    p, a = normalize_posix_path(path), normalize_posix_path(ancestor)
+    if not p or not a or (strict and p == a):
+        return False
+    return p.startswith("/") if a == "/" else (p == a or p.startswith(a + "/"))
 
 
 def _is_int(value: Any) -> bool:
