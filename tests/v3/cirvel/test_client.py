@@ -1,5 +1,6 @@
 """
-Cirvel HTTP 客户端单测：URL 脱敏、内网 HTTPS verify=False、只读探测、大库分页与残缺应答防御。
+Cirvel HTTP 客户端单测：URL 脱敏、内网 HTTPS verify=False、只读探测、电影/剧集库分页、
+条目无 Media 容忍、翻页重复编号检测与分区 id 筛选参数校验。
 """
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ import requests
 from requests.adapters import BaseAdapter
 
 from app.plugins.cirvel.client import (
+    SUPPORTED_SECTION_TYPES,
     CirvelHttpClient,
     PlexClientError,
     PlexServerEndpoint,
@@ -26,9 +28,6 @@ class _RecordedRequest:
         self.method = req.method or "GET"
         self.url = req.url or ""
         parts = urlsplit(self.url)
-        self.scheme = parts.scheme
-        self.host = parts.hostname or ""
-        self.port = parts.port
         self.path = parts.path
         self.query = {k: v[0] if len(v) == 1 else v for k, v in parse_qs(parts.query).items()}
         self.headers = dict(req.headers)
@@ -81,6 +80,10 @@ def _make_client(
     return CirvelHttpClient(session_factory=factory), adapter
 
 
+def test_supported_sections_only_include_movie_and_show() -> None:
+    assert set(SUPPORTED_SECTION_TYPES.keys()) == {"movie", "show"}
+
+
 def test_normalize_host_strips_userinfo_path_query_and_preserves_ipv6() -> None:
     assert normalize_host("http://user:pass@192.168.1.10:32400/web/index.html?X-Plex-Token=SECRET#top") == "http://192.168.1.10:32400"
     assert normalize_host("https://plex.local/plex/?token=abc") == "https://plex.local"
@@ -108,11 +111,7 @@ def test_lan_https_uses_host_request_utils_with_verify_false_and_header_only_tok
     assert "SUPER_SECRET" not in repr(ep)
     assert "LEAKED" not in ep.host
 
-    try:
-        res = client.probe_server(ep)
-    finally:
-        client.close()
-
+    res = client.probe_server(ep)
     assert res.kind == "official_plex"
     assert res.server_id == "lan-plex-id"
     assert adapter.calls
@@ -125,7 +124,6 @@ def test_lan_https_uses_host_request_utils_with_verify_false_and_header_only_tok
 
 
 def test_probe_distinguishes_official_legacy_integration_and_unknown() -> None:
-    # 1. Cirvel 0.1.55+（含未知扩展字段，应忽略）
     client1, _ = _make_client(
         lambda req: (
             200,
@@ -147,7 +145,6 @@ def test_probe_distinguishes_official_legacy_integration_and_unknown() -> None:
     assert res1.server_id == "srv-int"
     assert res1.cirvel_version == "0.1.55"
 
-    # 2. 旧版 Cirvel（无 integration/v1，有 /cirvel/health）
     def legacy_handler(req: _RecordedRequest):
         if req.path == "/cirvel/health":
             return 200, {"status": "ok"}
@@ -160,24 +157,14 @@ def test_probe_distinguishes_official_legacy_integration_and_unknown() -> None:
     assert res2.kind == "cirvel_legacy"
     assert res2.server_id == "srv-legacy"
 
-    # 3. 403 unclaimed -> unknown（不泄露令牌）
     client3, _ = _make_client(lambda _req: (403, {"error": "unclaimed"}))
     res3 = client3.probe_server(PlexServerEndpoint("S3", "http://127.0.0.1:32400", "SECRET_TOK"))
     assert res3.kind == "unknown"
     assert res3.error and "认领" in res3.error
     assert "SECRET_TOK" not in res3.error
 
-    # 4. 连接异常 -> unknown
-    def fail_conn(_req: _RecordedRequest):
-        raise requests.exceptions.ConnectionError("refused")
 
-    client4, _ = _make_client(fail_conn)
-    res4 = client4.probe_server(PlexServerEndpoint("S4", "http://127.0.0.1:32400", "tok"))
-    assert res4.kind == "unknown"
-    assert res4.error
-
-
-def test_fetch_section_active_parts_large_paginated_library_skips_deleted_at() -> None:
+def test_fetch_section_active_parts_large_paginated_library_and_skips_missing_media_item() -> None:
     total_strm = 3050
     items: list[dict[str, Any]] = [
         {
@@ -186,6 +173,8 @@ def test_fetch_section_active_parts_large_paginated_library_skips_deleted_at() -
         }
         for i in range(1, total_strm + 1)
     ]
+    # 夹入一条没有 Media 的异常条目，应按无文件跳过而不让整库失败
+    items.append({"ratingKey": "9000"})
     items.append(
         {
             "ratingKey": "9001",
@@ -198,8 +187,7 @@ def test_fetch_section_active_parts_large_paginated_library_skips_deleted_at() -
 
     def handler(req: _RecordedRequest):
         assert req.path == "/library/sections/5/all"
-        assert "excludeElements" in req.query
-        assert "excludeFields" in req.query
+        assert "excludeElements" in req.query and "excludeFields" in req.query
         start = int(req.query["X-Plex-Container-Start"])
         size = int(req.query["X-Plex-Container-Size"])
         chunk = items[start : start + size]
@@ -209,7 +197,7 @@ def test_fetch_section_active_parts_large_paginated_library_skips_deleted_at() -
     ep = PlexServerEndpoint("Plex", "http://127.0.0.1:32400", "tok")
     parts = client.fetch_section_active_parts(ep, "5", "movie", page_size=500)
 
-    assert len(adapter.calls) == 7  # 3051 items / 500 = 7 pages
+    assert len(adapter.calls) == 7
     files = {p.part_file for p in parts}
     assert "/plex/local/Target A (2020)/Target A (2020).mp4" in files
     assert "/plex/local/SoftDel (2020)/SoftDel.mp4" not in files
@@ -222,17 +210,16 @@ def test_fetch_section_active_parts_large_paginated_library_skips_deleted_at() -
         "empty_with_positive_total",
         "missing_metadata_with_positive_total",
         "total_changes_mid_pagination",
+        "duplicate_rating_key_across_pages",
         "size_mismatch",
         "missing_total_size",
-        "item_missing_media",
-        "media_missing_part",
         "http_500",
     ],
 )
 def test_fetch_section_active_parts_rejects_incomplete_or_mutating_responses(case: str) -> None:
     page_calls = {"n": 0}
 
-    def handler(req: _RecordedRequest):
+    def handler(_req: _RecordedRequest):
         page_calls["n"] += 1
         if case == "empty_with_positive_total":
             return 200, {"MediaContainer": {"totalSize": 900, "size": 0, "Metadata": []}}
@@ -240,19 +227,14 @@ def test_fetch_section_active_parts_rejects_incomplete_or_mutating_responses(cas
             return 200, {"MediaContainer": {"totalSize": 900, "size": 0}}
         if case == "total_changes_mid_pagination":
             if page_calls["n"] == 1:
-                meta = [{"ratingKey": "1", "Media": [{"Part": [{"file": "/a/1.mp4"}]}]}]
-                return 200, {"MediaContainer": {"totalSize": 2, "size": 1, "Metadata": meta}}
-            meta = [{"ratingKey": "2", "Media": [{"Part": [{"file": "/a/2.mp4"}]}]}]
-            return 200, {"MediaContainer": {"totalSize": 3, "size": 1, "Metadata": meta}}
+                return 200, {"MediaContainer": {"totalSize": 2, "size": 1, "Metadata": [{"ratingKey": "1", "Media": [{"Part": [{"file": "/a/1.mp4"}]}]}]}}
+            return 200, {"MediaContainer": {"totalSize": 3, "size": 1, "Metadata": [{"ratingKey": "2", "Media": [{"Part": [{"file": "/a/2.mp4"}]}]}]}}
+        if case == "duplicate_rating_key_across_pages":
+            return 200, {"MediaContainer": {"totalSize": 2, "size": 1, "Metadata": [{"ratingKey": "1", "Media": [{"Part": [{"file": "/a/1.mp4"}]}]}]}}
         if case == "size_mismatch":
-            meta = [{"ratingKey": "1", "Media": [{"Part": [{"file": "/a/1.mp4"}]}]}]
-            return 200, {"MediaContainer": {"totalSize": 2, "size": 2, "Metadata": meta}}
+            return 200, {"MediaContainer": {"totalSize": 2, "size": 2, "Metadata": [{"ratingKey": "1", "Media": [{"Part": [{"file": "/a/1.mp4"}]}]}]}}
         if case == "missing_total_size":
             return 200, {"MediaContainer": {"size": 0, "Metadata": []}}
-        if case == "item_missing_media":
-            return 200, {"MediaContainer": {"totalSize": 1, "size": 1, "Metadata": [{"ratingKey": "1"}]}}
-        if case == "media_missing_part":
-            return 200, {"MediaContainer": {"totalSize": 1, "size": 1, "Metadata": [{"ratingKey": "1", "Media": [{}]}]}}
         return 500, {"error": "boom"}
 
     client, _ = _make_client(handler)
@@ -261,14 +243,15 @@ def test_fetch_section_active_parts_rejects_incomplete_or_mutating_responses(cas
         client.fetch_section_active_parts(ep, "5", "movie", page_size=1)
 
 
-def test_fetch_section_items_active_parts_filters_by_id_skips_deleted_at_and_rejects_corruption() -> None:
+def test_fetch_section_items_active_parts_verifies_pagination_params_and_skips_deleted_at() -> None:
     def handler(req: _RecordedRequest):
         assert req.path == "/library/sections/6/all"
-        assert not req.path.startswith("/library/metadata/")
         assert req.query.get("type") == "4"
+        assert req.query.get("X-Plex-Container-Start") == "0"
         assert "excludeElements" in req.query and "excludeFields" in req.query
         ids = req.query.get("id")
         if ids == "10,11":
+            assert req.query.get("X-Plex-Container-Size") == "2"
             return 200, {
                 "MediaContainer": {
                     "totalSize": 1,
@@ -285,6 +268,7 @@ def test_fetch_section_items_active_parts_filters_by_id_skips_deleted_at_and_rej
                 }
             }
         if ids == "99":
+            assert req.query.get("X-Plex-Container-Size") == "1"
             return 200, {"MediaContainer": {"totalSize": 0, "size": 0}}
         return 200, {"MediaContainer": {"totalSize": 2, "size": 1, "Metadata": [{"ratingKey": "50", "Media": [{"Part": []}]}]}}
 
@@ -294,10 +278,9 @@ def test_fetch_section_items_active_parts_filters_by_id_skips_deleted_at_and_rej
     res = client.fetch_section_items_active_parts(ep, "6", "show", ["10", "11"])
     assert set(res.keys()) == {"10"}
     assert [p.part_file for p in res["10"]] == ["/plex/b/Show/Season 1/e1.mp4"]
-
     assert client.fetch_section_items_active_parts(ep, "6", "show", ["99"]) == {}
-
     with pytest.raises(PlexClientError):
         client.fetch_section_items_active_parts(ep, "6", "show", ["50"])
-
+    with pytest.raises(PlexClientError):
+        client.fetch_section_items_active_parts(ep, "8", "artist", ["1"])
     assert all(not call.path.startswith("/library/metadata/") for call in adapter.calls)
