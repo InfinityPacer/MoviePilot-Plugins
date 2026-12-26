@@ -205,14 +205,20 @@ def test_reverse_strm_single_hybrid_dual_and_tv_season_with_skip_hook_header() -
     assert [m["id"] for m in plex_items["2"][0]["Media"]] == [2001]
     # 零调用 GET /library/metadata/{id}
     assert not any(m == "GET" and p.startswith("/library/metadata/") for m, _, p, _ in calls)
-    # 校验每个场景的动态文案
-    acts = {a.title: a.summary for a in plugin.get_status().linked_cleanup.recent_activities}
-    assert acts["SoloMovie"] == "已从 Plex 移除 STRM 版本"
-    assert acts["ExtMovie"] == "已从 Plex 移除 STRM 版本"
-    assert acts["DualCloud"] == "已从 Plex 移除 STRM 版本，保留其余 1 个 STRM 版本"
-    assert acts["HybridFilm"] == "已从 Plex 移除 STRM 版本，保留本地版本"
-    assert acts["MiniShow S01E01"] == "已从 Plex 移除 STRM 版本"
-    assert acts["MiniShow S01E02"] == "已从 Plex 移除 STRM 版本"
+    # 校验每个场景的动态文案：整季 2 集合并为 1 条「剧名 · 第 N 季」带集数，且统计里整季只计清理 1 次
+    recent = plugin.get_status().linked_cleanup.recent_activities
+    acts = {a.title: a for a in recent}
+    assert acts["SoloMovie"].summary == "已从 Plex 移除 STRM 版本"
+    assert acts["ExtMovie"].summary == "已从 Plex 移除 STRM 版本"
+    assert acts["DualCloud"].summary == "已从 Plex 移除 STRM 版本，保留其余 1 个 STRM 版本"
+    assert acts["HybridFilm"].summary == "已从 Plex 移除 STRM 版本，保留本地版本"
+    assert "MiniShow · 第 1 季" in acts
+    assert acts["MiniShow · 第 1 季"].year == 2024 and acts["MiniShow · 第 1 季"].media_type == "tv"
+    assert acts["MiniShow · 第 1 季"].item_count == 2
+    assert acts["MiniShow · 第 1 季"].summary == "已从 Plex 移除 2 集 STRM 版本"
+    assert len(recent) == 5
+    st_stats = plugin.get_status().stats
+    assert st_stats.week_cleaned_count == 5 and st_stats.total_cleaned_count == 5
     assert plugin.get_status().linked_cleanup.attention_items == []
 
 
@@ -486,6 +492,10 @@ def test_reverse_strm_batch_scans_each_library_once_for_24_eps_same_item_multi_v
         assert (f"5{ep:02d}", 5000 + ep) in deleted
     both_acts = [a.summary for a in plugin.get_status().linked_cleanup.recent_activities if a.title == "BothVersions"]
     assert set(both_acts) == {"已从 Plex 移除 STRM 版本，保留其余 1 个 STRM 版本", "已从 Plex 移除 STRM 版本"}
+    # 24 集整季合并成 1 条「LongShow · 第 1 季」带集数，且统计里整季只计 1 次清理（加 BothVersions 2 次 = 共 3 次）
+    long_acts = [a for a in plugin.get_status().linked_cleanup.recent_activities if a.title == "LongShow · 第 1 季"]
+    assert len(long_acts) == 1 and long_acts[0].item_count == 24 and long_acts[0].summary == "已从 Plex 移除 24 集 STRM 版本"
+    assert plugin.get_status().stats.week_cleaned_count == 3 and plugin.get_status().stats.total_cleaned_count == 3
 
     # 2. 电影库读库失败时，这一批同库多任务不重复撞库（仍只读 1 遍），均转稍后重试，恢复后成功
     fail_sec["1"] = True
