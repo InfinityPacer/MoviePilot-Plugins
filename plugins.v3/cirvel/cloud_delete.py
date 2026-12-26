@@ -1186,35 +1186,19 @@ class CloudDeleteManager:
         strm_path: str,
         *,
         server_id: Optional[str],
-        deleted_storage: str,
-        deleted_cloud_path: str,
+        deleted: tuple[str, str],
         video_exts: frozenset[str],
         batch: CloudDeleteBatchState,
     ) -> bool:
-        """移除前复用正向解析确认该 STRM 不属于其他映射且没有另一个仍在的网盘视频；网盘读不到时按可重试错误抛出。"""
+        """正向解析该 STRM，对应的网盘文件仍在且不是刚删的那个时返回 True；网盘读不到时按可重试错误抛出。"""
+        fwd = self.match_mapping(strm_path, server_id=server_id)
+        if fwd is None or (fwd.storage, self.mapped_cloud_path(fwd, strm_path)) == deleted:
+            return False
         try:
-            fwd_map = self.match_mapping(strm_path, server_id=server_id)
+            _, item = self._resolve_by_mapping(fwd, strm_path, video_exts=video_exts, batch=batch, track_cooldown=True)
         except PermanentBlockError:
             return True
-        if fwd_map is None or fwd_map.storage != deleted_storage:
-            return True
-        fwd_mapped = self.mapped_cloud_path(fwd_map, strm_path)
-        del_parent = fold_parts(path_parts(PurePosixPath(deleted_cloud_path).parent.as_posix()))
-        fwd_parent = fold_parts(path_parts(PurePosixPath(fwd_mapped).parent.as_posix()))
-        if fwd_parent != del_parent:
-            return True
-        fwd_leaf = PurePosixPath(fwd_mapped).name
-        if _video_stem(fwd_leaf, video_exts) is not None:
-            if fold_name(fwd_leaf) != fold_name(PurePosixPath(deleted_cloud_path).name):
-                return True
-            return not batch.cloud_file_gone.get((deleted_storage, deleted_cloud_path), False)
-        if fold_name(fwd_leaf) != fold_name(media_stem(PurePosixPath(deleted_cloud_path).name, video_exts)):
-            return True
-        try:
-            status, _ = self._resolve_by_mapping(fwd_map, strm_path, video_exts=video_exts, batch=batch, track_cooldown=True)
-        except PermanentBlockError:
-            return True
-        return status == "found"
+        return item is not None and (fwd.storage, normalize_posix_path(item.path or "")) != deleted
 
     def prepare_reverse_batch(self, tasks: Sequence[CleanupTask], *, batch: CloudDeleteBatchState) -> None:
         """批次开始前汇总所有到期反向清 STRM 任务的候选路径，使每个相关库在本批只读一遍。"""
@@ -1314,8 +1298,7 @@ class CloudDeleteManager:
             if self._strm_still_backed_by_cloud(
                 path_entries[0][1].part_file,
                 server_id=srv.server_id,
-                deleted_storage=storage,
-                deleted_cloud_path=cloud_path,
+                deleted=(mappings[0].storage, cloud_path),
                 video_exts=video_exts,
                 batch=batch,
             ):
