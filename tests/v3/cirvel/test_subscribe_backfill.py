@@ -350,14 +350,26 @@ def test_plugin_disable_and_reenable_triggers_full_backfill_and_offline_does_not
                 time.sleep(0.03)
             assert state["shows_calls"] == 2
 
-            # 4. 经插件公开入口异步入队 library.new，立即返回 True，后台完成第 3 集补录。
-            assert plugin.handle_cirvel_library_new(
+            # 4. 经真实 /hook 异步入队 library.new，立即返回 200，后台完成第 3 集补录。
+            from tests.v3.cirvel.test_hook_receiver import _mount_plugin, _post_hook_multipart
+
+            async def _asave(k: str, v: Any, plugin_id: Any = None) -> None:
+                store[k] = v
+
+            plugin.async_save_data = _asave  # type: ignore[method-assign]
+            http_test = _mount_plugin(plugin)
+            auth = {"X-Cirvel-Key": plugin.get_status().connection.plugin_key}
+            resp = _post_hook_multipart(
+                http_test,
                 {
                     "event": "library.new",
+                    "Server": {"title": "Plex", "uuid": "plex-id-1"},
                     "Metadata": {"type": "episode", "grandparentTitle": "Breaking Bad", "year": 2008},
-                    "Extra": {"kind": "episode", "guids": ["tmdb://1396"], "season": 1, "episodes": [3]},
-                }
-            ) is True
+                    "Extra": {"event_id": "sub-ev-3", "kind": "episode", "guids": ["tmdb://1396"], "season": 1, "episodes": [3]},
+                },
+                headers=auth,
+            )
+            assert resp.status_code == 200
             dl = time.monotonic() + 3.0
             while time.monotonic() < dl and repo.get(50).note != [1, 2, 3]:
                 time.sleep(0.03)

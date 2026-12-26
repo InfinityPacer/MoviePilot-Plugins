@@ -556,6 +556,18 @@ class PlexMatchStatus(BaseModel):
     attention_items: list[AttentionItem] = Field(default_factory=list, description="写入只读或无权限提示")
 
 
+class IngestNotifyStatus(BaseModel):
+    """经 MoviePilot 渠道发送入库通知的开关状态。"""
+
+    enabled: bool = Field(default=False, description="入库通知开关状态")
+
+
+class NotifyTestRequest(BaseModel):
+    """插件设置页「发一条测试」接口的可选请求体。"""
+
+    sample: Literal["movie", "season", "summary"] = Field(default="movie", description="测试通知样例种类")
+
+
 class CirvelStatusData(BaseModel):
     plugin_version: str = Field(description="插件版本")
     enabled: bool = Field(description="插件是否启用")
@@ -569,3 +581,4 @@ class CirvelStatusData(BaseModel):
     transfer_refresh: TransferRefreshStatus = Field(default_factory=TransferRefreshStatus, description="整理后刷新 Plex 状态")
     subscribe_backfill: SubscribeBackfillStatus = Field(default_factory=SubscribeBackfillStatus, description="补订阅集数状态")
     plexmatch: PlexMatchStatus = Field(default_factory=PlexMatchStatus, description="生成 .plexmatch 状态")
+    ingest_notify: IngestNotifyStatus = Field(default_factory=IngestNotifyStatus, description="入库通知状态")
