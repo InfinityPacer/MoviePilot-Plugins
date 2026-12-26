@@ -13,6 +13,8 @@ export interface CirvelConfigDraft {
   releaseLocalEnabled: boolean
   releaseLocalMinDays: number
   ingestNotifyEnabled: boolean
+  playNotifyEnabled: boolean
+  alertNotifyEnabled: boolean
   protectedTags: string[]
   pluginKey: string
 }
@@ -69,6 +71,8 @@ export function normalizeConfigDraft(raw?: Record<string, unknown> | null): Cirv
           : false,
     releaseLocalMinDays: normalizeSeedDays(source.release_local_min_days),
     ingestNotifyEnabled: typeof source.ingest_notify_enabled === 'boolean' ? source.ingest_notify_enabled : false,
+    playNotifyEnabled: typeof source.play_notify_enabled === 'boolean' ? source.play_notify_enabled : false,
+    alertNotifyEnabled: typeof source.alert_notify_enabled === 'boolean' ? source.alert_notify_enabled : false,
     protectedTags: 'protected_tags' in source ? parseProtectedTags(source.protected_tags) : ['H&R'],
     pluginKey: normalizedKey,
   }
@@ -94,6 +98,8 @@ export function serializeConfigPayload(draft: CirvelConfigDraft): CirvelPluginCo
     subscribe_backfill_enabled: draft.subscribeBackfillEnabled,
     plexmatch_enabled: draft.plexmatchEnabled,
     ingest_notify_enabled: draft.ingestNotifyEnabled,
+    play_notify_enabled: draft.playNotifyEnabled,
+    alert_notify_enabled: draft.alertNotifyEnabled,
     protected_tags: draft.protectedTags.join(','),
     regenerate_key: false,
     send_test_notify: false,

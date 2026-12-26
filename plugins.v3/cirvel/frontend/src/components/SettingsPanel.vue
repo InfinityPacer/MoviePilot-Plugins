@@ -4,6 +4,7 @@ import {
   buildMockCloudMappings,
   buildMockCloudPreview,
   buildMockReleasePreview,
+  buildMockStatusData,
   buildSamplePluginKey,
   submitMockReleaseLocalConfirm,
 } from '@cirvel-mock-scenarios'
@@ -55,8 +56,6 @@ const props = withDefaults(
     loading: false,
   },
 )
-
-const RELEASE_COLLAPSE_LIMIT = 20
 
 const emit = defineEmits<{
   save: [CirvelPluginConfig]
@@ -128,9 +127,11 @@ const loadingReleasePreview = ref(false)
 const releasePreviewError = ref<string | null>(null)
 const confirmingRelease = ref(false)
 const refreshingSeedDays = ref(false)
+const keptLocalCount = ref(0)
+const restoringKeptLocal = ref(false)
 const keepLocalGroupIds = ref<string[]>([])
-const showAllReleaseItems = ref(false)
 const showReleaseChecklist = ref(false)
+const manualChecklistOpen = ref(false)
 
 function toMappingInputs(rows: EditableCloudMappingRow[]): CloudPathMappingInput[] {
   return rows.map(row => ({
@@ -284,23 +285,32 @@ async function loadReleasePreviewData(force = false) {
   try {
     if (__CIRVEL_MOCK__) {
       releasePreview.value = buildMockReleasePreview()
-      if (draft.releaseLocalEnabled && !releasePreview.value.confirmed) {
-        showReleaseChecklist.value = true
-      }
+      showReleaseChecklist.value =
+        manualChecklistOpen.value || (draft.releaseLocalEnabled && !releasePreview.value.confirmed)
       return
     }
 
     const res = await cirvelApi.getReleasePreview()
     if (res.ok && res.data) {
       releasePreview.value = res.data
-      if (draft.releaseLocalEnabled && !res.data.confirmed) {
-        showReleaseChecklist.value = true
-      }
+      // 已确认开启时保持收起，仅在首次未确认或用户主动点「重新核对」时展开清单。
+      showReleaseChecklist.value = manualChecklistOpen.value || (draft.releaseLocalEnabled && !res.data.confirmed)
     } else {
       releasePreviewError.value = res.message
     }
   } finally {
     loadingReleasePreview.value = false
+  }
+}
+
+async function loadKeptLocalStatus() {
+  if (__CIRVEL_MOCK__) {
+    keptLocalCount.value = buildMockStatusData('normal')?.release_local.kept_local_count ?? 0
+    return
+  }
+  const res = await cirvelApi.getStatus()
+  if (res.ok && res.data) {
+    keptLocalCount.value = Math.max(0, res.data.release_local.kept_local_count ?? 0)
   }
 }
 
@@ -326,10 +336,12 @@ watch(
   enabled => {
     if (enabled) {
       void loadReleasePreviewData()
-      if (!releasePreview.value?.confirmed) {
+      void loadKeptLocalStatus()
+      if (releasePreview.value !== null && !releasePreview.value.confirmed) {
         showReleaseChecklist.value = true
       }
     } else {
+      manualChecklistOpen.value = false
       showReleaseChecklist.value = false
     }
   },
@@ -338,7 +350,10 @@ watch(
 
 onMounted(() => {
   if (draft.cloudDeleteEnabled) void loadCloudSectionData()
-  if (draft.releaseLocalEnabled) void loadReleasePreviewData()
+  if (draft.releaseLocalEnabled) {
+    void loadReleasePreviewData()
+    void loadKeptLocalStatus()
+  }
 })
 
 const cardVariant = computed(() => (props.nestedInDialog ? 'flat' : 'elevated'))
@@ -370,29 +385,56 @@ const needsCloudPreviewReview = computed(
 )
 
 const multiPlexServers = computed(() => {
-  const names = new Set(cloudCandidates.value.plex_roots.map(item => item.server_name))
-  return names.size > 1
+  const keys = new Set(cloudCandidates.value.plex_roots.map(item => item.server_id || item.server_name))
+  return keys.size > 1
 })
+
+function encodePlexOptionValue(serverKey: string, path: string): string {
+  return `${serverKey}::${path}`
+}
+
+function decodePlexOptionValue(raw: string): { serverKey: string; path: string } {
+  const sep = raw.indexOf('::')
+  if (sep < 0) return { serverKey: '', path: raw }
+  return { serverKey: raw.slice(0, sep), path: raw.slice(sep + 2) }
+}
+
+function plexRowSelectValue(row: EditableCloudMappingRow): string {
+  if (!row.plexPrefix) return ''
+  const serverKey = row.serverId || row.plexServerName
+  return serverKey ? encodePlexOptionValue(serverKey, row.plexPrefix) : row.plexPrefix
+}
 
 function buildPlexOptionsForRow(row: EditableCloudMappingRow): Array<{ title: string; value: string }> {
   const seen = new Set<string>()
   const options: Array<{ title: string; value: string }> = []
 
+  // 多台 Plex 共享同名路径（如 /strm）时按「服务器 + 路径」区分，每台服务器都能独立选择。
   for (const root of cloudCandidates.value.plex_roots) {
-    if (seen.has(root.path)) continue
-    seen.add(root.path)
-    const tag = multiPlexServers.value ? `${root.server_name} · ${root.library_title}` : root.library_title
-    options.push({ title: `${root.path}（${tag}）`, value: root.path })
+    const serverKey = root.server_id || root.server_name
+    const optVal = serverKey ? encodePlexOptionValue(serverKey, root.path) : root.path
+    if (seen.has(optVal)) continue
+    seen.add(optVal)
+    const label = multiPlexServers.value
+      ? `${root.server_name} · ${root.path}（${root.library_title}）`
+      : `${root.path}（${root.library_title}）`
+    options.push({ title: label, value: optVal })
   }
 
+  const rowServerKey = row.serverId || row.plexServerName
   for (const sub of row.plexSubdirs) {
-    if (seen.has(sub)) continue
-    seen.add(sub)
-    options.push({ title: sub, value: sub })
+    const optVal = rowServerKey ? encodePlexOptionValue(rowServerKey, sub) : sub
+    if (seen.has(optVal)) continue
+    seen.add(optVal)
+    const label = multiPlexServers.value && row.plexServerName ? `${row.plexServerName} · ${sub}` : sub
+    options.push({ title: label, value: optVal })
   }
 
-  if (row.plexPrefix && !seen.has(row.plexPrefix)) {
-    options.unshift({ title: row.plexPrefix, value: row.plexPrefix })
+  const currentVal = plexRowSelectValue(row)
+  if (currentVal && !seen.has(currentVal)) {
+    const label =
+      multiPlexServers.value && row.plexServerName ? `${row.plexServerName} · ${row.plexPrefix}` : row.plexPrefix
+    options.unshift({ title: label, value: currentVal })
   }
   return options
 }
@@ -431,9 +473,15 @@ function canStepUpPlex(row: EditableCloudMappingRow): boolean {
   return stripTrailingSlashes(row.plexPrefix) !== stripTrailingSlashes(root.path)
 }
 
-function handleSelectPlexPath(row: EditableCloudMappingRow, nextPath: string) {
-  row.plexPrefix = nextPath || ''
-  const matchedRoot = findMatchingPlexRoot(row.plexPrefix, null, cloudCandidates.value.plex_roots)
+function handleSelectPlexPath(row: EditableCloudMappingRow, nextEncoded: string) {
+  const { serverKey, path } = decodePlexOptionValue(nextEncoded || '')
+  row.plexPrefix = path
+  const matchedRoot =
+    findMatchingPlexRoot(path, serverKey || null, cloudCandidates.value.plex_roots) ??
+    cloudCandidates.value.plex_roots.find(
+      root => (root.server_id === serverKey || root.server_name === serverKey) && path.startsWith(root.path),
+    ) ??
+    findMatchingPlexRoot(path, null, cloudCandidates.value.plex_roots)
   if (matchedRoot) {
     row.serverId = matchedRoot.server_id
     row.plexServerName = matchedRoot.server_name
@@ -445,7 +493,8 @@ function handleSelectPlexPath(row: EditableCloudMappingRow, nextPath: string) {
 function stepUpPlexPath(row: EditableCloudMappingRow) {
   const parent = parentPosixPath(row.plexPrefix)
   if (!parent) return
-  handleSelectPlexPath(row, parent)
+  const serverKey = row.serverId || row.plexServerName
+  handleSelectPlexPath(row, serverKey ? encodePlexOptionValue(serverKey, parent) : parent)
 }
 
 function handleSelectStorage(row: EditableCloudMappingRow, storageId: string) {
@@ -550,15 +599,6 @@ const activeReleaseItems = computed<ReleasePreviewGroup[]>(() => {
   if (kept.size === 0) return allPreviewGroups.value
   return allPreviewGroups.value.filter(item => !kept.has(item.group_id))
 })
-const visibleReleaseItems = computed<ReleasePreviewGroup[]>(() => {
-  if (showAllReleaseItems.value || activeReleaseItems.value.length <= RELEASE_COLLAPSE_LIMIT) {
-    return activeReleaseItems.value
-  }
-  return activeReleaseItems.value.slice(0, RELEASE_COLLAPSE_LIMIT)
-})
-const hiddenReleaseCount = computed(() =>
-  Math.max(0, activeReleaseItems.value.length - visibleReleaseItems.value.length),
-)
 const excludedReleaseCount = computed(() => allPreviewGroups.value.length - activeReleaseItems.value.length)
 const totalReleaseSpaceLabel = computed(() => {
   let sumBytes = 0
@@ -631,8 +671,40 @@ function restoreExcludedReleaseItems() {
 }
 
 function openReleaseChecklist() {
+  manualChecklistOpen.value = true
   showReleaseChecklist.value = true
   void loadReleasePreviewData(true)
+}
+
+function closeReleaseChecklist() {
+  manualChecklistOpen.value = false
+  showReleaseChecklist.value = false
+}
+
+async function handleRestoreKeptLocal() {
+  if (restoringKeptLocal.value) return
+  restoringKeptLocal.value = true
+  try {
+    if (__CIRVEL_MOCK__) {
+      const count = keptLocalCount.value
+      keptLocalCount.value = 0
+      bridge.getToast()?.success?.(`已恢复 ${count} 部保留本地的影视，将在下轮检查时重新进入候选清单`)
+      return
+    }
+    const res = await cirvelApi.restoreKeptReleaseLocal()
+    if (!res.ok) {
+      bridge.getToast()?.error?.(res.message)
+      return
+    }
+    keptLocalCount.value = Math.max(0, res.data?.kept_local_count ?? 0)
+    bridge.getToast()?.success?.(res.message || '已恢复全部保留本地的影视')
+    if (showReleaseChecklist.value) {
+      await loadReleasePreviewData(true)
+    }
+    notifyCirvelStatusChanged()
+  } finally {
+    restoringKeptLocal.value = false
+  }
 }
 
 async function confirmEnableReleaseLocal() {
@@ -642,13 +714,14 @@ async function confirmEnableReleaseLocal() {
     return
   }
   const count = activeReleaseItems.value.length
+  const scheduleHint = 'Cirvel 每小时检查一次，最晚一小时内开始执行'
   const content =
     count > 0
-      ? `确认后会释放清单里的 ${count} 部作品（预计腾出 ${totalReleaseSpaceLabel.value}），并开始按做种满 ${draft.releaseLocalMinDays} 天自动执行，删除后无法恢复`
-      : `当前没有立即释放的作品，确认后会开始按做种满 ${draft.releaseLocalMinDays} 天自动执行，删除后无法恢复`
+      ? `确认后会释放清单里的 ${count} 部作品（预计腾出 ${totalReleaseSpaceLabel.value}），并开始按做种满 ${draft.releaseLocalMinDays} 天自动执行。${scheduleHint}，删除后无法恢复`
+      : `当前没有立即释放的作品，确认后会开始按做种满 ${draft.releaseLocalMinDays} 天自动执行。${scheduleHint}，删除后无法恢复`
   const confirmed = await bridge.confirm({
     type: 'warn',
-    title: '确认开始自动释放本地',
+    title: releaseConfirmed.value ? '确认更新释放本地清单' : '确认开始自动释放本地',
     content,
     confirmText: '确认开始',
     cancelText: '取消',
@@ -662,8 +735,10 @@ async function confirmEnableReleaseLocal() {
       if (releasePreview.value) {
         releasePreview.value = { ...releasePreview.value, confirmed: true }
       }
+      keptLocalCount.value += keepLocalGroupIds.value.length
+      manualChecklistOpen.value = false
       showReleaseChecklist.value = false
-      showAllReleaseItems.value = false
+      keepLocalGroupIds.value = []
       bridge.getToast()?.success?.('已确认释放本地清单')
       return
     }
@@ -694,8 +769,11 @@ async function confirmEnableReleaseLocal() {
     if (releasePreview.value) {
       releasePreview.value = { ...releasePreview.value, confirmed: true, enabled: true }
     }
+    if (res.data) {
+      keptLocalCount.value = Math.max(0, res.data.kept_local_count ?? keptLocalCount.value)
+    }
+    manualChecklistOpen.value = false
     showReleaseChecklist.value = false
-    showAllReleaseItems.value = false
     keepLocalGroupIds.value = []
     bridge.getToast()?.success?.(res.message || '已确认释放本地清单')
     notifyCirvelStatusChanged()
@@ -706,15 +784,6 @@ async function confirmEnableReleaseLocal() {
 
 async function handleBackfillPlexmatch() {
   if (backfillingPlexmatch.value) return
-  const confirmed = await bridge.confirm({
-    type: 'info',
-    title: '按整理记录补全 .plexmatch',
-    content: '会按现有整理记录为缺少 .plexmatch 的剧集文件夹补齐文件，已有文件保持不动',
-    confirmText: '开始补全',
-    cancelText: '取消',
-  })
-  if (!confirmed) return
-
   backfillingPlexmatch.value = true
   try {
     if (__CIRVEL_MOCK__) {
@@ -925,7 +994,6 @@ function discardChanges() {
   }
   cloudPreviews.value = null
   cloudPreviewCheckedSig.value = mappingSig(cloudBaselineMappings.value)
-  showAllReleaseItems.value = false
 }
 
 /** 离页或切标签前若存在未保存更改，使用宿主确认框询问一次。 */
@@ -949,7 +1017,10 @@ function previewStatusIcon(status: string): { icon: string; color: string } {
 }
 
 function formatPreviewSampleMessage(sample: CloudMappingPreviewItem): string {
+  if (sample.status === 'matched') return '已对上网盘视频'
   if (sample.status === 'missing') return '网盘里没有找到对应视频，这一部不会自动删'
+  if (sample.status === 'ambiguous') return '网盘里找到多个同名文件，为避免误删不会自动处理'
+  if (sample.status === 'is_dir') return '对应位置是文件夹不是视频，不会自动删'
   return sample.message
 }
 
@@ -1008,7 +1079,7 @@ defineExpose({
               <div class="cv-setting-row__copy">
                 <label for="cv-refresh-plex" class="cv-item-title cv-setting-label">整理后刷新 Plex</label>
                 <div class="cv-desc mt-1">
-                  整理完成只刷新新片所在的文件夹，不用全库扫描。打开后可关掉「媒体库服务器刷新」，避免重复刷新
+                  默认开启。整理完成只刷新新片所在的文件夹，不用全库扫描，装了同类插件可关掉其中一个
                 </div>
               </div>
               <VSwitch id="cv-refresh-plex" v-model="draft.transferRefreshEnabled" color="primary" hide-details />
@@ -1018,7 +1089,9 @@ defineExpose({
             <div class="cv-setting-row">
               <div class="cv-setting-row__copy">
                 <label for="cv-backfill-sub" class="cv-item-title cv-setting-label">已有集数补进订阅</label>
-                <div class="cv-desc mt-1">把 Plex 里已经有的集数补进剧集订阅，不再重复下载</div>
+                <div class="cv-desc mt-1">
+                  默认开启。把 Plex 里已经有的集数补进剧集订阅，不再重复下载，装了同类插件可关掉其中一个
+                </div>
               </div>
               <VSwitch id="cv-backfill-sub" v-model="draft.subscribeBackfillEnabled" color="primary" hide-details />
             </div>
@@ -1049,7 +1122,10 @@ defineExpose({
 
         <!-- 3. 清理与空间释放 -->
         <section class="cv-group" aria-label="清理与空间释放">
-          <div class="cv-group-title px-1">清理与空间释放</div>
+          <div class="cv-group-head">
+            <span class="cv-group-title">清理与空间释放</span>
+            <span class="cv-meta">开启后会按规则自动删除源文件、种子或网盘视频</span>
+          </div>
           <VCard :variant="cardVariant" :class="cardClass">
             <div class="cv-setting-row">
               <div class="cv-setting-row__copy">
@@ -1099,14 +1175,29 @@ defineExpose({
                     </VAlert>
 
                     <div v-if="cloudRows.length > 0" class="cv-mapping-list">
-                      <div v-for="row in cloudRows" :key="row.rowId" class="cv-mapping-row">
+                      <div v-for="(row, rowIdx) in cloudRows" :key="row.rowId" class="cv-mapping-row">
+                        <div class="cv-mapping-mobile-head">
+                          <span class="cv-meta cv-num">对应 {{ rowIdx + 1 }} · Plex → 网盘</span>
+                          <VBtn
+                            aria-label="移除这条目录对应"
+                            color="default"
+                            icon
+                            size="x-small"
+                            variant="text"
+                            @click="removeCloudMappingRow(row.rowId)"
+                          >
+                            <VIcon icon="mdi-close" size="17" />
+                          </VBtn>
+                        </div>
+
                         <div class="cv-mapping-col">
                           <VSelect
-                            :model-value="row.plexPrefix"
+                            :model-value="plexRowSelectValue(row)"
                             :items="buildPlexOptionsForRow(row)"
                             :loading="row.loadingPlexSubdirs"
                             item-title="title"
                             item-value="value"
+                            label="Plex STRM 目录"
                             color="primary"
                             density="compact"
                             hide-details
@@ -1135,11 +1226,12 @@ defineExpose({
                             :items="cloudCandidates.storages"
                             item-title="name"
                             item-value="id"
+                            label="网盘存储"
                             color="primary"
                             density="compact"
                             hide-details
                             no-data-text="未配置非本地网盘存储"
-                            placeholder="网盘存储"
+                            placeholder="选择网盘存储"
                             variant="outlined"
                             class="cv-storage-select"
                             @update:model-value="val => handleSelectStorage(row, String(val || ''))"
@@ -1152,6 +1244,7 @@ defineExpose({
                               :loading="row.loadingCloudDirs"
                               item-title="title"
                               item-value="value"
+                              label="网盘对应目录"
                               color="primary"
                               density="compact"
                               hide-details
@@ -1232,7 +1325,7 @@ defineExpose({
                                 :color="group.matched_count > 0 ? 'success' : 'warning'"
                                 class="cv-num cv-no-shrink"
                               >
-                                命中 {{ group.matched_count }} / {{ group.sample_count }}
+                                抽查 {{ group.sample_count }} 部 · 对上 {{ group.matched_count }} 部
                               </VChip>
                             </div>
 
@@ -1262,7 +1355,9 @@ defineExpose({
                                     /></template>
                                   </div>
                                   <div class="cv-mono cv-meta">
-                                    <span class="cv-path-badge">网盘</span>
+                                    <span class="cv-path-badge">{{
+                                      sample.status === 'missing' ? '查找路径' : '网盘'
+                                    }}</span>
                                     <template
                                       v-for="(part, pIdx) in splitBreakablePath(
                                         sample.matched_path || sample.mapped_cloud_path,
@@ -1330,17 +1425,28 @@ defineExpose({
                   />
                 </div>
 
-                <!-- 首次开启待释放清单（可逐条去掉，确认后提交 keep_local_group_ids 才开始自动执行） -->
+                <!-- 释放清单：已确认态默认收起，仅首次未确认或主动点「重新核对」时展开 -->
                 <VDivider />
                 <div
-                  v-if="!releaseConfirmed || showReleaseChecklist"
+                  v-if="loadingReleasePreview && !releasePreview"
+                  class="cv-setting-row cv-setting-row--nested cv-setting-row--stacked"
+                >
+                  <VSkeletonLoader type="list-item-two-line" />
+                </div>
+
+                <div
+                  v-else-if="(releasePreview && !releaseConfirmed) || showReleaseChecklist"
                   class="cv-setting-row cv-setting-row--nested cv-setting-row--stacked"
                 >
                   <div class="cv-checklist-head">
                     <div class="cv-setting-row__copy">
-                      <div class="cv-item-title">首次释放清单</div>
+                      <div class="cv-item-title">{{ releaseConfirmed ? '待释放清单' : '首次释放清单' }}</div>
                       <div class="cv-desc mt-1">
-                        第一次打开先核对即将释放的作品，不想释放的可以逐条去掉，确认后才开始自动执行
+                        {{
+                          releaseConfirmed
+                            ? '当前符合条件、将在后续轮次自动释放的作品，不想释放的可以点「保留本地」'
+                            : '第一次打开先核对即将释放的作品，不想释放的可以点「保留本地」。确认后 Cirvel 每小时检查一次，最晚一小时内开始执行'
+                        }}
                       </div>
                     </div>
                     <VChip
@@ -1364,7 +1470,7 @@ defineExpose({
                     </div>
                     <template v-else-if="activeReleaseItems.length > 0">
                       <VVirtualScroll
-                        :items="visibleReleaseItems"
+                        :items="activeReleaseItems"
                         :item-height="58"
                         max-height="380"
                         class="cv-release-list"
@@ -1392,29 +1498,12 @@ defineExpose({
                                 class="cv-release-remove-btn"
                                 @click="excludeReleaseItem(item.group_id)"
                               >
-                                去掉
+                                保留本地
                               </button>
                             </div>
                           </div>
                         </template>
                       </VVirtualScroll>
-
-                      <div v-if="hiddenReleaseCount > 0 || showAllReleaseItems" class="cv-release-more">
-                        <VBtn
-                          color="default"
-                          size="small"
-                          variant="text"
-                          block
-                          @click="showAllReleaseItems = !showAllReleaseItems"
-                        >
-                          {{
-                            showAllReleaseItems
-                              ? `收起，只看前 ${RELEASE_COLLAPSE_LIMIT} 部`
-                              : `显示全部（其余 ${hiddenReleaseCount} 部）`
-                          }}
-                          <VIcon :icon="showAllReleaseItems ? 'mdi-chevron-up' : 'mdi-chevron-down'" size="16" end />
-                        </VBtn>
-                      </div>
                     </template>
                     <div v-else class="cv-desc">
                       当前没有立即释放的作品，确认后会在后续作品做种满 {{ draft.releaseLocalMinDays }} 天时自动执行
@@ -1440,7 +1529,7 @@ defineExpose({
                         variant="text"
                         @click="restoreExcludedReleaseItems"
                       >
-                        恢复已去掉的 {{ excludedReleaseCount }} 项
+                        恢复已保留本地的 {{ excludedReleaseCount }} 项
                       </VBtn>
                     </div>
 
@@ -1450,7 +1539,7 @@ defineExpose({
                         color="default"
                         size="small"
                         variant="text"
-                        @click="showReleaseChecklist = false"
+                        @click="closeReleaseChecklist"
                       >
                         收起
                       </VBtn>
@@ -1462,22 +1551,42 @@ defineExpose({
                         :disabled="loadingReleasePreview || Boolean(releasePreviewError)"
                         @click="confirmEnableReleaseLocal"
                       >
-                        {{ releaseConfirmed ? '重新确认' : '确认并开始自动释放' }}
+                        {{ releaseConfirmed ? '确认更新清单' : '确认并开始自动释放' }}
                       </VBtn>
                     </div>
                   </div>
                 </div>
 
-                <!-- 已确认开启后不再默认展开清单，只留「已开始自动释放」与「重新核对」入口 -->
+                <!-- 已确认开启后保持收起，只留「已开始自动释放」与「重新核对」入口 -->
                 <div v-else class="cv-setting-row cv-setting-row--nested">
                   <div class="cv-setting-row__copy">
                     <div class="cv-item-title">已开始自动释放</div>
                     <div class="cv-desc mt-1">
-                      符合条件的作品会在做种满 {{ draft.releaseLocalMinDays }} 天后自动释放本地
+                      符合条件的作品会在做种满 {{ draft.releaseLocalMinDays }} 天后自动释放本地，Cirvel 每小时检查一次
                     </div>
                   </div>
                   <VBtn color="default" size="small" variant="tonal" @click="openReleaseChecklist">重新核对</VBtn>
                 </div>
+
+                <!-- 已有设为「保留本地」的影视时展示数量与全部恢复入口 -->
+                <template v-if="keptLocalCount > 0">
+                  <VDivider />
+                  <div class="cv-setting-row cv-setting-row--nested">
+                    <div class="cv-setting-row__copy">
+                      <div class="cv-item-title cv-num">已保留本地 {{ keptLocalCount }} 部</div>
+                      <div class="cv-desc mt-1">这些作品当前不会自动释放，全部恢复后将在下轮检查重新进入候选清单</div>
+                    </div>
+                    <VBtn
+                      color="default"
+                      size="small"
+                      variant="tonal"
+                      :loading="restoringKeptLocal"
+                      @click="handleRestoreKeptLocal"
+                    >
+                      全部恢复
+                    </VBtn>
+                  </div>
+                </template>
               </div>
             </VExpandTransition>
 
@@ -1529,7 +1638,7 @@ defineExpose({
           </VCard>
         </section>
 
-        <!-- 4. 用 MoviePilot 发通知（仅保留后台已实现的入库通知与发测试） -->
+        <!-- 4. 用 MoviePilot 发通知（入库、播放、故障三个独立开关与测试发送） -->
         <section class="cv-group" aria-label="用 MoviePilot 发通知">
           <div class="cv-group-head">
             <span class="cv-group-title">用 MoviePilot 发通知</span>
@@ -1541,10 +1650,30 @@ defineExpose({
                 <label for="cv-notify-library" class="cv-item-title cv-setting-label">入库通知</label>
                 <div class="cv-desc mt-1">
                   电影和剧集入库就绪时经 MoviePilot 发通知，同一季多集自动合并。与 Cirvel
-                  面板通知各自独立，两边都开会收到两条。打开后可关掉「媒体库服务器通知」
+                  面板通知各自独立，两边都开会收到两条，装了同类插件可关掉其中一个
                 </div>
               </div>
               <VSwitch id="cv-notify-library" v-model="draft.ingestNotifyEnabled" color="primary" hide-details />
+            </div>
+
+            <VDivider />
+            <div class="cv-setting-row">
+              <div class="cv-setting-row__copy">
+                <label for="cv-notify-play" class="cv-item-title cv-setting-label">播放通知</label>
+                <div class="cv-desc mt-1">
+                  有人在 Plex 开始或停止播放时经 MoviePilot 发通知，媒体库、播放范围与排除人员共用 Cirvel 里的筛选
+                </div>
+              </div>
+              <VSwitch id="cv-notify-play" v-model="draft.playNotifyEnabled" color="primary" hide-details />
+            </div>
+
+            <VDivider />
+            <div class="cv-setting-row">
+              <div class="cv-setting-row__copy">
+                <label for="cv-notify-alert" class="cv-item-title cv-setting-label">故障通知</label>
+                <div class="cv-desc mt-1">Plex 掉线、网盘读取异常等服务故障时经 MoviePilot 发通知</div>
+              </div>
+              <VSwitch id="cv-notify-alert" v-model="draft.alertNotifyEnabled" color="primary" hide-details />
             </div>
 
             <VDivider />
@@ -1720,6 +1849,10 @@ defineExpose({
   gap: 0.5rem;
 }
 
+.cv-mapping-mobile-head {
+  display: none;
+}
+
 .cv-mapping-col {
   min-inline-size: 0;
 }
@@ -1879,12 +2012,6 @@ defineExpose({
   color: rgba(var(--v-theme-on-surface), var(--v-high-emphasis-opacity, 0.92));
 }
 
-.cv-release-more {
-  margin-block-start: 0.5rem;
-  padding-block-start: 0.5rem;
-  border-block-start: 1px solid var(--mp-border, rgba(var(--v-theme-on-surface), 0.1));
-}
-
 .cv-key-panel {
   display: flex;
   flex-wrap: wrap;
@@ -1928,31 +2055,29 @@ defineExpose({
   }
 
   .cv-mapping-row {
-    grid-template-columns: minmax(0, 1fr) auto;
-    padding: 0.625rem;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0.625rem;
+    padding: 0.75rem;
     border: 1px solid var(--mp-border, rgba(var(--v-theme-on-surface), 0.1));
     border-radius: var(--app-control-radius, 0.75rem);
     background: rgba(var(--v-theme-surface), 0.45);
   }
 
-  .cv-mapping-arrow {
+  .cv-mapping-mobile-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+  }
+
+  .cv-mapping-arrow,
+  .cv-mapping-remove {
     display: none;
   }
 
-  .cv-mapping-row > .cv-mapping-col {
-    grid-column: 1;
-    grid-row: 1;
-  }
-
-  .cv-mapping-row > .cv-mapping-remove {
-    grid-column: 2;
-    grid-row: 1;
-  }
-
   .cv-mapping-row > .cv-mapping-cloud-pair {
-    grid-column: 1 / -1;
-    grid-row: 2;
     grid-template-columns: minmax(0, 1fr);
+    gap: 0.625rem;
   }
 
   .cv-release-row {

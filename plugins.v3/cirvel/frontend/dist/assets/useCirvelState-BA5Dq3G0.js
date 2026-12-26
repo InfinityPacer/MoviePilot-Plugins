@@ -1,93 +1,5 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
-import { _ as _export_sfc, e as formatRelativeTime, b as formatBytes, o as optimizePosterUrl, g as formatClockTime, h as formatDayGroup, i as formatProxiedMediaUrl, s as subscribeCirvelStatusChanged, n as notifyCirvelStatusChanged, d as createCirvelApi } from './layout-CqIp_R-v.js';
-
-const {defineComponent:_defineComponent} = await importShared('vue');
-
-const {openBlock:_openBlock,createElementBlock:_createElementBlock,createCommentVNode:_createCommentVNode,normalizeClass:_normalizeClass,resolveComponent:_resolveComponent,createVNode:_createVNode,toDisplayString:_toDisplayString,createElementVNode:_createElementVNode} = await importShared('vue');
-
-const _hoisted_1 = {
-  key: 0,
-  class: "cv-poster-back",
-  "aria-hidden": "true"
-};
-const _hoisted_2 = ["aria-label"];
-const _hoisted_3 = ["src", "alt"];
-const _hoisted_4 = {
-  key: 1,
-  class: "cv-poster__placeholder",
-  "aria-hidden": "true"
-};
-const _hoisted_5 = {
-  key: 2,
-  class: "cv-poster__badge cv-num"
-};
-const {computed: computed$1,ref: ref$1,watch} = await importShared('vue');
-
-const _sfc_main = /* @__PURE__ */ _defineComponent({
-  __name: "MediaPoster",
-  props: {
-    kind: {},
-    src: { default: void 0 },
-    alt: {},
-    mediaType: { default: "movie" },
-    batchCount: { default: void 0 },
-    size: { default: "md" }
-  },
-  setup(__props) {
-    const props = __props;
-    const imageFailed = ref$1(false);
-    const isLandscape = ref$1(false);
-    watch(
-      () => props.src,
-      () => {
-        imageFailed.value = false;
-        isLandscape.value = false;
-      }
-    );
-    function handleImageLoad(event) {
-      const img = event.target;
-      if (!img || !img.naturalHeight) return;
-      isLandscape.value = img.naturalWidth > img.naturalHeight * 1.15;
-    }
-    const showRealPoster = computed$1(() => Boolean(props.src) && !imageFailed.value && props.kind !== "missing");
-    const isStackedMulti = computed$1(() => Boolean(props.batchCount && props.batchCount > 1));
-    const fallbackIcon = computed$1(() => {
-      if (props.kind === "batch") return "mdi-filmstrip-box-multiple";
-      if (props.kind === "release") return "mdi-harddisk";
-      return props.mediaType === "tv" ? "mdi-television-classic" : "mdi-filmstrip";
-    });
-    return (_ctx, _cache) => {
-      const _component_VIcon = _resolveComponent("VIcon");
-      return _openBlock(), _createElementBlock("div", {
-        class: _normalizeClass(["cv-poster-wrap", `cv-poster-wrap--${__props.size}`])
-      }, [
-        isStackedMulti.value ? (_openBlock(), _createElementBlock("div", _hoisted_1)) : _createCommentVNode("", true),
-        _createElementVNode("div", {
-          class: _normalizeClass(["cv-poster", [`cv-poster--${__props.size}`, { "cv-poster--tinted": __props.kind === "batch" || __props.kind === "release" }]]),
-          "aria-label": __props.alt
-        }, [
-          showRealPoster.value ? (_openBlock(), _createElementBlock("img", {
-            key: 0,
-            src: __props.src,
-            alt: __props.alt,
-            class: _normalizeClass(["cv-poster__img", { "cv-poster__img--landscape": isLandscape.value }]),
-            loading: "lazy",
-            onLoad: handleImageLoad,
-            onError: _cache[0] || (_cache[0] = ($event) => imageFailed.value = true)
-          }, null, 42, _hoisted_3)) : (_openBlock(), _createElementBlock("div", _hoisted_4, [
-            _createVNode(_component_VIcon, {
-              icon: fallbackIcon.value,
-              size: __props.size === "sm" ? 16 : 20
-            }, null, 8, ["icon", "size"])
-          ])),
-          isStackedMulti.value && __props.batchCount ? (_openBlock(), _createElementBlock("span", _hoisted_5, _toDisplayString(__props.batchCount), 1)) : _createCommentVNode("", true)
-        ], 10, _hoisted_2)
-      ], 2);
-    };
-  }
-});
-
-const MediaPoster = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-e2119c41"]]);
+import { f as formatRelativeTime, a as formatBytes, o as optimizePosterUrl, b as formatClockTime, c as formatDayGroup, d as formatProxiedMediaUrl, s as subscribeCirvelStatusChanged, n as notifyCirvelStatusChanged, e as createCirvelApi } from './layout-CjVcP_H6.js';
 
 const WAITING_CATEGORIES = /* @__PURE__ */ new Set([
   "downloader_offline",
@@ -95,7 +7,6 @@ const WAITING_CATEGORIES = /* @__PURE__ */ new Set([
   "cloud_rate_limit",
   "torrent_active"
 ]);
-const SEVEN_DAYS_SEC = 7 * 86400;
 function resolvePendingGroup(source, item) {
   if (source === "transfer_refresh" || source === "plexmatch") return "decision";
   if (WAITING_CATEGORIES.has(item.category)) return "waiting";
@@ -112,20 +23,30 @@ function stripPlexmatchTitleSuffix(title) {
   }
   return title;
 }
+function normalizeSeasonSeparator(title) {
+  const idx = title.lastIndexOf(" 第 ");
+  if (idx <= 0 || !title.endsWith(" 季")) return title;
+  const left = title.slice(0, idx).trimEnd();
+  if (!left || left.endsWith("·")) return title;
+  return `${left} · ${title.slice(idx + 1)}`;
+}
 function splitTrailingYear(rawTitle, existingYear) {
   const trimmed = rawTitle.trim();
-  if (existingYear) return { title: trimmed, year: existingYear };
+  if (existingYear) return { title: normalizeSeasonSeparator(trimmed), year: existingYear };
   if (trimmed.length > 7 && trimmed.endsWith(")")) {
     const openIdx = trimmed.lastIndexOf("(");
     if (openIdx > 0) {
       const candidate = trimmed.slice(openIdx + 1, -1).trim();
       if (/^(19|20)\d{2}$/.test(candidate)) {
         const cleanTitle = trimmed.slice(0, openIdx).trim();
-        if (cleanTitle) return { title: cleanTitle, year: Number(candidate) };
+        if (cleanTitle) return { title: normalizeSeasonSeparator(cleanTitle), year: Number(candidate) };
       }
     }
   }
-  return { title: trimmed };
+  return { title: normalizeSeasonSeparator(trimmed) };
+}
+function normalizeInlineBytePrecision(text) {
+  return text.replace(/\b(\d{1,6})\.(\d)0 (KB|MB|GB)\b/g, "$1.$2 $3").replace(/\b(\d{1,6})\.00 (KB|MB|GB)\b/g, "$1 $2");
 }
 function extractArrivalSpec(summary, mediaType) {
   const trimmed = summary.trim();
@@ -201,14 +122,16 @@ function mapAttentionItem(item, source, smallMap, nowMs) {
     effectiveSource = "release_local";
   }
   const { meta, metaIsPath } = buildPendingMeta(item, small);
+  const stripped = stripPlexmatchTitleSuffix(item.title);
+  const { title, year } = splitTrailingYear(stripped, item.year ?? small?.year ?? null);
   return {
     id: item.item_id,
     source: effectiveSource,
     category: item.category,
     group: resolvePendingGroup(effectiveSource, item),
-    title: stripPlexmatchTitleSuffix(item.title),
-    subtitle: small?.year ? String(small.year) : void 0,
-    reason: item.reason,
+    title,
+    subtitle: year ? String(year) : void 0,
+    reason: normalizeInlineBytePrecision(item.reason),
     meta,
     metaIsPath,
     timeLabel: formatRelativeTime(item.created_at, nowMs),
@@ -220,10 +143,19 @@ function mapAttentionItem(item, source, smallMap, nowMs) {
   };
 }
 function resolveActivityVisualKind(act) {
-  if (act.kind === "release_local") return "release";
+  if (act.kind === "server_alert") return "alert";
   if (act.poster) return "poster";
   if (act.item_count > 1) return "batch";
+  if (act.kind === "release_local") return "release";
   return "missing";
+}
+function isRedundantKeptNote(note, summary, act) {
+  if (act.kept_torrents.length > 0) return false;
+  if (summary.includes(note)) return true;
+  if (act.kind === "release_local" && note.includes("保持原样") && summary.includes("播放记录")) {
+    return true;
+  }
+  return false;
 }
 function mapCleanupActivity(act, nowMs) {
   const removed = [];
@@ -256,6 +188,7 @@ function mapCleanupActivity(act, nowMs) {
       label: act.removed_dirs.length === 1 ? `已移走空文件夹 ${act.removed_dirs[0]}` : `已移走 ${act.removed_dirs.length} 个空文件夹`
     });
   }
+  const summary = normalizeInlineBytePrecision(act.summary);
   const kept = [];
   for (const torrent of act.kept_torrents) {
     kept.push({
@@ -265,10 +198,11 @@ function mapCleanupActivity(act, nowMs) {
     });
   }
   for (const note of act.kept_notes) {
-    if (note.trim()) {
+    const cleanNote = note.trim();
+    if (cleanNote && !isRedundantKeptNote(cleanNote, summary, act)) {
       kept.push({
         kind: "kept",
-        label: note.trim()
+        label: cleanNote
       });
     }
   }
@@ -276,7 +210,9 @@ function mapCleanupActivity(act, nowMs) {
   if (act.kind === "library_new") detailHeading = "入库详情";
   else if (act.kind === "cloud_delete") detailHeading = "已删除网盘文件";
   else if (act.kind === "release_local") detailHeading = "已释放本地";
+  else if (act.kind === "server_alert") detailHeading = "故障说明";
   const { title, year } = splitTrailingYear(act.title, act.year);
+  const showBatchCount = act.item_count > 1 && (act.kind === "library_new" || act.media_type === "tv" || !act.poster);
   return {
     id: act.activity_id,
     kind: act.kind,
@@ -288,10 +224,10 @@ function mapCleanupActivity(act, nowMs) {
     mediaType: act.media_type ?? void 0,
     visualKind: resolveActivityVisualKind(act),
     posterUrl: optimizePosterUrl(act.poster),
-    backdropUrl: act.backdrop ?? (act.kind === "library_new" ? act.poster ?? void 0 : void 0),
-    batchCount: act.item_count > 1 ? act.item_count : void 0,
+    backdropUrl: act.backdrop ?? void 0,
+    batchCount: showBatchCount ? act.item_count : void 0,
     freedLabel: act.freed_bytes > 0 ? formatBytes(act.freed_bytes) : void 0,
-    summary: act.summary,
+    summary,
     removed,
     kept,
     detailHeading
@@ -306,15 +242,19 @@ function mapSubscribeActivity(act, nowMs) {
       meta: `共 ${act.episodes.length} 集`
     });
   }
+  const { title, year } = splitTrailingYear(act.title, act.year ?? null);
+  const posterUrl = optimizePosterUrl(act.poster);
   return {
     id: act.activity_id,
     kind: "subscribe_backfill",
     dayGroup: formatDayGroup(act.completed_at, nowMs),
     timeLabel: formatClockTime(act.completed_at),
     completedAt: act.completed_at,
-    title: act.title,
+    title,
+    year,
     mediaType: "tv",
-    visualKind: "missing",
+    visualKind: posterUrl ? "poster" : "missing",
+    posterUrl,
     summary: act.summary,
     removed,
     kept: [],
@@ -326,7 +266,7 @@ function mapNewArrivals(activities, nowMs) {
   for (const act of activities) {
     if (act.kind !== "library_new") continue;
     const { title, year } = splitTrailingYear(act.title, act.year);
-    const rawBackdrop = act.backdrop || act.poster;
+    const rawBackdrop = act.backdrop ?? void 0;
     const stageMedia = formatProxiedMediaUrl(rawBackdrop, "stage");
     const cardMedia = formatProxiedMediaUrl(rawBackdrop, "card");
     items.push({
@@ -348,46 +288,54 @@ function mapNewArrivals(activities, nowMs) {
   items.sort((a, b) => b.completedAt - a.completedAt);
   return items;
 }
-function resolveHeroStats(status, nowMs) {
-  if (status.stats) {
+function resolveHeroStats(status) {
+  const raw = status.stats;
+  if (!raw) {
     return {
-      weekAddedTitles: Math.max(0, status.stats.week_added_titles),
-      weekFreedBytes: Math.max(0, status.stats.week_freed_bytes),
-      weekCleanedCount: Math.max(0, status.stats.week_cleaned_count),
-      totalFreedBytes: Math.max(0, status.stats.total_freed_bytes),
-      totalCleanedCount: Math.max(0, status.stats.total_cleaned_count),
-      since: status.stats.since ?? null
+      weekAddedTitles: 0,
+      weekFreedBytes: 0,
+      weekCleanedCount: 0,
+      totalFreedBytes: 0,
+      totalCleanedCount: 0,
+      since: null
     };
   }
-  const cutoff = nowMs / 1e3 - SEVEN_DAYS_SEC;
-  let weekAddedTitles = 0;
-  let weekFreedBytes = 0;
-  let weekCleanedCount = 0;
-  let totalFreedBytes = 0;
-  let totalCleanedCount = 0;
-  let earliest = null;
-  for (const act of status.linked_cleanup.recent_activities) {
-    if (earliest === null || act.completed_at < earliest) earliest = act.completed_at;
-    const isRecent = act.completed_at >= cutoff;
-    if (act.kind === "library_new") {
-      if (isRecent) weekAddedTitles += Math.max(1, act.item_count);
-    } else {
-      totalCleanedCount += 1;
-      totalFreedBytes += Math.max(0, act.freed_bytes);
-      if (isRecent) {
-        weekCleanedCount += 1;
-        weekFreedBytes += Math.max(0, act.freed_bytes);
+  return {
+    weekAddedTitles: Math.max(0, raw.week_added_titles),
+    weekFreedBytes: Math.max(0, raw.week_freed_bytes),
+    weekCleanedCount: Math.max(0, raw.week_cleaned_count),
+    totalFreedBytes: Math.max(0, raw.total_freed_bytes),
+    totalCleanedCount: Math.max(0, raw.total_cleaned_count),
+    since: raw.since && raw.since > 0 ? raw.since : null
+  };
+}
+function buildServerNotices(status) {
+  if (!status.servers || status.servers.length === 0) {
+    return [
+      {
+        id: "plex-not-configured",
+        tone: "warning",
+        message: "MoviePilot 尚未配置 Plex 媒体服务器，请先到系统设置添加 Plex，再配合 Cirvel 同步与清理"
       }
+    ];
+  }
+  const notices = [];
+  for (const srv of status.servers) {
+    if (srv.error) {
+      notices.push({
+        id: `plex-err:${srv.name}`,
+        tone: "warning",
+        message: `Plex 服务器「${srv.name}」无法连接或令牌无效，${srv.error}`
+      });
+    } else if (srv.libraries_error) {
+      notices.push({
+        id: `plex-lib:${srv.name}`,
+        tone: "warning",
+        message: `Plex 服务器「${srv.name}」媒体库读取失败，${srv.libraries_error}`
+      });
     }
   }
-  return {
-    weekAddedTitles,
-    weekFreedBytes,
-    weekCleanedCount,
-    totalFreedBytes,
-    totalCleanedCount,
-    since: earliest
-  };
+  return notices;
 }
 function mapCirvelStatusToViewModel(status, nowMs = Date.now()) {
   const smallMap = /* @__PURE__ */ new Map();
@@ -419,13 +367,15 @@ function mapCirvelStatusToViewModel(status, nowMs = Date.now()) {
   return {
     enabled: status.enabled,
     hostCompatWarning: !status.host_compat.history_deleted_supported && status.host_compat.message ? status.host_compat.message : void 0,
+    serverNotices: buildServerNotices(status),
     connection: {
       connected: status.connection.connected,
       lastMessageRelative,
       serverName,
       pluginKey: status.connection.plugin_key
     },
-    stats: resolveHeroStats(status, nowMs),
+    stats: resolveHeroStats(status),
+    keptLocalCount: Math.max(0, status.release_local.kept_local_count ?? 0),
     newArrivals: mapNewArrivals(status.linked_cleanup.recent_activities, nowMs),
     pendingItems: mergedPending,
     activities: mergedActivities
@@ -434,6 +384,7 @@ function mapCirvelStatusToViewModel(status, nowMs = Date.now()) {
 function createEmptyStatusViewModel() {
   return {
     enabled: true,
+    serverNotices: [],
     connection: {
       connected: false,
       pluginKey: ""
@@ -446,6 +397,7 @@ function createEmptyStatusViewModel() {
       totalCleanedCount: 0,
       since: null
     },
+    keptLocalCount: 0,
     newArrivals: [],
     pendingItems: [],
     activities: []
@@ -558,7 +510,9 @@ function useCirvelStatus(getApi, getPluginId, getToast) {
       if (false) ;
       const result = await cirvelApi.decideReleaseSmall(groupId, action);
       if (result.ok) {
-        getToast()?.success?.(result.message);
+        getToast()?.success?.(
+          result.message || (action === "force_release" ? "已开始释放本地文件" : "已保留本地，不再自动释放")
+        );
         await fetchStatus({ silent: true });
         notifyCirvelStatusChanged();
       } else {
@@ -589,4 +543,4 @@ function useCirvelStatus(getApi, getPluginId, getToast) {
   };
 }
 
-export { MediaPoster as M, createEmptyStatusViewModel as c, useCirvelStatus as u };
+export { createEmptyStatusViewModel as c, useCirvelStatus as u };

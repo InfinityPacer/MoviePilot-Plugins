@@ -27,9 +27,13 @@ const props = withDefaults(
     /** 弹窗内嵌使用 outlined 卡片避免双层无边框融合；独立全页直接用宿主默认 VCard。 */
     nestedInDialog?: boolean
     showSettingsEntry?: boolean
-    /** 整页首屏舞台已展示连接态与新入库一排时，下方不再重复展示。 */
+    /** 独立全页开启桌面两栏（左宽「替你做的」、右窄「等你决定」；无待办时左栏占满）。 */
+    twoColumn?: boolean
+    /** 整页首屏舞台已展示连接态、新入库一排、未连接引导与异常态时，下方不再重复展示。 */
     hideConnectionBar?: boolean
     hideNewArrivals?: boolean
+    hideOnboarding?: boolean
+    hideErrorState?: boolean
   }>(),
   {
     api: () => ({}),
@@ -37,8 +41,11 @@ const props = withDefaults(
     pluginId: 'Cirvel',
     nestedInDialog: false,
     showSettingsEntry: true,
+    twoColumn: false,
     hideConnectionBar: false,
     hideNewArrivals: false,
+    hideOnboarding: false,
+    hideErrorState: false,
   },
 )
 
@@ -47,7 +54,9 @@ const emit = defineEmits<{
   refreshed: []
 }>()
 
-const DECISION_COLLAPSE_LIMIT = 6
+const ACTIVITY_INITIAL_LIMIT = 8
+const ACTIVITY_PAGE_STEP = 24
+const WAITING_INITIAL_LIMIT = 10
 
 const theme = useTheme()
 const display = useDisplay()
@@ -74,6 +83,8 @@ const {
 
 const showAllDecisions = ref(false)
 const waitingExpanded = ref(false)
+const showAllWaiting = ref(false)
+const activityLimit = ref(ACTIVITY_INITIAL_LIMIT)
 const expandedActivityIds = ref<string[]>([])
 const revealOnboardingKey = ref(false)
 const keyCopied = ref(false)
@@ -81,14 +92,40 @@ let copyTimer: ReturnType<typeof setTimeout> | undefined
 
 const cardVariant = computed(() => (props.nestedInDialog ? 'flat' : 'elevated'))
 const cardClass = computed(() => (props.nestedInDialog ? 'border' : ''))
+
+const decisionCollapseLimit = computed(() => (props.twoColumn ? 3 : 6))
 const visibleDecisionItems = computed(() => {
-  if (showAllDecisions.value || decisionItems.value.length <= DECISION_COLLAPSE_LIMIT) {
+  if (showAllDecisions.value || decisionItems.value.length <= decisionCollapseLimit.value) {
     return decisionItems.value
   }
-  return decisionItems.value.slice(0, DECISION_COLLAPSE_LIMIT)
+  return decisionItems.value.slice(0, decisionCollapseLimit.value)
 })
 const hiddenDecisionCount = computed(() => Math.max(0, decisionItems.value.length - visibleDecisionItems.value.length))
+const hasReleaseConfirmDecision = computed(() => decisionItems.value.some(item => item.category === 'release_confirm'))
+
+const visibleWaitingItems = computed(() => {
+  if (showAllWaiting.value || waitingItems.value.length <= WAITING_INITIAL_LIMIT) {
+    return waitingItems.value
+  }
+  return waitingItems.value.slice(0, WAITING_INITIAL_LIMIT)
+})
+const hiddenWaitingCount = computed(() => Math.max(0, waitingItems.value.length - visibleWaitingItems.value.length))
 const hasAnyPending = computed(() => decisionItems.value.length > 0 || waitingItems.value.length > 0)
+
+const showInlineArrivals = computed(
+  () => !props.hideNewArrivals && snapshot.value.connection.connected && snapshot.value.newArrivals.length > 0,
+)
+const inlineArrivals = computed(() => snapshot.value.newArrivals.slice(0, 8))
+
+const filteredActivities = computed<ActivityViewItem[]>(() =>
+  snapshot.value.activities.filter(item => item.kind !== 'library_new'),
+)
+
+const visibleActivities = computed<ActivityViewItem[]>(() => filteredActivities.value.slice(0, activityLimit.value))
+const hiddenActivityCount = computed(() =>
+  Math.max(0, filteredActivities.value.length - visibleActivities.value.length),
+)
+const isActivitiesExpanded = computed(() => activityLimit.value > ACTIVITY_INITIAL_LIMIT)
 
 interface ActivityDayGroup {
   day: string
@@ -98,10 +135,7 @@ interface ActivityDayGroup {
 const groupedActivities = computed<ActivityDayGroup[]>(() => {
   const groups: ActivityDayGroup[] = []
   const byDay = new Map<string, ActivityDayGroup>()
-  const source = props.hideNewArrivals
-    ? snapshot.value.activities.filter(item => item.kind !== 'library_new')
-    : snapshot.value.activities
-  for (const item of source) {
+  for (const item of visibleActivities.value) {
     let group = byDay.get(item.dayGroup)
     if (!group) {
       group = { day: item.dayGroup, items: [] }
@@ -113,6 +147,9 @@ const groupedActivities = computed<ActivityDayGroup[]>(() => {
   return groups
 })
 
+const activitiesHeading = computed(() => '替你做的')
+const posterSize = computed<'md' | 'lg'>(() => (props.twoColumn && !isNarrow.value ? 'lg' : 'md'))
+
 const connectionMessageHint = computed(() => formatLastMessageText(snapshot.value.connection.lastMessageRelative))
 
 const displayOnboardingKey = computed(() => {
@@ -122,7 +159,7 @@ const displayOnboardingKey = computed(() => {
 })
 
 function formatActivityTitle(item: ActivityViewItem): string {
-  const limit = isNarrow.value ? 36 : 80
+  const limit = isNarrow.value ? 34 : 76
   return item.year ? clampTitleBeforeYear(item.title, limit) : item.title
 }
 
@@ -143,11 +180,23 @@ function toggleActivity(item: ActivityViewItem) {
   }
 }
 
+function showMoreActivities() {
+  if (hiddenActivityCount.value <= ACTIVITY_PAGE_STEP) {
+    activityLimit.value = filteredActivities.value.length
+  } else {
+    activityLimit.value += ACTIVITY_PAGE_STEP
+  }
+}
+
+function collapseActivities() {
+  activityLimit.value = ACTIVITY_INITIAL_LIMIT
+}
+
 async function handleCopyOnboardingKey() {
   if (!snapshot.value.connection.pluginKey) return
   const ok = await copyToClipboard(snapshot.value.connection.pluginKey)
   if (!ok) {
-    bridge.getToast()?.error?.('未能访问剪贴板，请展开后手动复制')
+    bridge.getToast()?.error?.('未能访问剪贴板，请显示后手动复制')
     return
   }
   keyCopied.value = true
@@ -220,6 +269,7 @@ defineExpose({
   activeDecisionCount,
   isLoading,
   isError,
+  errorMessage,
 })
 </script>
 
@@ -227,7 +277,7 @@ defineExpose({
   <div class="cv-status-panel">
     <!-- 加载中骨架 -->
     <div v-if="isLoading" class="cv-stack" aria-busy="true" aria-label="正在读取插件状态">
-      <VCard :variant="cardVariant" :class="['pa-3', cardClass]">
+      <VCard v-if="!props.hideConnectionBar" :variant="cardVariant" :class="['pa-3', cardClass]">
         <VSkeletonLoader type="text" />
       </VCard>
       <VCard :variant="cardVariant" :class="['pa-2', cardClass]">
@@ -235,8 +285,13 @@ defineExpose({
       </VCard>
     </div>
 
-    <!-- 读取失败 -->
-    <VCard v-else-if="isError" :variant="cardVariant" :class="['pa-8 text-center', cardClass]" role="alert">
+    <!-- 读取失败（整页已由首屏舞台呈现时不再重复铺大卡片） -->
+    <VCard
+      v-else-if="isError && !props.hideErrorState"
+      :variant="cardVariant"
+      :class="['pa-8 text-center', cardClass]"
+      role="alert"
+    >
       <VAvatar color="error" variant="tonal" size="52" rounded="lg" class="mb-4">
         <VIcon icon="mdi-server-network-off" size="26" />
       </VAvatar>
@@ -248,7 +303,7 @@ defineExpose({
     </VCard>
 
     <!-- 正常 / 待办 / 首次安装 -->
-    <div v-else class="cv-stack">
+    <div v-else-if="!isError" class="cv-stack">
       <!-- 插件已停用提示 -->
       <VAlert v-if="!snapshot.enabled" type="info" variant="tonal" density="compact" class="text-body-2">
         <div class="cv-alert-inline">
@@ -268,6 +323,18 @@ defineExpose({
       <!-- 宿主版本不兼容提醒 -->
       <VAlert v-if="snapshot.hostCompatWarning" type="warning" variant="tonal" density="compact" class="text-body-2">
         {{ snapshot.hostCompatWarning }}
+      </VAlert>
+
+      <!-- Plex 未配置、令牌失效或媒体库读取失败提示 -->
+      <VAlert
+        v-for="notice in snapshot.serverNotices"
+        :key="notice.id"
+        :type="notice.tone"
+        variant="tonal"
+        density="compact"
+        class="text-body-2"
+      >
+        {{ notice.message }}
       </VAlert>
 
       <!-- 1. 与 Cirvel 的连接（弹窗态保留；整页已由首屏舞台呈现） -->
@@ -294,9 +361,9 @@ defineExpose({
         </span>
       </VCard>
 
-      <!-- 首次安装引导（未收到过消息） -->
+      <!-- 首次安装引导（弹窗态显示；整页已融合进首屏舞台下沿三步卡片） -->
       <VCard
-        v-else-if="!snapshot.connection.connected"
+        v-else-if="!snapshot.connection.connected && !props.hideOnboarding"
         :variant="cardVariant"
         :class="['pa-5', cardClass]"
         aria-label="连接 Cirvel 引导"
@@ -322,24 +389,23 @@ defineExpose({
                 <div class="cv-key-box__actions">
                   <VBtn
                     v-if="snapshot.connection.pluginKey"
-                    :aria-label="revealOnboardingKey ? '隐藏密钥' : '显示密钥'"
                     color="default"
-                    icon
                     size="small"
                     variant="text"
                     @click="revealOnboardingKey = !revealOnboardingKey"
                   >
-                    <VIcon :icon="revealOnboardingKey ? 'mdi-eye-off-outline' : 'mdi-eye-outline'" size="18" />
+                    <VIcon :icon="revealOnboardingKey ? 'mdi-eye-off-outline' : 'mdi-eye-outline'" size="16" start />
+                    {{ revealOnboardingKey ? '隐藏' : '显示' }}
                   </VBtn>
                   <VBtn
                     color="primary"
                     size="small"
-                    variant="flat"
+                    variant="tonal"
                     :disabled="!snapshot.connection.pluginKey"
                     @click="handleCopyOnboardingKey"
                   >
                     <VIcon :icon="keyCopied ? 'mdi-check' : 'mdi-content-copy'" size="15" start />
-                    {{ keyCopied ? '已复制' : '复制密钥' }}
+                    {{ keyCopied ? '已复制' : '复制' }}
                   </VBtn>
                 </div>
               </div>
@@ -382,110 +448,78 @@ defineExpose({
         </div>
       </VCard>
 
-      <!-- 2. 待办（联动清理、整理后刷新、.plexmatch、释放本地合并展示） -->
-      <section v-if="hasAnyPending" id="cv-pending-anchor" class="cv-section" aria-label="要处理的事">
-        <!-- 第一组：要你决定 -->
-        <div v-if="decisionItems.length > 0" class="cv-subsection">
-          <div class="cv-section-head">
-            <div class="cv-section-head__left">
-              <h2 class="cv-section-title">要你决定</h2>
-              <VChip size="x-small" variant="tonal" color="warning" class="cv-num font-weight-bold">
-                {{ activeDecisionCount }}
-              </VChip>
-            </div>
-            <span class="cv-meta cv-hide-xs">确认前不会自动删除文件</span>
-          </div>
-
-          <VCard :variant="cardVariant" :class="cardClass">
-            <template v-for="(item, idx) in visibleDecisionItems" :key="item.id">
-              <VDivider v-if="idx > 0" />
-
-              <article class="cv-pending-row">
-                <VAvatar :color="getPendingRenderSpec(item).tone" variant="tonal" size="34" rounded="lg" class="mt-1">
-                  <VIcon :icon="getPendingRenderSpec(item).icon" size="18" />
-                </VAvatar>
-
-                <div class="cv-pending-row__body">
-                  <div class="cv-pending-row__title">
-                    <span class="cv-item-title">{{ item.title }}</span><template v-if="item.subtitle"
-                      >{{ ' ' }}<span class="cv-meta cv-num">{{ item.subtitle }}</span></template
-                    >
-                  </div>
-                  <div class="cv-desc mt-1">{{ item.reason }}</div>
-                  <div class="cv-meta cv-num mt-1">
-                    <span v-if="item.meta" :class="{ 'cv-mono': item.metaIsPath }">
-                      <template v-for="(part, pIdx) in splitBreakablePath(item.meta)" :key="pIdx"
-                        >{{ part }}<wbr
-                      /></template>
-                    </span>
-                    <span v-if="item.meta && item.timeLabel" aria-hidden="true"> · </span>
-                    <span>{{ item.timeLabel }}</span>
-                  </div>
-                </div>
-
-                <div class="cv-pending-row__actions">
-                  <VBtn
-                    v-for="action in getPendingRenderSpec(item).actions"
-                    :key="action.id"
-                    :color="
-                      action.variant === 'tonal' ? 'primary' : action.variant === 'danger-text' ? 'error' : 'default'
-                    "
-                    :variant="action.variant === 'tonal' ? 'tonal' : 'text'"
-                    size="small"
-                    :loading="busyIds.includes(item.id)"
-                    :disabled="busyIds.includes(item.id)"
-                    @click="handlePendingAction(item, action.id)"
-                  >
-                    {{ action.label }}
-                  </VBtn>
-                </div>
-              </article>
-            </template>
-
-            <template v-if="hiddenDecisionCount > 0 || showAllDecisions">
-              <VDivider />
-              <div class="pa-2 text-center">
-                <VBtn color="default" variant="text" size="small" block @click="showAllDecisions = !showAllDecisions">
-                  {{ showAllDecisions ? '收起部分待办' : `展开其余 ${hiddenDecisionCount} 项` }}
-                  <VIcon :icon="showAllDecisions ? 'mdi-chevron-up' : 'mdi-chevron-down'" size="16" end />
-                </VBtn>
-              </div>
-            </template>
-          </VCard>
+      <!-- 弹窗态最近入库横图条：与整页首屏保持同一套横版 16:9 剧照语言，避免入库横图塞进竖框 -->
+      <section v-if="showInlineArrivals" class="cv-section" aria-label="最近入库">
+        <div class="cv-section-head">
+          <h2 class="cv-section-title">最近入库</h2>
         </div>
-
-        <!-- 第二组：等条件恢复，会自动继续（默认收成一行） -->
-        <VCard v-if="waitingItems.length > 0" :variant="cardVariant" :class="cardClass">
-          <button
-            type="button"
-            class="cv-waiting-toggle"
-            :aria-expanded="waitingExpanded"
-            @click="waitingExpanded = !waitingExpanded"
-          >
-            <div class="cv-waiting-toggle__left">
-              <VIcon icon="mdi-clock-outline" size="18" class="text-medium-emphasis" />
-              <span class="cv-desc cv-num">
-                {{
-                  waitingExpanded
-                    ? `等条件恢复，会自动继续（${activeWaitingCount} 项）`
-                    : `${activeWaitingCount} 项在等，会自动继续`
-                }}
+        <div class="cv-inline-arrivals">
+          <div v-for="item in inlineArrivals" :key="item.id" class="cv-inline-arrival-card">
+            <div class="cv-inline-arrival-card__media">
+              <img
+                v-if="item.cardBackdropUrl"
+                :src="item.cardBackdropUrl"
+                :alt="item.title"
+                class="cv-inline-arrival-card__img"
+                loading="lazy"
+              />
+              <div v-else class="cv-inline-arrival-card__empty" aria-hidden="true">
+                <VIcon
+                  :icon="
+                    item.itemCount && item.itemCount > 1
+                      ? 'mdi-filmstrip-box-multiple'
+                      : item.mediaType === 'tv'
+                        ? 'mdi-television-classic'
+                        : 'mdi-filmstrip'
+                  "
+                  size="22"
+                />
+              </div>
+              <span v-if="item.itemCount && item.itemCount > 1" class="cv-inline-arrival-card__badge cv-num">
+                {{ item.itemCount }} 部
               </span>
+              <span v-else-if="item.mediaType === 'tv'" class="cv-inline-arrival-card__badge">剧集</span>
+              <div class="cv-inline-arrival-card__scrim" aria-hidden="true" />
+              <div class="cv-inline-arrival-card__overlay">
+                <div class="cv-inline-arrival-card__title">
+                  <span class="cv-inline-arrival-card__name">{{ item.title }}</span>
+                  <span v-if="item.year" class="cv-inline-arrival-card__year cv-num">{{ item.year }}</span>
+                </div>
+                <div class="cv-inline-arrival-card__spec">{{ item.specLabel }}</div>
+              </div>
             </div>
-            <VIcon
-              icon="mdi-chevron-down"
-              size="18"
-              class="cv-chevron text-medium-emphasis"
-              :class="{ 'cv-chevron--open': waitingExpanded }"
-            />
-          </button>
+          </div>
+        </div>
+      </section>
 
-          <VExpandTransition>
-            <div v-show="waitingExpanded">
-              <template v-for="item in waitingItems" :key="item.id">
-                <VDivider />
+      <!-- 主内容区：桌面整页左宽「替你做的」+ 右窄「等你决定」（无待办时左栏占满），手机与弹窗单栏且待办在前 -->
+      <div
+        v-if="hasAnyPending || snapshot.connection.connected || filteredActivities.length > 0"
+        class="cv-main-grid"
+        :class="{
+          'cv-main-grid--split': props.twoColumn && hasAnyPending,
+          'cv-main-grid--two-col': props.twoColumn,
+        }"
+      >
+        <!-- 待办栏：DOM 居前保障手机端优先展示，桌面双栏时由 grid-area 置右 -->
+        <section v-if="hasAnyPending" id="cv-pending-anchor" class="cv-section cv-area-pending" aria-label="等你决定">
+          <!-- 第一组：等你决定 -->
+          <div v-if="decisionItems.length > 0" class="cv-subsection">
+            <div class="cv-section-head">
+              <div class="cv-section-head__left">
+                <h2 class="cv-section-title">等你决定</h2>
+                <VChip size="x-small" variant="tonal" color="warning" class="cv-num font-weight-bold">
+                  {{ activeDecisionCount }}
+                </VChip>
+              </div>
+              <span v-if="hasReleaseConfirmDecision" class="cv-meta cv-hide-xs">确认前不会自动删除文件</span>
+            </div>
 
-                <article class="cv-pending-row">
+            <VCard :variant="cardVariant" :class="cardClass">
+              <template v-for="(item, idx) in visibleDecisionItems" :key="item.id">
+                <VDivider v-if="idx > 0" />
+
+                <article class="cv-pending-row" :class="{ 'cv-pending-row--compact': props.twoColumn }">
                   <VAvatar :color="getPendingRenderSpec(item).tone" variant="tonal" size="34" rounded="lg" class="mt-1">
                     <VIcon :icon="getPendingRenderSpec(item).icon" size="18" />
                   </VAvatar>
@@ -512,7 +546,9 @@ defineExpose({
                     <VBtn
                       v-for="action in getPendingRenderSpec(item).actions"
                       :key="action.id"
-                      :color="action.variant === 'tonal' ? 'primary' : 'default'"
+                      :color="
+                        action.variant === 'tonal' ? 'primary' : action.variant === 'danger-text' ? 'error' : 'default'
+                      "
                       :variant="action.variant === 'tonal' ? 'tonal' : 'text'"
                       size="small"
                       :loading="busyIds.includes(item.id)"
@@ -524,148 +560,271 @@ defineExpose({
                   </div>
                 </article>
               </template>
-            </div>
-          </VExpandTransition>
-        </VCard>
-      </section>
 
-      <!-- 3. 最近动态（清理、删网盘、释放、入库、订阅补集按天排在一起） -->
-      <section
-        v-if="snapshot.connection.connected || groupedActivities.length > 0"
-        class="cv-section"
-        aria-label="最近动态"
-      >
-        <div class="cv-section-head">
-          <h2 class="cv-section-title">最近动态</h2>
-          <span v-if="groupedActivities.length > 0" class="cv-meta cv-hide-xs">有明细的条目可点开查看</span>
-        </div>
-
-        <VCard
-          v-if="groupedActivities.length === 0"
-          :variant="cardVariant"
-          :class="['pa-8 text-center text-medium-emphasis', cardClass]"
-        >
-          <VIcon icon="mdi-history" size="24" class="mb-2" />
-          <div class="cv-desc">最近还没有入库、清理或释放记录</div>
-        </VCard>
-
-        <div v-else class="cv-day-groups">
-          <div v-for="group in groupedActivities" :key="group.day" class="cv-day-group">
-            <div class="cv-group-title px-1 cv-num">{{ group.day }}</div>
-            <VCard :variant="cardVariant" :class="cardClass">
-              <template v-for="(item, idx) in group.items" :key="item.id">
-                <VDivider v-if="idx > 0" />
-                <div>
-                  <component
-                    :is="hasActivityDetail(item) ? 'button' : 'div'"
-                    :type="hasActivityDetail(item) ? 'button' : undefined"
-                    class="cv-activity-trigger"
-                    :class="{ 'cv-activity-trigger--static': !hasActivityDetail(item) }"
-                    :aria-expanded="hasActivityDetail(item) ? isActivityExpanded(item.id) : undefined"
-                    @click="toggleActivity(item)"
-                  >
-                    <MediaPoster
-                      :kind="item.visualKind"
-                      :src="item.posterUrl"
-                      :alt="item.title"
-                      :media-type="item.mediaType"
-                      :batch-count="item.batchCount"
-                      size="md"
-                    />
-
-                    <div class="cv-activity-copy">
-                      <div class="cv-activity-title-line">
-                        <span class="cv-item-title">{{ formatActivityTitle(item) }}</span><template v-if="item.year"
-                          >{{ ' ' }}<span class="cv-meta cv-num cv-activity-year">{{ item.year }}</span></template
-                        ><VChip
-                          v-if="item.freedLabel"
-                          size="x-small"
-                          variant="tonal"
-                          color="primary"
-                          class="cv-num cv-activity-chip"
-                        >
-                          {{ item.freedLabel }}
-                        </VChip>
-                      </div>
-                      <div class="cv-desc mt-1">{{ item.summary }}</div>
-                    </div>
-
-                    <div class="cv-activity-trailing">
-                      <span class="cv-meta cv-num">{{ item.timeLabel }}</span>
-                      <VIcon
-                        v-if="hasActivityDetail(item)"
-                        icon="mdi-chevron-down"
-                        size="18"
-                        class="cv-chevron text-medium-emphasis"
-                        :class="{ 'cv-chevron--open': isActivityExpanded(item.id) }"
-                      />
-                    </div>
-                  </component>
-
-                  <VExpandTransition v-if="hasActivityDetail(item)">
-                    <div v-show="isActivityExpanded(item.id)" class="cv-activity-detail">
-                      <VDivider />
-                      <div class="cv-activity-detail__inner">
-                        <div v-if="item.removed.length > 0" class="cv-detail-block">
-                          <div class="cv-group-title">{{ item.detailHeading || '已清理' }}</div>
-                          <ul class="cv-detail-list">
-                            <li v-for="(entry, eIdx) in item.removed" :key="eIdx" class="cv-detail-row">
-                              <VIcon
-                                :icon="detailIcon(entry.kind)"
-                                size="15"
-                                class="cv-detail-row__icon text-medium-emphasis"
-                              />
-                              <span
-                                v-if="isPathLikeDetail(entry.kind) || entry.kind === 'torrent'"
-                                class="cv-detail-row__text"
-                                :class="isPathLikeDetail(entry.kind) ? 'cv-mono cv-meta' : 'cv-desc'"
-                              >
-                                <template v-for="(part, pIdx) in splitBreakablePath(entry.label)" :key="pIdx"
-                                  >{{ part }}<wbr
-                                /></template>
-                              </span>
-                              <span v-else class="cv-detail-row__text cv-desc">{{ entry.label }}</span>
-                              <span v-if="entry.meta" class="cv-meta cv-num cv-no-shrink">
-                                {{ entry.meta }}
-                              </span>
-                            </li>
-                          </ul>
-                        </div>
-
-                        <div v-if="item.kept.length > 0" class="cv-detail-block">
-                          <div class="cv-group-title">
-                            {{ item.removed.length === 0 ? '未清理原因' : '已保留与原因' }}
-                          </div>
-                          <ul class="cv-detail-list">
-                            <li v-for="(entry, kIdx) in item.kept" :key="kIdx" class="cv-detail-row">
-                              <VIcon
-                                icon="mdi-shield-check-outline"
-                                size="15"
-                                color="success"
-                                class="cv-detail-row__icon"
-                              />
-                              <div class="cv-detail-row__text">
-                                <div class="cv-item-title cv-detail-kept-title">
-                                  <template v-for="(part, pIdx) in splitBreakablePath(entry.label)" :key="pIdx"
-                                    >{{ part }}<wbr
-                                  /></template>
-                                </div>
-                                <div v-if="entry.reason" class="cv-desc mt-1">
-                                  {{ entry.reason }}
-                                </div>
-                              </div>
-                            </li>
-                          </ul>
-                        </div>
-                      </div>
-                    </div>
-                  </VExpandTransition>
+              <template v-if="hiddenDecisionCount > 0 || showAllDecisions">
+                <VDivider />
+                <div class="pa-2 text-center">
+                  <VBtn color="default" variant="text" size="small" block @click="showAllDecisions = !showAllDecisions">
+                    {{ showAllDecisions ? '收起部分待办' : `展开其余 ${hiddenDecisionCount} 项` }}
+                    <VIcon :icon="showAllDecisions ? 'mdi-chevron-up' : 'mdi-chevron-down'" size="16" end />
+                  </VBtn>
                 </div>
               </template>
             </VCard>
           </div>
-        </div>
-      </section>
+
+          <!-- 第二组：等条件恢复，会自动继续（默认收成一行，展开超过 10 条分段折叠） -->
+          <VCard v-if="waitingItems.length > 0" :variant="cardVariant" :class="cardClass">
+            <button
+              type="button"
+              class="cv-waiting-toggle"
+              :aria-expanded="waitingExpanded"
+              @click="waitingExpanded = !waitingExpanded"
+            >
+              <div class="cv-waiting-toggle__left">
+                <VIcon icon="mdi-clock-outline" size="18" class="text-medium-emphasis" />
+                <span class="cv-desc cv-num">
+                  {{
+                    waitingExpanded
+                      ? `等条件恢复，会自动继续（${activeWaitingCount} 项）`
+                      : `${activeWaitingCount} 项在等，会自动继续`
+                  }}
+                </span>
+              </div>
+              <VIcon
+                icon="mdi-chevron-down"
+                size="18"
+                class="cv-chevron text-medium-emphasis"
+                :class="{ 'cv-chevron--open': waitingExpanded }"
+              />
+            </button>
+
+            <VExpandTransition>
+              <div v-show="waitingExpanded">
+                <template v-for="item in visibleWaitingItems" :key="item.id">
+                  <VDivider />
+
+                  <article class="cv-pending-row" :class="{ 'cv-pending-row--compact': props.twoColumn }">
+                    <VAvatar
+                      :color="getPendingRenderSpec(item).tone"
+                      variant="tonal"
+                      size="34"
+                      rounded="lg"
+                      class="mt-1"
+                    >
+                      <VIcon :icon="getPendingRenderSpec(item).icon" size="18" />
+                    </VAvatar>
+
+                    <div class="cv-pending-row__body">
+                      <div class="cv-pending-row__title">
+                        <span class="cv-item-title">{{ item.title }}</span><template v-if="item.subtitle"
+                          >{{ ' ' }}<span class="cv-meta cv-num">{{ item.subtitle }}</span></template
+                        >
+                      </div>
+                      <div class="cv-desc mt-1">{{ item.reason }}</div>
+                      <div class="cv-meta cv-num mt-1">
+                        <span v-if="item.meta" :class="{ 'cv-mono': item.metaIsPath }">
+                          <template v-for="(part, pIdx) in splitBreakablePath(item.meta)" :key="pIdx"
+                            >{{ part }}<wbr
+                          /></template>
+                        </span>
+                        <span v-if="item.meta && item.timeLabel" aria-hidden="true"> · </span>
+                        <span>{{ item.timeLabel }}</span>
+                      </div>
+                    </div>
+
+                    <div class="cv-pending-row__actions">
+                      <VBtn
+                        v-for="action in getPendingRenderSpec(item).actions"
+                        :key="action.id"
+                        :color="action.variant === 'tonal' ? 'primary' : 'default'"
+                        :variant="action.variant === 'tonal' ? 'tonal' : 'text'"
+                        size="small"
+                        :loading="busyIds.includes(item.id)"
+                        :disabled="busyIds.includes(item.id)"
+                        @click="handlePendingAction(item, action.id)"
+                      >
+                        {{ action.label }}
+                      </VBtn>
+                    </div>
+                  </article>
+                </template>
+
+                <template v-if="hiddenWaitingCount > 0 || showAllWaiting">
+                  <VDivider />
+                  <div class="pa-2 text-center">
+                    <VBtn color="default" variant="text" size="small" block @click="showAllWaiting = !showAllWaiting">
+                      {{ showAllWaiting ? '收起到前 10 项' : `展开其余 ${hiddenWaitingCount} 项` }}
+                      <VIcon :icon="showAllWaiting ? 'mdi-chevron-up' : 'mdi-chevron-down'" size="16" end />
+                    </VBtn>
+                  </div>
+                </template>
+              </div>
+            </VExpandTransition>
+          </VCard>
+        </section>
+
+        <!-- 动态栏：清理、删网盘、释放、补订阅与故障按天分组；整页中不再重复新片一排 -->
+        <section
+          v-if="snapshot.connection.connected || filteredActivities.length > 0"
+          class="cv-section cv-area-activities"
+          :aria-label="activitiesHeading"
+        >
+          <div class="cv-section-head">
+            <h2 class="cv-section-title">{{ activitiesHeading }}</h2>
+            <span v-if="groupedActivities.length > 0" class="cv-meta cv-hide-xs">有明细的条目可点开查看</span>
+          </div>
+
+          <VCard
+            v-if="groupedActivities.length === 0"
+            :variant="cardVariant"
+            :class="['pa-8 text-center text-medium-emphasis', cardClass]"
+          >
+            <VIcon icon="mdi-history" size="24" class="mb-2" />
+            <div class="cv-desc">
+              {{
+                props.hideNewArrivals ? '最近还没有联动清理、释放本地或补订阅记录' : '最近还没有入库、清理或释放记录'
+              }}
+            </div>
+          </VCard>
+
+          <div v-else class="cv-day-groups">
+            <div v-for="group in groupedActivities" :key="group.day" class="cv-day-group">
+              <div class="cv-group-title px-1 cv-num">{{ group.day }}</div>
+              <VCard :variant="cardVariant" :class="cardClass">
+                <template v-for="(item, idx) in group.items" :key="item.id">
+                  <VDivider v-if="idx > 0" />
+                  <div>
+                    <component
+                      :is="hasActivityDetail(item) ? 'button' : 'div'"
+                      :type="hasActivityDetail(item) ? 'button' : undefined"
+                      class="cv-activity-trigger"
+                      :class="{ 'cv-activity-trigger--static': !hasActivityDetail(item) }"
+                      :aria-expanded="hasActivityDetail(item) ? isActivityExpanded(item.id) : undefined"
+                      @click="toggleActivity(item)"
+                    >
+                      <MediaPoster
+                        :kind="item.visualKind"
+                        :src="item.posterUrl"
+                        :alt="item.title"
+                        :media-type="item.mediaType"
+                        :batch-count="item.batchCount"
+                        :size="posterSize"
+                      />
+
+                      <div class="cv-activity-copy">
+                        <div class="cv-activity-title-line">
+                          <span class="cv-item-title">{{ formatActivityTitle(item) }}</span><template v-if="item.year"
+                            >{{ ' ' }}<span class="cv-meta cv-num cv-activity-year">{{ item.year }}</span></template
+                          >
+                        </div>
+                        <div class="cv-desc mt-1">{{ item.summary }}</div>
+                      </div>
+
+                      <!-- 右侧大数字展示腾出空间，固定箭头槽位确保整列时间戳严格纵向对齐 -->
+                      <div class="cv-activity-trailing">
+                        <div class="cv-activity-metrics">
+                          <span v-if="item.freedLabel" class="cv-activity-freed cv-num">{{ item.freedLabel }}</span>
+                          <span class="cv-meta cv-num">{{ item.timeLabel }}</span>
+                        </div>
+                        <span class="cv-activity-chevron-slot" aria-hidden="true">
+                          <VIcon
+                            v-if="hasActivityDetail(item)"
+                            icon="mdi-chevron-down"
+                            size="18"
+                            class="cv-chevron text-medium-emphasis"
+                            :class="{ 'cv-chevron--open': isActivityExpanded(item.id) }"
+                          />
+                        </span>
+                      </div>
+                    </component>
+
+                    <VExpandTransition v-if="hasActivityDetail(item)">
+                      <div v-show="isActivityExpanded(item.id)" class="cv-activity-detail">
+                        <VDivider />
+                        <div
+                          class="cv-activity-detail__inner"
+                          :class="{ 'cv-activity-detail__inner--lg': posterSize === 'lg' }"
+                        >
+                          <div v-if="item.removed.length > 0" class="cv-detail-block">
+                            <div class="cv-group-title">{{ item.detailHeading || '已清理' }}</div>
+                            <ul class="cv-detail-list">
+                              <li v-for="(entry, eIdx) in item.removed" :key="eIdx" class="cv-detail-row">
+                                <VIcon
+                                  :icon="detailIcon(entry.kind)"
+                                  size="15"
+                                  class="cv-detail-row__icon text-medium-emphasis"
+                                />
+                                <span
+                                  v-if="isPathLikeDetail(entry.kind) || entry.kind === 'torrent'"
+                                  class="cv-detail-row__text"
+                                  :class="isPathLikeDetail(entry.kind) ? 'cv-mono cv-meta' : 'cv-desc'"
+                                >
+                                  <template v-for="(part, pIdx) in splitBreakablePath(entry.label)" :key="pIdx"
+                                    >{{ part }}<wbr
+                                  /></template>
+                                </span>
+                                <span v-else class="cv-detail-row__text cv-desc">{{ entry.label }}</span>
+                                <span v-if="entry.meta" class="cv-meta cv-num cv-no-shrink">
+                                  {{ entry.meta }}
+                                </span>
+                              </li>
+                            </ul>
+                          </div>
+
+                          <div v-if="item.kept.length > 0" class="cv-detail-block">
+                            <div class="cv-group-title">
+                              {{ item.removed.length === 0 ? '未清理原因' : '已保留与原因' }}
+                            </div>
+                            <ul class="cv-detail-list">
+                              <li v-for="(entry, kIdx) in item.kept" :key="kIdx" class="cv-detail-row">
+                                <VIcon
+                                  icon="mdi-shield-check-outline"
+                                  size="15"
+                                  color="success"
+                                  class="cv-detail-row__icon"
+                                />
+                                <div class="cv-detail-row__text">
+                                  <div class="cv-desc">
+                                    <template v-for="(part, pIdx) in splitBreakablePath(entry.label)" :key="pIdx"
+                                      >{{ part }}<wbr
+                                    /></template>
+                                  </div>
+                                  <div v-if="entry.reason" class="cv-meta mt-1">
+                                    {{ entry.reason }}
+                                  </div>
+                                </div>
+                              </li>
+                            </ul>
+                          </div>
+                        </div>
+                      </div>
+                    </VExpandTransition>
+                  </div>
+                </template>
+              </VCard>
+            </div>
+
+            <!-- 首屏默认最近 8 条，超量分段展开避免 200 条动态直接撑爆滚动高度 -->
+            <div v-if="hiddenActivityCount > 0 || isActivitiesExpanded" class="cv-activities-more">
+              <VBtn
+                v-if="hiddenActivityCount > 0"
+                color="default"
+                variant="tonal"
+                size="small"
+                @click="showMoreActivities"
+              >
+                展开更早动态（其余 {{ hiddenActivityCount }} 条）
+                <VIcon icon="mdi-chevron-down" size="16" end />
+              </VBtn>
+              <VBtn v-if="isActivitiesExpanded" color="default" variant="text" size="small" @click="collapseActivities">
+                收起到最近 {{ ACTIVITY_INITIAL_LIMIT }} 条
+                <VIcon icon="mdi-chevron-up" size="16" end />
+              </VBtn>
+            </div>
+          </div>
+        </section>
+      </div>
     </div>
   </div>
 </template>
@@ -694,6 +853,36 @@ defineExpose({
   display: flex;
   flex-direction: column;
   gap: 0.45rem;
+}
+
+/* 主体双栏容器：手机与弹窗默认一栏（待办在前），桌面宽屏时左宽「替你做的」+ 右窄「等你决定」 */
+.cv-main-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1.5rem;
+  min-inline-size: 0;
+}
+
+.cv-area-pending,
+.cv-area-activities {
+  min-inline-size: 0;
+}
+
+@container (width >= 960px) {
+  .cv-main-grid--split {
+    grid-template-areas: 'activities pending';
+    grid-template-columns: minmax(0, 1fr) minmax(21rem, 26.5rem);
+    align-items: start;
+    gap: 1.5rem;
+  }
+
+  .cv-main-grid--split .cv-area-activities {
+    grid-area: activities;
+  }
+
+  .cv-main-grid--split .cv-area-pending {
+    grid-area: pending;
+  }
 }
 
 .cv-alert-inline {
@@ -777,8 +966,8 @@ defineExpose({
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 0.5rem;
-  padding: 0.5rem 0.625rem 0.5rem 0.875rem;
+  gap: 0.625rem 0.75rem;
+  padding: 0.5625rem 0.625rem 0.5625rem 0.875rem;
   border: 1px solid var(--mp-border, rgba(var(--v-theme-on-surface), 0.12));
   border-radius: var(--app-control-radius, 0.75rem);
   background: var(--mp-muted, rgba(var(--v-theme-on-surface), 0.04));
@@ -796,10 +985,14 @@ defineExpose({
 .cv-key-box__actions,
 .cv-section-head__left,
 .cv-pending-row__actions,
-.cv-waiting-toggle__left,
-.cv-activity-trailing {
+.cv-waiting-toggle__left {
   display: flex;
   align-items: center;
+  gap: 0.375rem;
+}
+
+.cv-section-head__left,
+.cv-waiting-toggle__left {
   gap: 0.5rem;
 }
 
@@ -809,7 +1002,7 @@ defineExpose({
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 0.75rem;
+  gap: 0.5rem 0.75rem;
 }
 
 .cv-section-head {
@@ -822,6 +1015,18 @@ defineExpose({
   gap: 0.875rem;
   align-items: start;
   padding: 0.9375rem 1.125rem;
+}
+
+/* 桌面右侧窄栏内：按钮稳稳落在文案下方，长片名也不与按钮互相挤压 */
+.cv-pending-row--compact {
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 0.5rem 0.75rem;
+  padding: 0.9375rem 1rem;
+}
+
+.cv-pending-row--compact .cv-pending-row__actions {
+  grid-column: 2;
+  flex-wrap: wrap;
 }
 
 .cv-pending-row__body,
@@ -838,9 +1043,9 @@ defineExpose({
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 0.75rem;
+  gap: 0.875rem;
   inline-size: 100%;
-  padding: 0.8125rem 1.125rem;
+  padding: 0.875rem 1.125rem;
   border: 0;
   background: transparent;
   color: inherit;
@@ -851,6 +1056,7 @@ defineExpose({
 .cv-activity-trigger {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
 }
 
 .cv-activity-trigger--static {
@@ -871,9 +1077,36 @@ defineExpose({
   white-space: nowrap;
 }
 
-.cv-activity-chip {
-  margin-inline-start: 0.4rem;
-  vertical-align: text-bottom;
+.cv-activity-trailing {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex: 0 0 auto;
+}
+
+.cv-activity-metrics {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 0.15rem;
+  white-space: nowrap;
+}
+
+.cv-activity-freed {
+  color: rgba(var(--v-theme-on-surface), var(--v-high-emphasis-opacity, 0.94));
+  font-size: 1.0625rem;
+  font-weight: 600;
+  line-height: 1.2;
+  letter-spacing: -0.015em;
+}
+
+.cv-activity-chevron-slot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  inline-size: 1.125rem;
+  block-size: 1.125rem;
+  flex: 0 0 auto;
 }
 
 .cv-chevron {
@@ -893,6 +1126,10 @@ defineExpose({
   flex-direction: column;
   gap: 0.875rem;
   padding: 0.875rem 1.125rem 1rem 4.75rem;
+}
+
+.cv-activity-detail__inner--lg {
+  padding-inline-start: 5.25rem;
 }
 
 .cv-detail-block,
@@ -922,9 +1159,121 @@ defineExpose({
   overflow-wrap: break-word;
 }
 
-.cv-detail-kept-title {
-  font-size: var(--mp-text-subbody, 0.8125rem);
-  font-weight: 500;
+.cv-activities-more {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  padding-block-start: 0.25rem;
+}
+
+/* 弹窗态最近入库 16:9 横图卡轨道 */
+.cv-inline-arrivals {
+  display: flex;
+  gap: 0.75rem;
+  overflow-x: auto;
+  padding-block: 0.125rem 0.25rem;
+  scroll-snap-type: x proximity;
+  scrollbar-width: none;
+}
+
+.cv-inline-arrivals::-webkit-scrollbar {
+  display: none;
+}
+
+.cv-inline-arrival-card {
+  flex: 0 0 13.75rem;
+  overflow: hidden;
+  border: 1px solid var(--mp-border, rgba(var(--v-theme-on-surface), 0.12));
+  border-radius: 0.75rem;
+  background: oklch(0.17 0.014 220);
+  scroll-snap-align: start;
+}
+
+.cv-inline-arrival-card__media {
+  position: relative;
+  aspect-ratio: 16 / 9;
+  inline-size: 100%;
+  overflow: hidden;
+}
+
+.cv-inline-arrival-card__img {
+  display: block;
+  inline-size: 100%;
+  block-size: 100%;
+  object-fit: cover;
+  object-position: center 22%;
+}
+
+.cv-inline-arrival-card__empty {
+  display: grid;
+  inline-size: 100%;
+  block-size: 100%;
+  place-items: center;
+  padding-block-end: 1.75rem;
+  color: rgba(127, 214, 200, 0.65);
+}
+
+.cv-inline-arrival-card__badge {
+  position: absolute;
+  inset-block-start: 0.4rem;
+  inset-inline-end: 0.4rem;
+  z-index: 2;
+  padding: 0.1rem 0.4rem;
+  border-radius: 999px;
+  background: rgba(11, 15, 19, 0.74);
+  color: #ffffff;
+  font-size: 0.65rem;
+  font-weight: 600;
+}
+
+.cv-inline-arrival-card__scrim {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(180deg, transparent 28%, rgba(9, 13, 16, 0.5) 60%, rgba(9, 13, 16, 0.92) 100%);
+}
+
+.cv-inline-arrival-card__overlay {
+  position: absolute;
+  inset-inline: 0;
+  inset-block-end: 0;
+  z-index: 1;
+  padding: 0.45rem 0.625rem 0.5rem;
+}
+
+.cv-inline-arrival-card__title {
+  display: flex;
+  align-items: baseline;
+  gap: 0.35rem;
+  min-inline-size: 0;
+  color: #ffffff;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.cv-inline-arrival-card__name {
+  min-inline-size: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cv-inline-arrival-card__year {
+  flex: 0 0 auto;
+  color: rgba(235, 242, 242, 0.72);
+  font-size: 0.7rem;
+  font-weight: 400;
+}
+
+.cv-inline-arrival-card__spec {
+  margin-block-start: 0.1rem;
+  overflow: hidden;
+  color: rgba(235, 242, 242, 0.84);
+  font-size: 0.6875rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 @container (width <= 600px) {
@@ -935,14 +1284,31 @@ defineExpose({
   .cv-pending-row {
     grid-template-columns: auto minmax(0, 1fr);
     gap: 0.625rem 0.75rem;
+    padding: 0.875rem 0.9375rem;
   }
 
   .cv-pending-row__actions {
     grid-column: 2;
+    flex-wrap: wrap;
   }
 
-  .cv-activity-detail__inner {
+  .cv-activity-trigger {
+    gap: 0.75rem;
+    padding: 0.8125rem 0.9375rem;
+  }
+
+  .cv-activity-freed {
+    font-size: 0.9375rem;
+  }
+
+  .cv-activity-detail__inner,
+  .cv-activity-detail__inner--lg {
     padding: 0.8125rem 0.9375rem 0.9375rem;
+  }
+
+  .cv-key-box__actions {
+    inline-size: 100%;
+    justify-content: flex-end;
   }
 }
 </style>

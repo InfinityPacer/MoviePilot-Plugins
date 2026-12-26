@@ -114,7 +114,7 @@ function formatBytes(bytes) {
     value /= 1024;
     idx += 1;
   }
-  const decimals = value >= 100 ? 0 : value >= 10 ? 1 : 2;
+  const decimals = value >= 100 ? 0 : idx >= 3 ? 2 : 1;
   const fixed = formatTrimmedNumber(value, decimals);
   return `${fixed} ${units[idx]}`;
 }
@@ -217,6 +217,78 @@ function extractErrorMessage(error, fallback) {
   return fallback;
 }
 
+const {inject} = await importShared('vue');
+
+const PLUGIN_HOST_SDK_KEY = "moviepilot:sdk";
+const LEGACY_TOAST_KEY = "moviepilot:toast";
+const LEGACY_CONFIRM_KEY = "moviepilot:confirm";
+function useHostBridge(props) {
+  const injectedSdk = inject(PLUGIN_HOST_SDK_KEY, null);
+  const injectedToast = inject(LEGACY_TOAST_KEY, null);
+  const injectedConfirm = inject(LEGACY_CONFIRM_KEY, null);
+  function getSdk() {
+    return props.hostSdk ?? injectedSdk ?? null;
+  }
+  function getApi() {
+    return getSdk()?.api ?? props.api ?? null;
+  }
+  function getPluginId() {
+    return props.pluginId || getSdk()?.context?.pluginId || "Cirvel";
+  }
+  function getToast() {
+    return getSdk()?.ui?.toast ?? injectedToast ?? null;
+  }
+  async function confirm(options) {
+    const fn = getSdk()?.ui?.confirm ?? injectedConfirm;
+    if (typeof fn === "function") {
+      return Boolean(await fn(options));
+    }
+    return false;
+  }
+  async function openAppPage(navKey = "main") {
+    const pluginId = getPluginId();
+    const nav = getSdk()?.navigation;
+    if (nav?.push) {
+      await nav.push({ path: `/plugin-app/${pluginId}/${navKey}` });
+      return true;
+    }
+    return false;
+  }
+  return {
+    getSdk,
+    getApi,
+    getPluginId,
+    getToast,
+    confirm,
+    openAppPage
+  };
+}
+async function copyToClipboard(text) {
+  if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+    }
+  }
+  if (typeof document === "undefined") return false;
+  const textarea = document.createElement("textarea");
+  textarea.value = text;
+  textarea.setAttribute("readonly", "");
+  textarea.style.position = "fixed";
+  textarea.style.opacity = "0";
+  document.body.appendChild(textarea);
+  textarea.select();
+  let copied;
+  try {
+    copied = document.execCommand("copy");
+  } catch {
+    copied = false;
+  }
+  document.body.removeChild(textarea);
+  return copied;
+}
+
 function isEnvelope(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const record = value;
@@ -306,6 +378,7 @@ function createCirvelApi(getApi, getPluginId) {
       { group_id: groupId, action },
       "提交处理决定失败，请稍后重试"
     ),
+    restoreKeptReleaseLocal: () => callPost(`${basePath()}/release/restore-kept`, {}, "恢复保留本地项失败，请稍后重试"),
     backfillPlexmatch: () => callPost(`${basePath()}/plexmatch/backfill`, {}, "补全 .plexmatch 失败，请稍后重试"),
     sendTestNotification: () => callPost(`${basePath()}/notify/test`, {}, "发送测试通知失败，请稍后重试"),
     async getPluginConfig() {
@@ -340,76 +413,4 @@ function subscribeCirvelStatusChanged(listener) {
   return () => window.removeEventListener(STATUS_SYNC_EVENT, listener);
 }
 
-const {inject} = await importShared('vue');
-
-const PLUGIN_HOST_SDK_KEY = "moviepilot:sdk";
-const LEGACY_TOAST_KEY = "moviepilot:toast";
-const LEGACY_CONFIRM_KEY = "moviepilot:confirm";
-function useHostBridge(props) {
-  const injectedSdk = inject(PLUGIN_HOST_SDK_KEY, null);
-  const injectedToast = inject(LEGACY_TOAST_KEY, null);
-  const injectedConfirm = inject(LEGACY_CONFIRM_KEY, null);
-  function getSdk() {
-    return props.hostSdk ?? injectedSdk ?? null;
-  }
-  function getApi() {
-    return getSdk()?.api ?? props.api ?? null;
-  }
-  function getPluginId() {
-    return props.pluginId || getSdk()?.context?.pluginId || "Cirvel";
-  }
-  function getToast() {
-    return getSdk()?.ui?.toast ?? injectedToast ?? null;
-  }
-  async function confirm(options) {
-    const fn = getSdk()?.ui?.confirm ?? injectedConfirm;
-    if (typeof fn === "function") {
-      return Boolean(await fn(options));
-    }
-    return false;
-  }
-  async function openAppPage(navKey = "main") {
-    const pluginId = getPluginId();
-    const nav = getSdk()?.navigation;
-    if (nav?.push) {
-      await nav.push({ path: `/plugin-app/${pluginId}/${navKey}` });
-      return true;
-    }
-    return false;
-  }
-  return {
-    getSdk,
-    getApi,
-    getPluginId,
-    getToast,
-    confirm,
-    openAppPage
-  };
-}
-async function copyToClipboard(text) {
-  if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-    try {
-      await navigator.clipboard.writeText(text);
-      return true;
-    } catch {
-    }
-  }
-  if (typeof document === "undefined") return false;
-  const textarea = document.createElement("textarea");
-  textarea.value = text;
-  textarea.setAttribute("readonly", "");
-  textarea.style.position = "fixed";
-  textarea.style.opacity = "0";
-  document.body.appendChild(textarea);
-  textarea.select();
-  let copied;
-  try {
-    copied = document.execCommand("copy");
-  } catch {
-    copied = false;
-  }
-  document.body.removeChild(textarea);
-  return copied;
-}
-
-export { CirvelMark as C, _export_sfc as _, CirvelWordmark as a, formatBytes as b, copyToClipboard as c, createCirvelApi as d, formatRelativeTime as e, formatLastMessageText as f, formatClockTime as g, formatDayGroup as h, formatProxiedMediaUrl as i, formatTrimmedNumber as j, splitBytesValue as k, notifyCirvelStatusChanged as n, optimizePosterUrl as o, subscribeCirvelStatusChanged as s, useHostBridge as u };
+export { CirvelMark as C, _export_sfc as _, formatBytes as a, formatClockTime as b, formatDayGroup as c, formatProxiedMediaUrl as d, createCirvelApi as e, formatRelativeTime as f, CirvelWordmark as g, copyToClipboard as h, formatLastMessageText as i, formatTrimmedNumber as j, splitBytesValue as k, notifyCirvelStatusChanged as n, optimizePosterUrl as o, subscribeCirvelStatusChanged as s, useHostBridge as u };

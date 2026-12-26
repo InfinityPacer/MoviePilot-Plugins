@@ -202,15 +202,15 @@ export function useCirvelStatus(
       if (__CIRVEL_MOCK__) {
         await new Promise(resolve => setTimeout(resolve, 240))
         snapshot.value.pendingItems = snapshot.value.pendingItems.filter(entry => entry.id !== item.id)
-        getToast()?.success?.(
-          action === 'force_release' ? '已确认释放，等待下轮校验后执行' : '已保留本地，不再自动释放',
-        )
+        getToast()?.success?.(action === 'force_release' ? '已开始释放本地文件' : '已保留本地，不再自动释放')
         return
       }
 
       const result = await cirvelApi.decideReleaseSmall(groupId, action)
       if (result.ok) {
-        getToast()?.success?.(result.message)
+        getToast()?.success?.(
+          result.message || (action === 'force_release' ? '已开始释放本地文件' : '已保留本地，不再自动释放'),
+        )
         await fetchStatus({ silent: true })
         notifyCirvelStatusChanged()
       } else {

@@ -68,6 +68,7 @@ export interface DeleteSyncStatus {
 export interface AttentionItem {
   item_id: string
   title: string
+  year?: number | null
   category: AttentionCategory
   reason: string
   location: string | null
@@ -95,7 +96,7 @@ export interface CleanupTorrentRecord {
 
 /** 最近动态的动作来源（对应 schemas.RecentCleanupActivity.kind）。 */
 export type RecentActivityKind =
-  'plex_delete' | 'history_source_cleanup' | 'cloud_delete' | 'release_local' | 'library_new'
+  'plex_delete' | 'history_source_cleanup' | 'cloud_delete' | 'release_local' | 'library_new' | 'server_alert'
 
 /** 面向用户的「最近做了什么」后端条目。 */
 export interface RecentCleanupActivity {
@@ -274,6 +275,7 @@ export interface ReleaseLocalStatus {
   enabled: boolean
   confirmed: boolean
   min_seeding_days: number
+  kept_local_count: number
   active_jobs: unknown[]
   small_confirm_items: ReleaseSmallConfirmItem[]
 }
@@ -296,6 +298,8 @@ export interface SubscribeBackfillActivity {
   kind: 'subscribe_backfill'
   subscribe_id: number
   title: string
+  year?: number | null
+  poster?: string | null
   season: number | null
   episodes: number[]
   summary: string
@@ -326,9 +330,11 @@ export interface PlexMatchStatus {
   attention_items: AttentionItem[]
 }
 
-/** 经 MoviePilot 渠道发送入库通知的开关状态。 */
+/** 经 MoviePilot 渠道发送入库、播放与故障通知的开关状态。 */
 export interface IngestNotifyStatus {
   enabled: boolean
+  play_enabled: boolean
+  alert_enabled: boolean
 }
 
 /** 近 7 天与累计统计概况（对应 design-plugin-page.md 约定的 status.stats）。 */
@@ -370,6 +376,8 @@ export interface CirvelPluginConfig {
   subscribe_backfill_enabled: boolean
   plexmatch_enabled: boolean
   ingest_notify_enabled: boolean
+  play_notify_enabled: boolean
+  alert_notify_enabled: boolean
   protected_tags: string
   plugin_key?: string
   regenerate_key?: boolean
@@ -405,7 +413,7 @@ export interface PendingViewItem {
 }
 
 /** 动态条目在列表左侧展示的海报或视觉载体类型。 */
-export type ActivityVisualKind = 'poster' | 'missing' | 'batch' | 'release'
+export type ActivityVisualKind = 'poster' | 'missing' | 'batch' | 'release' | 'alert'
 
 /** 单条动态展开后的细目记录。 */
 export interface ActivityDetailEntry {
@@ -466,10 +474,18 @@ export interface CirvelHeroStats {
   since: number | null
 }
 
+/** Plex 媒体服务器未配置或令牌异常提示。 */
+export interface PlexServerNotice {
+  id: string
+  tone: 'info' | 'warning'
+  message: string
+}
+
 /** 状态页与首页小组件消费的完整视图模型。 */
 export interface CirvelStatusViewModel {
   enabled: boolean
   hostCompatWarning?: string
+  serverNotices: PlexServerNotice[]
   connection: {
     connected: boolean
     lastMessageRelative?: string
@@ -477,6 +493,7 @@ export interface CirvelStatusViewModel {
     pluginKey: string
   }
   stats: CirvelHeroStats
+  keptLocalCount: number
   newArrivals: NewArrivalItem[]
   pendingItems: PendingViewItem[]
   activities: ActivityViewItem[]
