@@ -562,12 +562,6 @@ class IngestNotifyStatus(BaseModel):
     enabled: bool = Field(default=False, description="入库通知开关状态")
 
 
-class NotifyTestRequest(BaseModel):
-    """插件设置页「发一条测试」接口的可选请求体。"""
-
-    sample: Literal["movie", "season", "summary"] = Field(default="movie", description="测试通知样例种类")
-
-
 class CirvelStatusData(BaseModel):
     plugin_version: str = Field(description="插件版本")
     enabled: bool = Field(description="插件是否启用")

@@ -572,7 +572,7 @@ def test_admin_only_routes_reject_regular_user_and_allow_admin() -> None:
                 ("POST", "/api/v1/plugin/Cirvel/tasks/retry", {"task_id": "t1"}),
                 ("POST", "/api/v1/plugin/Cirvel/tasks/ignore", {"task_id": "t1"}),
                 ("POST", "/api/v1/plugin/Cirvel/plexmatch/backfill", None),
-                ("POST", "/api/v1/plugin/Cirvel/notify/test", {"sample": "movie"}),
+                ("POST", "/api/v1/plugin/Cirvel/notify/test", None),
             ]
             for method, url, body in cases:
                 r_user = regular_client.request(method, url, json=body)
@@ -944,19 +944,33 @@ def test_hook_library_new_enqueues_backfill_and_records_ingest_activity() -> Non
             # 1. 未就绪时返回 503
             plugin._ready = False
             mv_ev = copy.deepcopy(samples["library_new_movie"])
-            mv_ev["Extra"]["notify"] = True
+            mv_ev["Extra"]["card"] = {
+                "kind": "movie",
+                "title": "星际穿越 (2014)",
+                "subtitle": "新增科幻电影 · 评分 8.5 · 2 小时 49 分",
+                "rows": [{"label": "画质", "value": "4K · 杜比视界 · HEVC"}],
+                "quotes": [],
+                "footer": "客厅 Plex",
+            }
             tv_ev = copy.deepcopy(samples["library_new_season"])
-            tv_ev["Extra"]["notify"] = True
+            tv_ev["Extra"]["card"] = {
+                "kind": "season",
+                "title": "神探夏洛克 · 第 1 季",
+                "subtitle": "新增第 1 至 3 集",
+                "rows": [{"label": "画质", "value": "1080p · H.264"}],
+                "quotes": [],
+                "footer": "客厅 Plex",
+            }
             assert _post_hook_multipart(client, mv_ev, headers=auth).status_code == 503
             plugin._ready = True
 
-            # 2. 电影入库（notify=True）：写入 kind=library_new 动态；重复 event_id 去重不重复写两条。
+            # 2. 电影入库（带 Extra.card）：写入 kind=library_new 动态；重复 event_id 去重不重复写两条。
             r_mv = _post_hook_multipart(client, mv_ev, headers=auth)
             assert r_mv.status_code == 200 and r_mv.json()["status"] == "accepted"
             r_mv_dup = _post_hook_multipart(client, mv_ev, headers=auth)
             assert r_mv_dup.status_code == 200 and r_mv_dup.json()["status"] == "accepted"
 
-            # 3. 剧集整季入库（notify=True）：入口立刻返回 200，后台线程自动补进订阅 [1, 2, 3] 并记一条「入库」动态。
+            # 3. 剧集整季入库（带 Extra.card）：入口立刻返回 200，后台线程自动补进订阅 [1, 2, 3] 并记一条「入库」动态。
             r_tv = _post_hook_multipart(client, tv_ev, headers=auth)
             assert r_tv.status_code == 200 and r_tv.json()["status"] == "accepted"
             assert _wait_until(lambda: repo.get(41).note == [1, 2, 3])
@@ -965,10 +979,9 @@ def test_hook_library_new_enqueues_backfill_and_records_ingest_activity() -> Non
             ingest_acts = [a for a in recent if a.kind == "library_new"]
             assert len(ingest_acts) == 2
             by_title = {a.title: a for a in ingest_acts}
-            assert "星际穿越" in by_title and by_title["星际穿越"].media_type == "movie"
-            assert "已入库到 客厅 Plex" in by_title["星际穿越"].summary
-            assert "神探夏洛克 第 1 季" in by_title and by_title["神探夏洛克 第 1 季"].media_type == "tv"
-            assert by_title["神探夏洛克 第 1 季"].item_count == 3
-            assert "新入库第 1 至 3 集" in by_title["神探夏洛克 第 1 季"].summary
+            assert "星际穿越 (2014)" in by_title and by_title["星际穿越 (2014)"].media_type == "movie"
+            assert "新增科幻电影" in by_title["星际穿越 (2014)"].summary and "4K · 杜比视界 · HEVC" in by_title["星际穿越 (2014)"].summary
+            assert "神探夏洛克 · 第 1 季" in by_title and by_title["神探夏洛克 · 第 1 季"].media_type == "tv"
+            assert "新增第 1 至 3 集" in by_title["神探夏洛克 · 第 1 季"].summary
         finally:
             plugin.stop_service()
