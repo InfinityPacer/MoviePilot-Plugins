@@ -15,6 +15,7 @@ AttentionCategory = Literal[
     "protected_tag",
     "cloud_ambiguous",
     "cloud_rate_limit",
+    "release_confirm",
     "manual_check",
 ]
 MediaTypeKind = Literal["movie", "tv"]
@@ -238,7 +239,7 @@ class RecentCleanupActivity(BaseModel):
     """面向用户的「最近做了什么」条目，同一次删除合成一条。"""
 
     activity_id: str = Field(description="动态唯一标识")
-    kind: Literal["plex_delete", "history_source_cleanup", "cloud_delete"] = Field(description="动作来源")
+    kind: Literal["plex_delete", "history_source_cleanup", "cloud_delete", "release_local"] = Field(description="动作来源")
     title: str = Field(description="片名或文件摘要")
     year: Optional[int] = Field(default=None, description="发行年份")
     media_type: Optional[MediaTypeKind] = Field(default=None, description="电影或剧集")
@@ -383,6 +384,120 @@ class CloudDeleteStatus(BaseModel):
     mappings: list[CloudPathMapping] = Field(default_factory=list, description="当前生效的目录对应列表")
 
 
+class ReleaseGroupFileSpec(BaseModel):
+    """释放本地组内的单个本地媒体文件及其对应 Plex STRM 版本。"""
+
+    history_id: int = Field(description="整理记录编号")
+    title: str = Field(description="展示名称")
+    local_mp_path: str = Field(description="MoviePilot 视角的本地媒体库路径")
+    local_plex_path: str = Field(description="Plex 视角的本地文件路径")
+    local_size: int = Field(ge=0, description="本地媒体库文件字节大小")
+    src_path: Optional[str] = Field(default=None, description="本地源文件路径（移动整理时为空）")
+    src_storage: str = Field(default="local", description="源存储标识")
+    mode: str = Field(default="link", description="整理方式")
+    downloader: Optional[str] = Field(default=None, description="记录关联下载器")
+    download_hash: Optional[str] = Field(default=None, description="记录关联种子哈希")
+    plex_server_name: str = Field(description="所属 Plex 服务器名称")
+    plex_server_id: str = Field(description="所属 Plex 服务器标识")
+    local_section_id: str = Field(description="本地版本所在 Plex 媒体库编号")
+    local_section_type: str = Field(description="本地版本所在媒体库类型")
+    local_rating_key: str = Field(description="本地版本条目编号")
+    local_plex_dir: str = Field(description="Plex 视角的本地文件所在目录")
+    strm_section_id: str = Field(description="STRM 版本所在 Plex 媒体库编号")
+    strm_section_type: str = Field(description="STRM 版本所在媒体库类型")
+    strm_rating_key: str = Field(description="STRM 版本条目编号")
+    strm_part_id: int = Field(gt=0, description="Plex 中 STRM 文件的 Part 编号")
+    strm_path: str = Field(description="Plex 中 STRM 路径")
+    strm_plex_size: Optional[int] = Field(default=None, description="Plex 已知的 STRM 内容大小")
+    cloud_checked_size: Optional[int] = Field(default=None, description="Cirvel 检查确认的网盘文件大小")
+    media_deleted: bool = Field(default=False, description="第 1 步本地媒体库视频是否已删除")
+    plex_local_gone: bool = Field(default=False, description="第 2 步是否已确认 Plex 移除本地版本且 STRM 仍在")
+    companions_cleaned: bool = Field(default=False, description="第 3 步附属文件与空目录是否已清理")
+
+
+class ReleaseJob(BaseModel):
+    """释放本地四步持久化任务：每一步先落盘再执行，重启后从当前阶段续做不重头不跳步。"""
+
+    job_id: str = Field(description="释放任务唯一标识")
+    group_id: str = Field(description="所属释放组标识")
+    title: str = Field(description="片名或剧集名称")
+    year: Optional[int] = Field(default=None, description="年份")
+    media_type: Optional[MediaTypeKind] = Field(default=None, description="电影或剧集")
+    poster: Optional[str] = Field(default=None, description="整理记录已有海报")
+    server_id: str = Field(description="所属 Plex 服务器标识")
+    server_name: str = Field(description="所属 Plex 服务器名称")
+    checked_at: int = Field(description="Cirvel 校验时间戳（Unix 秒）")
+    created_at: float = Field(description="建单时间戳")
+    phase: Literal["delete_media", "wait_plex", "cleanup_companions", "cleanup_source"] = Field(default="delete_media", description="当前执行阶段")
+    files: list[ReleaseGroupFileSpec] = Field(default_factory=list, description="本组全部待释放文件")
+    scan_sent_at: Optional[float] = Field(default=None, description="第 1 步局部扫描发出的时间戳")
+    last_scan_retry_at: Optional[float] = Field(default=None, description="最近一次补发扫描的时间戳")
+    source_cleanup_task_ids: list[str] = Field(default_factory=list, description="第 4 步关联的清理任务编号")
+    last_error: Optional[str] = Field(default=None, description="等待或重试说明")
+    retry_after: float = Field(default=0.0, description="下次推进时间戳")
+    freed_media_bytes: int = Field(default=0, ge=0, description="第 1/3 步已实际腾出的本地媒体库字节数")
+
+
+class ReleaseSmallConfirmItem(BaseModel):
+    """网盘文件比本地小时的待确认事项，供用户选择「仍然释放」或「保留本地」。"""
+
+    group_id: str = Field(description="释放组标识")
+    title: str = Field(description="片名或剧集名")
+    year: Optional[int] = Field(default=None, description="年份")
+    media_type: Optional[MediaTypeKind] = Field(default=None, description="电影或剧集")
+    poster: Optional[str] = Field(default=None, description="整理记录已有海报")
+    local_size: int = Field(ge=0, description="本地文件总字节大小")
+    cloud_size: int = Field(ge=0, description="网盘文件总字节大小")
+    checked_at: int = Field(description="Cirvel 检查时间戳")
+    strm_sizes: dict[str, int] = Field(default_factory=dict, description="按 strm_part_id 记录的网盘文件大小")
+    reason: str = Field(description="中文原因说明")
+    created_at: float = Field(description="记录时间戳")
+
+
+class ReleasePreviewGroup(BaseModel):
+    """释放本地首次清单或预览中的单个释放组（一个种子或单个无种子文件）。"""
+
+    group_id: str = Field(description="释放组标识")
+    title: str = Field(description="片名或剧集名")
+    year: Optional[int] = Field(default=None, description="发行年份")
+    media_type: Optional[MediaTypeKind] = Field(default=None, description="电影或剧集")
+    poster: Optional[str] = Field(default=None, description="整理记录已有海报")
+    item_count: int = Field(default=1, ge=1, description="包含视频文件数")
+    estimated_freed_bytes: int = Field(default=0, ge=0, description="预计可腾出空间（字节）")
+    seeding_days: Optional[float] = Field(default=None, description="当前做种或整理已满天数")
+    torrent_names: list[str] = Field(default_factory=list, description="关联种子名称")
+    files: list[str] = Field(default_factory=list, description="包含的本地媒体库路径列表")
+
+
+class ReleasePreviewData(BaseModel):
+    """释放本地首次清单预览响应（不访问网盘）。"""
+
+    enabled: bool = Field(default=False, description="释放本地开关是否开启")
+    confirmed: bool = Field(default=False, description="用户是否已确认过首次清单")
+    min_seeding_days: int = Field(default=7, ge=0, description="做种/整理满天数门槛")
+    total_groups: int = Field(default=0, ge=0, description="符合条件的总组数")
+    total_estimated_freed_bytes: int = Field(default=0, ge=0, description="合计预计可腾出字节数")
+    groups: list[ReleasePreviewGroup] = Field(default_factory=list, description="符合条件的待释放组清单")
+    skipped_notes: list[str] = Field(default_factory=list, description="部分条目未满足条件时的简要说明")
+
+
+class ReleaseSmallDecisionRequest(BaseModel):
+    """用户对网盘较小条目的决定：仍然释放或保留本地。"""
+
+    group_id: str = Field(description="释放组标识")
+    action: Literal["force_release", "keep_local"] = Field(description="用户操作")
+
+
+class ReleaseLocalStatus(BaseModel):
+    """释放本地运行状态、待确认事项与进行中任务。"""
+
+    enabled: bool = Field(default=False, description="释放本地开关状态")
+    confirmed: bool = Field(default=False, description="首次清单是否已确认")
+    min_seeding_days: int = Field(default=7, ge=0, description="做种/整理满天数门槛")
+    active_jobs: list[ReleaseJob] = Field(default_factory=list, description="执行中的释放本地任务")
+    small_confirm_items: list[ReleaseSmallConfirmItem] = Field(default_factory=list, description="等待确认网盘较小的条目")
+
+
 class HostCompatStatus(BaseModel):
     history_deleted_supported: bool = Field(description="宿主整理历史删除事件是否包含目标路径字段")
     message: Optional[str] = Field(default=None, description="不兼容时的升级提示")
@@ -397,3 +512,4 @@ class CirvelStatusData(BaseModel):
     delete_sync: DeleteSyncStatus = Field(default_factory=DeleteSyncStatus, description="整理历史删除保护状态")
     linked_cleanup: LinkedCleanupStatus = Field(default_factory=LinkedCleanupStatus, description="联动清理状态")
     cloud_delete: CloudDeleteStatus = Field(default_factory=CloudDeleteStatus, description="删网盘文件状态")
+    release_local: ReleaseLocalStatus = Field(default_factory=ReleaseLocalStatus, description="释放本地状态")

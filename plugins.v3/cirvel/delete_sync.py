@@ -624,6 +624,36 @@ class DeleteSyncManager:
         self._wake_worker()
         return True
 
+    def register_empty_dirs_for_cleanup(
+        self,
+        mp_dir: str,
+        dirs_to_remove: Sequence[str],
+        *,
+        mp_root: Optional[str] = None,
+        media_kind: Optional[MediaKind] = None,
+    ) -> bool:
+        """登记已清完附属文件的媒体库空文件夹，复用既有 Plex 局部扫描与安全 rmdir 流程。"""
+        norm_dir = normalize_posix_path(mp_dir)
+        cleaned_dirs = _sort_inner_to_outer([d for d in dirs_to_remove if normalize_posix_path(d)])
+        if not norm_dir or not cleaned_dirs:
+            return False
+        norm_root = normalize_posix_path(mp_root) if mp_root else None
+        now = self._clock()
+        with self._lock:
+            existing = self._pending.get(norm_dir)
+            if existing is None:
+                self._pending[norm_dir] = _PendingEntry(
+                    norm_dir, norm_root, cleaned_dirs, now, media_kind=media_kind
+                )
+            else:
+                self._reset_recreated_locked(existing, cleaned_dirs, now, norm_root, media_kind)
+            self._propagate_ancestors_locked(cleaned_dirs)
+            if self._first_unlocated_at is None:
+                self._first_unlocated_at = now
+            self._mark_dirty_locked()
+        self._wake_worker()
+        return True
+
     def _rmdir_entry(self, mp_dir: str, expected_gen: int, *, should_stop: Callable[[], bool]) -> bool:
         """在后台线程由内向外删除自建空文件夹；每次 rmdir 前均复核停止标志与代际号。"""
         if should_stop():

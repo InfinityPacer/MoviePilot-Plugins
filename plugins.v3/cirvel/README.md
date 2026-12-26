@@ -49,14 +49,21 @@
 | API | `GET /api/v1/plugin/Cirvel/cloud-mappings/candidates` | 获取 Plex 与网盘两边的可选目录列表（自动排除虚拟库），仅管理员可调用 |
 | API | `POST /api/v1/plugin/Cirvel/cloud-mappings/preview` | 用现有 STRM 样本试算网盘目录对应结果，仅管理员可调用 |
 | API | `PUT /api/v1/plugin/Cirvel/cloud-mappings` | 保存网盘目录对应并作废按旧对应记下的待办，仅管理员可调用 |
+| API | `POST /api/v1/plugin/Cirvel/release/list` | 供 Cirvel 拉取符合条件的释放本地待校验清单，使用 `X-Cirvel-Key` 请求头鉴权 |
+| API | `POST /api/v1/plugin/Cirvel/release/result` | 接收 Cirvel 返回的 STRM 校验结果并推进释放本地，使用 `X-Cirvel-Key` 请求头鉴权 |
+| API | `GET /api/v1/plugin/Cirvel/release/preview` | 查看释放本地首次清单与预计腾出空间（不访问网盘），仅管理员可调用 |
+| API | `POST /api/v1/plugin/Cirvel/release/confirm` | 确认首次释放本地清单后开启自动执行，仅管理员可调用 |
+| API | `POST /api/v1/plugin/Cirvel/release/confirm-small` | 对网盘版本较小的待释放项选择「仍然释放」或「保留本地」，仅管理员可调用 |
 
 ## 配置说明
 
 | 配置项 | 标识 | 类型 | 默认值 | 说明 | 备注 |
 | --- | --- | --- | --- | --- | --- |
 | 启用插件 | `enabled` | bool | `true` | 控制插件整体启停 | 首次安装默认开启，停用时对接接口返回 404 |
-| 联动清理 | `linked_cleanup_enabled` | bool | `false` | 控制接收 Plex 删除事件后的联动清理及历史页删源后的辅种收尾 | 默认关闭 |
+| 联动清理 | `linked_cleanup_enabled` | bool | `false` | 控制接收 Plex 删除事件后的联动清理、媒体库附属文件收拾及历史页删源后的辅种收尾 | 默认关闭 |
 | 同步删除网盘文件 | `cloud_delete_enabled` | bool | `false` | 在 Plex 删除 STRM 后按整理记录或已确认的目录对应删除网盘里的单个视频文件 | 默认关闭，只删命中的单个文件，不删网盘文件夹 |
+| 释放本地（只留 STRM） | `release_local_enabled` | bool | `false` | 本地视频做种满设定天数且网盘 STRM 经 Cirvel 确认可用后自动释放本地版本 | 默认关闭，首次开启需确认清单后才自动执行 |
+| 释放本地做种天数 | `release_local_min_days` | int | `7` | 种子做种满或无种子整理满多少天后纳入释放清单 | 默认 7 天 |
 | 插件密钥 | `plugin_key` | str | 自动生成 | 用于校验 Cirvel 请求头 `X-Cirvel-Key` | 只读展示，双击全选复制后填入 Cirvel |
 | 重新生成密钥 | `regenerate_key` | bool | `false` | 开启并保存后立即更换新密钥 | 更换后旧密钥立即失效，保存后自动复位 |
 | 保护标签 | `protected_tags` | str | `H&R` | 带有这些标签的种子及其文件不会被联动清理删除 | 多个标签用逗号分隔，留空表示不设保护标签 |

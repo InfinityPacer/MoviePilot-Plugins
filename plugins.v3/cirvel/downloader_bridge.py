@@ -51,7 +51,41 @@ class TorrentSnapshot:
     mapped_content_path: str
     tags: tuple[str, ...]
     is_never_completed: bool
+    seeding_seconds: Optional[float] = None
+    completed_at: Optional[float] = None
+    is_downloading: bool = False
     _files: Optional[list[TorrentFileEntry]] = field(default=None, repr=False)
+
+
+_QB_DOWNLOADING_STATES = frozenset({
+    "downloading", "metadl", "forceddl", "queueddl", "stalleddl", "allocating",
+    "checkingdl", "checkingup", "checkingresumedata", "error", "missingfiles",
+})
+_TR_DOWNLOADING_STATES = frozenset({"downloading", "download pending", "checking", "check pending"})
+
+
+def effective_seeding_seconds(torrent: TorrentSnapshot, *, now: float) -> Optional[float]:
+    """优先取下载器自记做种时长，取不到时用完成时间推算（Transmission），仍取不到返回 None。"""
+    if torrent.seeding_seconds is not None and torrent.seeding_seconds >= 0:
+        return float(torrent.seeding_seconds)
+    if torrent.completed_at is not None and torrent.completed_at > 0 and now >= torrent.completed_at:
+        return float(now - torrent.completed_at)
+    return None
+
+
+def _to_timestamp(val: Any) -> Optional[float]:
+    if isinstance(val, datetime):
+        ts = val.timestamp()
+        return ts if ts > 0 else None
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+        return float(val)
+    return None
+
+
+def _to_nonneg_float(val: Any) -> Optional[float]:
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and val >= 0:
+        return float(val)
+    return None
 
 
 def _field(obj: Any, *names: str) -> Any:
@@ -118,26 +152,39 @@ def _canonical_rel_path(dl_type: str, t_name: str, raw_save: str, raw_content: s
 
 
 def _parse_torrent(name: str, dl_type: str, service: ServiceInfo, raw: Any) -> Optional[TorrentSnapshot]:
+    seeding_seconds: Optional[float] = None
+    completed_at: Optional[float] = None
+    is_downloading = False
     if dl_type == "transmission":
         raw_hash = str(_tr_field(raw, "hashString", "hash_string", "hash") or "").strip()
         total_size = max(0, int(_tr_field(raw, "total_size", "totalSize") or 0))
         raw_save, raw_content = str(_tr_field(raw, "download_dir", "downloadDir") or ""), ""
-        has_done_time = _has_completed(_tr_field(raw, "done_date", "doneDate"))
+        completed_at = _to_timestamp(_tr_field(raw, "done_date", "doneDate"))
+        has_done_time = completed_at is not None
+        seeding_seconds = _to_nonneg_float(_tr_field(raw, "seconds_seeding", "secondsSeeding"))
         left_val, pct_val = _tr_field(raw, "left_until_done", "leftUntilDone"), _tr_field(raw, "percent_done", "percentDone")
         has_remaining = (int(left_val) > 0) if left_val is not None else (float(pct_val) < 1.0 if pct_val is not None else False)
+        status_str = str(_tr_field(raw, "status") or "").strip().lower()
+        err_code = int(_tr_field(raw, "error") or 0)
+        is_downloading = has_remaining or status_str in _TR_DOWNLOADING_STATES or err_code != 0
         tags = _split_tags(_tr_field(raw, "labels"))
     elif dl_type in {"qbittorrent", "rtorrent"}:
         raw_hash = str(_field(raw, "hash") or "").strip()
         total_size = max(0, int(_field(raw, "total_size", "size") or 0))
         raw_save, raw_content = str(_field(raw, "save_path") or ""), str(_field(raw, "content_path") or "")
         if dl_type == "qbittorrent":
-            has_done_time = _has_completed(_field(raw, "completion_on"))
+            completed_at = _to_timestamp(_field(raw, "completion_on"))
+            has_done_time = completed_at is not None
+            seeding_seconds = _to_nonneg_float(_field(raw, "seeding_time"))
             left_val, pct_val = _field(raw, "amount_left"), _field(raw, "progress")
             has_remaining = (int(left_val) > 0) if left_val is not None else (float(pct_val) < 1.0 if pct_val is not None else False)
+            state_str = str(_field(raw, "state") or "").strip().lower()
+            is_downloading = has_remaining or state_str in _QB_DOWNLOADING_STATES
         else:
             has_done_time = False
             comp_flag = _field(raw, "complete")
             has_remaining = (str(comp_flag) == "0") if comp_flag is not None else (int(_field(raw, "completed") or 0) < total_size)
+            is_downloading = has_remaining
         tags = _split_tags(_field(raw, "tags"))
     else:
         raise DownloaderQueryError(f"下载器「{name}」类型「{dl_type}」暂不支持联动清理")
@@ -153,7 +200,7 @@ def _parse_torrent(name: str, dl_type: str, service: ServiceInfo, raw: Any) -> O
         name, dl_type, thash, raw_hash, t_name, total_size, raw_save, raw_content,
         map_downloader_return_path(raw_save, downloader_name=name, service=service),
         map_downloader_return_path(raw_content, downloader_name=name, service=service),
-        tags, never_done,
+        tags, never_done, seeding_seconds, completed_at, is_downloading,
     )
 
 
