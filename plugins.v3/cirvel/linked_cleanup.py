@@ -454,6 +454,8 @@ class LinkedCleanupManager:
         data = as_mapping(event_data)
         now, hid = self._clock(), parse_optional_int(data.get("history_id"))
         dest = normalize_posix_path(str(data.get("dest") or ""))
+        ev_year = parse_optional_int(data.get("year"))
+        ev_poster = str(data.get("image") or "").strip() or None
         new_tasks: list[CleanupTask] = []
         if self.enabled and str(data.get("source_status") or "").strip().lower() in {"deleted", "already_missing"}:
             src = normalize_posix_path(str(data.get("src") or ""))
@@ -463,14 +465,13 @@ class LinkedCleanupManager:
                 suffix = hashlib.sha1(src.encode("utf-8")).hexdigest()[:8]
                 raw_t = str(data.get("title") or "").strip()
                 mtype = record_media_type(data.get("type"))
-                mtitle, myear = split_title_year(raw_t, parse_optional_int(data.get("year"))) if raw_t else ("", None)
+                mtitle, myear = split_title_year(raw_t, ev_year) if raw_t else ("", ev_year)
                 if mtitle and mtype == "tv" and (raw_s := data.get("seasons")) is not None:
                     if (sec := parse_optional_int(str(raw_s).strip().lstrip("Ss"))) is not None and (label := format_season_label(sec)):
                         mtitle = f"{mtitle} · {label}"
-                mposter = str(data.get("image") or "").strip() or None
                 new_tasks.append(CleanupTask(
                     task_id=f"hist:{hid or 0}:{int(now * 1000)}:{suffix}", kind="history_source_cleanup", phase="waiting",
-                    title=mtitle or PurePosixPath(src).name or src, media_title=mtitle or None, year=myear, media_type=mtype, poster=mposter,
+                    title=mtitle or PurePosixPath(src).name or src, media_title=mtitle or None, year=myear, media_type=mtype, poster=ev_poster,
                     created_at=now, history_src=src,
                     history_src_dev=src_dev, history_src_ino=src_ino, history_src_size=src_sz, history_hash=raw_hash, history_id=hid,
                 ))
@@ -480,13 +481,13 @@ class LinkedCleanupManager:
                 if rev_maps := self._cloud_delete.match_reverse_mappings(dest_storage, dest):
                     suffix = hashlib.sha1(f"{dest_storage}:{dest}".encode("utf-8")).hexdigest()[:8]
                     resolved_storage = self._cloud_delete.resolve_storage_id(dest_storage)
-                    title, rev_year = split_title_year(PurePosixPath(dest).stem or PurePosixPath(dest).name or dest)
+                    title, rev_year = split_title_year(PurePosixPath(dest).stem or PurePosixPath(dest).name or dest, ev_year)
                     server_keys = self._cloud_delete.reverse_target_server_keys(rev_maps)
                     for idx, srv_key in enumerate(server_keys):
                         tid = f"revstrm:{hid or 0}:{int(now * 1000)}:{suffix}" if len(server_keys) == 1 else f"revstrm:{hid or 0}:{int(now * 1000)}:{suffix}:s{idx}"
                         new_tasks.append(CleanupTask(
                             task_id=tid, kind="cloud_strm_delete", phase="waiting",
-                            title=title, year=rev_year, created_at=now, server_key=srv_key,
+                            title=title, year=rev_year, poster=ev_poster, created_at=now, server_key=srv_key,
                             cloud_storage=resolved_storage, cloud_path=dest, history_id=hid,
                         ))
         if not new_tasks:

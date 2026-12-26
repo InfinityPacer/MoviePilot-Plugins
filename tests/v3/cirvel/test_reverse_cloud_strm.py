@@ -145,10 +145,11 @@ def test_reverse_strm_single_hybrid_dual_and_tv_season_with_skip_hook_header() -
             ]},
         ],
         "3": [
-            {"ratingKey": "301", "title": "Ep1", "grandparentTitle": "MiniShow", "year": 2024, "parentIndex": 1, "index": 1, "Media": [
+            # 真实 Plex 单集条目常不带剧集发行年份，依赖 HistoryDeleted 事件携带的 year
+            {"ratingKey": "301", "title": "Ep1", "grandparentTitle": "MiniShow", "parentIndex": 1, "index": 1, "Media": [
                 {"id": 3001, "Part": [{"id": 3001, "file": "/plex/strm/tv/MiniShow (2024)/Season 01/MiniShow - S01E01.strm"}]},
             ]},
-            {"ratingKey": "302", "title": "Ep2", "grandparentTitle": "MiniShow", "year": 2024, "parentIndex": 1, "index": 2, "Media": [
+            {"ratingKey": "302", "title": "Ep2", "grandparentTitle": "MiniShow", "parentIndex": 1, "index": 2, "Media": [
                 {"id": 3002, "Part": [{"id": 3002, "file": "/plex/strm/tv/MiniShow (2024)/Season 01/MiniShow - S01E02.mkv.strm"}]},
             ]},
         ],
@@ -184,8 +185,8 @@ def test_reverse_strm_single_hybrid_dual_and_tv_season_with_skip_hook_header() -
         {"history_id": 2, "dest_storage": "u115-1", "dest": "/115/movies/ExtMovie (2023)/ExtMovie (2023).mkv", "destination_status": "already_missing"},
         {"history_id": 3, "dest_storage": "u115-1", "dest": "/115/movies/DualCloud (2024)/DualCloud - 1080p.mkv", "destination_status": "deleted"},
         {"history_id": 4, "dest_storage": "u115-1", "dest": "/115/hybrid-movies/HybridFilm (2024)/HybridFilm (2024).mp4", "destination_status": "deleted"},
-        {"history_id": 5, "dest_storage": "u115-1", "dest": "/115/tv/MiniShow (2024)/Season 01/MiniShow - S01E01.mkv", "destination_status": "deleted"},
-        {"history_id": 6, "dest_storage": "u115-1", "dest": "/115/tv/MiniShow (2024)/Season 01/MiniShow - S01E02.mkv", "destination_status": "deleted"},
+        {"history_id": 5, "dest_storage": "u115-1", "dest": "/115/tv/MiniShow (2024)/Season 01/MiniShow - S01E01.mkv", "year": "2024", "image": "https://example.com/mini.jpg", "destination_status": "deleted"},
+        {"history_id": 6, "dest_storage": "u115-1", "dest": "/115/tv/MiniShow (2024)/Season 01/MiniShow - S01E02.mkv", "year": "2024", "image": "https://example.com/mini.jpg", "destination_status": "deleted"},
     ]
     for ev_data in events:
         asyncio.run(plugin.on_history_deleted(SimpleNamespace(event_data=ev_data)))  # type: ignore[arg-type]
@@ -214,6 +215,7 @@ def test_reverse_strm_single_hybrid_dual_and_tv_season_with_skip_hook_header() -
     assert acts["HybridFilm"].summary == "已从 Plex 移除 STRM 版本，保留本地版本"
     assert "MiniShow · 第 1 季" in acts
     assert acts["MiniShow · 第 1 季"].year == 2024 and acts["MiniShow · 第 1 季"].media_type == "tv"
+    assert acts["MiniShow · 第 1 季"].poster == "https://example.com/mini.jpg"
     assert acts["MiniShow · 第 1 季"].item_count == 2
     assert acts["MiniShow · 第 1 季"].summary == "已从 Plex 移除 2 集 STRM 版本"
     assert len(recent) == 5
