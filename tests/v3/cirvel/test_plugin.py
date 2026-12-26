@@ -141,12 +141,8 @@ def test_out_of_box_status_page_copy_and_clone_rejection() -> None:
         "LegacySrv": MediaServerConf(name="LegacySrv", type="plex", enabled=True, config={"host": "http://plex-bad:32400", "token": "SECRET_2"}),
     }
 
-    with (
-        patch("app.plugins.cirvel.MediaServerHelper") as mock_ms,
-        patch("app.plugins.cirvel.StorageHelper") as mock_st,
-    ):
+    with patch("app.plugins.cirvel.MediaServerHelper") as mock_ms:
         mock_ms.return_value.get_configs.return_value = ms_configs
-        mock_st.return_value.get_storagies.return_value = []
         plugin.systemconfig = MagicMock()
         plugin.systemconfig.get.return_value = []
 
@@ -159,7 +155,7 @@ def test_out_of_box_status_page_copy_and_clone_rejection() -> None:
 
             page_text = "\n".join(el["props"]["text"] for el in plugin.get_page())
             assert "LegacySrv" in page_text and "令牌" in page_text
-            for forbidden in ("支持事件同步", "请刷新", "点击刷新", "重新刷新", "刷新状态", "手动删除", "脱钩", "卡住", "；", ";"):
+            for forbidden in ("支持事件同步", "请刷新", "点击刷新", "重新刷新", "刷新状态", "手动删除", "脱钩", "卡住", "24 小时", "；", ";"):
                 assert forbidden not in page_text
         finally:
             plugin.stop_service()
@@ -193,12 +189,8 @@ def test_real_startup_flow_preserves_event_cursor_across_restart() -> None:
     shared_store: dict[str, Any] = {}
     ms_configs = {"MainCirvel": MediaServerConf(name="MainCirvel", type="plex", enabled=True, config={"host": "http://127.0.0.1:32400", "token": "tok"})}
 
-    with (
-        patch("app.plugins.cirvel.MediaServerHelper") as mock_ms,
-        patch("app.plugins.cirvel.StorageHelper") as mock_st,
-    ):
+    with patch("app.plugins.cirvel.MediaServerHelper") as mock_ms:
         mock_ms.return_value.get_configs.return_value = ms_configs
-        mock_st.return_value.get_storagies.return_value = []
 
         p1, _, _ = _make_plugin(handler, store=shared_store)
         p1.systemconfig = MagicMock()
@@ -276,12 +268,8 @@ def test_real_eventmanager_dispatch_zero_metadata_detail_and_config_change_refre
     plugin, adapter, _store = _make_plugin(handler)
     stop_bus = _start_event_bus(plugin, "test-cirvel-dispatch-v2")
 
-    with (
-        patch("app.plugins.cirvel.MediaServerHelper") as mock_ms,
-        patch("app.plugins.cirvel.StorageHelper") as mock_st,
-    ):
+    with patch("app.plugins.cirvel.MediaServerHelper") as mock_ms:
         mock_ms.return_value.get_configs.side_effect = lambda: dict(ms_holder["configs"])
-        mock_st.return_value.get_storagies.return_value = []
         plugin.systemconfig = MagicMock()
         plugin.systemconfig.get.side_effect = lambda key: (
             [TransferDirectoryConf(library_storage="local", library_path=str(mp_movies)).model_dump()]
@@ -351,12 +339,8 @@ def test_reload_never_leaves_duplicate_workers_and_disable_warns_leftover_dirs(t
     plugin, _adapter, store = _make_plugin(handler)
     ms_configs = {"LabPlex": MediaServerConf(name="LabPlex", type="plex", enabled=True, config={"host": "http://127.0.0.1:32400", "token": "tok"})}
 
-    with (
-        patch("app.plugins.cirvel.MediaServerHelper") as mock_ms,
-        patch("app.plugins.cirvel.StorageHelper") as mock_st,
-    ):
+    with patch("app.plugins.cirvel.MediaServerHelper") as mock_ms:
         mock_ms.return_value.get_configs.return_value = ms_configs
-        mock_st.return_value.get_storagies.return_value = []
         plugin.systemconfig = MagicMock()
         plugin.systemconfig.get.return_value = []
 
@@ -387,15 +371,13 @@ def test_reload_never_leaves_duplicate_workers_and_disable_warns_leftover_dirs(t
             plugin.stop_service()
 
 
-def test_disables_section4_when_host_lacks_dest_field() -> None:
+def test_disables_delete_protection_when_host_lacks_dest_field() -> None:
     plugin, _adapter, _store = _make_plugin(lambda *_a: (404, {}))
     with (
         patch("app.plugins.cirvel.supports_history_deleted_dest", return_value=False),
         patch("app.plugins.cirvel.MediaServerHelper") as mock_ms,
-        patch("app.plugins.cirvel.StorageHelper") as mock_st,
     ):
         mock_ms.return_value.get_configs.return_value = {}
-        mock_st.return_value.get_storagies.return_value = []
         plugin.systemconfig = MagicMock()
         plugin.systemconfig.get.return_value = []
 
@@ -408,3 +390,71 @@ def test_disables_section4_when_host_lacks_dest_field() -> None:
             assert "升级 MoviePilot" in page_text and "HistoryDeletedEventData" not in page_text
         finally:
             plugin.stop_service()
+
+
+def test_new_plex_protects_before_probe_finishes_directories_error_protects_and_stop_aborts() -> None:
+    """覆盖：新加 Plex 探测未完成前立即保护、读目录配置出错视为不确定、停用后事件入口不走同步磁盘操作与探测中止。"""
+    probe_entered = threading.Event()
+    probe_release = threading.Event()
+
+    def slow_handler(_host: str, path: str, _headers: dict[str, str], _query: dict[str, Any]):
+        probe_entered.set()
+        probe_release.wait(timeout=5.0)
+        if path == "/identity":
+            return 200, {"MediaContainer": {"machineIdentifier": "id-new"}}
+        if path == "/library/sections":
+            return 200, {"MediaContainer": {"Directory": []}}
+        return 404, {}
+
+    plugin, _adapter, store = _make_plugin(slow_handler)
+    ms_holder: dict[str, Any] = {"configs": {}}
+
+    with patch("app.plugins.cirvel.MediaServerHelper") as mock_ms:
+        mock_ms.return_value.get_configs.side_effect = lambda: dict(ms_holder["configs"])
+        plugin.systemconfig = MagicMock()
+        plugin.systemconfig.get.return_value = []
+
+        plugin.init_plugin({"enabled": True})
+        try:
+            # 1. 启动时无 Plex，跳过保护
+            assert plugin._delete_sync.plan_event({"dest": "/mp/m/A/A.mp4", "destination_status": "deleted"}) is None
+
+            # 2. 新增一台 Plex：在 HTTP 探测仍阻塞期间，必须已先发布快照并开启保护！
+            ms_holder["configs"] = {
+                "NewPlex": MediaServerConf(name="NewPlex", type="plex", enabled=True, config={"host": "http://127.0.0.1:32400", "token": "tok"})
+            }
+            stop_flag = threading.Event()
+            t = threading.Thread(target=lambda: plugin.refresh_servers_and_libraries(should_stop=stop_flag.is_set))
+            t.start()
+            assert probe_entered.wait(timeout=2.0)
+            assert plugin._delete_sync.plan_event({"dest": "/mp/m/A/A.mp4", "destination_status": "deleted"}) is not None
+
+            # 3. 探测中途置位停止标志：退出且不得落盘新缓存
+            stop_flag.set()
+            probe_release.set()
+            t.join(timeout=3.0)
+            assert "library_cache" not in store or not store["library_cache"].get("servers")
+
+            # 4. 读目录配置（SystemConfigKey.Directories）抛异常：按不确定照补保护
+            ms_holder["configs"] = {}
+            plugin.systemconfig.get.side_effect = RuntimeError("db unavailable")
+            ok, _, _, _ = plugin._snapshot_host_config()
+            assert ok is False
+            plugin._sync_configured_servers()
+            plugin._publish_context()
+            assert plugin._delete_sync.plan_event({"dest": "/mp/m/B/B.mp4", "destination_status": "deleted"}) is not None
+        finally:
+            probe_release.set()
+            plugin.stop_service()
+
+    # 5. 停用后 fs_executor 为空，事件入口直接返回绝不退回事件循环同步建目录
+    called = {"exec": False}
+    plugin._delete_sync.execute_plan_on_fs_thread = lambda _plan: called.__setitem__("exec", True) or True  # type: ignore[method-assign]
+    plugin._enabled = True
+    plugin._delete_sync._active = True
+    asyncio.run(
+        plugin.on_history_deleted(
+            MagicMock(event_data={"dest": "/mp/m/C/C.mp4", "destination_status": "deleted"})
+        )
+    )
+    assert called["exec"] is False

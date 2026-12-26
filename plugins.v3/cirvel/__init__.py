@@ -18,7 +18,7 @@ from app.schemas.types import EventType, SystemConfigKey
 from app.sdk.events import Event, eventmanager
 from app.sdk.logging import logger
 from app.sdk.plugin import _PluginBase
-from app.sdk.services import MediaServerHelper, StorageHelper
+from app.sdk.services import MediaServerHelper
 
 from .client import (
     SUPPORTED_SECTION_TYPES,
@@ -37,8 +37,6 @@ _DATA_KEY_PENDING_CLEANUPS = "pending_cleanups"
 _DATA_KEY_EVENT_CURSORS = "event_cursors"
 
 _LOCATE_DEBOUNCE_SECONDS = 2.0
-_FAST_POLL_SECONDS = 2.0
-_UNLOCATED_RETRY_SECONDS = 5.0
 _CONFIG_CHECK_SECONDS = 60.0
 _PENDING_LIB_REFRESH_COOLDOWN_SECONDS = 15.0
 
@@ -74,13 +72,13 @@ class Cirvel(_PluginBase):
         self._host_compat = HostCompatStatus(history_deleted_supported=False, message=None)
         self._servers: dict[str, PlexServerStatus] = {}
         self._endpoints: dict[str, PlexServerEndpoint] = {}
+        self._configured_roots: tuple[str, ...] = ()
         self._config_read_error = False
         self._last_config_sig: Optional[tuple[Any, ...]] = None
 
         self._worker_stop: Optional[threading.Event] = None
         self._worker_wake: Optional[threading.Event] = None
         self._worker_thread: Optional[threading.Thread] = None
-        self._run_slow_check = False
 
         self._poller = IntegrationEventPoller(
             client=self._client,
@@ -118,8 +116,8 @@ class Cirvel(_PluginBase):
         self._poller.load_cursors(self.get_data(_DATA_KEY_EVENT_CURSORS))
         self._poller.stop()
 
-        _ok, _eps, local_ids, roots = self._sync_configured_servers()
-        self._publish_context(local_ids=local_ids, roots=roots)
+        self._sync_configured_servers()
+        self._publish_context()
 
         if not self._enabled:
             self._delete_sync.stop()
@@ -258,7 +256,7 @@ class Cirvel(_PluginBase):
             if first_err:
                 add("warning", f"有 {len(pending)} 个临时空文件夹正在等待确认：{first_err}。恢复后会自动清理。")
             else:
-                add("info", f"有 {len(pending)} 个临时空文件夹正在等待 Plex 确认，确认后会自动清理，其余情况满 24 小时后自动清理。")
+                add("info", f"有 {len(pending)} 个临时空文件夹正在等待 Plex 扫描确认，扫描结束后会自动清理。")
 
         if status.event_polling.enabled:
             for name, err in status.event_polling.pending_errors.items():
@@ -322,44 +320,39 @@ class Cirvel(_PluginBase):
             return
         executor = self._delete_sync.fs_executor
         if executor is None:
-            self._delete_sync.execute_plan_on_fs_thread(plan)
             return
-        await asyncio.get_running_loop().run_in_executor(executor, self._delete_sync.execute_plan_on_fs_thread, plan)
+        try:
+            await asyncio.get_running_loop().run_in_executor(executor, self._delete_sync.execute_plan_on_fs_thread, plan)
+        except RuntimeError:
+            return
 
-    def _snapshot_host_config(self) -> tuple[bool, list[PlexServerEndpoint], frozenset[str], tuple[str, ...], tuple[Any, ...]]:
+    def _snapshot_host_config(self) -> tuple[bool, list[PlexServerEndpoint], tuple[str, ...], tuple[Any, ...]]:
+        ok = True
         try:
             raw_ms = MediaServerHelper().get_configs()
             plex_confs = sorted(
                 (c for c in raw_ms.values() if isinstance(c, MediaServerConf) and str(c.type or "").strip().lower() == "plex" and c.name),
                 key=lambda c: c.name or "",
             )
-            ok = True
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"Cirvel 读取媒体服务器配置失败：{exc}")
             plex_confs, ok = [], False
 
-        local_ids = {"local"}
-        try:
-            for item in StorageHelper().get_storagies():
-                if str(item.type or "").strip().lower() == "local" and item.id:
-                    local_ids.add(str(item.id).strip())
-        except Exception:  # noqa: BLE001
-            pass
-
         roots: list[str] = []
         try:
             raw_dirs = self.systemconfig.get(SystemConfigKey.Directories) or []
-        except Exception:  # noqa: BLE001
-            raw_dirs = []
-        for item in raw_dirs if isinstance(raw_dirs, list) else ():
-            try:
-                conf = item if isinstance(item, TransferDirectoryConf) else TransferDirectoryConf(**item)
-            except Exception:  # noqa: BLE001
-                continue
-            if conf.library_path and (conf.library_storage or "local").strip() in local_ids:
-                norm = normalize_posix_path(conf.library_path)
-                if norm and norm not in roots:
-                    roots.append(norm)
+            for item in raw_dirs if isinstance(raw_dirs, list) else ():
+                try:
+                    conf = item if isinstance(item, TransferDirectoryConf) else TransferDirectoryConf(**item)
+                except Exception:  # noqa: BLE001
+                    continue
+                if conf.library_path and (conf.library_storage or "local").strip() == "local":
+                    norm = normalize_posix_path(conf.library_path)
+                    if norm and norm not in roots:
+                        roots.append(norm)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"Cirvel 读取目录配置失败：{exc}")
+            ok = False
 
         endpoints = [
             PlexServerEndpoint(
@@ -369,16 +362,17 @@ class Cirvel(_PluginBase):
             )
             for c in plex_confs
         ]
-        f_ids, t_roots = frozenset(local_ids), tuple(roots)
-        sig = (ok, tuple((ep.name, ep.host, ep.token) for ep in endpoints), tuple(sorted(f_ids)), t_roots)
-        return ok, endpoints, f_ids, t_roots, sig
+        t_roots = tuple(roots)
+        sig = (ok, tuple((ep.name, ep.host, ep.token) for ep in endpoints), t_roots)
+        return ok, endpoints, t_roots, sig
 
-    def _sync_configured_servers(self) -> tuple[bool, list[PlexServerEndpoint], frozenset[str], tuple[str, ...]]:
-        ok, endpoints, local_ids, roots, sig = self._snapshot_host_config()
+    def _sync_configured_servers(self) -> tuple[bool, list[PlexServerEndpoint]]:
+        ok, endpoints, roots, sig = self._snapshot_host_config()
         with self._state_lock:
             self._config_read_error, self._last_config_sig = not ok, sig
             if not ok:
-                return False, list(self._endpoints.values()), local_ids, roots
+                return False, list(self._endpoints.values())
+            self._configured_roots = roots
             active = {ep.name for ep in endpoints}
             for ep in endpoints:
                 self._endpoints[ep.name] = ep
@@ -388,7 +382,7 @@ class Cirvel(_PluginBase):
                 del self._servers[stale]
                 self._endpoints.pop(stale, None)
         self._poller.prune_servers(active)
-        return True, endpoints, local_ids, roots
+        return True, endpoints
 
     def _load_library_cache(self) -> None:
         raw = self.get_data(_DATA_KEY_LIBRARY_CACHE)
@@ -413,19 +407,28 @@ class Cirvel(_PluginBase):
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"Cirvel 保存媒体库缓存失败：{exc}")
 
-    def _publish_context(self, *, local_ids: frozenset[str], roots: tuple[str, ...]) -> None:
+    def _publish_context(self) -> None:
         with self._state_lock:
             servers = tuple(s.model_copy(deep=True) for s in self._servers.values())
+            roots = self._configured_roots
             cfg_err = self._config_read_error
-        self._delete_sync.update_context(CachedLibraryContext(servers, roots, local_ids, cfg_err))
+        self._delete_sync.update_context(CachedLibraryContext(servers, roots, cfg_err))
 
-    def refresh_servers_and_libraries(self) -> CirvelStatusData:
-        """串行刷新全部已启用 Plex 的识别与多目录概况，并推进慢速与 24 小时清理检查。"""
+    def refresh_servers_and_libraries(self, *, should_stop: Any = lambda: False) -> CirvelStatusData:
+        """串行刷新全部已启用 Plex 的识别与多目录概况；读完配置立即先发布快照消除空档。"""
         with self._refresh_lock:
-            ok, endpoints, local_ids, roots = self._sync_configured_servers()
+            if should_stop():
+                return self.get_status()
+            ok, endpoints = self._sync_configured_servers()
+            # 读完配置立刻先发布一次，让新加的 Plex（未同步态）或配置读错立即生效保护。
+            self._publish_context()
             if ok:
                 for ep in endpoints:
+                    if should_stop():
+                        return self.get_status()
                     probe = self._client.probe_server(ep)
+                    if should_stop():
+                        return self.get_status()
                     with self._state_lock:
                         prev = self._servers.get(ep.name) or PlexServerStatus(name=ep.name, host=ep.host)
                     libraries, synced_at, lib_err = list(prev.libraries), prev.libraries_synced_at, None
@@ -439,6 +442,8 @@ class Cirvel(_PluginBase):
                     else:
                         lib_err = "Plex 地址或令牌未填写完整"
 
+                    if should_stop():
+                        return self.get_status()
                     updated = PlexServerStatus(
                         name=ep.name,
                         host=ep.host,
@@ -452,11 +457,21 @@ class Cirvel(_PluginBase):
                     )
                     with self._state_lock:
                         self._servers[ep.name] = updated
+                if should_stop():
+                    return self.get_status()
                 self._save_library_cache()
-            self._publish_context(local_ids=local_ids, roots=roots)
-            self._run_slow_check = True
-            self._wake_worker()
+            if should_stop():
+                return self.get_status()
+            self._publish_context()
+            if threading.current_thread() is not self._worker_thread:
+                self._wake_worker()
             return self.get_status()
+
+    def _all_servers_readable(self) -> bool:
+        with self._state_lock:
+            return not self._config_read_error and all(
+                s.libraries_synced_at is not None and s.libraries_error is None for s in self._servers.values()
+            )
 
     def _background_loop(self, stop_event: threading.Event, wake_event: threading.Event) -> None:
         did_startup = False
@@ -465,10 +480,11 @@ class Cirvel(_PluginBase):
         last_poll_at = 0.0
 
         while not stop_event.is_set():
+            wake_event.clear()
             if not did_startup:
                 did_startup = True
                 try:
-                    self.refresh_servers_and_libraries()
+                    self.refresh_servers_and_libraries(should_stop=stop_event.is_set)
                     last_cfg_at = last_lib_retry_at = self._clock()
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(f"Cirvel 启动刷新 Plex 信息失败：{exc}")
@@ -479,7 +495,7 @@ class Cirvel(_PluginBase):
                     with self._state_lock:
                         changed = sig != self._last_config_sig
                     if changed:
-                        self.refresh_servers_and_libraries()
+                        self.refresh_servers_and_libraries(should_stop=stop_event.is_set)
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(f"Cirvel 检查宿主配置变化失败：{exc}")
             if stop_event.is_set():
@@ -491,27 +507,32 @@ class Cirvel(_PluginBase):
                 self._delete_sync.flush_pending()
                 debounce_wait = self._delete_sync.unlocated_debounce_remaining(_LOCATE_DEBOUNCE_SECONDS)
                 if debounce_wait <= 0.0:
-                    include_slow = self._run_slow_check
-                    self._run_slow_check = False
                     with self._state_lock:
                         endpoints = dict(self._endpoints)
                     try:
                         summary = self._delete_sync.process_pending_once(
-                            endpoints, include_slow=include_slow, should_stop=stop_event.is_set
+                            endpoints, should_stop=stop_event.is_set
                         )
                     except Exception as exc:  # noqa: BLE001
                         logger.warning(f"Cirvel 后台确认空文件夹状态失败：{exc}")
+                    retry_cooldown = max(
+                        _PENDING_LIB_REFRESH_COOLDOWN_SECONDS,
+                        summary.next_poll_seconds if summary and summary.next_poll_seconds is not None else 0.0,
+                    )
                     if (
                         summary is not None
                         and summary.needs_library_refresh
                         and not stop_event.is_set()
-                        and (self._clock() - last_lib_retry_at) >= _PENDING_LIB_REFRESH_COOLDOWN_SECONDS
+                        and (self._clock() - last_lib_retry_at) >= retry_cooldown
                     ):
+                        was_readable = self._all_servers_readable()
                         last_lib_retry_at = self._clock()
                         try:
-                            self.refresh_servers_and_libraries()
+                            self.refresh_servers_and_libraries(should_stop=stop_event.is_set)
                         except Exception as exc:  # noqa: BLE001
                             logger.warning(f"Cirvel 补刷 Plex 媒体库列表失败：{exc}")
+                        if not was_readable and self._all_servers_readable() and not stop_event.is_set():
+                            continue
             if stop_event.is_set():
                 break
 
@@ -527,18 +548,15 @@ class Cirvel(_PluginBase):
                     if stop_event.is_set():
                         break
                     try:
-                        self._poller.poll_server(ep, server_id=srv_id)
+                        self._poller.poll_server(ep, server_id=srv_id, should_stop=stop_event.is_set)
                     except Exception as exc:  # noqa: BLE001
                         logger.warning(f"Cirvel 拉取事件出错：{exc}")
 
             wait_s = max(0.5, _CONFIG_CHECK_SECONDS - (self._clock() - last_cfg_at))
             if debounce_wait > 0.0:
                 wait_s = min(wait_s, debounce_wait)
-            elif summary is not None and summary.has_fast_watch:
-                wait_s = min(wait_s, _FAST_POLL_SECONDS)
-            elif summary is not None and summary.has_fast_unlocated:
-                wait_s = min(wait_s, _UNLOCATED_RETRY_SECONDS)
+            elif summary is not None and summary.next_poll_seconds is not None:
+                wait_s = min(wait_s, max(0.5, summary.next_poll_seconds))
             if self._poller.enabled:
                 wait_s = min(wait_s, max(0.5, self._poller.interval_seconds - (self._clock() - last_poll_at)))
             wake_event.wait(timeout=wait_s)
-            wake_event.clear()

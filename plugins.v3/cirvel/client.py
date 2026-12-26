@@ -68,6 +68,16 @@ def _is_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def _is_truthy_flag(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value != 0
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes"}
+    return False
+
+
 @dataclass(frozen=True, slots=True)
 class PlexServerEndpoint:
     name: str
@@ -456,6 +466,49 @@ class CirvelHttpClient:
         )
         if not (200 <= response.status_code < 300):
             raise self._http_error(response, "发起 Plex 局部扫描")
+
+    def is_server_scanning(self, endpoint: PlexServerEndpoint) -> bool:
+        """
+        只读判断该 Plex 服务器是否有任意媒体库扫描正在进行。
+
+        Plex 内部使用全局串行扫描队列，另一库大扫描期间目标库自身的 refreshing 可能仍为 False，
+        因此联合检查 /library/sections 的任意 refreshing 与 /activities 的 library.update.section。
+        """
+        with self._http_scope(use_session=True) as http:
+            sec_resp = self._get(endpoint, "/library/sections", http=http)
+            if sec_resp.status_code != 200:
+                raise self._http_error(sec_resp, "检查媒体库扫描状态")
+            sec_payload = self._json_dict(sec_resp)
+            if not sec_payload or not isinstance(sec_payload.get("MediaContainer"), dict):
+                raise PlexClientError("媒体库扫描状态应答格式异常")
+            directories = sec_payload["MediaContainer"].get("Directory")
+            if directories is None:
+                directories = []
+            if not isinstance(directories, list):
+                raise PlexClientError("媒体库扫描状态缺少目录清单")
+            for entry in directories:
+                if not isinstance(entry, dict):
+                    raise PlexClientError("媒体库扫描状态条目格式异常")
+                if _is_truthy_flag(entry.get("refreshing")):
+                    return True
+
+            act_resp = self._get(endpoint, "/activities", http=http)
+            if act_resp.status_code != 200:
+                raise self._http_error(act_resp, "检查 Plex 扫描活动")
+            act_payload = self._json_dict(act_resp)
+            if not act_payload or not isinstance(act_payload.get("MediaContainer"), dict):
+                raise PlexClientError("Plex 扫描活动应答格式异常")
+            activities = act_payload["MediaContainer"].get("Activity")
+            if activities is None:
+                return False
+            if not isinstance(activities, list):
+                raise PlexClientError("Plex 扫描活动列表格式异常")
+            for act in activities:
+                if not isinstance(act, dict):
+                    raise PlexClientError("Plex 扫描活动条目格式异常")
+                if str(act.get("type") or "").strip() == "library.update.section":
+                    return True
+            return False
 
     def _get_model(
         self,
