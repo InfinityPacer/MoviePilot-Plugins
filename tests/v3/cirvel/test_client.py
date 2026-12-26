@@ -261,38 +261,43 @@ def test_fetch_section_active_parts_rejects_incomplete_or_mutating_responses(cas
         client.fetch_section_active_parts(ep, "5", "movie", page_size=1)
 
 
-def test_fetch_metadata_active_parts_parses_check_files_and_handles_404_and_corruption() -> None:
+def test_fetch_section_items_active_parts_filters_by_id_skips_deleted_at_and_rejects_corruption() -> None:
     def handler(req: _RecordedRequest):
-        if req.path == "/library/metadata/10,11":
-            assert req.query.get("checkFiles") == "1"
+        assert req.path == "/library/sections/6/all"
+        assert not req.path.startswith("/library/metadata/")
+        assert req.query.get("type") == "4"
+        assert "excludeElements" in req.query and "excludeFields" in req.query
+        ids = req.query.get("id")
+        if ids == "10,11":
             return 200, {
                 "MediaContainer": {
+                    "totalSize": 1,
                     "size": 1,
                     "Metadata": [
                         {
                             "ratingKey": "10",
                             "Media": [
-                                {"id": 1, "Part": [{"file": "/plex/a/Show/Season 1/e1.mp4", "exists": False}]},
-                                {"id": 2, "Part": [{"file": "/plex/b/Show/Season 1/e1.mp4", "exists": True}]},
+                                {"id": 1, "deletedAt": 1798000000, "Part": [{"file": "/plex/a/Show/Season 1/e1.mp4"}]},
+                                {"id": 2, "Part": [{"file": "/plex/b/Show/Season 1/e1.mp4"}]},
                             ],
                         }
                     ],
                 }
             }
-        if req.path == "/library/metadata/99":
-            return 404, {}
-        return 200, {"MediaContainer": {"size": 2, "Metadata": [{"ratingKey": "50", "Media": [{"Part": []}]}]}}
+        if ids == "99":
+            return 200, {"MediaContainer": {"totalSize": 0, "size": 0}}
+        return 200, {"MediaContainer": {"totalSize": 2, "size": 1, "Metadata": [{"ratingKey": "50", "Media": [{"Part": []}]}]}}
 
-    client, _ = _make_client(handler)
+    client, adapter = _make_client(handler)
     ep = PlexServerEndpoint("Plex", "http://127.0.0.1:32400", "tok")
 
-    res = client.fetch_metadata_active_parts(ep, ["10", "11"], check_files=True)
+    res = client.fetch_section_items_active_parts(ep, "6", "show", ["10", "11"])
     assert set(res.keys()) == {"10"}
-    by_file = {p.part_file: p.exists for p in res["10"]}
-    assert by_file["/plex/a/Show/Season 1/e1.mp4"] is False
-    assert by_file["/plex/b/Show/Season 1/e1.mp4"] is True
+    assert [p.part_file for p in res["10"]] == ["/plex/b/Show/Season 1/e1.mp4"]
 
-    assert client.fetch_metadata_active_parts(ep, ["99"]) == {}
+    assert client.fetch_section_items_active_parts(ep, "6", "show", ["99"]) == {}
 
     with pytest.raises(PlexClientError):
-        client.fetch_metadata_active_parts(ep, ["50"])
+        client.fetch_section_items_active_parts(ep, "6", "show", ["50"])
+
+    assert all(not call.path.startswith("/library/metadata/") for call in adapter.calls)

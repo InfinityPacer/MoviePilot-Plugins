@@ -70,20 +70,6 @@ def _is_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def _parse_optional_bool(value: Any) -> Optional[bool]:
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, int):
-        return value != 0
-    if isinstance(value, str):
-        low = value.strip().lower()
-        if low in {"1", "true"}:
-            return True
-        if low in {"0", "false"}:
-            return False
-    return None
-
-
 @dataclass(frozen=True, slots=True)
 class PlexServerEndpoint:
     """单个 Plex 连接端点，调试输出隐藏访问令牌。"""
@@ -104,7 +90,6 @@ class ActivePlexPart:
     rating_key: str
     part_file: str
     plex_dir: str
-    exists: Optional[bool] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -281,7 +266,6 @@ class CirvelHttpClient:
                             rating_key=rk,
                             part_file=part_file,
                             plex_dir=normalize_posix_path(PurePosixPath(part_file).parent.as_posix()),
-                            exists=_parse_optional_bool(part.get("exists")),
                         )
                     )
             if parts:
@@ -446,15 +430,24 @@ class CirvelHttpClient:
                     raise PlexClientError("Plex 返回的媒体库条数与总数不一致")
                 return parts
 
-    def fetch_metadata_active_parts(
+    def fetch_section_items_active_parts(
         self,
         endpoint: PlexServerEndpoint,
+        section_id: str,
+        section_type: str,
         rating_keys: Sequence[str],
         *,
-        check_files: bool = False,
         batch_size: int = 50,
     ) -> dict[str, list[ActivePlexPart]]:
-        """按条目编号批量查询有效文件记录；check_files=True 时附带 Plex 磁盘存在性。"""
+        """
+        按条目编号经分区筛选接口 `/library/sections/{id}/all?id=...` 批量查询有效文件记录。
+
+        不使用 `/library/metadata/{id}` 详情接口，避免触发 Plex 与 Cirvel 对未分析 STRM 的媒体分析。
+        """
+        media_type = SUPPORTED_SECTION_TYPES.get(section_type)
+        if media_type is None:
+            raise PlexClientError(f"媒体库类型 {section_type} 不在查询范围内")
+
         unique_keys = list(dict.fromkeys(str(k).strip() for k in rating_keys if str(k).strip()))
         if not unique_keys:
             return {}
@@ -463,32 +456,37 @@ class CirvelHttpClient:
         step = max(1, int(batch_size))
         for idx in range(0, len(unique_keys), step):
             chunk = unique_keys[idx : idx + step]
-            params: dict[str, Any] = {
-                "excludeElements": _PLEX_EXCLUDE_ELEMENTS,
-                "excludeFields": _PLEX_EXCLUDE_FIELDS,
-            }
-            if check_files:
-                params["checkFiles"] = 1
-            response = self._get(endpoint, f"/library/metadata/{','.join(chunk)}", params=params)
-            if response.status_code == 404:
-                continue
+            response = self._get(
+                endpoint,
+                f"/library/sections/{section_id}/all",
+                params={
+                    "type": media_type,
+                    "id": ",".join(chunk),
+                    "X-Plex-Container-Start": 0,
+                    "X-Plex-Container-Size": len(chunk),
+                    "excludeElements": _PLEX_EXCLUDE_ELEMENTS,
+                    "excludeFields": _PLEX_EXCLUDE_FIELDS,
+                },
+            )
             if response.status_code != 200:
                 raise self._http_error(response, "查询媒体条目状态")
             payload = self._json_dict(response)
             if not payload or not isinstance(payload.get("MediaContainer"), dict):
-                raise PlexClientError("Plex 返回的条目详情格式异常")
+                raise PlexClientError("Plex 返回的条目查询格式异常")
             container = payload["MediaContainer"]
-            declared = container.get("size")
+            total_size = container.get("totalSize")
+            if not _is_int(total_size) or total_size < 0:
+                raise PlexClientError("Plex 返回的条目查询缺少有效总数")
             raw_meta = container.get("Metadata")
-            if _is_int(declared):
-                if declared == 0:
-                    if raw_meta not in (None, []):
-                        raise PlexClientError("Plex 返回的条目数量与内容不一致")
-                    continue
-                if not isinstance(raw_meta, list) or len(raw_meta) != declared:
-                    raise PlexClientError("Plex 返回的条目详情不完整")
-            elif not isinstance(raw_meta, list):
-                raise PlexClientError("Plex 返回的条目详情缺少内容列表")
+            if total_size == 0:
+                if raw_meta not in (None, []):
+                    raise PlexClientError("Plex 返回的条目数量与总数不一致")
+                continue
+            if not isinstance(raw_meta, list) or len(raw_meta) != total_size:
+                raise PlexClientError("Plex 返回的条目查询结果不完整")
+            declared = container.get("size")
+            if declared is not None and (not _is_int(declared) or declared != len(raw_meta)):
+                raise PlexClientError("Plex 返回的条目查询条数不一致")
 
             for rk, item_parts in self._extract_active_parts(raw_meta).items():
                 result.setdefault(rk, []).extend(item_parts)
