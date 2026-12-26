@@ -61,6 +61,7 @@ from .schemas import (
     CloudMappingPreviewData,
     CloudMappingPreviewRequest,
     CloudMappingsData,
+    DownloaderStatusItem,
     HostCompatStatus,
     IngestNotifyStatus,
     IntegrationEvent,
@@ -458,6 +459,15 @@ class Cirvel(_PluginBase):
                 "dependencies": list(admin),
                 "summary": "获取 Cirvel 插件状态",
                 "response_model": host_schemas.Response[CirvelStatusData],
+            },
+            {
+                "path": "/downloaders",
+                "endpoint": self.api_get_downloaders,
+                "methods": ["GET"],
+                "auth": "bear",
+                "dependencies": list(admin),
+                "summary": "获取已启用下载器的在线状态",
+                "response_model": host_schemas.Response[list[DownloaderStatusItem]],
             },
             {
                 "path": "/status",
@@ -1076,6 +1086,17 @@ class Cirvel(_PluginBase):
 
     def api_get_status(self) -> host_schemas.Response[CirvelStatusData]:
         return host_schemas.Response(success=True, message="", data=self.get_status())
+
+    async def api_get_downloaders(self) -> host_schemas.Response[list[DownloaderStatusItem]]:
+        if self.is_clone:
+            return host_schemas.Response(success=False, message="不支持分身操作", data=[])
+        try:
+            rows = await asyncio.to_thread(self._linked_cleanup._downloaders.list_statuses)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"Cirvel 读取下载器状态失败：{exc}")
+            return host_schemas.Response(success=False, message="暂时读不到下载器状态", data=[])
+        items = [DownloaderStatusItem(name=name, type=dl_type, online=online) for name, dl_type, online in rows]
+        return host_schemas.Response(success=True, message="", data=items)
 
     def api_refresh(self) -> host_schemas.Response[CirvelStatusData]:
         if not self.is_clone:

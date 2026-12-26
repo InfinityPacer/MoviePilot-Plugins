@@ -1,8 +1,8 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
-import { C as CirvelMiniStage } from './CirvelMiniStage-BuasJak1.js';
-import { S as StatusPanel } from './StatusPanel-DVIWfD3X.js';
-import { u as useHostBridge, C as CirvelMark, g as CirvelWordmark, _ as _export_sfc } from './layout-CsNon5Zh.js';
-import { c as createEmptyStatusViewModel } from './useCirvelState-SvpiZITU.js';
+import { C as CirvelMiniStage } from './CirvelMiniStage-ChZ_FOST.js';
+import { S as StatusPanel } from './StatusPanel-BRoantyd.js';
+import { u as useHostBridge, C as CirvelMark, h as CirvelWordmark, _ as _export_sfc } from './layout-N7zMtpuK.js';
+import { c as createEmptyStatusViewModel } from './useCirvelState-CbBODD4E.js';
 
 const {defineComponent:_defineComponent} = await importShared('vue');
 
@@ -70,7 +70,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                     size: "16",
                     start: ""
                   }),
-                  _cache[4] || (_cache[4] = _createTextVNode(" 教程 ", -1))
+                  _cache[5] || (_cache[5] = _createTextVNode(" 教程 ", -1))
                 ]),
                 _: 1
               }),
@@ -123,7 +123,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                     size: "18",
                     start: ""
                   }),
-                  _cache[5] || (_cache[5] = _createTextVNode(" 设置 ", -1))
+                  _cache[6] || (_cache[6] = _createTextVNode(" 设置 ", -1))
                 ]),
                 _: 1
               })) : _createCommentVNode("", true),
@@ -155,11 +155,13 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
               error: miniError.value,
               refreshing: Boolean(panelRef.value?.refreshing),
               "show-brand": false,
+              "show-settings-entry": props.show_switch,
               "open-label": "打开整页",
               "hide-pending-pill": "",
               onOpen: handleOpenFullPage,
-              onRefresh: handleRefresh
-            }, null, 8, ["snapshot", "active-decision-count", "loading", "error", "refreshing"])
+              onRefresh: handleRefresh,
+              onOpenSettings: _cache[2] || (_cache[2] = ($event) => emit("switch"))
+            }, null, 8, ["snapshot", "active-decision-count", "loading", "error", "refreshing", "show-settings-entry"])
           ]),
           _createVNode(StatusPanel, {
             ref_key: "panelRef",
@@ -170,8 +172,8 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
             "show-settings-entry": props.show_switch,
             "nested-in-dialog": "",
             "hide-error-state": "",
-            onOpenSettings: _cache[2] || (_cache[2] = ($event) => emit("switch")),
-            onRefreshed: _cache[3] || (_cache[3] = ($event) => emit("action"))
+            onOpenSettings: _cache[3] || (_cache[3] = ($event) => emit("switch")),
+            onRefreshed: _cache[4] || (_cache[4] = ($event) => emit("action"))
           }, null, 8, ["api", "host-sdk", "plugin-id", "show-settings-entry"])
         ])
       ]);
@@ -179,6 +181,6 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
   }
 });
 
-const Page = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-373e7daa"]]);
+const Page = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-a52265b1"]]);
 
 export { Page as default };

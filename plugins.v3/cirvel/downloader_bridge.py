@@ -469,6 +469,26 @@ class DownloaderBridge:
             unavailable_downloaders=unavailable, disabled_downloaders=disabled_names,
         )
 
+    def list_statuses(self) -> list[tuple[str, str, bool]]:
+        """读取已启用下载器的在线状态；仅查询 transfer_info，不拉种子列表也不主动重连。"""
+        helper = self._helper_factory()
+        all_configs = helper.get_configs(include_disabled=True)
+        running_services = helper.get_services()
+        statuses: list[tuple[str, str, bool]] = []
+        for name, conf in all_configs.items():
+            if not conf.enabled:
+                continue
+            service = running_services.get(name)
+            dl_type = str((service.type if service else None) or conf.type or "").strip().lower()
+            online = False
+            if service is not None and service.instance is not None:
+                try:
+                    online = bool(service.instance.transfer_info())
+                except Exception:  # noqa: BLE001
+                    online = False
+            statuses.append((name, dl_type, online))
+        return statuses
+
     def _get_client(self, downloader: str) -> tuple[Any, str]:
         try:
             service = self._require_active(downloader, self._helper_factory().get_service(name=downloader))

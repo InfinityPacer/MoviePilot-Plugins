@@ -1,7 +1,7 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
-import { C as CirvelMiniStage } from './CirvelMiniStage-BuasJak1.js';
-import { u as useHostBridge, _ as _export_sfc } from './layout-CsNon5Zh.js';
-import { u as useCirvelStatus } from './useCirvelState-SvpiZITU.js';
+import { C as CirvelMiniStage } from './CirvelMiniStage-ChZ_FOST.js';
+import { u as useHostBridge, _ as _export_sfc } from './layout-N7zMtpuK.js';
+import { u as useCirvelStatus } from './useCirvelState-CbBODD4E.js';
 
 const {defineComponent:_defineComponent} = await importShared('vue');
 

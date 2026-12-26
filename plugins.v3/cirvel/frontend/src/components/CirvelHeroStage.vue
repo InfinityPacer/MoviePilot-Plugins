@@ -4,7 +4,13 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import CirvelMark from '@/components/brand/CirvelMark.vue'
 import CirvelWordmark from '@/components/brand/CirvelWordmark.vue'
 import { formatMaskedKey } from '@/data/configModel'
-import { formatBytes, formatLastMessageText, formatTrimmedNumber, splitBytesValue } from '@/data/formatters'
+import {
+  ensureSentencePeriod,
+  formatBytes,
+  formatLastMessageText,
+  formatTrimmedNumber,
+  splitBytesValue,
+} from '@/data/formatters'
 import { copyToClipboard } from '@/data/hostBridge'
 import type { CirvelHeroStats, NewArrivalItem } from '@/types/cirvel'
 
@@ -19,6 +25,7 @@ interface HeadlineSegment {
 const props = withDefaults(
   defineProps<{
     activeTab: AppTab
+    enabled?: boolean
     connected: boolean
     lastMessageRelative?: string
     serverName?: string
@@ -35,6 +42,7 @@ const props = withDefaults(
     refreshing?: boolean
   }>(),
   {
+    enabled: true,
     lastMessageRelative: undefined,
     serverName: undefined,
     pluginKey: '',
@@ -313,10 +321,10 @@ const headline = computed<{ eyebrow?: string; line1: HeadlineSegment; line2: Hea
 /** 大字下方的简洁时间范围与累计腾出说明，不与近 7 天混淆。 */
 const statsSubline = computed<string>(() => {
   if (props.error) {
-    return props.errorMessage || '插件服务可能正在重启，或者网络连接暂时中断'
+    return ensureSentencePeriod(props.errorMessage || '插件服务可能正在重启，或者网络连接暂时中断')
   }
   if (!props.connected) {
-    return '完成下面三步，Plex 里的入库与删片就会自动同步到这里'
+    return '完成下面三步，Plex 里的入库与删片就会自动同步到这里。'
   }
   if (props.stats.totalFreedBytes > 0) {
     return `近 7 天 · 累计已腾出 ${formatBytes(props.stats.totalFreedBytes)}`
@@ -445,18 +453,34 @@ watch(
         </div>
 
         <div class="cv-stage__bar-right">
-          <div v-if="!loading && !error" class="cv-stage__conn" :aria-label="connected ? '已连接 Cirvel' : '等待连接'">
+          <div
+            v-if="!loading && !error"
+            class="cv-stage__conn"
+            :aria-label="!enabled ? '插件未启用' : connected ? '已连接 Cirvel' : '等待连接'"
+          >
             <span class="cv-stage__conn-primary">
-              <span class="cv-stage__conn-dot" :class="{ 'cv-stage__conn-dot--idle': !connected }" aria-hidden="true" />
-              <span class="cv-stage__conn-state">{{ connected ? '已连接' : '未连接' }}</span>
+              <span
+                class="cv-stage__conn-dot"
+                :class="{
+                  'cv-stage__conn-dot--disabled': !enabled,
+                  'cv-stage__conn-dot--idle': enabled && !connected,
+                }"
+                aria-hidden="true"
+              />
+              <span class="cv-stage__conn-state">{{ !enabled ? '插件未启用' : connected ? '已连接' : '未连接' }}</span>
             </span>
 
-            <template v-if="connected && serverName">
+            <template v-if="!enabled && showSettingsEntry">
+              <span class="cv-stage__conn-sep" aria-hidden="true">·</span>
+              <button type="button" class="cv-stage__conn-action" @click="emit('openSettings')">去设置</button>
+            </template>
+
+            <template v-else-if="enabled && connected && serverName">
               <span class="cv-stage__conn-sep" aria-hidden="true">·</span>
               <span class="cv-stage__conn-server" :title="serverName">{{ serverName }}</span>
             </template>
 
-            <template v-if="connected && connectionHintText">
+            <template v-if="enabled && connected && connectionHintText">
               <span class="cv-stage__conn-sep cv-hide-sm" aria-hidden="true">·</span>
               <span class="cv-stage__conn-time cv-hide-sm">{{ connectionHintText }}</span>
             </template>
@@ -671,7 +695,7 @@ watch(
               <span class="cv-onboard-num cv-num">1</span>
               <span class="cv-onboard-title">复制插件密钥</span>
             </div>
-            <p class="cv-onboard-desc">启用插件时已自动生成密钥，复制后填进 Cirvel</p>
+            <p class="cv-onboard-desc">启用插件时已自动生成密钥，复制后填进 Cirvel。</p>
             <div class="cv-onboard-key">
               <code class="cv-mono cv-onboard-key__val">{{ displayPluginKey }}</code>
               <div class="cv-onboard-key__actions">
@@ -703,7 +727,7 @@ watch(
               <span class="cv-onboard-title">在 Cirvel 填写地址与密钥</span>
             </div>
             <p class="cv-onboard-desc">
-              打开 Cirvel 侧栏的集成，进入 MoviePilot 页面，填入 MoviePilot 的访问地址和上面的密钥
+              打开 Cirvel 侧栏的集成，进入 MoviePilot 页面，填入 MoviePilot 的访问地址和上面的密钥。
             </p>
           </div>
 
@@ -713,7 +737,7 @@ watch(
               <span class="cv-onboard-title">测试连接并按需开启功能</span>
             </div>
             <p class="cv-onboard-desc">
-              测试连通后这里会自动更新状态，联动清理、删网盘与释放本地默认关闭，没打开前不会删文件
+              测试连通后这里会自动更新状态，联动清理、删网盘与释放本地默认关闭，没打开前不会删文件。
             </p>
             <div v-if="showSettingsEntry" class="cv-onboard-card__foot">
               <button type="button" class="cv-onboard-btn cv-onboard-btn--ghost" @click="emit('openSettings')">
@@ -904,6 +928,28 @@ watch(
 .cv-stage__conn-dot--idle {
   background: rgba(200, 212, 216, 0.55);
   box-shadow: none;
+}
+
+.cv-stage__conn-dot--disabled {
+  background: #f5b342;
+  box-shadow: 0 0 8px rgba(245, 179, 66, 0.65);
+}
+
+.cv-stage__conn-action {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--cv-stage-tide);
+  font-size: inherit;
+  font-weight: 600;
+  line-height: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.cv-stage__conn-action:hover {
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 
 .cv-stage__conn-state {

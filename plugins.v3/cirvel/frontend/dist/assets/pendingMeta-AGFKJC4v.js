@@ -30,6 +30,7 @@ function normalizeConfigDraft(raw) {
     plexmatchEnabled: typeof source.plexmatch_enabled === "boolean" ? source.plexmatch_enabled : false,
     linkedCleanupEnabled: typeof source.linked_cleanup_enabled === "boolean" ? source.linked_cleanup_enabled : false,
     cloudDeleteEnabled: typeof source.cloud_delete_enabled === "boolean" ? source.cloud_delete_enabled : false,
+    cloudStrmRemoveEnabled: typeof source.cloud_strm_remove_enabled === "boolean" ? source.cloud_strm_remove_enabled : false,
     releaseLocalEnabled: typeof source.release_local_enabled === "boolean" ? source.release_local_enabled : typeof source.release_local === "boolean" ? source.release_local : false,
     releaseLocalMinDays: normalizeSeedDays(source.release_local_min_days),
     ingestNotifyEnabled: typeof source.ingest_notify_enabled === "boolean" ? source.ingest_notify_enabled : false,
@@ -50,6 +51,7 @@ function serializeConfigPayload(draft) {
     enabled: draft.enabled,
     linked_cleanup_enabled: draft.linkedCleanupEnabled,
     cloud_delete_enabled: draft.cloudDeleteEnabled,
+    cloud_strm_remove_enabled: draft.cloudStrmRemoveEnabled,
     release_local_enabled: draft.releaseLocalEnabled,
     release_local_min_days: normalizeSeedDays(draft.releaseLocalMinDays),
     transfer_refresh_enabled: draft.transferRefreshEnabled,
@@ -182,4 +184,4 @@ function clampTitleBeforeYear(title, maxUnits) {
   return `${sliced}…`;
 }
 
-export { serializeConfigPayload as a, clampTitleBeforeYear as b, cloneConfigDraft as c, formatMaskedKey as f, getPendingRenderSpec as g, normalizeConfigDraft as n, splitBreakablePath as s };
+export { cloneConfigDraft as a, serializeConfigPayload as b, clampTitleBeforeYear as c, formatMaskedKey as f, getPendingRenderSpec as g, normalizeConfigDraft as n, splitBreakablePath as s };

@@ -26,6 +26,8 @@ const props = withDefaults(
     openLabel?: string
     /** 弹窗内是否隐藏底部待办跳转胶囊（弹窗下方紧跟待办列表时可选跳过）。 */
     hidePendingPill?: boolean
+    /** 插件未启用时是否在连接态内显示「去设置」入口。 */
+    showSettingsEntry?: boolean
   }>(),
   {
     loading: false,
@@ -35,12 +37,14 @@ const props = withDefaults(
     showBrand: true,
     openLabel: '进入',
     hidePendingPill: false,
+    showSettingsEntry: false,
   },
 )
 
 const emit = defineEmits<{
   open: []
   refresh: []
+  openSettings: []
 }>()
 
 const backdropState = ref<'primary' | 'fallback' | 'broken'>('primary')
@@ -150,17 +154,26 @@ const lastMsgText = computed(() => formatLastMessageText(props.snapshot.connecti
         <div v-else-if="!loading && !error" class="cv-mini-stage__conn cv-mini-stage__conn--wide">
           <span
             class="cv-mini-stage__dot"
-            :class="{ 'cv-mini-stage__dot--idle': !snapshot.connection.connected }"
+            :class="{
+              'cv-mini-stage__dot--disabled': !snapshot.enabled,
+              'cv-mini-stage__dot--idle': snapshot.enabled && !snapshot.connection.connected,
+            }"
             aria-hidden="true"
           />
-          <span class="cv-mini-stage__conn-state">{{ snapshot.connection.connected ? '已连接' : '未连接' }}</span>
-          <template v-if="snapshot.connection.connected && snapshot.connection.serverName">
+          <span class="cv-mini-stage__conn-state">
+            {{ !snapshot.enabled ? '插件未启用' : snapshot.connection.connected ? '已连接' : '未连接' }}
+          </span>
+          <template v-if="!snapshot.enabled && showSettingsEntry">
+            <span class="cv-mini-stage__sep" aria-hidden="true">·</span>
+            <button type="button" class="cv-mini-stage__conn-action" @click.stop="emit('openSettings')">去设置</button>
+          </template>
+          <template v-else-if="snapshot.enabled && snapshot.connection.connected && snapshot.connection.serverName">
             <span class="cv-mini-stage__sep" aria-hidden="true">·</span>
             <span class="cv-mini-stage__server" :title="snapshot.connection.serverName">
               {{ snapshot.connection.serverName }}
             </span>
           </template>
-          <template v-if="snapshot.connection.connected && lastMsgText">
+          <template v-if="snapshot.enabled && snapshot.connection.connected && lastMsgText">
             <span class="cv-mini-stage__sep cv-hide-xs" aria-hidden="true">·</span>
             <span class="cv-mini-stage__time cv-hide-xs">{{ lastMsgText }}</span>
           </template>
@@ -170,10 +183,13 @@ const lastMsgText = computed(() => formatLastMessageText(props.snapshot.connecti
           <span v-if="showBrand && !loading && !error" class="cv-mini-stage__conn">
             <span
               class="cv-mini-stage__dot"
-              :class="{ 'cv-mini-stage__dot--idle': !snapshot.connection.connected }"
+              :class="{
+                'cv-mini-stage__dot--disabled': !snapshot.enabled,
+                'cv-mini-stage__dot--idle': snapshot.enabled && !snapshot.connection.connected,
+              }"
               aria-hidden="true"
             />
-            <span>{{ snapshot.connection.connected ? '已连接' : '未连接' }}</span>
+            <span>{{ !snapshot.enabled ? '插件未启用' : snapshot.connection.connected ? '已连接' : '未连接' }}</span>
           </span>
 
           <button type="button" class="cv-mini-stage__open" aria-label="打开 Cirvel 整页" @click="emit('open')">
@@ -436,6 +452,28 @@ const lastMsgText = computed(() => formatLastMessageText(props.snapshot.connecti
 .cv-mini-stage__dot--idle {
   background: rgba(200, 212, 216, 0.55);
   box-shadow: none;
+}
+
+.cv-mini-stage__dot--disabled {
+  background: #f5b342;
+  box-shadow: 0 0 8px rgba(245, 179, 66, 0.65);
+}
+
+.cv-mini-stage__conn-action {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--cv-w-tide);
+  font-size: inherit;
+  font-weight: 600;
+  line-height: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.cv-mini-stage__conn-action:hover {
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 
 .cv-mini-stage__open {

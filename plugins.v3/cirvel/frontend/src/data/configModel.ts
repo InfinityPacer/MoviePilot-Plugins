@@ -10,6 +10,7 @@ export interface CirvelConfigDraft {
   plexmatchEnabled: boolean
   linkedCleanupEnabled: boolean
   cloudDeleteEnabled: boolean
+  cloudStrmRemoveEnabled: boolean
   releaseLocalEnabled: boolean
   releaseLocalMinDays: number
   ingestNotifyEnabled: boolean
@@ -63,6 +64,8 @@ export function normalizeConfigDraft(raw?: Record<string, unknown> | null): Cirv
     plexmatchEnabled: typeof source.plexmatch_enabled === 'boolean' ? source.plexmatch_enabled : false,
     linkedCleanupEnabled: typeof source.linked_cleanup_enabled === 'boolean' ? source.linked_cleanup_enabled : false,
     cloudDeleteEnabled: typeof source.cloud_delete_enabled === 'boolean' ? source.cloud_delete_enabled : false,
+    cloudStrmRemoveEnabled:
+      typeof source.cloud_strm_remove_enabled === 'boolean' ? source.cloud_strm_remove_enabled : false,
     releaseLocalEnabled:
       typeof source.release_local_enabled === 'boolean'
         ? source.release_local_enabled
@@ -92,6 +95,7 @@ export function serializeConfigPayload(draft: CirvelConfigDraft): CirvelPluginCo
     enabled: draft.enabled,
     linked_cleanup_enabled: draft.linkedCleanupEnabled,
     cloud_delete_enabled: draft.cloudDeleteEnabled,
+    cloud_strm_remove_enabled: draft.cloudStrmRemoveEnabled,
     release_local_enabled: draft.releaseLocalEnabled,
     release_local_min_days: normalizeSeedDays(draft.releaseLocalMinDays),
     transfer_refresh_enabled: draft.transferRefreshEnabled,

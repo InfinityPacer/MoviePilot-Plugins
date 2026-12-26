@@ -4,6 +4,7 @@ import { useDisplay } from 'vuetify'
 
 import MediaPoster from '@/components/MediaPoster.vue'
 import { formatMaskedKey } from '@/data/configModel'
+import { ensureSentencePeriod } from '@/data/formatters'
 import { copyToClipboard, useHostBridge } from '@/data/hostBridge'
 import { clampTitleBeforeYear, getPendingRenderSpec, splitBreakablePath } from '@/data/pendingMeta'
 import { useCirvelStatus } from '@/data/useCirvelState'
@@ -106,6 +107,39 @@ const visibleWaitingItems = computed(() => {
 })
 const hiddenWaitingCount = computed(() => Math.max(0, waitingItems.value.length - visibleWaitingItems.value.length))
 const hasAnyPending = computed(() => decisionItems.value.length > 0 || waitingItems.value.length > 0)
+
+interface SystemNoticeRow {
+  id: string
+  tone: 'warning' | 'error'
+  icon: string
+  title: string
+  message: string
+  canRetry?: boolean
+}
+
+const systemNotices = computed<SystemNoticeRow[]>(() => {
+  const rows: SystemNoticeRow[] = []
+  if (snapshot.value.hostCompatWarning) {
+    rows.push({
+      id: 'host-compat-warning',
+      tone: 'warning',
+      icon: 'mdi-update',
+      title: 'MoviePilot 版本需要升级',
+      message: ensureSentencePeriod(snapshot.value.hostCompatWarning),
+    })
+  }
+  for (const notice of snapshot.value.serverNotices) {
+    rows.push({
+      id: notice.id,
+      tone: notice.tone === 'error' ? 'error' : 'warning',
+      icon: notice.tone === 'error' ? 'mdi-server-network-off' : 'mdi-alert-outline',
+      title: notice.title,
+      message: ensureSentencePeriod(notice.message),
+      canRetry: notice.canRetry,
+    })
+  }
+  return rows
+})
 
 const showInlineArrivals = computed(
   () => !props.hideNewArrivals && snapshot.value.connection.connected && snapshot.value.newArrivals.length > 0,
@@ -273,7 +307,7 @@ async function handlePendingAction(item: PendingViewItem, actionId: PendingActio
       const confirmed = await bridge.confirm({
         type: 'warn',
         title: '确认释放本地文件',
-        content: `确定后会删掉「${item.title}」本地 ${item.localSizeLabel || '本地'} 的文件与关联种子，网盘版本只有 ${item.cloudSizeLabel || '较小版本'}，删除后无法恢复`,
+        content: `确定后会删掉「${item.title}」本地 ${item.localSizeLabel || '本地'} 的文件与关联种子，网盘版本只有 ${item.cloudSizeLabel || '较小版本'}，删除后无法恢复。`,
         confirmText: '仍然释放',
         cancelText: '取消',
       })
@@ -346,7 +380,7 @@ defineExpose({
         </VAvatar>
         <div class="cv-section-title mb-1">暂时无法读取插件状态</div>
         <div class="cv-desc mb-5">
-          {{ errorMessage || '插件服务可能正在重启，或者网络连接暂时中断' }}
+          {{ ensureSentencePeriod(errorMessage || '插件服务可能正在重启，或者网络连接暂时中断') }}
         </div>
         <VBtn color="primary" variant="flat" :loading="refreshing" @click="triggerRefresh">重新加载</VBtn>
       </div>
@@ -354,38 +388,43 @@ defineExpose({
 
     <!-- 正常 / 待办 / 首次安装 -->
     <div v-else-if="!isError" class="cv-stack">
-      <!-- 插件已停用提示 -->
-      <VAlert v-if="!snapshot.enabled" type="info" variant="tonal" density="compact" class="text-body-2">
-        <div class="cv-alert-inline">
-          <span>Cirvel 插件当前已停用，需要时可在设置里重新启用</span>
-          <VBtn
-            v-if="props.showSettingsEntry"
-            color="primary"
-            size="small"
-            variant="tonal"
-            @click="emit('openSettings')"
-          >
-            前往设置
-          </VBtn>
-        </div>
-      </VAlert>
-
-      <!-- 宿主版本不兼容提醒 -->
-      <VAlert v-if="snapshot.hostCompatWarning" type="warning" variant="tonal" density="compact" class="text-body-2">
-        {{ snapshot.hostCompatWarning }}
-      </VAlert>
-
-      <!-- Plex 未配置、令牌失效或媒体库读取失败提示 -->
-      <VAlert
-        v-for="notice in snapshot.serverNotices"
-        :key="notice.id"
-        :type="notice.tone"
-        variant="tonal"
-        density="compact"
-        class="text-body-2"
+      <!-- 宿主版本不兼容与 Plex 连接故障：复用页面已有的「需要处理」卡片样式，不再使用 VAlert -->
+      <VCard
+        v-if="systemNotices.length > 0"
+        :variant="cardVariant"
+        :class="cardClass"
+        role="alert"
+        aria-label="运行故障提示"
       >
-        {{ notice.message }}
-      </VAlert>
+        <div class="cv-reading-liner">
+          <template v-for="(notice, idx) in systemNotices" :key="notice.id">
+            <VDivider v-if="idx > 0" />
+            <article class="cv-pending-row">
+              <VAvatar :color="notice.tone" variant="tonal" size="34" rounded="lg" class="mt-1">
+                <VIcon :icon="notice.icon" size="18" />
+              </VAvatar>
+
+              <div class="cv-pending-row__body">
+                <div class="cv-item-title">{{ notice.title }}</div>
+                <div class="cv-desc mt-1">{{ notice.message }}</div>
+              </div>
+
+              <div v-if="notice.canRetry" class="cv-pending-row__actions">
+                <VBtn
+                  color="primary"
+                  size="small"
+                  variant="tonal"
+                  :loading="refreshing"
+                  :disabled="refreshing"
+                  @click="triggerRefresh"
+                >
+                  重新检查
+                </VBtn>
+              </div>
+            </article>
+          </template>
+        </div>
+      </VCard>
 
       <!-- 首次安装引导（弹窗态显示；整页已融合进首屏舞台底部三步卡片） -->
       <VCard
@@ -401,7 +440,7 @@ defineExpose({
             </VAvatar>
             <div>
               <div class="cv-section-title">还没收到 Cirvel 的消息</div>
-              <div class="cv-desc mt-1">完成下面三步，Plex 里的入库与删片就会自动同步到这里</div>
+              <div class="cv-desc mt-1">完成下面三步，Plex 里的入库与删片就会自动同步到这里。</div>
             </div>
           </div>
 
@@ -412,7 +451,7 @@ defineExpose({
               >
               <div class="cv-step__content">
                 <div class="cv-item-title">复制插件密钥</div>
-                <div class="cv-desc mt-1">启用插件时已自动生成密钥，点一下即可复制</div>
+                <div class="cv-desc mt-1">启用插件时已自动生成密钥，点一下即可复制。</div>
                 <div class="cv-key-box mt-2">
                   <code class="cv-mono cv-key-box__value">{{ displayOnboardingKey }}</code>
                   <div class="cv-key-box__actions">
@@ -448,7 +487,7 @@ defineExpose({
               <div class="cv-step__content">
                 <div class="cv-item-title">在 Cirvel 填写地址与密钥</div>
                 <div class="cv-desc mt-1">
-                  打开 Cirvel 侧栏的集成，进入 MoviePilot 页面，填入 MoviePilot 的访问地址和上面的密钥
+                  打开 Cirvel 侧栏的集成，进入 MoviePilot 页面，填入 MoviePilot 的访问地址和上面的密钥。
                 </div>
               </div>
             </li>
@@ -459,7 +498,7 @@ defineExpose({
               >
               <div class="cv-step__content">
                 <div class="cv-item-title">测试连接并按需开启功能</div>
-                <div class="cv-desc mt-1">测试连通后这里会自动更新状态，再回插件设置打开需要的功能</div>
+                <div class="cv-desc mt-1">测试连通后这里会自动更新状态，再回插件设置打开需要的功能。</div>
               </div>
             </li>
           </ol>
@@ -467,7 +506,7 @@ defineExpose({
           <VDivider class="my-4" />
           <div class="cv-onboarding-foot">
             <span class="cv-meta cv-pretty">
-              联动清理、删除网盘文件、释放本地和通知默认关闭，没打开前不会删除任何文件
+              联动清理、删除网盘文件、释放本地和通知默认关闭，没打开前不会删除任何文件。
             </span>
             <VBtn
               v-if="props.showSettingsEntry"
@@ -770,7 +809,9 @@ defineExpose({
               <VIcon icon="mdi-history" size="24" class="mb-2" />
               <div class="cv-desc">
                 {{
-                  props.hideNewArrivals ? '最近还没有联动清理、释放本地或补订阅记录' : '最近还没有入库、清理或释放记录'
+                  props.hideNewArrivals
+                    ? '最近还没有联动清理、释放本地或补订阅记录。'
+                    : '最近还没有入库、清理或释放记录。'
                 }}
               </div>
             </div>
@@ -989,14 +1030,6 @@ defineExpose({
   .cv-main-grid--two-col:not(.cv-main-grid--split) .cv-area-activities {
     max-inline-size: 62rem;
   }
-}
-
-.cv-alert-inline {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.5rem 0.75rem;
 }
 
 .cv-no-shrink {

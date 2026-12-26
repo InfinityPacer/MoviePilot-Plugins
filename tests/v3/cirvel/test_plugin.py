@@ -637,3 +637,66 @@ def test_task_retry_now_and_ignore_api_endpoints(tmp_path: Path) -> None:
         finally:
             plugin.stop_service()
 
+
+def test_api_get_downloaders_reports_online_offline_and_skips_disabled():
+    from app.schemas.system import DownloaderConf, ServiceInfo
+    from app.plugins.cirvel.downloader_bridge import DownloaderBridge
+
+    class _ProbeClient:
+        def __init__(self, *, transfer_result: Any = None, raise_err: bool = False):
+            self._transfer_result = transfer_result
+            self._raise_err = raise_err
+            self.reconnect_called = False
+            self.torrents_called = False
+
+        def transfer_info(self):
+            if self._raise_err:
+                raise RuntimeError("boom")
+            return self._transfer_result
+
+        def reconnect(self):
+            self.reconnect_called = True
+
+        def get_torrents(self, *args, **kwargs):
+            self.torrents_called = True
+            return [], False
+
+    qb_online = _ProbeClient(transfer_result={"dl_info_speed": 0})
+    tr_offline = _ProbeClient(transfer_result=None)
+    rt_error = _ProbeClient(raise_err=True)
+    disabled_client = _ProbeClient(transfer_result={"dl_info_speed": 1})
+
+    class _Helper:
+        def get_configs(self, include_disabled: bool = False):
+            confs = {
+                "qBittorrent": DownloaderConf(name="qBittorrent", type="qbittorrent", enabled=True, config={}),
+                "Transmission": DownloaderConf(name="Transmission", type="transmission", enabled=True, config={}),
+                "rTorrent": DownloaderConf(name="rTorrent", type="rtorrent", enabled=True, config={}),
+                "备用停用": DownloaderConf(name="备用停用", type="qbittorrent", enabled=False, config={}),
+            }
+            return confs if include_disabled else {k: v for k, v in confs.items() if v.enabled}
+
+        def get_services(self):
+            return {
+                "qBittorrent": ServiceInfo(name="qBittorrent", type="qbittorrent", instance=qb_online, module=None, config=None),
+                "Transmission": ServiceInfo(name="Transmission", type="transmission", instance=tr_offline, module=None, config=None),
+                "rTorrent": ServiceInfo(name="rTorrent", type="rtorrent", instance=rt_error, module=None, config=None),
+                "备用停用": ServiceInfo(name="备用停用", type="qbittorrent", instance=disabled_client, module=None, config=None),
+            }
+
+    plugin = Cirvel(downloader_bridge=DownloaderBridge(helper_factory=_Helper))  # type: ignore[arg-type]
+    apis = {a["path"]: a for a in plugin.get_api()}
+    assert apis["/downloaders"]["methods"] == ["GET"]
+    assert apis["/downloaders"]["auth"] == "bear"
+
+    res = asyncio.run(plugin.api_get_downloaders())
+    assert res.success is True
+    assert [(item.name, item.type, item.online) for item in (res.data or [])] == [
+        ("qBittorrent", "qbittorrent", True),
+        ("Transmission", "transmission", False),
+        ("rTorrent", "rtorrent", False),
+    ]
+    for client in (qb_online, tr_offline, rt_error, disabled_client):
+        assert client.reconnect_called is False
+        assert client.torrents_called is False
+
