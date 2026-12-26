@@ -172,7 +172,7 @@ def test_card_to_notification_and_activity_only_use_extra_card():
     assert mv_act.title == "星际穿越" and mv_act.year == 2014 and mv_act.media_type == "movie"
     assert mv_act.backdrop == "https://image.tmdb.org/t/p/w1280/xJHokMbljvjADYdit5fK5VQsXEG.jpg" and mv_act.poster is None
     assert mv_act.summary == "新增科幻电影 · 评分 8.5 · 2 小时 49 分（4K · 杜比视界 · HEVC）"
-    sum_act = build_card_activity(_SUMMARY_CARD, event_id="e2", completed_at=1001.0)
+    sum_act = build_card_activity(_SUMMARY_CARD, event_id="e2", completed_at=1001.0, extra={"movie_count": 84, "show_count": 42})
     assert sum_act.title == "新增 126 部影视" and sum_act.item_count == 126 and sum_act.backdrop is None and sum_act.poster is None
     assert sum_act.summary == "电影 84 部，电视剧 42 部 · 913 集"
     assert extract_card({"Extra": {"event_id": "x"}}) is None
@@ -528,8 +528,12 @@ def test_play_alert_notifications_and_shared_library_new_v1_fixture_contract():
             sb_acts = st_final.subscribe_backfill.recent_activities
             assert len(sb_acts) == 1 and sb_acts[0].title == "神探夏洛克 · 第 1 季" and sb_acts[0].poster == "https://image.tmdb.org/t/p/w500/sherlock-poster.jpg"
 
-            # stats：movie(星际穿越) + season(神探夏洛克 S1) + summary(星际穿越+千与千寻+神探夏洛克 S1) 去重后共 3 部
-            assert st_final.stats.week_added_titles == 3
+            # stats：单条按类型/片名/年份/季去重（movie + season = 2），汇总直接加 movie_count + show_count（+3），共 5 部；同片再推不增
+            assert st_final.stats.week_added_titles == 5
+            dup_movie_new_eid = copy.deepcopy(shared["samples"]["movie"])
+            dup_movie_new_eid["Extra"]["event_id"] = "dup-movie-other-id"
+            assert _post_hook_multipart(client, dup_movie_new_eid, headers=auth).status_code == 200
+            assert plugin.get_status().stats.week_added_titles == 5
             assert st_final.stats.week_cleaned_count == 0 and st_final.stats.total_cleaned_count == 0
             assert st_final.stats.since == clock_box[0]
         finally:
@@ -550,7 +554,7 @@ def test_stats_upgrade_no_backfill_daily_dedup_7d_window_and_30d_retention():
         clock=lambda: clock_box[0],
     )
 
-    # 1. 模拟升级前已有 2 条旧清理动态但无 stats -> 不回填，since 记当前时间
+    # 1. 模拟升级前已有 1 条旧清理动态但无 stats -> 不回填，load_persisted 自动写入当前时间作为 since
     legacy_log = {
         "attention_items": [],
         "recent_activities": [
@@ -562,12 +566,12 @@ def test_stats_upgrade_no_backfill_daily_dedup_7d_window_and_30d_retention():
         ],
     }
     ex.load_persisted(raw_state_log=legacy_log)
-    ex.ensure_stats_since_persisted()
     s0 = ex.get_stats()
     assert s0.total_freed_bytes == 0 and s0.total_cleaned_count == 0 and s0.week_added_titles == 0 and s0.since == clock_box[0]
+    assert saved_logs and saved_logs[-1]["stats"]["since"] == clock_box[0]
 
     # 2. Day 0：入库电影 A、剧集 S1，清理一次分两集同 req 合并（释放 1000 + 2000 = 3000），另加一条未命中不计清理次数
-    ex.record_added_titles(event_id="ev-1", title_keys=["movie:tmdb://1", "show:tmdb://2:s1"])
+    ex.record_added_titles(["movie:interstellar:2014", "show:sherlock:2010:1"])
     ex.add_recent(RecentCleanupActivity(
         activity_id="req:srv:r1", kind="plex_delete", title="ShowA", summary="删1",
         deleted_files=[CleanupFileRecord(name="e1.mkv", path="/e1.mkv", size=1000, freed_size=1000)],
@@ -588,9 +592,9 @@ def test_stats_upgrade_no_backfill_daily_dedup_7d_window_and_30d_retention():
 
     # 3. Day 2：同一部电影重复推送 + 同一季新集不增加部数；第 2 季才 +1
     clock_box[0] += 2 * 86400.0
-    ex.record_added_titles(event_id="ev-2", title_keys=["movie:tmdb://1", "show:tmdb://2:s1"])
+    ex.record_added_titles(["movie:interstellar:2014", "show:sherlock:2010:1"])
     assert ex.get_stats().week_added_titles == 2
-    ex.record_added_titles(event_id="ev-3", title_keys=["show:tmdb://2:s2"])
+    ex.record_added_titles(["show:sherlock:2010:2"])
     assert ex.get_stats().week_added_titles == 3
 
     # 4. Day 10（超过 7 天）：近 7 天归零，累计值不变
@@ -599,9 +603,9 @@ def test_stats_upgrade_no_backfill_daily_dedup_7d_window_and_30d_retention():
     assert s_old.week_added_titles == 0 and s_old.week_freed_bytes == 0 and s_old.week_cleaned_count == 0
     assert s_old.total_freed_bytes == 3000 and s_old.total_cleaned_count == 1
 
-    # 5. Day 45（超过 30 天）：新写一条后按天字典裁剪到 30 天内，重启读回保留 since 与累计值
+    # 5. Day 45（超过 30 天）：新写一条后按天字典裁剪到 30 天内，重启读回保留 since 与累计值；数据损坏则从头统计
     clock_box[0] += 35 * 86400.0
-    ex.record_added_titles(event_id="ev-4", title_keys=["movie:tmdb://99"])
+    ex.record_added_titles(["movie:dune:2021"])
     persisted = saved_logs[-1]
     assert len(persisted["stats"]["daily"]) == 1
 
@@ -610,3 +614,7 @@ def test_stats_upgrade_no_backfill_daily_dedup_7d_window_and_30d_retention():
     s_reloaded = ex2.get_stats()
     assert s_reloaded.since == 1_790_000_000.0
     assert s_reloaded.total_freed_bytes == 3000 and s_reloaded.total_cleaned_count == 1 and s_reloaded.week_added_titles == 1
+
+    ex3 = CleanupExecutor(downloader_bridge=DownloaderBridge(), clock=lambda: clock_box[0])
+    ex3.load_persisted(raw_state_log={"stats": {"since": "bad"}})
+    assert ex3.get_stats().total_freed_bytes == 0 and ex3.get_stats().since == clock_box[0]

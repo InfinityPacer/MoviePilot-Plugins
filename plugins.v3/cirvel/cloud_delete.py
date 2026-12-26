@@ -1207,9 +1207,8 @@ class CloudDeleteManager:
         batch: CloudDeleteBatchState,
         should_stop: Callable[[], bool],
         is_task_active: Callable[[str], bool],
-        spawn_tasks: Optional[Callable[[Sequence[CleanupTask]], None]] = None,
     ) -> tuple[bool, Optional[RecentCleanupActivity]]:
-        """网盘文件在历史页删掉后，先确认网盘已不在，再按单台 Plex 独立定位并移除唯一 STRM 版本。"""
+        """网盘文件在历史页删掉后，先确认网盘已不在，再按每台 Plex 独立判断唯一并移除 STRM 版本。"""
         storage, cloud_path = (task.cloud_storage or "").strip(), normalize_posix_path(task.cloud_path or "")
         mappings = self.match_reverse_mappings(storage, cloud_path, server_key=task.server_key)
         if not mappings:
@@ -1223,96 +1222,83 @@ class CloudDeleteManager:
             return False, None
 
         video_exts, servers, endpoints = _cloud_video_extensions(), list(self._servers_provider()), self._endpoints_provider()
-        target_entries: list[tuple[PlexServerStatus, list[CloudPathMapping]]] = []
-        for srv in servers:
-            if not _server_matches_key(srv, task.server_key):
-                continue
-            if srv_maps := [m for m in mappings if not m.server_id or m.server_id == srv.server_id]:
-                target_entries.append((srv, srv_maps))
-
+        target_entries = [
+            (srv, srv_maps)
+            for srv in servers
+            if _server_matches_key(srv, task.server_key)
+            and (srv_maps := [m for m in mappings if not m.server_id or m.server_id == srv.server_id])
+        ]
         if not target_entries:
             if not servers or any(s.server_id is None for s in servers):
                 raise RetryableStepError("暂时读不到 Plex 服务器信息，恢复后会自动继续", category="disk_offline")
             return True, None
 
-        if len(target_entries) > 1 and spawn_tasks is not None:
-            children = [
-                task.model_copy(update={
-                    "task_id": f"{task.task_id}:s{idx}",
-                    "server_key": f"id:{srv.server_id}" if srv.server_id else f"name:{srv.name}",
-                    "last_reason": None,
-                    "manual_retry_only": False,
-                    "retry_after": 0.0,
-                })
-                for idx, (srv, _) in enumerate(target_entries)
-            ]
-            spawn_tasks(children)
-            return True, None
+        last_activity: Optional[RecentCleanupActivity] = None
+        for srv, srv_maps in target_entries:
+            ep = endpoints.get(srv.name)
+            if ep is None or srv.libraries_synced_at is None or srv.libraries_error:
+                raise RetryableStepError(f"暂时读不到 Plex「{srv.name}」的媒体库，恢复后会自动继续", category="disk_offline")
+            folded = {fold_parts(path_parts(c)) for m in srv_maps for c in self.reverse_strm_candidates(m, cloud_path, video_exts=video_exts)}
+            matches: dict[tuple[str, str, int], tuple[Any, Any]] = {}
+            for lib in self._overlapping_libs(srv, srv_maps):
+                sec_key = (srv.name, lib.id)
+                if sec_key not in batch.plex_strm_cache:
+                    wanted = batch.reverse_wanted.get(sec_key, set()) | folded
+                    hits: dict[tuple[str, ...], list[tuple[Any, Any]]] = {}
+                    try:
+                        for item in self._http_client.iter_section_media_items(ep, lib.id, lib.type, include_guids=False):
+                            for part in item.parts:
+                                if part.is_strm and part.media_id is not None and not is_vlib_path(part.part_file):
+                                    if (fp := fold_parts(path_parts(part.part_file))) in wanted:
+                                        hits.setdefault(fp, []).append((item, part))
+                        batch.plex_strm_cache[sec_key] = ("ok", hits)
+                    except PlexClientError as exc:
+                        batch.plex_strm_cache[sec_key] = ("error", f"读取 Plex「{srv.name}」媒体库「{lib.title}」失败，稍后会自动继续（{exc}）")
+                status, payload = batch.plex_strm_cache[sec_key]
+                if status == "error":
+                    raise RetryableStepError(str(payload), category="disk_offline")
+                for fp in folded:
+                    for item, part in payload.get(fp, ()):
+                        if (srv.name, item.rating_key, part.media_id) not in batch.deleted_plex_medias:
+                            matches[(srv.name, item.rating_key, part.media_id)] = (item, part)
 
-        srv, srv_maps = target_entries[0]
-        ep = endpoints.get(srv.name)
-        if ep is None or srv.libraries_synced_at is None or srv.libraries_error:
-            raise RetryableStepError(f"暂时读不到 Plex「{srv.name}」的媒体库，恢复后会自动继续", category="disk_offline")
-        folded = {fold_parts(path_parts(c)) for m in srv_maps for c in self.reverse_strm_candidates(m, cloud_path, video_exts=video_exts)}
-        matches: dict[tuple[str, str, int], tuple[Any, Any]] = {}
-        for lib in self._overlapping_libs(srv, srv_maps):
-            sec_key = (srv.name, lib.id)
-            if sec_key not in batch.plex_strm_cache:
-                wanted = batch.reverse_wanted.get(sec_key, set()) | folded
-                hits: dict[tuple[str, ...], list[tuple[Any, Any]]] = {}
-                try:
-                    for item in self._http_client.iter_section_media_items(ep, lib.id, lib.type, include_guids=False):
-                        for part in item.parts:
-                            if part.is_strm and part.media_id is not None and not is_vlib_path(part.part_file):
-                                if (fp := fold_parts(path_parts(part.part_file))) in wanted:
-                                    hits.setdefault(fp, []).append((item, part))
-                    batch.plex_strm_cache[sec_key] = ("ok", hits)
-                except PlexClientError as exc:
-                    batch.plex_strm_cache[sec_key] = ("error", f"读取 Plex「{srv.name}」媒体库「{lib.title}」失败，稍后会自动继续（{exc}）")
-            status, payload = batch.plex_strm_cache[sec_key]
-            if status == "error":
-                raise RetryableStepError(str(payload), category="disk_offline")
-            for fp in folded:
-                for item, part in payload.get(fp, ()):
-                    if (srv.name, item.rating_key, part.media_id) not in batch.deleted_plex_medias:
-                        matches[(srv.name, item.rating_key, part.media_id)] = (item, part)
+            if not matches:
+                continue
+            if len(matches) > 1:
+                locs = "、".join(m[1].part_file for m in list(matches.values())[:4])
+                raise PermanentBlockError(
+                    f"在 Plex「{srv.name}」里找到 {len(matches)} 个匹配的 STRM 版本（{locs}），无法确定移除哪一个，未改动，请手动核对",
+                    category="cloud_ambiguous", location=locs,
+                )
 
-        if not matches:
-            return True, None
-        if len(matches) > 1:
-            locs = "、".join(m[1].part_file for m in list(matches.values())[:4])
-            raise PermanentBlockError(
-                f"在 Plex「{srv.name}」里找到 {len(matches)} 个匹配的 STRM 版本（{locs}），无法确定移除哪一个，未改动，请手动核对",
-                category="cloud_ambiguous", location=locs,
+            item, part = next(iter(matches.values()))
+            if should_stop() or not is_task_active(task.task_id):
+                return False, None
+            try:
+                outcome = self._http_client.delete_media_version(ep, item.rating_key, part.media_id)
+            except PlexClientError as exc:
+                raise RetryableStepError(f"从 Plex「{srv.name}」移除 STRM 版本失败，稍后会自动继续（{exc}）", category="disk_offline", location=part.part_file) from exc
+
+            manual_msgs = {
+                "forbidden": f"MoviePilot 已删掉网盘文件，但 Plex「{srv.name}」没开「允许删除媒体」，对应的 STRM 要手动删，或打开后点重试",
+                "bad_request": f"MoviePilot 已删掉网盘文件，但 STRM 目录对 Plex「{srv.name}」只读，对应的 STRM 要手动删，或调整写权限后点重试",
+            }
+            if (msg := manual_msgs.get(outcome)) is not None:
+                task.server_key, task.part_path = (f"id:{srv.server_id}" if srv.server_id else f"name:{srv.name}"), part.part_file
+                raise RetryableStepError(msg, category="manual_check", location=part.part_file, manual_retry_only=True)
+            batch.deleted_plex_medias.add((srv.name, item.rating_key, part.media_id))
+            if outcome == "not_found":
+                continue
+
+            others = [p for p in item.parts if p.media_id != part.media_id and (srv.name, item.rating_key, p.media_id) not in batch.deleted_plex_medias]
+            other_strms = sum(1 for p in others if p.is_strm)
+            kept = (["本地版本"] if any(not p.is_strm for p in others) else []) + ([f"其余 {other_strms} 个 STRM 版本"] if other_strms else [])
+            note = f"已从 Plex 移除 STRM 版本，保留{'与'.join(kept)}" if kept else "已从 Plex 移除 STRM 版本"
+            task.media_title = (
+                f"{item.show_title} S{item.season:02d}E{item.episode:02d}"
+                if (item.section_type == "show" and item.show_title and item.season is not None and item.episode is not None)
+                else (item.title or task.title)
             )
-
-        item, part = next(iter(matches.values()))
-        if should_stop() or not is_task_active(task.task_id):
-            return False, None
-        try:
-            outcome = self._http_client.delete_media_version(ep, item.rating_key, part.media_id)
-        except PlexClientError as exc:
-            raise RetryableStepError(f"从 Plex「{srv.name}」移除 STRM 版本失败，稍后会自动继续（{exc}）", category="disk_offline", location=part.part_file) from exc
-
-        manual_msgs = {
-            "forbidden": f"MoviePilot 已删掉网盘文件，但 Plex「{srv.name}」没开「允许删除媒体」，对应的 STRM 要手动删，或打开后点重试",
-            "bad_request": f"MoviePilot 已删掉网盘文件，但 STRM 目录对 Plex「{srv.name}」只读，对应的 STRM 要手动删，或调整写权限后点重试",
-        }
-        if (msg := manual_msgs.get(outcome)) is not None:
-            task.server_key, task.part_path = (f"id:{srv.server_id}" if srv.server_id else f"name:{srv.name}"), part.part_file
-            raise RetryableStepError(msg, category="manual_check", location=part.part_file, manual_retry_only=True)
-        batch.deleted_plex_medias.add((srv.name, item.rating_key, part.media_id))
-        if outcome == "not_found":
-            return True, None
-
-        others = [p for p in item.parts if p.media_id != part.media_id and (srv.name, item.rating_key, p.media_id) not in batch.deleted_plex_medias]
-        other_strms = sum(1 for p in others if p.is_strm)
-        kept = (["本地版本"] if any(not p.is_strm for p in others) else []) + ([f"其余 {other_strms} 个 STRM 版本"] if other_strms else [])
-        note = f"已从 Plex 移除 STRM 版本，保留{'与'.join(kept)}" if kept else "已从 Plex 移除 STRM 版本"
-        task.media_title = (
-            f"{item.show_title} S{item.season:02d}E{item.episode:02d}"
-            if (item.section_type == "show" and item.show_title and item.season is not None and item.episode is not None)
-            else (item.title or task.title)
-        )
-        task.year, task.media_type = (item.year if item.year is not None else task.year), ("tv" if item.section_type == "show" else "movie")
-        return True, build_task_activity(task, now=self._clock(), kept_notes=[note])
+            task.year, task.media_type = (item.year if item.year is not None else task.year), ("tv" if item.section_type == "show" else "movie")
+            last_activity = build_task_activity(task, now=self._clock(), kept_notes=[note])
+        return True, last_activity

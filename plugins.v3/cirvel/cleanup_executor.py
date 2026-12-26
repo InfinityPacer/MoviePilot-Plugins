@@ -53,7 +53,6 @@ _MAX_PROCESSED_EVENTS = 2048
 _MAX_LOG_ITEMS = 100
 _STATS_WINDOW_DAYS = 7
 _STATS_RETENTION_DAYS = 30
-_STATS_MAX_SEEN_EVENTS = 256
 _TAG_SPLIT_RE = re.compile(r"[,，;；\r\n]+")
 _EP_TITLE_RE = re.compile(r"S\d{1,2}E\d{1,3}", re.IGNORECASE)
 _TRAILING_YEAR_RE = re.compile(r"\s*[\(（](\d{4})[\)）]\s*$")
@@ -727,11 +726,8 @@ class CleanupExecutor:
         self._attention = AttentionStore(save_log=None, max_items=_MAX_LOG_ITEMS)
         self._recent: deque[RecentCleanupActivity] = deque(maxlen=_MAX_LOG_ITEMS)
         self._stats_since: float = float(clock())
-        self._stats_loaded: bool = False
-        self._stats_total_freed: int = 0
-        self._stats_total_cleaned: int = 0
+        self._stats_total_freed = self._stats_total_cleaned = 0
         self._stats_daily: dict[str, dict[str, Any]] = {}
-        self._stats_seen_added: deque[str] = deque(maxlen=_STATS_MAX_SEEN_EVENTS)
 
     @property
     def protected_tags(self) -> list[str]:
@@ -767,46 +763,37 @@ class CleanupExecutor:
                 pset.add(key)
         log = raw_state_log if isinstance(raw_state_log, dict) else {}
         now = float(self._clock())
-        raw_stats = log.get("stats") if isinstance(log.get("stats"), dict) else None
-        raw_since = raw_stats.get("since") if raw_stats else None
-        if raw_stats is not None and isinstance(raw_since, (int, float)) and not isinstance(raw_since, bool) and raw_since > 0:
-            stats_loaded = True
-            stats_since = float(raw_since)
-            total_freed = max(0, parse_optional_int(raw_stats.get("total_freed_bytes")) or 0)
-            total_cleaned = max(0, parse_optional_int(raw_stats.get("total_cleaned_count")) or 0)
-            keep_days = _recent_day_keys(now, _STATS_RETENTION_DAYS)
-            daily: dict[str, dict[str, Any]] = {}
-            for day, entry in (raw_stats.get("daily") or {}).items() if isinstance(raw_stats.get("daily"), dict) else ():
-                if isinstance(day, str) and day in keep_days and isinstance(entry, dict):
-                    keys = list(dict.fromkeys(str(k) for k in (entry.get("added_keys") or ()) if isinstance(k, str) and k))
-                    daily[day] = {
-                        "freed_bytes": max(0, parse_optional_int(entry.get("freed_bytes")) or 0),
-                        "cleaned_count": max(0, parse_optional_int(entry.get("cleaned_count")) or 0),
-                        "added_keys": keys,
-                        "added_extra": max(0, parse_optional_int(entry.get("added_extra")) or 0),
-                    }
-            seen_added = deque(
-                [str(e) for e in (raw_stats.get("seen_added_events") or ()) if isinstance(e, str) and e][-_STATS_MAX_SEEN_EVENTS:],
-                maxlen=_STATS_MAX_SEEN_EVENTS,
-            )
-        else:
-            # 升级前已有动态不回填，since 记为开始统计的时间。
-            stats_loaded = False
-            stats_since = now
-            total_freed = total_cleaned = 0
-            daily = {}
-            seen_added = deque(maxlen=_STATS_MAX_SEEN_EVENTS)
+        stats_ok, stats_since, total_freed, total_cleaned, daily = False, now, 0, 0, {}
+        try:
+            rs = log["stats"]
+            since_val = rs["since"]
+            if isinstance(since_val, bool) or float(since_val) <= 0:
+                raise ValueError
+            keep = _recent_day_keys(now, _STATS_RETENTION_DAYS)
+            stats_since = float(since_val)
+            total_freed, total_cleaned = max(0, int(rs["total_freed_bytes"])), max(0, int(rs["total_cleaned_count"]))
+            daily = {
+                day: {
+                    "freed_bytes": max(0, int(e["freed_bytes"])),
+                    "cleaned_count": max(0, int(e["cleaned_count"])),
+                    "added_keys": list(dict.fromkeys(str(k) for k in e["added_keys"] if isinstance(k, str) and k)),
+                    "added_extra": max(0, int(e.get("added_extra", 0))),
+                }
+                for day, e in rs["daily"].items()
+                if isinstance(day, str) and day in keep
+            }
+            stats_ok = True
+        except Exception:  # noqa: BLE001
+            # 升级前已有动态不回填，损坏或缺失时以当前时间为起点从头统计。
+            pass
         with self._task_commit_lock, self._lock:
             self._tasks = {t.task_id: t for t in _valid(CleanupTask, raw_tasks)}
             self._processed_order, self._processed_set = order, pset
             self._attention.load(log)
             self._recent = deque(_valid(RecentCleanupActivity, log.get("recent_activities"))[-_MAX_LOG_ITEMS:], maxlen=_MAX_LOG_ITEMS)
-            self._stats_loaded = stats_loaded
-            self._stats_since = stats_since
-            self._stats_total_freed = total_freed
-            self._stats_total_cleaned = total_cleaned
-            self._stats_daily = daily
-            self._stats_seen_added = seen_added
+            self._stats_since, self._stats_total_freed, self._stats_total_cleaned, self._stats_daily = stats_since, total_freed, total_cleaned, daily
+        if not stats_ok:
+            self._persist_log()
 
     def is_task_active(self, task_id: str) -> bool:
         with self._lock:
@@ -873,62 +860,32 @@ class CleanupExecutor:
                 )
             return tasks, sorted(merged.values(), key=lambda a: a.created_at, reverse=True), list(reversed([a.model_copy(deep=True) for a in self._recent]))
 
-    def _prune_stats_locked(self, now: float) -> None:
-        keep_days = _recent_day_keys(now, _STATS_RETENTION_DAYS)
-        for day in [d for d in self._stats_daily if d not in keep_days]:
-            self._stats_daily.pop(day, None)
+    def _day_bucket_locked(self, now: float) -> dict[str, Any]:
+        keep = _recent_day_keys(now, _STATS_RETENTION_DAYS)
+        self._stats_daily = {d: v for d, v in self._stats_daily.items() if d in keep}
+        return self._stats_daily.setdefault(_day_key(now), {"freed_bytes": 0, "cleaned_count": 0, "added_keys": [], "added_extra": 0})
 
-    def _day_bucket_locked(self, day: str) -> dict[str, Any]:
-        return self._stats_daily.setdefault(day, {"freed_bytes": 0, "cleaned_count": 0, "added_keys": [], "added_extra": 0})
-
-    def ensure_stats_since_persisted(self) -> None:
-        """首次启用或升级后尚无统计记录时落盘初始 since 时间，避免重启漂移。"""
-        with self._lock:
-            if self._stats_loaded:
-                return
-            self._stats_loaded = True
-        self._persist_log()
-
-    def record_added_titles(self, *, event_id: str, title_keys: Sequence[str], extra_count: int = 0) -> None:
+    def record_added_titles(self, title_keys: Sequence[str], extra_count: int = 0) -> None:
         """按天记录新入库部数（一季算一部，同片去重），只保留最近 30 天。"""
-        cleaned_keys = [k for k in title_keys if k]
-        extra_inc = max(0, int(extra_count))
-        if not cleaned_keys and extra_inc <= 0:
+        keys = [k for k in title_keys if k]
+        inc = max(0, int(extra_count))
+        if not keys and inc <= 0:
             return
         with self._lock:
-            if event_id and event_id in self._stats_seen_added:
-                return
-            now = float(self._clock())
-            self._prune_stats_locked(now)
-            bucket = self._day_bucket_locked(_day_key(now))
-            existing_set = set(bucket["added_keys"])
-            for k in cleaned_keys:
-                if k not in existing_set:
-                    bucket["added_keys"].append(k)
-                    existing_set.add(k)
-            bucket["added_extra"] += extra_inc
-            if event_id:
-                self._stats_seen_added.append(event_id)
-            self._stats_loaded = True
+            bucket = self._day_bucket_locked(float(self._clock()))
+            bucket["added_keys"] = list(dict.fromkeys([*bucket["added_keys"], *keys]))
+            bucket["added_extra"] += inc
         self._persist_log()
 
     def get_stats(self) -> CirvelStatsStatus:
         """汇总近 7 天入库部数、释放字节数与清理次数，以及累计值与开始统计时间。"""
         with self._lock:
-            now = float(self._clock())
-            week_days = _recent_day_keys(now, _STATS_WINDOW_DAYS)
-            seen_keys: set[str] = set()
-            week_extra = week_freed = week_cleaned = 0
-            for day, bucket in self._stats_daily.items():
-                if day in week_days:
-                    seen_keys.update(bucket["added_keys"])
-                    week_extra += bucket["added_extra"]
-                    week_freed += bucket["freed_bytes"]
-                    week_cleaned += bucket["cleaned_count"]
+            week_days = _recent_day_keys(float(self._clock()), _STATS_WINDOW_DAYS)
+            week_buckets = [b for d, b in self._stats_daily.items() if d in week_days]
             return CirvelStatsStatus(
-                week_added_titles=len(seen_keys) + week_extra,
-                week_freed_bytes=week_freed,
-                week_cleaned_count=week_cleaned,
+                week_added_titles=len({k for b in week_buckets for k in b["added_keys"]}) + sum(b["added_extra"] for b in week_buckets),
+                week_freed_bytes=sum(b["freed_bytes"] for b in week_buckets),
+                week_cleaned_count=sum(b["cleaned_count"] for b in week_buckets),
                 total_freed_bytes=self._stats_total_freed,
                 total_cleaned_count=self._stats_total_cleaned,
                 since=self._stats_since,
@@ -936,7 +893,8 @@ class CleanupExecutor:
 
     def _persist_log(self) -> None:
         with self._lock:
-            self._prune_stats_locked(float(self._clock()))
+            keep = _recent_day_keys(float(self._clock()), _STATS_RETENTION_DAYS)
+            self._stats_daily = {d: v for d, v in self._stats_daily.items() if d in keep}
             payload = {
                 "attention_items": self._attention.dump_items(),
                 "recent_activities": [a.model_dump(mode="json") for a in self._recent],
@@ -945,7 +903,6 @@ class CleanupExecutor:
                     "total_freed_bytes": self._stats_total_freed,
                     "total_cleaned_count": self._stats_total_cleaned,
                     "daily": {k: dict(v, added_keys=list(v["added_keys"])) for k, v in self._stats_daily.items()},
-                    "seen_added_events": list(self._stats_seen_added),
                 },
             }
         try:
@@ -987,20 +944,14 @@ class CleanupExecutor:
             kept.append(final_act)
             self._recent = deque(kept[-_MAX_LOG_ITEMS:], maxlen=_MAX_LOG_ITEMS)
             if final_act.kind in {"plex_delete", "history_source_cleanup", "cloud_delete", "release_local"}:
-                prev_freed = existing.freed_bytes if existing is not None else 0
-                freed_delta = max(0, final_act.freed_bytes - prev_freed)
-                was_real = existing is not None and _is_effective_cleanup(existing)
-                now_real = _is_effective_cleanup(final_act)
-                cleaned_delta = 1 if (now_real and not was_real) else 0
+                freed_delta = max(0, final_act.freed_bytes - (existing.freed_bytes if existing is not None else 0))
+                cleaned_delta = int(_is_effective_cleanup(final_act) and not (existing is not None and _is_effective_cleanup(existing)))
                 if freed_delta > 0 or cleaned_delta > 0:
-                    now = float(self._clock())
-                    self._prune_stats_locked(now)
-                    bucket = self._day_bucket_locked(_day_key(now))
+                    bucket = self._day_bucket_locked(float(self._clock()))
                     bucket["freed_bytes"] += freed_delta
                     bucket["cleaned_count"] += cleaned_delta
                     self._stats_total_freed += freed_delta
                     self._stats_total_cleaned += cleaned_delta
-                    self._stats_loaded = True
         self._persist_log()
         return True
 

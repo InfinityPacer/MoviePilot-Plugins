@@ -593,19 +593,7 @@ class LinkedCleanupManager:
             rev_tasks = [t for tid in due_ids if (t := self._executor.get_task(tid)) is not None and t.kind == "cloud_strm_delete"]
             if rev_tasks:
                 self._cloud_delete.prepare_reverse_batch(rev_tasks, batch=cloud_batch)
-            spawned_ids: list[str] = []
-
-            def _spawn(children: Sequence[CleanupTask]) -> None:
-                self._executor.accept_tasks(children)
-                self._cloud_delete.prepare_reverse_batch(children, batch=cloud_batch)
-                spawned_ids.extend(c.task_id for c in children)
-
             for tid in due_ids:
-                if should_stop() or not self._active_task_kinds():
-                    return
-                self._run_task(tid, get_inv=get_inv, peek_inv=peek_inv, cloud_batch=cloud_batch, should_stop=should_stop, spawn_tasks=_spawn)
-                after_task()
-            for tid in spawned_ids:
                 if should_stop() or not self._active_task_kinds():
                     return
                 self._run_task(tid, get_inv=get_inv, peek_inv=peek_inv, cloud_batch=cloud_batch, should_stop=should_stop)
@@ -619,7 +607,6 @@ class LinkedCleanupManager:
         peek_inv: Callable[[], Optional[DownloaderInventory]],
         cloud_batch: CloudDeleteBatchState,
         should_stop: Callable[[], bool],
-        spawn_tasks: Optional[Callable[[Sequence[CleanupTask]], None]] = None,
     ) -> None:
         task = self._executor.get_task(task_id)
         if task is None or should_stop() or task.kind not in self._active_task_kinds():
@@ -637,7 +624,6 @@ class LinkedCleanupManager:
                 else:
                     finished, activity = self._cloud_delete.execute_reverse_strm_task(
                         task, batch=cloud_batch, should_stop=should_stop, is_task_active=self._executor.is_task_active,
-                        spawn_tasks=spawn_tasks,
                     )
                     if finished:
                         self._executor.finish_task(task, activity=activity)
