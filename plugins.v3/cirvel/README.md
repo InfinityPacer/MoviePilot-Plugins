@@ -44,14 +44,19 @@
 | API | `POST /api/v1/plugin/Cirvel/refresh` | 立即刷新 Plex 身份与媒体库目录信息，需要登录鉴权（`bear`） |
 | API | `POST /api/v1/plugin/Cirvel/key/regenerate` | 重新生成插件密钥（旧密钥立即失效），需要登录鉴权（`bear`） |
 | API | `POST /api/v1/plugin/Cirvel/tasks/retry` | 立即重试指定的待处理联动清理任务（同组整组生效），需要登录鉴权（`bear`） |
-| API | `POST /api/v1/plugin/Cirvel/tasks/ignore` | 忽略指定的待处理联动清理任务或提示事项（同组整组生效），需要登录鉴权（`bear`） |
+| API | `POST /api/v1/plugin/Cirvel/tasks/ignore` | 忽略指定的待处理联动清理任务或提示事项（同组整组生效），仅管理员可调用 |
+| API | `GET /api/v1/plugin/Cirvel/cloud-mappings` | 获取当前网盘目录对应配置与修订号，仅管理员可调用 |
+| API | `GET /api/v1/plugin/Cirvel/cloud-mappings/candidates` | 获取 Plex 与网盘两边的可选目录列表（自动排除虚拟库），仅管理员可调用 |
+| API | `POST /api/v1/plugin/Cirvel/cloud-mappings/preview` | 用现有 STRM 样本试算网盘目录对应结果，仅管理员可调用 |
+| API | `PUT /api/v1/plugin/Cirvel/cloud-mappings` | 保存网盘目录对应并作废按旧对应记下的待办，仅管理员可调用 |
 
 ## 配置说明
 
 | 配置项 | 标识 | 类型 | 默认值 | 说明 | 备注 |
 | --- | --- | --- | --- | --- | --- |
 | 启用插件 | `enabled` | bool | `true` | 控制插件整体启停 | 首次安装默认开启，停用时对接接口返回 404 |
-| 联动清理 | `linked_cleanup_enabled` | bool | `false` | 控制接收 Plex 删除事件后的联动清理及历史页删源后的辅种收尾 | 默认关闭，未开启时收到推送直接返回成功并忽略 |
+| 联动清理 | `linked_cleanup_enabled` | bool | `false` | 控制接收 Plex 删除事件后的联动清理及历史页删源后的辅种收尾 | 默认关闭 |
+| 同步删除网盘文件 | `cloud_delete_enabled` | bool | `false` | 在 Plex 删除 STRM 后按整理记录或已确认的目录对应删除网盘里的单个视频文件 | 默认关闭，只删命中的单个文件，不删网盘文件夹 |
 | 插件密钥 | `plugin_key` | str | 自动生成 | 用于校验 Cirvel 请求头 `X-Cirvel-Key` | 只读展示，双击全选复制后填入 Cirvel |
 | 重新生成密钥 | `regenerate_key` | bool | `false` | 开启并保存后立即更换新密钥 | 更换后旧密钥立即失效，保存后自动复位 |
 | 保护标签 | `protected_tags` | str | `H&R` | 带有这些标签的种子及其文件不会被联动清理删除 | 多个标签用逗号分隔，留空表示不设保护标签 |

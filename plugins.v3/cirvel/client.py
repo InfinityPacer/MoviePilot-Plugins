@@ -382,6 +382,86 @@ class CirvelHttpClient:
                 if start >= total_size:
                     return parts
 
+    def sample_section_strm_paths(
+        self,
+        endpoint: PlexServerEndpoint,
+        section_id: str,
+        section_type: str,
+        *,
+        prefix: str,
+        limit: int = 5,
+        page_size: int = 200,
+    ) -> list[str]:
+        """分页抽样指定目录前缀下的 `.strm` 路径，凑够即停，绝不打开 STRM 且跳过虚拟库。"""
+        media_type = SUPPORTED_SECTION_TYPES.get(section_type)
+        norm_prefix = normalize_posix_path(prefix)
+        if media_type is None or not norm_prefix:
+            return []
+
+        found: list[str] = []
+        seen_paths: set[str] = set()
+        seen_keys: set[str] = set()
+        start = 0
+        with self._http_scope(use_session=True) as http:
+            while len(found) < limit:
+                response = self._get(
+                    endpoint,
+                    f"/library/sections/{section_id}/all",
+                    params={
+                        "type": media_type,
+                        "X-Plex-Container-Start": start,
+                        "X-Plex-Container-Size": page_size,
+                        "excludeElements": _PLEX_EXCLUDE_ELEMENTS,
+                        "excludeFields": _PLEX_EXCLUDE_FIELDS,
+                    },
+                    http=http,
+                )
+                total_size, raw_meta = self._parse_media_container(response, "媒体库内容", start=start)
+                if total_size == 0 or not raw_meta:
+                    break
+                for item_parts in self._extract_active_parts(raw_meta, seen_keys=seen_keys).values():
+                    for part in item_parts:
+                        norm = part.part_file
+                        if not norm or not norm.lower().endswith(".strm") or norm == "/cirvel/vlib" or norm.startswith("/cirvel/vlib/"):
+                            continue
+                        if is_relative_to(norm, norm_prefix, strict=True) and norm not in seen_paths:
+                            seen_paths.add(norm)
+                            found.append(norm)
+                            if len(found) >= limit:
+                                return found
+                start += len(raw_meta)
+                if start >= total_size:
+                    break
+        return found
+
+    def list_section_strm_subdirs(
+        self,
+        endpoint: PlexServerEndpoint,
+        section_id: str,
+        section_type: str,
+        *,
+        parent_path: str,
+        page_size: int = 500,
+    ) -> list[str]:
+        """从 Plex 媒体库已登记的文件路径中提取指定父目录下的直接子目录（仅用于选目录，不访问磁盘）。"""
+        norm_parent = normalize_posix_path(parent_path)
+        if not norm_parent or norm_parent == "/cirvel/vlib" or norm_parent.startswith("/cirvel/vlib/"):
+            return []
+        parent_len = len(path_parts(norm_parent))
+        subdirs: set[str] = set()
+        for part in self.fetch_section_active_parts(endpoint, section_id, section_type, page_size=page_size):
+            norm = part.part_file
+            if not norm or not norm.lower().endswith(".strm") or norm == "/cirvel/vlib" or norm.startswith("/cirvel/vlib/"):
+                continue
+            if not is_relative_to(norm, norm_parent, strict=True):
+                continue
+            segs = path_parts(norm)
+            # 末尾段是文件名，至少比父目录多 2 段才存在直接子目录。
+            if len(segs) >= parent_len + 2:
+                child = "/" + "/".join(segs[: parent_len + 1])
+                subdirs.add(child)
+        return sorted(subdirs)
+
     def fetch_section_items_active_parts(
         self,
         endpoint: PlexServerEndpoint,
