@@ -408,3 +408,105 @@ def test_reverse_strm_403_and_400_no_auto_retry_per_server_merge_and_restart_res
     assert plugin2.api_ignore_task(CleanupTaskActionRequest(task_id=p1_400.item_id)).success is True
     remain_atts = plugin2.get_status().linked_cleanup.attention_items
     assert len(remain_atts) == 1 and "RemotePlex" in remain_atts[0].reason
+
+
+def test_reverse_strm_batch_scans_each_library_once_for_24_eps_same_item_multi_version_and_section_error() -> None:
+    """24 集整季同时到期每个相关库只读一遍并全部移除；同条目多版本同批依次移除不失配；单库读失败仅影响该库任务并稍后重试。"""
+    chain = _FakeCloudChain()
+    clock_box = [1_767_000_000.0]
+    servers, endpoints = _default_servers()
+
+    tv_items = [
+        {
+            "ratingKey": f"5{ep:02d}", "title": f"Ep {ep}", "grandparentTitle": "LongShow",
+            "year": 2024, "parentIndex": 1, "index": ep,
+            "Media": [{"id": 5000 + ep, "Part": [{"id": 5000 + ep, "file": f"/plex/strm/tv/LongShow (2024)/Season 01/LongShow - S01E{ep:02d}.strm"}]}],
+        }
+        for ep in range(1, 25)
+    ]
+    mv_items = [
+        # 同条目两个 STRM 版本在同一批里先后移除，第二个仍命中且最终动态不再误报保留第一个
+        {
+            "ratingKey": "601", "title": "BothVersions", "year": 2024,
+            "Media": [
+                {"id": 6001, "Part": [{"id": 6001, "file": "/plex/strm/movies/BothVersions (2024)/BothVersions - 1080p.strm"}]},
+                {"id": 6002, "Part": [{"id": 6002, "file": "/plex/strm/movies/BothVersions (2024)/BothVersions - 4K.strm"}]},
+            ],
+        },
+        {
+            "ratingKey": "602", "title": "FailSecMovie", "year": 2024,
+            "Media": [{"id": 6003, "Part": [{"id": 6003, "file": "/plex/strm/movies/FailSecMovie (2024)/FailSecMovie.strm"}]}],
+        },
+    ]
+    list_counts: dict[str, int] = {"1": 0, "2": 0, "3": 0}
+    deleted: list[tuple[str, int]] = []
+    fail_sec = {"1": False}
+
+    def plex_handler(method: str, _host: str, path: str, _q: dict[str, Any], hdrs: dict[str, str]):
+        if method == "GET" and path.startswith("/library/sections/") and path.endswith("/all"):
+            sec_id = path.split("/")[3]
+            list_counts[sec_id] = list_counts.get(sec_id, 0) + 1
+            if fail_sec.get(sec_id):
+                return 500, {}
+            meta = mv_items if sec_id == "1" else (tv_items if sec_id == "3" else [])
+            return 200, {"MediaContainer": {"totalSize": len(meta), "size": len(meta), "Metadata": meta}}
+        if method == "DELETE" and "/media/" in path:
+            assert hdrs.get("X-Cirvel-Skip-Hook") == "1"
+            p = path.strip("/").split("/")
+            deleted.append((p[2], int(p[4])))
+            return 200, ""
+        return 404, {}
+
+    plugin, _, _ = _make_reverse_plugin(plex_handler, chain, servers=servers, endpoints=endpoints, clock_box=clock_box)
+    plugin._linked_cleanup.cloud_delete.save_mappings([
+        CloudPathMappingInput(plex_prefix="/plex/strm/movies", storage="u115-1", cloud_prefix="/115/movies", server_id="srv-uuid-1"),
+        CloudPathMappingInput(plex_prefix="/plex/strm/tv", storage="u115-1", cloud_prefix="/115/tv", server_id="srv-uuid-1"),
+    ])
+
+    # 1. 一季 24 集 + 同条目双 STRM 全部到期：相关电影库与剧集库各只读 1 遍，无关混合库读 0 遍
+    for ep in range(1, 25):
+        assert plugin._linked_cleanup.enqueue_history_deleted({
+            "history_id": 100 + ep, "dest_storage": "u115-1",
+            "dest": f"/115/tv/LongShow (2024)/Season 01/LongShow - S01E{ep:02d}.mkv",
+            "destination_status": "deleted",
+        }) is True
+    for hid, fname in ((201, "BothVersions - 1080p.mkv"), (202, "BothVersions - 4K.mkv")):
+        assert plugin._linked_cleanup.enqueue_history_deleted({
+            "history_id": hid, "dest_storage": "u115-1",
+            "dest": f"/115/movies/BothVersions (2024)/{fname}",
+            "destination_status": "deleted",
+        }) is True
+
+    plugin._linked_cleanup.process_pending()
+
+    assert list_counts == {"1": 1, "2": 0, "3": 1}
+    assert len(deleted) == 26
+    assert ("601", 6001) in deleted and ("601", 6002) in deleted
+    for ep in range(1, 25):
+        assert (f"5{ep:02d}", 5000 + ep) in deleted
+    both_acts = [a.summary for a in plugin.get_status().linked_cleanup.recent_activities if a.title == "BothVersions"]
+    assert set(both_acts) == {"已从 Plex 移除 STRM 版本，保留其余 1 个 STRM 版本", "已从 Plex 移除 STRM 版本"}
+
+    # 2. 电影库读库失败时，这一批同库多任务不重复撞库（仍只读 1 遍），均转稍后重试，恢复后成功
+    fail_sec["1"] = True
+    list_counts["1"] = 0
+    deleted.clear()
+    for hid, fname in ((301, "FailSecMovie.mkv"), (302, "FailSecMovie.mkv")):
+        assert plugin._linked_cleanup.enqueue_history_deleted({
+            "history_id": hid, "dest_storage": "u115-1",
+            "dest": f"/115/movies/FailSecMovie (2024)/{fname}",
+            "destination_status": "deleted",
+        }) is True
+    plugin._linked_cleanup.process_pending()
+
+    assert list_counts["1"] == 1
+    assert deleted == []
+    assert len(plugin.get_status().linked_cleanup.tasks) == 2
+
+    fail_sec["1"] = False
+    clock_box[0] += 60.0
+    plugin._linked_cleanup.process_pending()
+    # 同批两条重复指向同一 media_id，第一条删后第二条见已移除直接收尾，不重复发 DELETE
+    assert list_counts["1"] == 2
+    assert deleted == [("602", 6003)]
+    assert plugin.get_status().linked_cleanup.tasks == []
