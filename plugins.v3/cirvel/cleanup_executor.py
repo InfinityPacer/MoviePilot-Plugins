@@ -115,24 +115,35 @@ def sizes_match(a: Optional[int], b: Optional[int]) -> bool:
     return not (has_valid_size(a) and has_valid_size(b)) or a == b
 
 
-def _probe_dir(path: str) -> Literal["nonempty", "empty", "missing", "unreadable"]:
+def _probe_dir(path: str) -> tuple[Literal["nonempty", "empty", "missing", "unreadable"], Optional[int]]:
     try:
         st = os.stat(path)
     except (FileNotFoundError, NotADirectoryError):
-        return "missing"
+        return "missing", None
     except OSError:
-        return "unreadable"
+        return "unreadable", None
     if not stat.S_ISDIR(st.st_mode):
-        return "unreadable"
+        return "unreadable", None
     try:
         with os.scandir(path) as it:
-            return "empty" if next(it, None) is None else "nonempty"
+            return ("empty" if next(it, None) is None else "nonempty"), st.st_dev
     except OSError:
-        return "unreadable"
+        return "unreadable", None
 
 
-def check_path_gone(path: str, *, roots: Sequence[str] = ()) -> Literal["present", "gone", "unreadable"]:
-    """文件不存在且所在的下载目录或媒体库根目录可读且非空算不在了；中间文件夹空了不算掉盘。"""
+def check_path_gone(
+    path: str,
+    *,
+    roots: Sequence[str] = (),
+    allow_empty_root: bool = False,
+    expected_dev: Optional[int] = None,
+) -> Literal["present", "gone", "unreadable"]:
+    """
+    判断文件是否已从磁盘消失。
+    媒体库一侧（allow_empty_root=True）所在根目录读得到即算不在了，空的也行；
+    下载目录一侧（allow_empty_root=False）所在根目录可读且非空算不在了，为空时
+    须根目录磁盘编号与记录一致才算不在了，不一致或无记录则按掉盘等待。
+    """
     if not (norm := normalize_posix_path(path)):
         return "unreadable"
     try:
@@ -149,18 +160,31 @@ def check_path_gone(path: str, *, roots: Sequence[str] = ()) -> Literal["present
     ]
     if matched_roots:
         root = max(matched_roots, key=lambda r: len(path_parts(r)))
-        return "gone" if _probe_dir(root) == "nonempty" else "unreadable"
-
-    cur = PurePosixPath(norm).parent
-    while (cur_str := cur.as_posix()) and cur_str != "/":
-        state = _probe_dir(cur_str)
+        state, dev = _probe_dir(root)
         if state == "nonempty":
             return "gone"
-        if state == "unreadable":
+        if state == "empty" and (allow_empty_root or (expected_dev is not None and dev == expected_dev)):
+            return "gone"
+        return "unreadable"
+
+    cur = PurePosixPath(norm).parent
+    first_empty_dev: Optional[int] = None
+    while (cur_str := cur.as_posix()) and cur_str != "/":
+        state, dev = _probe_dir(cur_str)
+        if state == "nonempty":
+            return "gone"
+        if state == "empty":
+            if allow_empty_root:
+                return "gone"
+            if first_empty_dev is None:
+                first_empty_dev = dev
+        elif state == "unreadable":
             return "unreadable"
         if cur.parent == cur:
             break
         cur = cur.parent
+    if first_empty_dev is not None and expected_dev is not None and first_empty_dev == expected_dev:
+        return "gone"
     return "unreadable"
 
 
@@ -350,6 +374,10 @@ class CleanupExecutor:
         if removed is not None:
             self._persist_log()
 
+    def notice_ids_with_prefix(self, prefix: str) -> list[str]:
+        with self._lock:
+            return [k for k in self._notices if k.startswith(prefix)]
+
     def add_recent(self, activity: RecentCleanupActivity) -> None:
         with self._lock:
             self._recent.append(activity)
@@ -524,15 +552,12 @@ class CleanupExecutor:
                         if batch_inventory is not None:
                             batch_inventory.mark_files_unwanted(entry.downloader, entry.hash, entry.unwanted_file_ids)
                     task.torrents[idx] = entry.model_copy(update={"torrent_done": True, "rmdir_done": True})
-                    if entry.remaining_videos:
-                        self.add_attention(item_id=f"remain-video:{entry.downloader}:{entry.hash}", title=entry.name or task.title, reason=f"种子里还有其他正片（{'、'.join(entry.remaining_videos[:3])}），已保留种子，等其他视频删掉后会自动移除", location=entry.save_path, retryable=False)
                 else:
                     if not self._downloaders.remove_torrent_keep_data(entry.downloader, entry.raw_hash or entry.hash):
                         self.defer_task(task, f"从下载器「{entry.downloader}」移除种子失败，稍后会自动重试，请检查下载器连接")
                         return False
                     if batch_inventory is not None:
                         batch_inventory.mark_removed(entry.downloader, entry.hash)
-                    self.clear_attention(f"remain-video:{entry.downloader}:{entry.hash}")
                     task.torrents[idx] = entry.model_copy(update={"torrent_done": True})
             except DownloaderQueryError as exc:
                 self.defer_task(task, str(exc))
@@ -577,11 +602,23 @@ class CleanupExecutor:
         deleted_files = [f.path for f in task.files]
         rem_t = [f"{t.downloader}/{t.hash}" for t in task.torrents if t.action == "remove"]
         kept_t = [f"{t.downloader}/{t.hash}" for t in task.torrents if t.action == "keep"]
+        remain_videos = list(dict.fromkeys(
+            name for t in task.torrents if t.action == "keep" for name in t.remaining_videos if name
+        ))
+        if kept_t:
+            if len(remain_videos) > 3:
+                kept_text = f"保留 {len(kept_t)} 个种子（还剩 {'、'.join(remain_videos[:3])} 等 {len(remain_videos)} 个视频）"
+            elif remain_videos:
+                kept_text = f"保留 {len(kept_t)} 个种子（还剩 {'、'.join(remain_videos)}）"
+            else:
+                kept_text = f"保留 {len(kept_t)} 个种子"
+        else:
+            kept_text = ""
         unique_dirs = list(dict.fromkeys(removed_dirs))
         parts = [p for p in (
             f"删除 {len(deleted_files)} 个本地文件" if deleted_files else "",
             f"移除 {len(rem_t)} 个种子" if rem_t else "",
-            f"保留 {len(kept_t)} 个仍有其余正片的种子" if kept_t else "",
+            kept_text,
             f"清理 {len(unique_dirs)} 个空文件夹" if unique_dirs else "",
             f"清理 {len(deleted_hids)} 条整理记录" if len(deleted_hids) > 1 else ("清理整理记录" if deleted_hids else ""),
         ) if p]

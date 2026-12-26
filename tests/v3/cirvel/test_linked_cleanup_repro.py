@@ -187,7 +187,7 @@ def test_unmatched_history_goes_to_recent_merged_per_request_not_attention() -> 
 
 
 def test_other_downloader_offline_still_cleans_primary_and_notes_offline(tmp_path: Path) -> None:
-    """放宽正常场景：整理记录主下载器在线而另一台下载器离线时照常清理，并在页面提一句。"""
+    """修补 3：非主下载器离线时照常清理并记 dl-offline；无待办不额外查询，恢复后下一次处理自动清掉提示。"""
     dl_root = tmp_path / "dl"
     lib_root = tmp_path / "media" / "movies"
     lib_root.mkdir(parents=True)
@@ -198,18 +198,48 @@ def test_other_downloader_offline_still_cleans_primary_and_notes_offline(tmp_pat
     hid = _seed_history(src=src, dest=dest, title="OfflineOther", downloader="qb", download_hash="h-oo")
     dest.unlink()
 
+    src2 = dl_root / "qb" / "RecoverNext" / "RecoverNext.mp4"
+    dest2 = lib_root / "RecoverNext (2025)" / "RecoverNext (2025).mp4"
+    _write_file(src2, b"recover-next-bytes!")
+    _write_file(dest2, b"recover-next-bytes!")
+    hid2 = _seed_history(src=src2, dest=dest2, title="RecoverNext", downloader="qb", download_hash="h-oo2")
+    dest2.unlink()
+
     qb, tr = _FakeQbClient(), _FakeTrClient()
     qb.add_torrent(thash="h-oo", name="OfflineOther", save_path=(dl_root / "qb").as_posix(), files=[{"id": 0, "name": "OfflineOther/OfflineOther.mp4", "size": src.stat().st_size, "priority": 1}])
+    qb.add_torrent(thash="h-oo2", name="RecoverNext", save_path=(dl_root / "qb").as_posix(), files=[{"id": 0, "name": "RecoverNext/RecoverNext.mp4", "size": src2.stat().st_size, "priority": 1}])
     tr.error_flag = True
+
+    tr_queries = {"n": 0}
+    orig_tr_gt = tr.get_torrents
+
+    def spy_tr_gt(*a, **kw):
+        tr_queries["n"] += 1
+        return orig_tr_gt(*a, **kw)
+
+    tr.get_torrents = spy_tr_gt  # type: ignore[method-assign]
 
     helper = _FakeDownloaderHelper()
     helper.register("qb", "qbittorrent", qb)
     helper.register("tr", "transmission", tr)
     mgr, _ = _make_manager(helper)
 
-    mgr.handle_events("id:srv1", [_make_event(event_id="ev-oo", plex_path="/plex/OfflineOther (2025)/OfflineOther (2025).mp4", size=src.stat().st_size)])
+    # 1. tr 离线时照常清 qb，并挂出 dl-offline:tr
+    mgr.handle_events("id:srv1", [_make_event(event_id="ev-oo", cursor=1, plex_path="/plex/OfflineOther (2025)/OfflineOther (2025).mp4", size=src.stat().st_size)])
     assert not src.exists() and "h-oo" not in qb.torrents and TransferHistoryOper().get(hid) is None
-    assert any("tr" in a.title and "离线" in a.reason for a in mgr.get_status().attention_items)
+    assert any(a.item_id == "dl-offline:tr" and "离线" in a.reason for a in mgr.get_status().attention_items)
+
+    # 2. tr 恢复但当前没有待办 -> process_pending 绝不为此去查下载器
+    tr.error_flag = False
+    before_idle = tr_queries["n"]
+    mgr.process_pending()
+    assert tr_queries["n"] == before_idle
+    assert any(a.item_id == "dl-offline:tr" for a in mgr.get_status().attention_items)
+
+    # 3. 下一次处理任务时发现 tr 已在线 -> 自动清掉 dl-offline:tr
+    mgr.handle_events("id:srv1", [_make_event(event_id="ev-oo2", cursor=2, plex_path="/plex/RecoverNext (2025)/RecoverNext (2025).mp4", size=src2.stat().st_size)])
+    assert not src2.exists() and "h-oo2" not in qb.torrents and TransferHistoryOper().get(hid2) is None
+    assert not any(a.item_id == "dl-offline:tr" for a in mgr.get_status().attention_items)
 
 
 def test_old_history_without_mtime_or_fileid_cleans_by_size(tmp_path: Path) -> None:

@@ -91,6 +91,10 @@ class _UnmatchedHistorySkip(Exception):
     """未找到匹配整理记录，写入最近动态而不进入需要处理。"""
 
 
+class _SilentSkip(Exception):
+    """确认本地版本仍在或无需处理，安静结束任务，不进需要处理也不进动态。"""
+
+
 def _effective_video_exts() -> frozenset[str]:
     return host_video_extensions() or _FALLBACK_VIDEO_EXTS
 
@@ -435,6 +439,8 @@ class LinkedCleanupManager:
             return
         try:
             (self._advance_plex_task if task.kind == "plex_delete" else self._advance_history_task)(task, get_inv=get_inv, should_stop=should_stop)
+        except _SilentSkip:
+            self._executor.finish_task(task)
         except _UnmatchedHistorySkip:
             self._executor.record_unmatched_recent(task)
             self._executor.finish_task(task)
@@ -480,7 +486,7 @@ class LinkedCleanupManager:
             if current is None or not history_matches(current, bound):
                 raise TaskInvalidatedError("等待期间整理记录已变化（可能已重新下载并整理），已取消本次清理，无需处理")
             if self._is_local_storage(bound.dest_storage):
-                if (state := check_path_gone(bound.dest, roots=roots)) == "present":
+                if (state := check_path_gone(bound.dest, roots=roots, allow_empty_root=True)) == "present":
                     raise TaskInvalidatedError("媒体库里的这个文件已重新出现，已取消本次清理，无需处理")
                 if state == "unreadable":
                     raise RetryableStepError("媒体库目录暂时读不到，可能磁盘掉线，恢复后会自动继续，请检查磁盘挂载", location=bound.dest)
@@ -547,8 +553,11 @@ class LinkedCleanupManager:
             if task.part_kind == "strm" and not self._is_local_storage(rec.dest_storage):
                 gone.append(rec)
                 continue
-            st = check_path_gone(str(rec.dest or ""), roots=roots)
+            st = check_path_gone(str(rec.dest or ""), roots=roots, allow_empty_root=True)
             (gone if st == "gone" else present if st == "present" else unreadable).append(rec)
+        if task.part_kind == "strm" and present:
+            # 本地与 STRM 分库时，只要对上的成功记录里有一条本地目标仍在磁盘，即视为本地版本还在。
+            raise _SilentSkip()
         if unreadable:
             raise RetryableStepError("媒体库目录暂时读不到，可能磁盘掉线，恢复后会自动继续，请检查磁盘挂载")
         if not gone:
@@ -626,7 +635,7 @@ class LinkedCleanupManager:
                 removing[key] = (t, all_files)
                 t_items.append(TaskTorrentItem(downloader=t.downloader, hash=t.hash, raw_hash=t.raw_hash, name=t.name, action="remove", save_path=t.mapped_save_path, cleanup_stop_dir=torrent_rmdir_stop_dir(t), torrent_file_paths=[f.mapped_path for f in all_files if f.mapped_path]))
             else:
-                t_items.append(TaskTorrentItem(downloader=t.downloader, hash=t.hash, raw_hash=t.raw_hash, name=t.name, action="keep", save_path=t.mapped_save_path, cleanup_stop_dir=torrent_rmdir_stop_dir(t), unwanted_file_ids=sorted(del_ids), remaining_videos=[PurePosixPath(f.raw_name).name for f in remaining[:3]]))
+                t_items.append(TaskTorrentItem(downloader=t.downloader, hash=t.hash, raw_hash=t.raw_hash, name=t.name, action="keep", save_path=t.mapped_save_path, cleanup_stop_dir=torrent_rmdir_stop_dir(t), unwanted_file_ids=sorted(del_ids), remaining_videos=[PurePosixPath(f.raw_name).name for f in remaining]))
 
         planned_videos, comp_paths = {f.path for f in source_files}, set()
         for idx, item in enumerate(t_items):
@@ -652,7 +661,11 @@ class LinkedCleanupManager:
         self._executor.execute_task(exec_task, batch_inventory=inventory, should_stop=should_stop, on_complete=on_complete)
 
     def _note_offline(self, inventory: DownloaderInventory, *, exclude: Optional[str] = None) -> None:
-        for dl in sorted(inventory.unavailable_downloaders):
+        still_offline = set(inventory.unavailable_downloaders)
+        for item_id in self._executor.notice_ids_with_prefix("dl-offline:"):
+            if item_id.removeprefix("dl-offline:") not in still_offline:
+                self._executor.clear_attention(item_id)
+        for dl in sorted(still_offline):
             if dl != exclude:
                 self._executor.add_attention(item_id=f"dl-offline:{dl}", title=f"下载器 {dl}", reason=f"下载器「{dl}」当前离线或查询出错，其他下载器已照常清理，该下载器里的辅种暂未处理，请检查连接", retryable=False)
 
@@ -666,9 +679,9 @@ class LinkedCleanupManager:
         inventory = get_inv()
         rec_dl, rec_hash = bound.downloader, bound.download_hash
         rec_dl_active = bool(rec_dl and rec_dl in inventory.enabled_configs)
+        self._note_offline(inventory, exclude=rec_dl if rec_dl_active else None)
         if rec_dl_active and rec_dl in inventory.unavailable_downloaders:
             raise RetryableStepError(inventory.unavailable_downloaders[rec_dl])
-        self._note_offline(inventory, exclude=rec_dl if rec_dl_active else None)
         req_dl = rec_dl if rec_dl_active else None
 
         src_path = bound.src
@@ -719,7 +732,7 @@ class LinkedCleanupManager:
                             if hst is not None:
                                 _verify_source_size(r3[0].mapped_path, hst, src_exp_sz)
                                 primary_path, primary_stat, video_files[r3[0].mapped_path] = r3[0].mapped_path, hst, hst.st_size
-                if primary_path is None and check_path_gone(src_path, roots=roots) == "unreadable":
+                if primary_path is None and check_path_gone(src_path, roots=roots, allow_empty_root=False, expected_dev=bound.src_dev) == "unreadable":
                     raise RetryableStepError("下载目录暂时读不到，可能磁盘掉线，恢复后会自动继续，请检查磁盘挂载", location=src_path)
 
         # 2. 规则 1（同路径）与规则 2（硬链接）
@@ -795,7 +808,7 @@ class LinkedCleanupManager:
             self._executor.finish_task(task)
             return
         roots = tuple(self._roots_provider())
-        if (state := check_path_gone(src_path, roots=roots)) == "present":
+        if (state := check_path_gone(src_path, roots=roots, allow_empty_root=False, expected_dev=task.history_src_dev)) == "present":
             self._executor.finish_task(task)
             return
         if state == "unreadable":
