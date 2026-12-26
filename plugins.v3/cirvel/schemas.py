@@ -120,6 +120,7 @@ class ManifestFileEntry(BaseModel):
 
     path: str = Field(description="本地文件绝对路径")
     storage: str = Field(default="local", description="所属存储标识，联动清理文件阶段仅限 local")
+    role: Literal["source", "companion"] = Field(default="source", description="文件角色：source 源文件，companion 种子附带文件")
     size: int = Field(ge=0, description="登记时的文件字节大小")
     file_id: str = Field(description="登记时的文件系统与文件编号，格式 dev:ino")
     mtime_ns: int = Field(description="登记时的纳秒级修改时间")
@@ -132,10 +133,12 @@ class ManifestTorrentEntry(BaseModel):
     """联动清理清单中的单个关联种子任务。"""
 
     downloader: str = Field(description="下载器配置名称")
+    downloader_type: str = Field(default="", description="下载器类型，如 qbittorrent、transmission、rtorrent")
     hash: str = Field(description="小写种子哈希")
     name: str = Field(default="", description="种子名称")
     total_size: int = Field(default=0, ge=0, description="种子总字节数")
     save_path: str = Field(description="映射后的本地保存目录")
+    cleanup_stop_dir: Optional[str] = Field(default=None, description="移除种子后清理空文件夹的停止边界目录")
     save_path_dev: Optional[int] = Field(default=None, description="保存目录登记时的文件系统编号")
     done: bool = Field(default=False, description="是否已收尾")
     outcome: Optional[str] = Field(default=None, description="收尾结论，如 removed、kept_remaining_files、already_gone")
@@ -234,6 +237,7 @@ class RecentCleanupActivity(BaseModel):
     deleted_files: list[str] = Field(default_factory=list, description="已删除的本地文件路径")
     removed_torrents: list[str] = Field(default_factory=list, description="已移除的种子标识（下载器/哈希）")
     kept_torrents: list[str] = Field(default_factory=list, description="因仍有其余文件而保留的种子标识")
+    removed_dirs: list[str] = Field(default_factory=list, description="移除种子后已清理的空文件夹")
     deleted_history_ids: list[int] = Field(default_factory=list, description="已删除的整理记录编号")
     completed_at: float = Field(description="完成时间戳")
 

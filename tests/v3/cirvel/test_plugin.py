@@ -584,7 +584,16 @@ def test_linked_cleanup_toggle_cursor_lifecycle_dedup_and_async_callbacks() -> N
                 lambda: shared_store.get("event_cursors", {}).get("id:srv-lc", {}).get("cursor") == 25,
                 timeout=5.0,
             )
+            p4._linked_cleanup.executor.add_attention(
+                item_id="att-size-fmt",
+                title="BigMovie",
+                reason="发现疑似改名的种子，未自动清理",
+                location="/downloads/BigMovie.mkv",
+                size=2 * 1024 * 1024 * 1024 + 512 * 1024 * 1024,
+                retryable=False,
+            )
             page_text = "\n".join(el["props"]["text"] for el in p4.get_page())
+            assert "2.50 GB" in page_text and "字节" not in page_text
             assert "；" not in page_text and ";" not in page_text
         finally:
             p4.stop_service()

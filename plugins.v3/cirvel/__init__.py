@@ -32,7 +32,7 @@ from .client import (
 from .delete_sync import CachedLibraryContext, DeleteSyncManager, supports_history_deleted_dest
 from .downloader_bridge import DownloaderBridge
 from .event_poller import IntegrationEventPoller
-from .linked_cleanup import DEFAULT_PROTECTED_TAGS, LinkedCleanupManager, parse_protected_tags
+from .linked_cleanup import DEFAULT_PROTECTED_TAGS, LinkedCleanupManager, format_size_human, parse_protected_tags
 from .schemas import CirvelStatusData, HostCompatStatus, IntegrationEvent, PlexServerStatus
 
 _DATA_KEY_LIBRARY_CACHE = "library_cache"
@@ -370,7 +370,7 @@ class Cirvel(_PluginBase):
             if att.location:
                 extra.append(f"位置 {att.location}")
             if att.size is not None:
-                extra.append(f"大小 {att.size} 字节")
+                extra.append(f"大小 {format_size_human(att.size)}")
             detail = f"（{'，'.join(extra)}）" if extra else ""
             add("warning", f"需要处理：{att.title}{detail}，{att.reason}。")
         for act in lc.recent_activities[:_PAGE_MAX_ITEMS]:
