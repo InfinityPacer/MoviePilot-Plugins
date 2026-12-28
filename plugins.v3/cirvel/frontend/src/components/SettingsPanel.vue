@@ -83,6 +83,8 @@ const releaseConfirmed = ref(false)
 const releaseConfirmedMinDays = ref<number | null>(null)
 const releaseConfirmedIncludeUnseeded = ref(false)
 const keptLocalCount = ref(0)
+const pendingReleaseKeepCount = ref(0)
+const releaseSectionRef = ref<InstanceType<typeof ReleaseLocalSection> | null>(null)
 
 const cardVariant = computed(() => (props.nestedInDialog ? 'flat' : 'elevated'))
 const cardClass = computed(() => (props.nestedInDialog ? 'border cv-glass-card' : 'cv-glass-card'))
@@ -97,6 +99,19 @@ const baselineMappingsSig = computed(() => cloudMappingsSignature(baseline.value
 const dirtyCount = computed(() => countConfigDiffs(draft, baseline.value))
 const isDirty = computed(() => dirtyCount.value > 0)
 
+const wouldKeepReleaseActiveOnSave = computed(
+  () =>
+    draft.enabled &&
+    canKeepConfirmedOnSave({
+      enabled: draft.releaseLocalEnabled,
+      confirmed: releaseConfirmed.value,
+      confirmedMinDays: releaseConfirmedMinDays.value,
+      nextMinDays: normalizeSeedDays(draft.releaseLocalMinDays),
+      confirmedIncludeUnseeded: releaseConfirmedIncludeUnseeded.value,
+      nextIncludeUnseeded: draft.releaseLocalIncludeUnseeded,
+    }),
+)
+
 const saveBlockedReason = computed(() => {
   if (dirtyCount.value === 0) return null
   if (showCloudDirMapping.value && cloudValidation.value.hasIncomplete)
@@ -104,6 +119,9 @@ const saveBlockedReason = computed(() => {
   if (showCloudDirMapping.value && (!cloudValidation.value.hasConfigured || cloudValidation.value.missingRequired))
     return '请先添加并试算至少一条「网盘目录对应」'
   if (cloudValidation.value.needsPreview) return '请先点「试算对应结果」核对后再保存'
+  // 自动释放仍处于已确认态时，禁止跳过「确认更新清单」直接保存，避免用户误以为保留项已生效导致误删。
+  if (pendingReleaseKeepCount.value > 0 && wouldKeepReleaseActiveOnSave.value && runtimeActionsEnabled.value)
+    return '释放清单还有未确认的「保留本地」项，请先点「确认更新清单」后再保存'
   return null
 })
 
@@ -182,6 +200,25 @@ async function handleBackfillPlexmatch() {
   }
 }
 
+function syncReleaseConfirmedAfterSave(savedDraft: CirvelConfigDraft) {
+  if (
+    !canKeepConfirmedOnSave({
+      enabled: savedDraft.releaseLocalEnabled,
+      confirmed: releaseConfirmed.value,
+      confirmedMinDays: releaseConfirmedMinDays.value,
+      nextMinDays: normalizeSeedDays(savedDraft.releaseLocalMinDays),
+      confirmedIncludeUnseeded: releaseConfirmedIncludeUnseeded.value,
+      nextIncludeUnseeded: savedDraft.releaseLocalIncludeUnseeded,
+    })
+  ) {
+    releaseConfirmed.value = false
+    releaseConfirmedMinDays.value = null
+    releaseConfirmedIncludeUnseeded.value = false
+  } else {
+    releaseConfirmedIncludeUnseeded.value = savedDraft.releaseLocalIncludeUnseeded
+  }
+}
+
 async function saveReleaseConfigBeforeConfirm(): Promise<{ ok: boolean; message?: string }> {
   const normalizedMinDays = normalizeSeedDays(draft.releaseLocalMinDays)
   const normalizedTags = parseProtectedTags(draft.protectedTags)
@@ -196,6 +233,7 @@ async function saveReleaseConfigBeforeConfirm(): Promise<{ ok: boolean; message?
   const payload = serializeConfigPayload(nextDraft)
   const res = await cirvelApi.savePluginConfig(payload)
   if (!res.ok) return { ok: false, message: res.message }
+  syncReleaseConfirmedAfterSave(nextDraft)
   draft.releaseLocalMinDays = normalizedMinDays
   draft.protectedTags = [...normalizedTags]
   baseline.value = nextDraft
@@ -218,28 +256,15 @@ async function commitSave(): Promise<boolean> {
   savingAll.value = true
   saveError.value = null
   try {
+    const keepActiveWithPending = pendingReleaseKeepCount.value > 0 && wouldKeepReleaseActiveOnSave.value
     const payload = serializeConfigPayload(draft)
     const res = await cirvelApi.savePluginConfig(payload)
     if (!res.ok) {
       saveError.value = res.message
       return false
     }
-    if (
-      !canKeepConfirmedOnSave({
-        enabled: draft.releaseLocalEnabled,
-        confirmed: releaseConfirmed.value,
-        confirmedMinDays: releaseConfirmedMinDays.value,
-        nextMinDays: draft.releaseLocalMinDays,
-        confirmedIncludeUnseeded: releaseConfirmedIncludeUnseeded.value,
-        nextIncludeUnseeded: draft.releaseLocalIncludeUnseeded,
-      })
-    ) {
-      releaseConfirmed.value = false
-      releaseConfirmedMinDays.value = null
-      releaseConfirmedIncludeUnseeded.value = false
-    } else {
-      releaseConfirmedIncludeUnseeded.value = draft.releaseLocalIncludeUnseeded
-    }
+    syncReleaseConfirmedAfterSave(draft)
+    if (!draft.releaseLocalEnabled) releaseSectionRef.value?.clearPendingKeep()
     if (draft.enabled && !draft.pluginKey.trim()) {
       const statusRes = await cirvelApi.getStatus()
       const generatedKey = statusRes.ok ? statusRes.data?.connection?.plugin_key?.trim() : ''
@@ -249,7 +274,11 @@ async function commitSave(): Promise<boolean> {
       }
     }
     baseline.value = cloneConfigDraft(draft)
-    bridge.getToast()?.success?.('Cirvel 设置已保存')
+    if (keepActiveWithPending) {
+      bridge.getToast()?.warning?.('设置已保存，请点击「确认更新清单」使保留本地项生效')
+    } else {
+      bridge.getToast()?.success?.('Cirvel 设置已保存')
+    }
     notifyCirvelStatusChanged()
     emit('saved', payload)
     return true
@@ -260,15 +289,23 @@ async function commitSave(): Promise<boolean> {
 
 function discardChanges() {
   Object.assign(draft, cloneConfigDraft(baseline.value))
+  releaseSectionRef.value?.clearPendingKeep()
   saveError.value = null
 }
 
 async function confirmLeaveIfDirty(): Promise<boolean> {
-  if (!isDirty.value) return true
+  const hasPendingKeep = pendingReleaseKeepCount.value > 0
+  if (!isDirty.value && !hasPendingKeep) return true
+  const content =
+    isDirty.value && hasPendingKeep
+      ? '直接离开会丢弃刚才修改的设置和未确认的保留本地项。'
+      : hasPendingKeep
+        ? '释放清单里有未确认的保留本地项，直接离开不会生效。'
+        : '直接离开会丢弃刚才修改的内容。'
   const discard = await bridge.confirm({
     type: 'warn',
-    title: '有未保存的设置',
-    content: '直接离开会丢弃刚才修改的内容。',
+    title: isDirty.value ? '有未保存的设置' : '有未确认的保留本地项',
+    content,
     confirmText: '放弃更改',
     cancelText: '继续编辑',
   })
@@ -445,6 +482,7 @@ defineExpose({
               description="同一部电影或同一集的 STRM 可访问且单文件字节数相等时，通过 Plex 删除本地版本并清理关联下载，需 Plex 开启「允许删除媒体」且目录可写。"
             />
             <ReleaseLocalSection
+              ref="releaseSectionRef"
               :enabled="draft.releaseLocalEnabled"
               :min-days="draft.releaseLocalMinDays"
               :include-unseeded="draft.releaseLocalIncludeUnseeded"
@@ -462,6 +500,7 @@ defineExpose({
               :save-before-confirm="saveReleaseConfigBeforeConfirm"
               @update:min-days="draft.releaseLocalMinDays = $event"
               @update:include-unseeded="draft.releaseLocalIncludeUnseeded = $event"
+              @update:pending-keep-count="pendingReleaseKeepCount = $event"
               @confirmed="handleReleaseConfirmed"
               @kept-restored="keptLocalCount = $event"
             />

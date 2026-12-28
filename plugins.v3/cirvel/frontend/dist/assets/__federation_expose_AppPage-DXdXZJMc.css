@@ -1,32 +1,32 @@
 
-.cv-app-page[data-v-41306ad3] {
+.cv-app-page[data-v-5f070349] {
   container-type: inline-size;
   min-inline-size: 0;
 }
-.cv-app-page__full[data-v-41306ad3] {
+.cv-app-page__full[data-v-5f070349] {
   inline-size: 100%;
   padding: 0.25rem 0.5rem 2.5rem;
 }
-.cv-app-lower[data-v-41306ad3] {
+.cv-app-lower[data-v-5f070349] {
   padding-block-start: 1.5rem;
 }
-.cv-app-page__settings[data-v-41306ad3] {
+.cv-app-page__settings[data-v-5f070349] {
   max-inline-size: 62rem;
   margin-inline: auto;
   padding: 0.25rem 0.5rem 2.5rem;
 }
 @media (width <= 960px) {
-.cv-app-page__full[data-v-41306ad3],
-  .cv-app-page__settings[data-v-41306ad3] {
+.cv-app-page__full[data-v-5f070349],
+  .cv-app-page__settings[data-v-5f070349] {
     padding-block-end: 6.5rem;
 }
 }
 @media (width <= 600px) {
-.cv-app-page__full[data-v-41306ad3],
-  .cv-app-page__settings[data-v-41306ad3] {
+.cv-app-page__full[data-v-5f070349],
+  .cv-app-page__settings[data-v-5f070349] {
     padding: 0.125rem 0.125rem 6.5rem;
 }
-.cv-app-lower[data-v-41306ad3] {
+.cv-app-lower[data-v-5f070349] {
     padding-block-start: 1.25rem;
 }
 }

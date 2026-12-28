@@ -7,6 +7,7 @@ import { normalizeSeedDays, protectedTagsSignature } from '@/data/configModel'
 import { ensureSentencePeriod, formatBytes } from '@/data/formatters'
 import {
   applyReadyPreview,
+  buildReleasePreviewSelection,
   createEmptyPreviewSnapshot,
   executeReleaseConfirmFlow,
   isAdminRequiredError,
@@ -40,6 +41,7 @@ const props = withDefaults(
 const emit = defineEmits<{
   'update:minDays': [number]
   'update:includeUnseeded': [boolean]
+  'update:pending-keep-count': [number]
   confirmed: [ReleaseLocalStatus | null]
   'kept-restored': [number]
 }>()
@@ -73,7 +75,10 @@ const requiresConfirm = computed(() =>
   }),
 )
 const currentProtectedTagsSig = computed(() => protectedTagsSignature(props.protectedTags))
-const checklistVisible = computed(() => props.enabled && (requiresConfirm.value || manualChecklistOpen.value))
+// 只要仍有未提交的保留本地选择，保持清单可见，避免调回条件后静默隐藏保留动作。
+const checklistVisible = computed(
+  () => props.enabled && (requiresConfirm.value || manualChecklistOpen.value || keepLocalUnitKeys.value.length > 0),
+)
 const minDaysChanged = computed(
   () =>
     preview.value.phase === 'ready' &&
@@ -99,21 +104,9 @@ const staleNoticeText = computed(() => {
   if (protectedTagsChanged.value) changed.push('保护标签')
   return changed.length > 0 ? `${changed.join('、')}已改动，请先刷新清单核对后再确认。` : null
 })
-const keepSet = computed(() => new Set(keepLocalUnitKeys.value))
-const isExcluded = (item: ReleasePreviewGroup) => item.unit_keys.some(key => keepSet.value.has(key))
-const excludedItems = computed(() => preview.value.groups.filter(isExcluded))
-const activeItems = computed(() => preview.value.groups.filter(item => !isExcluded(item)))
-const excludedCount = computed(() => excludedItems.value.length)
-// 分页仅拉取前一批时按快照总量扣除用户本次排除项，确保总数与预计腾出容量准确。
-const effectiveCount = computed(() =>
-  Math.max(activeItems.value.length, preview.value.totalGroups - excludedItems.value.length),
-)
-const totalSpaceLabel = computed(() => {
-  const loadedBytes = preview.value.groups.reduce((s, i) => s + i.estimated_freed_bytes, 0)
-  const excludedBytes = excludedItems.value.reduce((s, i) => s + i.estimated_freed_bytes, 0)
-  const effectiveBytes = Math.max(0, (preview.value.totalEstimatedFreedBytes || loadedBytes) - excludedBytes)
-  return formatBytes(effectiveBytes) || '0 B'
-})
+const selection = computed(() => buildReleasePreviewSelection(preview.value, keepLocalUnitKeys.value))
+const previewMinDays = computed(() => preview.value.minSeedingDays ?? normalizeSeedDays(props.minDays))
+const totalSpaceLabel = computed(() => formatBytes(selection.value.effectiveReadyBytes) || '0 B')
 const progressPct = computed(() =>
   preview.value.phase === 'building' && preview.value.total > 0
     ? Math.min(100, Math.round((preview.value.scanned / preview.value.total) * 100))
@@ -128,7 +121,12 @@ const formatSubtitle = (item: ReleasePreviewGroup) =>
     .filter(Boolean)
     .join(' · ')
 
-const formatDaysMeta = (item: ReleasePreviewGroup) => {
+const formatDaysMeta = (item: ReleasePreviewGroup, seeding: boolean) => {
+  if (seeding) {
+    return item.seeding_days !== null && item.seeding_days !== undefined
+      ? `已做种 ${Math.floor(item.seeding_days)} 天，满 ${previewMinDays.value} 天后释放`
+      : `做种未满 ${previewMinDays.value} 天，满天后释放`
+  }
   if (item.seeding_days !== null && item.seeding_days !== undefined) {
     return item.torrent_names.length > 0
       ? `已做种 ${Math.floor(item.seeding_days)} 天`
@@ -137,13 +135,12 @@ const formatDaysMeta = (item: ReleasePreviewGroup) => {
   return item.torrent_names.length === 0 ? '无关联种子 · 仅移除媒体库本地版本' : ''
 }
 
-/** 只读异步预览（严禁旁路保存配置），支持 building 轮询与 ready 分页。 */
-async function fetchPreview(options?: { cursor?: string; resetKept?: boolean }) {
+/** 只读异步预览（严禁旁路保存配置），支持 building 轮询与 ready 分页；刷新时不清空已选保留项。 */
+async function fetchPreview(options?: { cursor?: string }) {
   stopPolling()
   loadSeq += 1
   const seq = loadSeq
   const append = Boolean(options?.cursor)
-  if (options?.resetKept) keepLocalUnitKeys.value = []
   if (append) loadingMore.value = true
   else if (preview.value.phase !== 'building') loadingInitial.value = true
 
@@ -215,7 +212,7 @@ watch(
           preview.value.protectedTagsSig !== currentProtectedTagsSig.value)) ||
       (scopeChanged && preview.value.includeUnseeded !== nextInclude)
     ) {
-      void fetchPreview({ resetKept: true })
+      void fetchPreview()
     }
   },
   { immediate: true },
@@ -229,10 +226,34 @@ watch(
     }
   },
 )
+watch(
+  () => keepLocalUnitKeys.value.length,
+  count => emit('update:pending-keep-count', count),
+  { immediate: true },
+)
 
 function excludeItem(item: ReleasePreviewGroup) {
   // 做种任务移除后整季可能拆成单集，每一集都要保留。
   keepLocalUnitKeys.value = [...new Set([...keepLocalUnitKeys.value, ...item.unit_keys])]
+}
+
+function clearPendingKeep() {
+  keepLocalUnitKeys.value = []
+}
+
+async function handleCloseChecklist() {
+  if (keepLocalUnitKeys.value.length > 0) {
+    const discard = await props.confirmDialog({
+      type: 'warn',
+      title: '放弃未确认的保留选择',
+      content: '刚才选择的保留本地项尚未确认，直接收起不会生效。',
+      confirmText: '放弃并收起',
+      cancelText: '继续核对',
+    })
+    if (!discard) return
+    keepLocalUnitKeys.value = []
+  }
+  manualChecklistOpen.value = false
 }
 
 async function handleConfirm() {
@@ -241,7 +262,8 @@ async function handleConfirm() {
     props.toast?.info?.(staleNoticeText.value)
     return
   }
-  const count = effectiveCount.value
+  const count = selection.value.effectiveReadyCount
+  const seedingCount = selection.value.activeSeedingCount
   const unseededHint = props.includeUnseeded ? '（含无做种任务，无关联时只移除媒体库本地版本）' : ''
   const accepted = await props.confirmDialog({
     type: 'warn',
@@ -249,8 +271,10 @@ async function handleConfirm() {
     content:
       count > 0
         ? `确认后先核验清单里的 ${count} 部影片（预计腾出 ${totalSpaceLabel.value}）。现在和今后符合条件的本地版本${unseededHint}都会通过 Plex 自动删除，无法恢复。STRM 无法打开或文件大小不一致时会跳过。`
-        : `当前没有候选影片。确认后，今后符合条件的本地版本${unseededHint}会通过 Plex 自动删除，无法恢复。`,
-    confirmText: '确认开始',
+        : seedingCount > 0
+          ? `当前没有立即释放的候选影片，另有 ${seedingCount} 项仍在做种期内。确认后，今后满足条件的本地版本${unseededHint}会通过 Plex 自动删除，无法恢复。`
+          : `当前没有候选影片。确认后，今后符合条件的本地版本${unseededHint}会通过 Plex 自动删除，无法恢复。`,
+    confirmText: requiresConfirm.value ? '确认开始' : '确认更新',
     cancelText: '取消',
   })
   if (!accepted) return
@@ -273,7 +297,7 @@ async function handleConfirm() {
     if (!outcome.ok) {
       if (outcome.conflict) {
         props.toast?.warning?.(outcome.message)
-        await fetchPreview({ resetKept: true })
+        await fetchPreview()
       } else props.toast?.error?.(outcome.message)
       return
     }
@@ -292,7 +316,7 @@ async function handleRestoreKept() {
   const accepted = await props.confirmDialog({
     type: 'warn',
     title: '重新允许自动释放',
-    content: `确定后，这 ${props.keptLocalCount} 部保留本地的影片会重新进入自动释放候选，满足条件后自动删除本地文件且无法恢复。`,
+    content: `确定后，这 ${props.keptLocalCount} 项已保留本地的条目会重新进入自动释放候选，满足条件后自动删除本地文件且无法恢复。`,
     confirmText: '重新允许释放',
     cancelText: '取消',
   })
@@ -304,14 +328,17 @@ async function handleRestoreKept() {
       props.toast?.error?.(res.message)
       return
     }
+    keepLocalUnitKeys.value = []
     emit('kept-restored', Math.max(0, res.data?.kept_local_count ?? 0))
-    props.toast?.success?.(res.message || '已重新允许这些影片进入自动释放')
-    if (checklistVisible.value) void fetchPreview({ resetKept: true })
+    props.toast?.success?.(res.message || '已重新允许这些条目进入自动释放')
+    if (checklistVisible.value) void fetchPreview()
     notifyCirvelStatusChanged()
   } finally {
     restoringKept.value = false
   }
 }
+
+defineExpose({ clearPendingKeep })
 </script>
 
 <template>
@@ -330,7 +357,7 @@ async function handleRestoreKept() {
               size="small"
               variant="tonal"
               :loading="loadingInitial || preview.phase === 'building'"
-              @click="fetchPreview({ resetKept: true })"
+              @click="fetchPreview()"
             >
               按新天数刷新清单
             </VBtn>
@@ -389,7 +416,7 @@ async function handleRestoreKept() {
             variant="tonal"
             class="cv-num cv-no-shrink"
           >
-            {{ effectiveCount }} 部 · 预计腾出 {{ totalSpaceLabel }}
+            {{ selection.effectiveReadyCount }} 部 · 预计腾出 {{ totalSpaceLabel }}
           </VChip>
         </div>
 
@@ -401,7 +428,7 @@ async function handleRestoreKept() {
             size="small"
             variant="tonal"
             :loading="loadingInitial || preview.phase === 'building'"
-            @click="fetchPreview({ resetKept: true })"
+            @click="fetchPreview()"
           >
             刷新释放清单
           </VBtn>
@@ -433,28 +460,52 @@ async function handleRestoreKept() {
               class="cv-no-shrink"
             />
             <span class="cv-desc">{{ ensureSentencePeriod(preview.errorMessage || '读取释放清单失败') }}</span>
-            <VBtn color="default" size="small" variant="outlined" @click="fetchPreview({ resetKept: true })">重试</VBtn>
+            <VBtn color="default" size="small" variant="outlined" @click="fetchPreview()">重试</VBtn>
           </div>
-          <template v-else-if="activeItems.length > 0">
-            <VVirtualScroll :items="activeItems" :item-height="58" max-height="380" class="cv-release-list">
+          <template v-else>
+            <VVirtualScroll
+              v-if="selection.rows.length > 0"
+              :items="selection.rows"
+              :item-height="58"
+              max-height="380"
+              class="cv-release-list"
+            >
               <template #default="{ item, index }">
                 <div class="cv-release-row" :class="{ 'cv-release-row--bordered': index > 0 }">
                   <div class="cv-setting-row__copy">
-                    <div class="cv-break-word">
-                      <span class="cv-item-title">{{ item.title }}</span>
-                      <template v-if="formatSubtitle(item)"
-                        >{{ ' ' }}<span class="cv-meta cv-num">{{ formatSubtitle(item) }}</span></template
-                      >
+                    <div class="cv-release-row__head">
+                      <span class="cv-item-title cv-break-word">{{ item.group.title }}</span>
+                      <span v-if="formatSubtitle(item.group)" class="cv-meta cv-num cv-no-shrink">{{
+                        formatSubtitle(item.group)
+                      }}</span>
+                      <VChip v-if="item.seeding" color="info" size="x-small" variant="tonal" class="cv-no-shrink">
+                        仍在做种
+                      </VChip>
                     </div>
-                    <div v-if="formatDaysMeta(item)" class="cv-meta cv-num mt-1">{{ formatDaysMeta(item) }}</div>
+                    <div v-if="formatDaysMeta(item.group, item.seeding)" class="cv-meta cv-num mt-1">
+                      {{ formatDaysMeta(item.group, item.seeding) }}
+                    </div>
                   </div>
                   <div class="d-flex align-center ga-1 flex-shrink-0">
-                    <span class="cv-item-title cv-num cv-no-shrink">{{ formatBytes(item.estimated_freed_bytes) }}</span>
-                    <VBtn color="default" size="small" variant="text" @click="excludeItem(item)">保留本地</VBtn>
+                    <span :class="item.seeding ? 'cv-meta' : 'cv-item-title'" class="cv-num cv-no-shrink">{{
+                      formatBytes(item.group.estimated_freed_bytes)
+                    }}</span>
+                    <VBtn color="default" size="small" variant="text" @click="excludeItem(item.group)">保留本地</VBtn>
                   </div>
                 </div>
               </template>
             </VVirtualScroll>
+            <div v-else class="cv-desc">
+              {{
+                preview.nextCursor
+                  ? '当前已加载条目均已设为保留本地，可继续加载其余候选。'
+                  : selection.excludedCount > 0
+                    ? '当前清单里的条目已全部设为保留本地，确认后会保存这些保留项。'
+                    : includeUnseeded
+                      ? '当前没有立即释放的影片，确认后会在后续影片满足条件时自动释放，无关联种子时只移除媒体库本地版本。'
+                      : `当前没有立即释放的影片，确认后会在后续影片做种满 ${minDays} 天且核验通过时自动释放。`
+              }}
+            </div>
             <div v-if="preview.nextCursor" class="pt-2 text-center">
               <VBtn
                 color="default"
@@ -467,17 +518,11 @@ async function handleRestoreKept() {
               </VBtn>
             </div>
           </template>
-          <div v-else class="cv-desc">
-            {{
-              includeUnseeded
-                ? '当前没有立即释放的影片，确认后会在后续影片满足条件时自动释放，无关联种子时只移除媒体库本地版本。'
-                : `当前没有立即释放的影片，确认后会在后续影片做种满 ${minDays} 天且核验通过时自动释放。`
-            }}
-          </div>
         </div>
 
-        <div v-if="preview.seedingCount > 0" class="cv-meta cv-num">
-          另有 {{ preview.seedingCount }} 部仍在做种期内，满 {{ minDays }} 天且核验通过后自动释放。
+        <div v-if="selection.activeSeedingCount > 0" class="cv-meta cv-num">
+          其中 {{ selection.activeSeedingCount }} 项仍在做种期内，暂不计入上方数量与容量，满
+          {{ previewMinDays }} 天且核验通过后自动释放。
         </div>
         <div v-if="preview.skippedNotes.length > 0" class="cv-meta cv-pretty">
           {{ ensureSentencePeriod(preview.skippedNotes.join(' · ')) }}
@@ -487,19 +532,23 @@ async function handleRestoreKept() {
           <div class="d-flex flex-wrap align-center ga-2">
             <span v-if="runtimeActionBlockedReason" class="cv-action-hint">{{ runtimeActionBlockedReason }}</span>
             <span v-else class="cv-meta">{{
-              requiresConfirm ? '未确认前不会自动删除本地文件' : '已开启自动释放'
+              requiresConfirm
+                ? '未确认前不会自动删除本地文件'
+                : keepLocalUnitKeys.length > 0
+                  ? '保留本地项需点击「确认更新清单」后才生效'
+                  : '已开启自动释放'
             }}</span>
-            <VBtn v-if="excludedCount > 0" color="default" size="small" variant="text" @click="keepLocalUnitKeys = []"
-              >恢复已保留本地的 {{ excludedCount }} 项</VBtn
-            >
-          </div>
-          <div class="d-flex flex-wrap align-center ga-2">
             <VBtn
-              v-if="!requiresConfirm"
+              v-if="selection.excludedCount > 0"
               color="default"
               size="small"
               variant="text"
-              @click="manualChecklistOpen = false"
+              @click="keepLocalUnitKeys = []"
+              >恢复已保留本地的 {{ selection.excludedCount }} 项</VBtn
+            >
+          </div>
+          <div class="d-flex flex-wrap align-center ga-2">
+            <VBtn v-if="!requiresConfirm" color="default" size="small" variant="text" @click="handleCloseChecklist"
               >收起</VBtn
             >
             <VBtn
@@ -531,14 +580,14 @@ async function handleRestoreKept() {
             @click="
               () => {
                 manualChecklistOpen = true
-                void fetchPreview({ resetKept: true })
+                void fetchPreview()
               }
             "
             >重新核对</VBtn
           >
         </div>
         <div v-if="keptLocalCount > 0" class="d-flex flex-wrap align-center justify-space-between ga-2">
-          <span class="cv-desc cv-num">已保留 {{ keptLocalCount }} 部本地影片，不会自动释放。</span>
+          <span class="cv-desc cv-num">已保留本地 {{ keptLocalCount }} 项，不会自动释放。</span>
           <VBtn
             color="default"
             size="x-small"
@@ -595,6 +644,12 @@ async function handleRestoreKept() {
   align-items: center;
   gap: 0.75rem;
   padding-block: 0.55rem;
+}
+.cv-release-row__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem 0.45rem;
 }
 .cv-release-row--bordered {
   border-block-start: 1px solid var(--mp-border, rgba(var(--v-theme-on-surface), 0.1));

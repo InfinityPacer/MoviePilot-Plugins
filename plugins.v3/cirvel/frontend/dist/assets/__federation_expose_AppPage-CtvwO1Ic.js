@@ -1,5 +1,5 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
-import { S as SettingsPanel, C as CirvelSaveBar } from './SettingsPanel-C4Dmgpm6.js';
+import { S as SettingsPanel, C as CirvelSaveBar } from './SettingsPanel-qxw6flDl.js';
 import { c as createEmptyStatusViewModel, C as CirvelStage } from './useCirvelState-DU1-3mzE.js';
 import { S as StatusPanel } from './StatusPanel-DaaYEzXc.js';
 import { u as useHostBridge, c as createCirvelApi, _ as _export_sfc } from './layout-Cd7WCD32.js';
@@ -126,7 +126,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
     }
     async function switchTab(next) {
       if (next === activeTab.value) return;
-      if (activeTab.value === "settings" && saveBarState.value.dirtyCount > 0) {
+      if (activeTab.value === "settings") {
         if (!(await settingsRef.value?.confirmLeaveIfDirty() ?? true)) {
           syncHeaderTab();
           return;
@@ -289,6 +289,6 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
   }
 });
 
-const AppPage = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-41306ad3"]]);
+const AppPage = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-5f070349"]]);
 
 export { AppPage as default };

@@ -75,7 +75,7 @@ async function loadPluginConfig() {
 
 async function switchTab(next: AppTab) {
   if (next === activeTab.value) return
-  if (activeTab.value === 'settings' && saveBarState.value.dirtyCount > 0) {
+  if (activeTab.value === 'settings') {
     if (!((await settingsRef.value?.confirmLeaveIfDirty()) ?? true)) {
       syncHeaderTab()
       return

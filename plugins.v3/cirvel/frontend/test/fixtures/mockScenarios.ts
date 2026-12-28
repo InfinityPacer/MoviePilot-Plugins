@@ -412,6 +412,33 @@ export function buildMockReleasePreview(minDays = 7, includeUnseeded = false): R
       torrent_names: [],
     })
   }
+  const seedingGroups: ReleasePreviewGroup[] =
+    minDays > 0
+      ? [
+          {
+            group_id: 'tv:tmdb:890201:s1',
+            unit_keys: Array.from({ length: 4 }, (_, i) => `tv:tmdb:890201:S01:E${String(i + 1).padStart(2, '0')}`),
+            title: '北岸气象站 第 1 季',
+            year: 2025,
+            media_type: 'tv',
+            item_count: 4,
+            estimated_freed_bytes: Math.round(12.8 * GIB),
+            seeding_days: Math.max(0, Math.min(2, minDays - 1)),
+            torrent_names: ['North.Coast.Weather.S01'],
+          },
+          {
+            group_id: 'movie:tmdb:890202',
+            unit_keys: ['movie:tmdb:890202'],
+            title: 'Long Horizon Echoes Across the Winter Archipelago Director Cut',
+            year: 2025,
+            media_type: 'movie',
+            item_count: 1,
+            estimated_freed_bytes: Math.round(24.5 * GIB),
+            seeding_days: null,
+            torrent_names: ['Long.Horizon.2025.2160p'],
+          },
+        ]
+      : []
   return {
     state: 'ready',
     min_seeding_days: minDays,
@@ -419,7 +446,7 @@ export function buildMockReleasePreview(minDays = 7, includeUnseeded = false): R
     total_groups: groups.length,
     total_estimated_freed_bytes: groups.reduce((acc, g) => acc + g.estimated_freed_bytes, 0),
     groups,
-    seeding_groups: [],
+    seeding_groups: seedingGroups,
     next_cursor: null,
     skipped_notes: [],
   }

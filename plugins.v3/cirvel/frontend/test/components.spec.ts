@@ -47,7 +47,7 @@ function createFakeHostApi(customGet?: (url: string, options?: Record<string, un
     if (url === 'system/global') return { success: true, message: '', data: { GLOBAL_IMAGE_CACHE: false } }
     return { success: true, message: '', data: null }
   })
-  const post = vi.fn(async (url: string, body?: unknown) => {
+  const post = vi.fn<(url: string, body?: unknown) => Promise<unknown>>(async (url: string, body?: unknown) => {
     if (url.endsWith('/cloud-mappings/preview')) {
       return {
         success: true,
@@ -345,18 +345,36 @@ describe('Cirvel components integration', () => {
     expect(wrapper.text()).toContain('待确认释放清单')
     expect(wrapper.text()).toContain('无风海域')
     expect(wrapper.text()).toContain('无关联种子 · 仅移除媒体库本地版本')
+    // 仍在做种期的条目同列表展示，但上方可执行计数与容量不含做种项（3 部 = 31.4 + 16.2 + 18.5 = 66.1 GB）
+    expect(wrapper.text()).toContain('北岸气象站 第 1 季')
+    expect(wrapper.text()).toContain('仍在做种')
+    expect(wrapper.text()).toContain('3 部 · 预计腾出 66.1 GB')
 
     // 逐项保留：点击第 3 项「无风海域」的保留本地
     const keepButtons = wrapper.findAll('button').filter(b => b.text().trim() === '保留本地')
-    expect(keepButtons).toHaveLength(3)
+    expect(keepButtons).toHaveLength(5)
     await keepButtons[2].trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('恢复已保留本地的 1 项')
+    expect(wrapper.text()).toContain('2 部 · 预计腾出 47.6 GB')
 
     // 保留整个剧集包，确认时带上每集的键。
     await keepButtons[1].trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('恢复已保留本地的 2 项')
+    expect(wrapper.text()).toContain('1 部 · 预计腾出 31.4 GB')
+
+    // 提前保留仍在做种期的整季包，不影响上方当前可执行数量与容量，但确认时带上每集的键
+    const seedingKeepBtn = wrapper
+      .findAll('.cv-release-row')
+      .find(row => row.text().includes('北岸气象站 第 1 季'))
+      ?.find('button')
+    expect(seedingKeepBtn).toBeDefined()
+    await seedingKeepBtn!.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('恢复已保留本地的 3 项')
+    expect(wrapper.text()).toContain('1 部 · 预计腾出 31.4 GB')
+    expect(wrapper.text()).not.toContain('北岸气象站 第 1 季')
 
     // 点击确认：先保存 release_local_include_unseeded=true，再 POST /release/confirm 携带 include_unseeded=true 与 keep_local_unit_keys
     const confirmBtn = wrapper.findAll('button').find(b => b.text().includes('确认释放清单'))
@@ -382,6 +400,7 @@ describe('Cirvel components integration', () => {
         keep_local_unit_keys: [
           'movie:tmdb:890105',
           ...Array.from({ length: 12 }, (_, i) => `tv:tmdb:890103:S01:E${String(i + 1).padStart(2, '0')}`),
+          ...Array.from({ length: 4 }, (_, i) => `tv:tmdb:890201:S01:E${String(i + 1).padStart(2, '0')}`),
         ],
       },
       expect.anything(),
@@ -747,5 +766,389 @@ describe('Cirvel components integration', () => {
     const saveBtn = wrapper.findAll('button').find(b => b.text().trim() === '保存')
     await saveBtn!.trigger('click')
     expect(wrapper.emitted('save')).toHaveLength(1)
+  })
+
+  it('keeps load-more reachable after keeping all loaded rows, displays kept count by item, and supports seeding-only restore/confirm', async () => {
+    const GIB = 1024 ** 3
+    const page1 = {
+      state: 'ready' as const,
+      min_seeding_days: 7,
+      include_unseeded: false,
+      total_groups: 4,
+      total_estimated_freed_bytes: 40 * GIB,
+      groups: [
+        {
+          group_id: 'g-1',
+          unit_keys: ['u-1'],
+          title: '可执行一',
+          year: 2024,
+          media_type: 'movie' as const,
+          item_count: 1,
+          estimated_freed_bytes: 10 * GIB,
+          seeding_days: 12,
+          torrent_names: ['t-1'],
+        },
+        {
+          group_id: 'g-2',
+          unit_keys: ['u-2'],
+          title: '可执行二',
+          year: 2024,
+          media_type: 'movie' as const,
+          item_count: 1,
+          estimated_freed_bytes: 10 * GIB,
+          seeding_days: 11,
+          torrent_names: ['t-2'],
+        },
+      ],
+      seeding_groups: [
+        {
+          group_id: 's-1',
+          unit_keys: ['s-1-e1', 's-1-e2'],
+          title: '仍在做种剧集',
+          year: 2025,
+          media_type: 'tv' as const,
+          item_count: 2,
+          estimated_freed_bytes: 25 * GIB,
+          seeding_days: 2,
+          torrent_names: ['ts-1'],
+        },
+      ],
+      next_cursor: '2',
+      skipped_notes: [],
+    }
+    const page2 = {
+      ...page1,
+      groups: [
+        {
+          group_id: 'g-3',
+          unit_keys: ['u-3'],
+          title: '可执行三',
+          year: 2024,
+          media_type: 'movie' as const,
+          item_count: 1,
+          estimated_freed_bytes: 10 * GIB,
+          seeding_days: 10,
+          torrent_names: ['t-3'],
+        },
+        {
+          group_id: 'g-4',
+          unit_keys: ['u-4'],
+          title: '可执行四',
+          year: 2024,
+          media_type: 'movie' as const,
+          item_count: 1,
+          estimated_freed_bytes: 10 * GIB,
+          seeding_days: 9,
+          torrent_names: ['t-4'],
+        },
+      ],
+      next_cursor: null,
+    }
+    const status = buildMockStatusData('normal')
+    status.kept_local_count = 12
+    status.release_local = {
+      enabled: true,
+      confirmed: false,
+      confirmed_min_days: null,
+      min_seeding_days: 7,
+      include_unseeded: false,
+      kept_local_count: 12,
+    }
+
+    const { api, get, post } = createFakeHostApi(async (url: string, options?: Record<string, unknown>) => {
+      if (url.endsWith('/status')) return { success: true, message: '', data: status }
+      if (url.endsWith('/downloaders')) return { success: true, message: '', data: buildMockDownloaders() }
+      if (url.endsWith('/release/preview')) {
+        const cursor = ((options?.params ?? {}) as Record<string, string>).cursor
+        return { success: true, message: '', data: cursor === '2' ? page2 : page1 }
+      }
+      return { success: true, message: '', data: null }
+    })
+    post.mockImplementation(async (url: string) => {
+      if (url.endsWith('/release/restore-kept')) {
+        return {
+          success: true,
+          message: '已恢复 12 项保留本地记录',
+          data: {
+            enabled: true,
+            confirmed: false,
+            confirmed_min_days: null,
+            min_seeding_days: 7,
+            include_unseeded: false,
+            kept_local_count: 0,
+          },
+        }
+      }
+      return { success: true, message: 'ok', data: null }
+    })
+    const confirmMock = vi.fn(async () => true)
+
+    const wrapper = mount(SettingsPanel, {
+      props: {
+        api,
+        hostSdk: { context: { pluginId: 'Cirvel' }, api, ui: { confirm: confirmMock } },
+        initialConfig: {
+          enabled: true,
+          plugin_key: buildSamplePluginKey(0),
+          release_local_enabled: true,
+          release_local_min_days: 7,
+        },
+      },
+      global: { plugins: [makeVuetify()] },
+    })
+    await flushPromises()
+
+    // 保留数量按「项」展示，且可执行数量与容量不含 25 GB 的仍在做种项
+    expect(wrapper.text()).toContain('已保留本地 12 项，不会自动释放。')
+    expect(wrapper.text()).not.toContain('12 部本地影片')
+    expect(wrapper.text()).toContain('4 部 · 预计腾出 40 GB')
+    expect(wrapper.text()).toContain('仍在做种剧集')
+
+    // 将第 1 页全部 2 个可执行项和 1 个做种项全部点「保留本地」
+    for (let i = 0; i < 3; i += 1) {
+      const btn = wrapper.findAll('button').find(b => b.text().trim() === '保留本地')
+      expect(btn).toBeDefined()
+      await btn!.trigger('click')
+      await flushPromises()
+    }
+    expect(wrapper.text()).toContain('2 部 · 预计腾出 20 GB')
+    expect(wrapper.text()).toContain('恢复已保留本地的 3 项')
+
+    // 全部保留后「加载更多」按钮依然可用
+    const loadMoreBtn = wrapper.findAll('button').find(b => b.text().includes('加载更多（共 4 部）'))
+    expect(loadMoreBtn).toBeDefined()
+    await loadMoreBtn!.trigger('click')
+    await flushPromises()
+
+    expect(get).toHaveBeenCalledWith(
+      'plugin/Cirvel/release/preview',
+      expect.objectContaining({ params: expect.objectContaining({ cursor: '2' }) }),
+    )
+    expect(wrapper.text()).toContain('可执行三')
+    expect(wrapper.text()).toContain('可执行四')
+    expect(wrapper.text()).not.toContain('可执行一')
+    expect(wrapper.text()).not.toContain('仍在做种剧集')
+
+    // 点击恢复本次保留，列表恢复全部 5 行
+    const restoreSessionBtn = wrapper.findAll('button').find(b => b.text().includes('恢复已保留本地的 3 项'))
+    expect(restoreSessionBtn).toBeDefined()
+    await restoreSessionBtn!.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('可执行一')
+    expect(wrapper.text()).toContain('仍在做种剧集')
+    expect(wrapper.text()).toContain('4 部 · 预计腾出 40 GB')
+
+    // 点击持久「重新允许释放」时确认框同样按「项」计量
+    const restoreKeptBtn = wrapper.findAll('button').find(b => b.text().trim() === '重新允许释放')
+    expect(restoreKeptBtn).toBeDefined()
+    await restoreKeptBtn!.trigger('click')
+    await flushPromises()
+    expect(confirmMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        content: expect.stringContaining('12 项已保留本地的条目'),
+      }),
+    )
+    expect(wrapper.text()).not.toContain('已保留本地 12 项')
+  })
+
+  it('prevents bypassing pending keep-local selections via bottom save, refresh, close, or leave', async () => {
+    const status = buildMockStatusData('normal')
+    status.release_local = {
+      enabled: true,
+      confirmed: true,
+      confirmed_min_days: 7,
+      min_seeding_days: 7,
+      include_unseeded: false,
+      kept_local_count: 0,
+    }
+    const { api, post, put } = createFakeHostApi(async (url: string, options?: Record<string, unknown>) => {
+      if (url.endsWith('/status')) return { success: true, message: '', data: status }
+      if (url.endsWith('/downloaders')) return { success: true, message: '', data: buildMockDownloaders() }
+      if (url.endsWith('/release/preview')) {
+        const params = (options?.params ?? {}) as Record<string, string>
+        return {
+          success: true,
+          message: '',
+          data: buildMockReleasePreview(Number(params.min_seeding_days ?? 7), params.include_unseeded === 'true'),
+        }
+      }
+      return { success: true, message: '', data: null }
+    })
+    const confirmMock = vi.fn(async () => false)
+    const wrapper = mount(SettingsPanel, {
+      props: {
+        api,
+        hostSdk: { context: { pluginId: 'Cirvel' }, api, ui: { confirm: confirmMock } },
+        initialConfig: {
+          enabled: true,
+          plugin_key: buildSamplePluginKey(0),
+          release_local_enabled: true,
+          release_local_min_days: 7,
+          release_local_include_unseeded: false,
+          delete_notify_enabled: false,
+        },
+      },
+      global: { plugins: [makeVuetify()] },
+    })
+    await flushPromises()
+
+    // 打开「重新核对」并提前保留仍在做种期的整季包
+    const recheckBtn = wrapper.findAll('button').find(b => b.text().trim() === '重新核对')
+    expect(recheckBtn).toBeDefined()
+    await recheckBtn!.trigger('click')
+    await flushPromises()
+
+    const seedingKeepBtn = wrapper
+      .findAll('.cv-release-row')
+      .find(row => row.text().includes('北岸气象站 第 1 季'))
+      ?.find('button')
+    expect(seedingKeepBtn).toBeDefined()
+    await seedingKeepBtn!.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('保留本地项需点击「确认更新清单」后才生效')
+
+    // 未改表单直接离开或点「收起」会拦截提醒，取消后不丢失保留选择
+    const vm = wrapper.vm as unknown as {
+      saveBlockedReason: string | null
+      commitSave: () => Promise<boolean>
+      confirmLeaveIfDirty: () => Promise<boolean>
+    }
+    expect(await vm.confirmLeaveIfDirty()).toBe(false)
+    expect(confirmMock).toHaveBeenCalledWith(expect.objectContaining({ title: '有未确认的保留本地项' }))
+    const collapseBtn = wrapper.findAll('button').find(b => b.text().trim() === '收起')
+    expect(collapseBtn).toBeDefined()
+    await collapseBtn!.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('恢复已保留本地的 1 项')
+
+    // 改其他设置（删除通知）并调高天数后刷新清单：已选保留项不丢失，且底栏保存被阻断防止绕过保留导致误删
+    await wrapper.find('#cv-notify-delete').setValue(true)
+    await wrapper.find('#cv-min-seed-days').setValue('10')
+    await flushPromises()
+    const refreshDaysBtn = wrapper.findAll('button').find(b => b.text().includes('按新天数刷新清单'))
+    expect(refreshDaysBtn).toBeDefined()
+    await refreshDaysBtn!.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('恢复已保留本地的 1 项')
+
+    expect(vm.saveBlockedReason).toContain('确认更新清单')
+    expect(await vm.commitSave()).toBe(false)
+    expect(put).not.toHaveBeenCalled()
+
+    // 点击「确认更新清单」后先保存新天数并提交保留的整季全部 unit_keys，随后底栏解锁可保存删除通知
+    confirmMock.mockResolvedValueOnce(true)
+    const confirmUpdateBtn = wrapper.findAll('button').find(b => b.text().includes('确认更新清单'))
+    expect(confirmUpdateBtn).toBeDefined()
+    await confirmUpdateBtn!.trigger('click')
+    await flushPromises()
+
+    expect(put).toHaveBeenCalledTimes(1)
+    expect(post).toHaveBeenCalledWith(
+      'plugin/Cirvel/release/confirm',
+      {
+        min_seeding_days: 10,
+        include_unseeded: false,
+        keep_local_unit_keys: Array.from(
+          { length: 4 },
+          (_, i) => `tv:tmdb:890201:S01:E${String(i + 1).padStart(2, '0')}`,
+        ),
+      },
+      expect.anything(),
+    )
+    expect(vm.saveBlockedReason).toBeNull()
+    expect(await vm.commitSave()).toBe(true)
+    expect(put).toHaveBeenCalledTimes(2)
+  })
+
+  it('supports seeding-only preview and syncs releaseConfirmed to false if confirm fails after expanding scope', async () => {
+    const GIB = 1024 ** 3
+    const status = buildMockStatusData('normal')
+    status.release_local = {
+      enabled: true,
+      confirmed: true,
+      confirmed_min_days: 7,
+      min_seeding_days: 7,
+      include_unseeded: false,
+      kept_local_count: 0,
+    }
+    const { api, post, put } = createFakeHostApi(async (url: string) => {
+      if (url.endsWith('/status')) return { success: true, message: '', data: status }
+      if (url.endsWith('/downloaders')) return { success: true, message: '', data: buildMockDownloaders() }
+      if (url.endsWith('/release/preview')) {
+        return {
+          success: true,
+          message: '',
+          data: {
+            state: 'ready',
+            min_seeding_days: 3,
+            include_unseeded: false,
+            total_groups: 0,
+            total_estimated_freed_bytes: 0,
+            groups: [],
+            seeding_groups: [
+              {
+                group_id: 's-only',
+                unit_keys: ['tv:tmdb:100:S01:E01', 'tv:tmdb:100:S01:E02'],
+                title: '仅做种剧集',
+                year: 2025,
+                media_type: 'tv',
+                item_count: 2,
+                estimated_freed_bytes: 15 * GIB,
+                seeding_days: 1,
+                torrent_names: ['Only.Seeding.S01'],
+              },
+            ],
+            next_cursor: null,
+            skipped_notes: [],
+          },
+        }
+      }
+      return { success: true, message: '', data: null }
+    })
+    post.mockResolvedValueOnce({ success: false, message: 'network error', data: null })
+    const confirmMock = vi.fn(async () => true)
+    const wrapper = mount(SettingsPanel, {
+      props: {
+        api,
+        hostSdk: { context: { pluginId: 'Cirvel' }, api, ui: { confirm: confirmMock } },
+        initialConfig: {
+          enabled: true,
+          plugin_key: buildSamplePluginKey(0),
+          release_local_enabled: true,
+          release_local_min_days: 7,
+          release_local_include_unseeded: false,
+        },
+      },
+      global: { plugins: [makeVuetify()] },
+    })
+    await flushPromises()
+
+    // 调低天数至 3 触发待确认清单：0 部可执行、但虚拟列表仍展示仅做种项并允许提前保留
+    await wrapper.find('#cv-min-seed-days').setValue('3')
+    await flushPromises()
+    expect(wrapper.text()).toContain('0 部 · 预计腾出 0 B')
+    expect(wrapper.text()).toContain('仅做种剧集')
+    expect(wrapper.text()).toContain('仍在做种')
+
+    const keepBtn = wrapper.findAll('button').find(b => b.text().trim() === '保留本地')
+    expect(keepBtn).toBeDefined()
+    await keepBtn!.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('当前清单里的条目已全部设为保留本地')
+
+    // 点确认：先置 PUT 保存 min_days=3 成功，紧接着 POST /release/confirm 失败；保留项不丢失且确认态已同步置为未确认
+    const confirmBtn = wrapper.findAll('button').find(b => b.text().includes('确认释放清单'))
+    expect(confirmBtn).toBeDefined()
+    await confirmBtn!.trigger('click')
+    await flushPromises()
+
+    expect(put).toHaveBeenCalledTimes(1)
+    expect(wrapper.text()).toContain('待确认释放清单')
+    expect(wrapper.text()).toContain('恢复已保留本地的 1 项')
+
+    // 即使随后把天数改回 7，因为后端确认已失效且保留项未提交，清单仍保持待确认而不会误显示已开启
+    await wrapper.find('#cv-min-seed-days').setValue('7')
+    await flushPromises()
+    expect(wrapper.text()).toContain('待确认释放清单')
   })
 })

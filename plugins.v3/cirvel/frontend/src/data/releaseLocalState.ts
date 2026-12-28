@@ -17,13 +17,27 @@ export interface ReleasePreviewSnapshot {
   includeUnseeded: boolean | null
   protectedTagsSig: string | null
   groups: ReleasePreviewGroup[]
-  seedingCount: number
+  seedingGroups: ReleasePreviewGroup[]
   totalGroups: number
   totalEstimatedFreedBytes: number
   nextCursor: string | null
   skippedNotes: string[]
   errorMessage: string | null
   isAdminRequired: boolean
+}
+
+export interface ReleasePreviewRow {
+  group: ReleasePreviewGroup
+  seeding: boolean
+}
+
+export interface ReleasePreviewSelection {
+  rows: ReleasePreviewRow[]
+  activeReadyCount: number
+  activeSeedingCount: number
+  excludedCount: number
+  effectiveReadyCount: number
+  effectiveReadyBytes: number
 }
 
 export const createEmptyPreviewSnapshot = (): ReleasePreviewSnapshot => ({
@@ -34,7 +48,7 @@ export const createEmptyPreviewSnapshot = (): ReleasePreviewSnapshot => ({
   includeUnseeded: null,
   protectedTagsSig: null,
   groups: [],
-  seedingCount: 0,
+  seedingGroups: [],
   totalGroups: 0,
   totalEstimatedFreedBytes: 0,
   nextCursor: null,
@@ -78,6 +92,20 @@ export function canKeepConfirmedOnSave(p: {
 export const isAdminRequiredError = (r: { status?: number; code?: string }): boolean =>
   r.code === 'admin_required' || (r.status === 401 && !r.code)
 
+function mergeUniqueGroups(
+  base: readonly ReleasePreviewGroup[],
+  incoming: readonly ReleasePreviewGroup[],
+): ReleasePreviewGroup[] {
+  const seen = new Set(base.map(item => item.group_id))
+  const merged = [...base]
+  for (const item of incoming) {
+    if (seen.has(item.group_id)) continue
+    seen.add(item.group_id)
+    merged.push(item)
+  }
+  return merged
+}
+
 export function applyReadyPreview(
   current: ReleasePreviewSnapshot,
   data: ReleasePreviewReadyResponse,
@@ -85,9 +113,14 @@ export function applyReadyPreview(
   options?: { protectedTagsSig?: string | null; includeUnseeded?: boolean | null },
 ): ReleasePreviewSnapshot {
   const incoming = data.groups ?? []
-  const groups = append
-    ? [...current.groups, ...incoming.filter(item => !current.groups.some(prev => prev.group_id === item.group_id))]
-    : [...incoming]
+  const groups = append ? mergeUniqueGroups(current.groups, incoming) : mergeUniqueGroups([], incoming)
+  // 后端翻页时每次返回完整 seeding_groups，追加翻页不重复叠加。
+  const seedingGroups =
+    data.seeding_groups !== undefined
+      ? mergeUniqueGroups([], data.seeding_groups)
+      : append
+        ? [...current.seedingGroups]
+        : []
   const resolvedIncludeUnseeded =
     data.include_unseeded ??
     (options?.includeUnseeded !== undefined ? options.includeUnseeded : current.includeUnseeded)
@@ -99,13 +132,65 @@ export function applyReadyPreview(
     includeUnseeded: resolvedIncludeUnseeded,
     protectedTagsSig: options?.protectedTagsSig !== undefined ? options.protectedTagsSig : current.protectedTagsSig,
     groups,
-    seedingCount: data.seeding_groups?.length ?? 0,
+    seedingGroups,
     totalGroups: data.total_groups,
     totalEstimatedFreedBytes: data.total_estimated_freed_bytes,
     nextCursor: data.next_cursor ?? null,
     skippedNotes: data.skipped_notes ?? [],
     errorMessage: null,
     isAdminRequired: false,
+  }
+}
+
+/** 汇总同一虚拟列表的展示行与可执行计数：仍在做种期条目列在下方可提前保留，但不计入当前可执行数量与预计容量。 */
+export function buildReleasePreviewSelection(
+  snapshot: ReleasePreviewSnapshot,
+  keepUnitKeys: readonly string[],
+): ReleasePreviewSelection {
+  const keepSet = new Set(keepUnitKeys)
+  const isExcluded = (item: ReleasePreviewGroup) => keepSet.size > 0 && item.unit_keys.some(key => keepSet.has(key))
+
+  const activeReady: ReleasePreviewGroup[] = []
+  const excludedReady: ReleasePreviewGroup[] = []
+  for (const group of snapshot.groups) {
+    if (isExcluded(group)) excludedReady.push(group)
+    else activeReady.push(group)
+  }
+
+  const activeSeeding: ReleasePreviewGroup[] = []
+  const excludedSeeding: ReleasePreviewGroup[] = []
+  for (const group of snapshot.seedingGroups) {
+    if (isExcluded(group)) excludedSeeding.push(group)
+    else activeSeeding.push(group)
+  }
+
+  const rows: ReleasePreviewRow[] = [
+    ...activeReady.map(group => ({ group, seeding: false })),
+    ...activeSeeding.map(group => ({ group, seeding: true })),
+  ]
+
+  // 分页仅拉取前一批时按快照总量扣除用户本次排除项，确保可执行数量与预计腾出容量不含仍在做种部分。
+  const loadedReadyBytes = snapshot.groups.reduce((sum, item) => sum + item.estimated_freed_bytes, 0)
+  const excludedReadyBytes = excludedReady.reduce((sum, item) => sum + item.estimated_freed_bytes, 0)
+  const effectiveReadyCount = Math.max(activeReady.length, snapshot.totalGroups - excludedReady.length)
+  const effectiveReadyBytes = Math.max(0, (snapshot.totalEstimatedFreedBytes || loadedReadyBytes) - excludedReadyBytes)
+
+  const matchedKeys = new Set<string>()
+  for (const group of [...excludedReady, ...excludedSeeding]) {
+    for (const key of group.unit_keys) matchedKeys.add(key)
+  }
+  let unmatchedKeys = 0
+  for (const key of keepSet) {
+    if (!matchedKeys.has(key)) unmatchedKeys += 1
+  }
+
+  return {
+    rows,
+    activeReadyCount: activeReady.length,
+    activeSeedingCount: activeSeeding.length,
+    excludedCount: excludedReady.length + excludedSeeding.length + unmatchedKeys,
+    effectiveReadyCount,
+    effectiveReadyBytes,
   }
 }
 
