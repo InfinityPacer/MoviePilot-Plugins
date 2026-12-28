@@ -189,12 +189,14 @@ def test_release_full_lifecycle_phase1_phase2_concurrent_lock_and_freed_bytes_ex
     )
     rel.configure(enabled=True, min_seeding_days=7)
 
+    from unittest.mock import patch
     before_keys = set(data.keys())
-    prev_building = rel.get_preview(min_seeding_days=7)
-    assert prev_building.state == "building"
+    with patch("app.plugins.cirvel.release_local.count_local_transfers", side_effect=AssertionError("get_preview 不得同步执行 COUNT(*)")):
+        prev_building = rel.get_preview(min_seeding_days=7)
+    assert prev_building.state == "building" and prev_building.total == 0
     rel.build_preview_snapshot(7)
     prev_ready = rel.get_preview(min_seeding_days=7)
-    assert prev_ready.state == "ready" and prev_ready.total_groups == 1 and prev_ready.groups[0].title == "Matrix"
+    assert prev_ready.state == "ready" and prev_ready.total >= 1 and prev_ready.total_groups == 1 and prev_ready.groups[0].title == "Matrix"
     assert set(data.keys()) == before_keys
 
     rel.confirm_release(min_seeding_days=7)
@@ -491,20 +493,37 @@ def test_401_admin_required_online_token_self_healing_without_restart(tmp_path: 
 
 
 def test_release_429_quiet_hours_unsafe_category_and_small_force_release(tmp_path: Path) -> None:
-    """验证 429 quiet_hours、unsafe 类别对齐、网盘较小强制释放（体积变大拒绝）与 retry_units <= 2000。"""
+    """验证 429 quiet_hours、unsafe 类别对齐、带 .srt 的网盘较小项「仍然释放」一并清字幕整理记录与 retry_units <= 2000。"""
+    dl_dir = tmp_path / "downloads" / "Tenet"
     media_dir = tmp_path / "media" / "Tenet (2020)"
+    dl_dir.mkdir(parents=True)
     media_dir.mkdir(parents=True)
+    src_file = dl_dir / "Tenet.mkv"
+    src_srt = dl_dir / "Tenet.chs.srt"
     dest_file = media_dir / "Tenet.mkv"
+    dest_srt = media_dir / "Tenet.chs.srt"
+    src_file.write_bytes(b"T" * 5000)
+    src_srt.write_bytes(b"1\n00:00:01,000 --> 00:00:02,000\ntenet\n")
     dest_file.write_bytes(b"T" * 5000)
+    dest_srt.write_bytes(b"1\n00:00:01,000 --> 00:00:02,000\ntenet\n")
 
     clock = FakeClock(1766700000.0)
     old_date = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(clock.now - 10 * 86400))
-    insert_transfer_row(
-        src=str(tmp_path / "src_tenet.mkv"), dest=str(dest_file), dest_storage="local", mode="move",
+    st = os.lstat(src_file)
+    hid_vid = insert_transfer_row(
+        src=str(src_file), dest=str(dest_file), dest_storage="local", mode="link",
         title="Tenet", year="2020", media_source="themoviedb", media_id="577922", date=old_date,
+        src_fileitem={"size": st.st_size, "fileid": f"{st.st_dev}:{st.st_ino}"},
+        downloader="QB1", download_hash="tenet_h1",
+    )
+    hid_srt = insert_transfer_row(
+        src=str(src_srt), dest=str(dest_srt), dest_storage="local", mode="link",
+        title="Tenet", year="2020", media_source="themoviedb", media_id="577922", date=old_date,
+        downloader="QB1", download_hash="tenet_h1",
     )
 
     mode = ["quiet_hours"]
+    tenet_detached = [False]
     triggers_seen: list[str] = []
 
     def handler(method: str, host: str, path: str, headers: dict, query: dict, body: Any):
@@ -520,29 +539,32 @@ def test_release_429_quiet_hours_unsafe_category_and_small_force_release(tmp_pat
         if path == "/library/sections/1/refresh":
             return 200, {}
         if path == "/library/sections/1/all":
+            ml = [{"id": 31, "Part": [{"id": 301, "file": "/strm/Tenet (2020)/Tenet.strm", "size": 3000}]}]
+            if not tenet_detached[0]:
+                ml.insert(0, {"id": 30, "Part": [{"id": 300, "file": str(dest_file), "size": 5000}]})
             return 200, {"MediaContainer": {"totalSize": 1, "Metadata": [{
-                "ratingKey": "700", "title": "Tenet", "year": 2020, "Guid": [{"id": "tmdb://577922"}],
-                "Media": [
-                    {"id": 30, "Part": [{"id": 300, "file": str(dest_file), "size": 5000}]},
-                    {"id": 31, "Part": [{"id": 301, "file": "/strm/Tenet (2020)/Tenet.strm", "size": 3000}]},
-                ],
+                "ratingKey": "700", "title": "Tenet", "year": 2020, "Guid": [{"id": "tmdb://577922"}], "Media": ml,
             }]}}
         return 200, {"MediaContainer": {"totalSize": 0, "Metadata": []}}
 
+    qb = FakeDownloaderClient(
+        torrents=[{"hash": "tenet_h1", "name": "Tenet", "size": 5036, "save_path": str(tmp_path / "downloads"), "content_path": str(dl_dir), "completion_on": int(clock.now - 10 * 86400), "amount_left": 0, "state": "uploading", "tags": ""}],
+        files_by_hash={"tenet_h1": [{"id": 0, "name": "Tenet/Tenet.mkv", "size": 5000, "priority": 1}, {"id": 1, "name": "Tenet/Tenet.chs.srt", "size": 36, "priority": 1}]},
+    )
     api, _ = make_test_plex_api(handler, include_headers=True, ms_oper_factory=lambda: SimpleNamespace(exists=lambda **kw: None))
     data: dict[str, Any] = {}
     store = StateStore(get_data=data.get, save_data=data.__setitem__, clock=clock)
     sched: list[tuple[str, Any, str, float]] = []
     srv = PlexServerStatus(name="MainPlex", host="http://plex:32400", server_id="s1", libraries=[PlexLibraryInfo(id="1", title="Movies", type="movie", locations=[str(tmp_path / "media"), "/strm"])], libraries_synced_at=1.0)
     ep = PlexServerEndpoint("MainPlex", "http://plex:32400", "TOK")
-    dl = DownloaderClient(helper_factory=lambda: FakeDownloaderHelper({}))
+    dl = DownloaderClient(helper_factory=lambda: FakeDownloaderHelper({"QB1": ("qbittorrent", qb, True)}), remove_torrents_fn=lambda **kw: qb.delete_torrents(delete_file=kw["delete_file"], ids=kw["hashs"]))
     ds = DeleteSync(plex_api=api, store=store, servers_provider=lambda: ([srv], {"MainPlex": ep}), roots_provider=lambda: ((str(tmp_path / "media"),), ()), schedule_once=lambda *a: True, clock=clock)
-    cleanup = LocalCleanup(store=store, downloaders=dl, delete_sync=ds, servers_provider=lambda: [srv], roots_provider=lambda: (str(tmp_path / "media"),), media_roots_provider=lambda: (str(tmp_path / "media"),), exclude_words_provider=lambda: (), schedule_once=lambda *a: True, clock=clock)
+    cleanup = LocalCleanup(store=store, downloaders=dl, delete_sync=ds, servers_provider=lambda: [srv], roots_provider=lambda: (str(tmp_path / "downloads"), str(tmp_path / "media")), media_roots_provider=lambda: (str(tmp_path / "media"),), exclude_words_provider=lambda: (), schedule_once=lambda *a: True, clock=clock)
     rel = ReleaseLocal(
         store=store, plex_api=api, downloaders=dl, cleanup=cleanup, delete_sync=ds,
         notifier=Notifier(post_message_fn=lambda **kw: None),
         servers_provider=lambda: ([srv], {"MainPlex": ep}), media_roots_provider=lambda: (str(tmp_path / "media"),),
-        download_roots_provider=lambda: (str(tmp_path / "media"),), exclude_words_provider=lambda: (),
+        download_roots_provider=lambda: (str(tmp_path / "downloads"),), exclude_words_provider=lambda: (),
         schedule_once=lambda j, f, n, d: sched.append((j, f, n, d)) or True, clock=clock,
     )
     rel.configure(enabled=True, min_seeding_days=0)
@@ -560,12 +582,12 @@ def test_release_429_quiet_hours_unsafe_category_and_small_force_release(tmp_pat
     assert any(a.category == "unsafe" for a in store.list_attention())
     assert dest_file.exists()
 
-    # 重新触发进入 small_confirms「等你决定」
+    # 重新触发进入 small_confirms「等你决定」，保留 extra_history_ids（含 .srt 字幕整理记录）
     store.update_release_state(lambda s: s.__setitem__("scan_cursor", None))
     mode[0] = "small"
     rel.run_cycle(trigger="scheduled")
     smalls = rel.get_status().small_confirm_items
-    assert len(smalls) == 1
+    assert len(smalls) == 1 and smalls[0].extra_history_ids == [hid_srt]
     gid = smalls[0].group_id
 
     dest_file.write_bytes(b"T" * 6000)
@@ -580,6 +602,15 @@ def test_release_429_quiet_hours_unsafe_category_and_small_force_release(tmp_pat
     assert len(force_sched) == 1 and force_sched[0][3] == 0.0
     force_sched[0][1]()
     assert not dest_file.exists()
+
+    # 推进 Phase 2：验证「仍然释放」透传 extra_history_ids，视频与 .srt 字幕整理记录一并清除！
+    p2_jobs = store.list_jobs(kinds=frozenset({"release_phase2"}))
+    assert len(p2_jobs) == 1
+    tenet_detached[0] = True
+    clock.advance(20.0)
+    assert rel.process_phase2_job(p2_jobs[0].job_id) is True
+    assert fetch_transfer_by_id(hid_vid) is None
+    assert fetch_transfer_by_id(hid_srt) is None, "网盘较小项点「仍然释放」也必须一并清理外挂字幕整理记录"
 
     from app.plugins.cirvel.history import TransferRow
     for i in range(MAX_RETRY_UNITS + 25):

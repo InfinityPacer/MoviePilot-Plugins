@@ -238,6 +238,7 @@ class ReleaseSmallConfirmItem(BaseModel):
     strm_sizes: dict[str, int] = Field(default_factory=dict)
     local_paths: list[str] = Field(default_factory=list)
     files: list[dict[str, Any]] = Field(default_factory=list)
+    extra_history_ids: list[int] = Field(default_factory=list)
     reason: str
     created_at: float
 
