@@ -940,8 +940,15 @@ class LocalCleanup:
                 )
             local_gone.append(rec)
 
-        # 删 STRM 且已命中网盘整理记录时优先按网盘候选裁决，不因历史残留的已删本地记录误报歧义，也不回退误删其他来源
-        selected = cloud_cands if cloud_cands else local_gone
+        # 网盘记录即使全部被剩余 STRM 占用，也不能改删旧本地记录。
+        selected = [
+            rec
+            for rec in (cloud_cands or local_gone)
+            if not any(
+                _matches_plex_part(rec, part_path=rp, part_size=rsz, is_local=False, video_exts=vexts)
+                for rp, rsz in rem_strms
+            )
+        ]
         if not selected:
             return None, local_present
         if len(selected) > 1:
@@ -949,15 +956,6 @@ class LocalCleanup:
                 f"找到 {len(selected)} 条匹配的整理记录，无法确定删哪一条", retryable=False, location=part_path
             )
         target = selected[0]
-        if (
-            not is_local
-            and rem_strms
-            and any(
-                _matches_plex_part(target, part_path=rp, part_size=rsz, is_local=False, video_exts=vexts)
-                for rp, rsz in rem_strms
-            )
-        ):
-            return None, local_present
         if is_record_newer_than(target.date, p.get("event_time")):
             return None, local_present
         return target, local_present

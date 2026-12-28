@@ -718,6 +718,18 @@ def test_plex_delete_strm_non_unique_match_and_remaining_strm_conflict_do_not_de
     off_jobs = [j for j in store.list_jobs() if j.payload.get("part_path") == "/media/strm/OffDisk (2022)/OffDisk.strm"]
     assert len(off_jobs) == 1 and off_jobs[0].category == "disk_offline"
 
+    # 剩余 STRM 只占用 mp4，排除后仅 mkv 对应被删版本。
+    ev = IntegrationEvent(
+        event_id="ev-resolved-ext", type="media.deleted", time=int(clock.now),
+        item=IntegrationEventItem(type="movie", title="DualExt", year=2022, guids=["tmdb://63002"]),
+        deleted_parts=[IntegrationEventPart(path="/media/strm/DualExt (2022)/DualExt.strm", kind="strm")],
+        remaining_parts=[IntegrationEventPart(path="/media/strm/DualExt (2022)/DualExt.mp4.strm", kind="strm", size=2048)],
+    )
+    store.put_jobs(mgr.build_plex_delete_jobs("id:s1", ev))
+    mgr.process_due_jobs()
+    assert fetch_transfer_by_id(hid_ext_mkv) is None
+    assert fetch_transfer_by_id(hid_ext_mp4) is not None
+
 
 def test_single_episode_unwanted_holds_lock_and_rtorrent_retains_source(tmp_path: Path) -> None:
     """qB 整季删单集显式持 downloader_task_locks.hold 后再 unlink；rTorrent 整季删单集不取消勾选且保留源文件。"""
