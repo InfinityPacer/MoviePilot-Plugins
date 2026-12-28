@@ -101,18 +101,5 @@ export function useCirvelStatus(
     silentPoll: () => (refreshing.value || isLoading.value ? Promise.resolve() : fetchStatus({ silent: true })),
     retryPendingItem: (item: PendingViewItem) => runTaskAction(item, 'retry'),
     ignorePendingItem: (item: PendingViewItem) => runTaskAction(item, 'ignore'),
-    decideReleaseSmall: (item: PendingViewItem, action: 'keep_local' | 'force_release') =>
-      runBusy(item.id, async () => {
-        const res = await api.decideReleaseSmall(item.releaseGroupId || item.id.replace(/^release_small:/, ''), action)
-        if (res.ok) {
-          getToast()?.success?.(
-            res.message || (action === 'force_release' ? '已开始释放本地文件' : '已保留本地，不再自动释放'),
-          )
-          await fetchStatus({ silent: true })
-          notifyCirvelStatusChanged()
-        } else {
-          getToast()?.error?.(res.message)
-        }
-      }),
   }
 }

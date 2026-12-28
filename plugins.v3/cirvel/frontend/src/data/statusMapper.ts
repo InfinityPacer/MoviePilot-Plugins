@@ -6,7 +6,6 @@ import {
   formatProxiedMediaUrl,
   formatRelativeTime,
 } from '@/data/formatters'
-import { isReleasePhase2Item } from '@/data/pendingMeta'
 import type {
   ActivityDetailEntry,
   ActivityViewItem,
@@ -21,7 +20,6 @@ import type {
   PendingViewItem,
   PlexServerNotice,
   RecentCleanupActivity,
-  ReleaseSmallConfirmItem,
   SubscribeBackfillActivity,
 } from '@/types/cirvel'
 
@@ -31,11 +29,6 @@ const WAITING_CATS: ReadonlySet<AttentionCategory> = new Set([
   'cloud_rate_limit',
   'torrent_active',
 ])
-const RELEASE_PHASE2_DECISION_CATS: ReadonlySet<AttentionCategory> = new Set([
-  'protected_tag',
-  'admin_required',
-  'unsafe',
-])
 const DETAIL_HEADINGS: Record<string, string | undefined> = {
   library_new: '入库详情',
   cloud_delete: '已删除网盘文件',
@@ -43,24 +36,6 @@ const DETAIL_HEADINGS: Record<string, string | undefined> = {
   server_alert: '故障说明',
 }
 const ADMIN_FALLBACK = 'MoviePilot 里的 Plex 令牌不是服务器管理员令牌，请更换管理员令牌后再试。'
-
-const isAdminSignal = (text: string) =>
-  text.toLowerCase().includes('admin_required') || text.includes('401') || text.includes('管理员令牌')
-
-function resolveCategory(item: AttentionItem): AttentionCategory {
-  if (
-    item.category === 'release_unconfirmed' ||
-    item.item_id.includes('release_unconfirmed') ||
-    item.item_id.includes('confirm_pending') ||
-    item.title.includes('待确认释放清单')
-  ) {
-    return 'release_unconfirmed'
-  }
-  if (item.category === 'admin_required' || item.item_id.includes('admin_required') || isAdminSignal(item.reason)) {
-    return 'admin_required'
-  }
-  return item.category
-}
 
 function normalizeTitle(rawTitle: string, existingYear?: number | null): { title: string; year?: number } {
   let clean =
@@ -111,62 +86,32 @@ function hasSizeInText(text: string, sizeLabel: string): boolean {
   return Number.isFinite(n) && (text.includes(`${n.toFixed(2)} ${m[2]}`) || text.includes(`${n.toFixed(1)} ${m[2]}`))
 }
 
-function mapAttentionItem(
-  item: AttentionItem,
-  source: PendingSource,
-  smallMap: Map<string, ReleaseSmallConfirmItem>,
-  nowMs: number,
-): PendingViewItem {
-  let effSource: PendingSource = source
-  let releaseGroupId: string | undefined
-  let small: ReleaseSmallConfirmItem | undefined
-  const releasePhase2 = isReleasePhase2Item(item)
-  if (releasePhase2) {
-    effSource = 'release_local'
-  } else if (item.item_id.startsWith('release_small:')) {
-    effSource = 'release_local'
-    releaseGroupId = item.item_id.slice('release_small:'.length)
-    small = smallMap.get(releaseGroupId)
-  } else if (item.item_id.startsWith('release_')) effSource = 'release_local'
-  else if (item.item_id.startsWith('refresh_')) effSource = 'transfer_refresh'
-  else if (item.item_id.startsWith('plexmatch')) effSource = 'plexmatch'
-
-  const category = resolveCategory(item)
-  const group: PendingGroup = releasePhase2
-    ? RELEASE_PHASE2_DECISION_CATS.has(category)
-      ? 'decision'
-      : 'waiting'
-    : effSource === 'transfer_refresh' || effSource === 'plexmatch' || !WAITING_CATS.has(category)
-      ? 'decision'
-      : 'waiting'
+function mapAttentionItem(item: AttentionItem, source: PendingSource, nowMs: number): PendingViewItem {
+  const category = item.category
+  const group: PendingGroup =
+    source === 'transfer_refresh' || source === 'plexmatch' || !WAITING_CATS.has(category) ? 'decision' : 'waiting'
   let meta: string | undefined
   let metaIsPath = false
-  if (small) {
-    const l = formatBytes(small.local_size)
-    const c = formatBytes(small.cloud_size)
-    if (!hasSizeInText(item.reason, l) || !hasSizeInText(item.reason, c)) meta = `本地 ${l} · 网盘 ${c}`
-  } else {
-    const parts: string[] = []
-    if (item.location && !item.reason.includes(item.location)) {
-      parts.push(item.location)
-      metaIsPath = item.location.startsWith('/')
-    }
-    if (item.size && item.size > 0) {
-      const sz = formatBytes(item.size)
-      if (sz && !hasSizeInText(item.reason, sz)) parts.push(sz)
-    }
-    if (parts.length) meta = parts.join(' · ')
+  const parts: string[] = []
+  if (item.location && !item.reason.includes(item.location)) {
+    parts.push(item.location)
+    metaIsPath = item.location.startsWith('/')
   }
+  if (item.size && item.size > 0) {
+    const sz = formatBytes(item.size)
+    if (sz && !hasSizeInText(item.reason, sz)) parts.push(sz)
+  }
+  if (parts.length) meta = parts.join(' · ')
 
-  const { title, year } = normalizeTitle(item.title, item.year ?? small?.year)
+  const { title, year } = normalizeTitle(item.title, item.year)
   const rawReason =
-    category === 'admin_required' && item.reason.trim().toLowerCase() === 'admin_required'
+    category === 'admin_required' && (!item.reason.trim() || item.reason.trim().toLowerCase() === 'admin_required')
       ? ADMIN_FALLBACK
       : item.reason
 
   return {
     id: item.item_id,
-    source: effSource,
+    source,
     category,
     group,
     title,
@@ -176,11 +121,7 @@ function mapAttentionItem(
     metaIsPath,
     timeLabel: item.created_at > 0 ? formatRelativeTime(item.created_at, nowMs) : '',
     retryable: item.retryable,
-    preventIgnore: releasePhase2 || undefined,
     createdAt: item.created_at,
-    releaseGroupId,
-    localSizeLabel: small ? formatBytes(small.local_size) : undefined,
-    cloudSizeLabel: small ? formatBytes(small.cloud_size) : undefined,
   }
 }
 
@@ -312,7 +253,7 @@ function buildServerNotices(status: CirvelStatusData): PlexServerNotice[] {
   for (const srv of servers) {
     if (srv.error) {
       notices.push(
-        isAdminSignal(srv.error)
+        srv.error.trim().toLowerCase() === 'admin_required'
           ? {
               id: `plex-admin:${srv.name}`,
               tone: 'error',
@@ -347,10 +288,6 @@ export function mapCirvelStatusToViewModel(
   nowMs = Date.now(),
   useCache = false,
 ): CirvelStatusViewModel {
-  const smallMap = new Map<string, ReleaseSmallConfirmItem>()
-  for (const s of [...(status.small_confirm_items ?? []), ...(status.release_local?.small_confirm_items ?? [])])
-    smallMap.set(s.group_id, s)
-
   const seenPending = new Set<string>()
   const pendingItems: PendingViewItem[] = []
   const sources: Array<[PendingSource, AttentionItem[]]> = [
@@ -363,7 +300,7 @@ export function mapCirvelStatusToViewModel(
     for (const item of list) {
       if (seenPending.has(item.item_id)) continue
       seenPending.add(item.item_id)
-      pendingItems.push(mapAttentionItem(item, src, smallMap, nowMs))
+      pendingItems.push(mapAttentionItem(item, src, nowMs))
     }
   }
 
@@ -447,6 +384,7 @@ export function mapCirvelStatusToViewModel(
       confirmed: Boolean(rl?.confirmed),
       confirmedMinDays: rl?.confirmed_min_days ?? null,
       minSeedingDays: rl?.min_seeding_days ?? 7,
+      includeUnseeded: Boolean(rl?.include_unseeded),
     },
     newArrivals,
     pendingItems,
@@ -463,7 +401,7 @@ export const createEmptyStatusViewModel = (): CirvelStatusViewModel => ({
   connection: { connected: false, pluginKey: '' },
   stats: { weekAddedTitles: 0, weekFreedBytes: 0, totalFreedBytes: 0 },
   keptLocalCount: 0,
-  releaseLocal: { enabled: false, confirmed: false, confirmedMinDays: null, minSeedingDays: 7 },
+  releaseLocal: { enabled: false, confirmed: false, confirmedMinDays: null, minSeedingDays: 7, includeUnseeded: false },
   newArrivals: [],
   pendingItems: [],
   activities: [],

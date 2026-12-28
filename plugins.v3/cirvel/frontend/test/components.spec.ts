@@ -41,7 +41,8 @@ function createFakeHostApi(customGet?: (url: string, options?: Record<string, un
     if (url.endsWith('/release/preview')) {
       const params = (options?.params ?? {}) as Record<string, string>
       const days = Number(params.min_seeding_days ?? 7)
-      return { success: true, message: '', data: buildMockReleasePreview(days) }
+      const includeUnseeded = params.include_unseeded === 'true'
+      return { success: true, message: '', data: buildMockReleasePreview(days, includeUnseeded) }
     }
     if (url === 'system/global') return { success: true, message: '', data: { GLOBAL_IMAGE_CACHE: false } }
     return { success: true, message: '', data: null }
@@ -230,22 +231,23 @@ describe('Cirvel components integration', () => {
     )
   })
 
-  it('refreshes release preview strictly read-only without calling PUT save and aligns active-seeding copy', async () => {
+  it('refreshes release preview strictly read-only without calling PUT save and explains equal-size Plex-delete rules', async () => {
     let previewCall = 0
-    const { api, put } = createFakeHostApi(async (url: string, options?: Record<string, unknown>) => {
+    const { api, get, put } = createFakeHostApi(async (url: string, options?: Record<string, unknown>) => {
       if (url.endsWith('/status')) return { success: true, message: '', data: buildMockStatusData('normal') }
       if (url.endsWith('/downloaders')) return { success: true, message: '', data: buildMockDownloaders() }
       if (url.endsWith('/release/preview')) {
         previewCall += 1
         const params = (options?.params ?? {}) as Record<string, string>
         const days = Number(params.min_seeding_days ?? 7)
+        const includeUnseeded = params.include_unseeded === 'true'
         if (previewCall === 1) {
           return { success: true, message: '', data: { state: 'building', scanned: 0, total: 0 } }
         }
         if (previewCall === 2) {
           return { success: true, message: '', data: { state: 'building', scanned: 10, total: 100 } }
         }
-        return { success: true, message: '', data: buildMockReleasePreview(days) }
+        return { success: true, message: '', data: buildMockReleasePreview(days, includeUnseeded) }
       }
       return { success: true, message: '', data: null }
     })
@@ -264,10 +266,131 @@ describe('Cirvel components integration', () => {
     })
     await flushPromises()
 
-    expect(wrapper.text()).toContain('仅处理仍在下载器做种的已整理本地影片，种子无完成时间时按整理时间算，0 表示不等。')
-    expect(wrapper.text()).toContain('正在核对做种影片，生成只读释放清单…')
-    expect(wrapper.text()).not.toContain('正在扫描整理记录')
+    expect(wrapper.text()).toContain('同一部电影或同一集的 STRM 可访问且单文件字节数相等')
+    expect(wrapper.text()).toContain('允许删除媒体')
+    expect(wrapper.text()).toContain('同时释放没有做种任务的本地文件')
+    expect(wrapper.text()).toContain('只移除 Plex 媒体库本地版本，不动下载源和种子')
+    expect(wrapper.text()).toContain('正在核对媒体库本地与 STRM 副本，生成只读释放清单…')
+    expect(wrapper.text()).not.toContain('仅处理仍在下载器做种的已整理本地影片')
+    expect(get).toHaveBeenCalledWith(
+      'plugin/Cirvel/release/preview',
+      expect.objectContaining({
+        params: expect.objectContaining({ min_seeding_days: '7', include_unseeded: 'false' }),
+      }),
+    )
     expect(put).not.toHaveBeenCalled()
+  })
+
+  it('requires preview, save, and confirm when expanding release_local scope with include_unseeded and keeps per-item keep', async () => {
+    const status = buildMockStatusData('normal')
+    status.release_local = {
+      enabled: true,
+      confirmed: true,
+      confirmed_min_days: 7,
+      min_seeding_days: 7,
+      include_unseeded: false,
+      kept_local_count: 0,
+    }
+    const { api, get, post, put } = createFakeHostApi(async (url: string, options?: Record<string, unknown>) => {
+      if (url.endsWith('/status')) return { success: true, message: '', data: status }
+      if (url.endsWith('/downloaders')) return { success: true, message: '', data: buildMockDownloaders() }
+      if (url.endsWith('/release/preview')) {
+        const params = (options?.params ?? {}) as Record<string, string>
+        return {
+          success: true,
+          message: '',
+          data: buildMockReleasePreview(Number(params.min_seeding_days ?? 7), params.include_unseeded === 'true'),
+        }
+      }
+      return { success: true, message: '', data: null }
+    })
+    const confirmMock = vi.fn(async () => true)
+    const wrapper = mount(SettingsPanel, {
+      props: {
+        api,
+        hostSdk: {
+          context: { pluginId: 'Cirvel' },
+          api,
+          ui: { confirm: confirmMock },
+        },
+        initialConfig: {
+          enabled: true,
+          plugin_key: buildSamplePluginKey(0),
+          release_local_enabled: true,
+          release_local_min_days: 7,
+          release_local_include_unseeded: false,
+          delete_notify_enabled: false,
+        },
+      },
+      global: { plugins: [makeVuetify()] },
+    })
+    await flushPromises()
+
+    // 已确认状态下初始收起预览清单
+    expect(wrapper.text()).toContain('已开启自动释放')
+    expect(wrapper.text()).not.toContain('待确认释放清单')
+
+    // 同屏修改无关开关（删除通知）再开启「同时释放没有做种任务的本地文件」扩范围
+    await wrapper.find('#cv-notify-delete').setValue(true)
+    await wrapper.find('#cv-release-include-unseeded').setValue(true)
+    await flushPromises()
+
+    // 扩范围立刻触发 include_unseeded=true 预览，且只发一次请求、展示无关联种子项
+    const includeTrueCalls = get.mock.calls.filter(
+      call =>
+        String(call[0]).endsWith('/release/preview') &&
+        ((call[1] as { params?: Record<string, string> } | undefined)?.params?.include_unseeded ?? '') === 'true',
+    )
+    expect(includeTrueCalls).toHaveLength(1)
+    expect(wrapper.text()).toContain('待确认释放清单')
+    expect(wrapper.text()).toContain('无风海域')
+    expect(wrapper.text()).toContain('无关联种子 · 仅移除媒体库本地版本')
+
+    // 逐项保留：点击第 3 项「无风海域」的保留本地
+    const keepButtons = wrapper.findAll('button').filter(b => b.text().trim() === '保留本地')
+    expect(keepButtons).toHaveLength(3)
+    await keepButtons[2].trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('恢复已保留本地的 1 项')
+
+    // 点击确认：先保存 release_local_include_unseeded=true，再 POST /release/confirm 携带 include_unseeded=true 与 keep_local_unit_keys
+    const confirmBtn = wrapper.findAll('button').find(b => b.text().includes('确认释放清单'))
+    expect(confirmBtn).toBeDefined()
+    await confirmBtn!.trigger('click')
+    await flushPromises()
+
+    expect(put).toHaveBeenCalledWith(
+      'plugin/Cirvel',
+      expect.objectContaining({
+        release_local_enabled: true,
+        release_local_min_days: 7,
+        release_local_include_unseeded: true,
+        delete_notify_enabled: false,
+      }),
+      expect.anything(),
+    )
+    expect(post).toHaveBeenCalledWith(
+      'plugin/Cirvel/release/confirm',
+      {
+        min_seeding_days: 7,
+        include_unseeded: true,
+        keep_local_unit_keys: ['movie:tmdb:890105'],
+      },
+      expect.anything(),
+    )
+
+    // 收窄范围（关掉 include_unseeded）不要求重新确认；保存后再次打开则重新进入待确认
+    await wrapper.find('#cv-release-include-unseeded').setValue(false)
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('待确认释放清单')
+
+    const vm = wrapper.vm as unknown as { commitSave: () => Promise<boolean> }
+    expect(await vm.commitSave()).toBe(true)
+    await flushPromises()
+
+    await wrapper.find('#cv-release-include-unseeded').setValue(true)
+    await flushPromises()
+    expect(wrapper.text()).toContain('待确认释放清单')
   })
 
   it('aligns 今天 inline beside 替你做的 in StatusPanel to level desktop dual columns', async () => {
@@ -335,7 +458,11 @@ describe('Cirvel components integration', () => {
     await flushPromises()
 
     expect(put).toHaveBeenCalledTimes(1)
-    expect(post).toHaveBeenCalledWith('plugin/Cirvel/release/confirm', { min_seeding_days: 7 }, expect.anything())
+    expect(post).toHaveBeenCalledWith(
+      'plugin/Cirvel/release/confirm',
+      { min_seeding_days: 7, include_unseeded: false },
+      expect.anything(),
+    )
     // 同屏未保存的删除通知改动仍保留在草稿中，未被回流重置
     expect((wrapper.find('#cv-notify-delete').element as HTMLInputElement).checked).toBe(true)
     expect((wrapper.vm as unknown as { dirtyCount: number }).dirtyCount).toBe(1)
@@ -499,7 +626,11 @@ describe('Cirvel components integration', () => {
       }),
       expect.anything(),
     )
-    expect(post).toHaveBeenCalledWith('plugin/Cirvel/release/confirm', { min_seeding_days: 7 }, expect.anything())
+    expect(post).toHaveBeenCalledWith(
+      'plugin/Cirvel/release/confirm',
+      { min_seeding_days: 7, include_unseeded: false },
+      expect.anything(),
+    )
 
     const savedEvents = wrapper.emitted('saved')
     expect(savedEvents).toBeTruthy()
@@ -584,56 +715,19 @@ describe('Cirvel components integration', () => {
     expect(vm.dirtyCount).toBe(0)
   })
 
-  it('never renders ignore button for release_phase2 items in StatusPanel', async () => {
-    const { api } = createFakeHostApi(async (url: string) => {
-      if (url.endsWith('/status')) {
-        const status = buildMockStatusData('normal')
-        status.attention_items = [
-          {
-            item_id: 'task:release_p2_movie:tmdb:501',
-            title: '静默轨道',
-            year: 2025,
-            category: 'manual_check',
-            reason: '等待 Plex 摘除本地版本登记',
-            retryable: true,
-            created_at: Math.floor(Date.now() / 1000) - 45,
-          },
-          {
-            item_id: 'task:release_p2_movie:tmdb:502',
-            title: '深海信号',
-            year: 2024,
-            category: 'disk_offline',
-            reason: '删除本地媒体文件失败',
-            retryable: false,
-            created_at: Math.floor(Date.now() / 1000) - 90,
-          },
-        ]
-        return { success: true, message: '', data: status }
-      }
-      if (url === 'system/global') return { success: true, message: '', data: { GLOBAL_IMAGE_CACHE: false } }
-      return { success: true, message: '', data: null }
-    })
-
+  it('never renders legacy force-release buttons in StatusPanel and relies on structured category/retryable', async () => {
+    const { api } = createFakeHostApi()
     const wrapper = mount(StatusPanel, {
       props: { api, twoColumn: true, hideNewArrivals: true, hideOnboarding: true },
       global: { plugins: [makeVuetify()] },
     })
     await flushPromises()
 
-    // 不进入「等你决定」，而是折叠在「待继续」里
-    expect(wrapper.text()).not.toContain('等你决定')
-    expect(wrapper.text()).toContain('待继续')
-
-    const expandWaitingBtn = wrapper.findAll('button').find(b => b.text().includes('项在等，会自动继续'))
-    expect(expandWaitingBtn).toBeDefined()
-    await expandWaitingBtn!.trigger('click')
-    await flushPromises()
-
-    // 展开后只显示「立即重试」或等待态提示，绝不渲染会孤立源文件的「忽略」按钮
-    const pendingRowBtns = wrapper.findAll('.cv-pending-row button').map(b => b.text().trim())
-    expect(pendingRowBtns).toContain('立即重试')
-    expect(pendingRowBtns).not.toContain('忽略')
-    expect(wrapper.text()).toContain('等待自动继续')
+    expect(wrapper.text()).toContain('等你决定')
+    expect(wrapper.text()).toContain('确认前不会自动删除文件')
+    expect(wrapper.text()).toContain('前往设置')
+    expect(wrapper.text()).not.toContain('仍然释放')
+    expect(wrapper.text()).not.toContain('网盘文件比本地小很多')
   })
 
   it('renders CirvelSaveBar actions without host DOM sniffing', async () => {

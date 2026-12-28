@@ -5,7 +5,6 @@ export type AttentionCategory =
   | 'protected_tag'
   | 'cloud_ambiguous'
   | 'cloud_rate_limit'
-  | 'release_confirm'
   | 'release_unconfirmed'
   | 'admin_required'
   | 'unsafe'
@@ -18,7 +17,7 @@ export type RecentActivityKind =
 export type UnifiedActivityKind = RecentActivityKind | 'subscribe_backfill'
 export type PendingSource = 'linked_cleanup' | 'transfer_refresh' | 'plexmatch' | 'release_local' | 'system'
 export type PendingGroup = 'decision' | 'waiting'
-export type PendingActionId = 'retry' | 'recheck' | 'keep_local' | 'force_release' | 'ignore' | 'open_settings'
+export type PendingActionId = 'retry' | 'recheck' | 'ignore' | 'open_settings'
 export type ActivityVisualKind = 'poster' | 'missing' | 'batch' | 'release' | 'alert'
 
 export interface ApiEnvelope<T = unknown> {
@@ -118,15 +117,6 @@ export interface CloudMappingPreviewData {
   plex_error: string | null
 }
 
-export interface ReleaseSmallConfirmItem {
-  group_id: string
-  title: string
-  year: number | null
-  local_size: number
-  cloud_size: number
-  reason: string
-}
-
 export interface ReleasePreviewGroup {
   group_id: string
   unit_key?: string
@@ -144,11 +134,13 @@ export interface ReleasePreviewBuildingResponse {
   scanned: number
   total: number
   min_seeding_days?: number
+  include_unseeded?: boolean
 }
 
 export interface ReleasePreviewReadyResponse {
   state?: 'ready'
   min_seeding_days: number
+  include_unseeded?: boolean
   total_groups: number
   total_estimated_freed_bytes: number
   groups: ReleasePreviewGroup[]
@@ -159,9 +151,10 @@ export interface ReleasePreviewReadyResponse {
 
 export type ReleasePreviewResponse = ReleasePreviewBuildingResponse | ReleasePreviewReadyResponse
 
-/** POST /release/confirm 请求体，min_seeding_days 必填。 */
+/** POST /release/confirm 请求体，min_seeding_days 与 include_unseeded 必填。 */
 export interface ReleaseConfirmRequest {
   min_seeding_days: number
+  include_unseeded: boolean
   keep_local_unit_keys?: string[]
 }
 
@@ -170,8 +163,8 @@ export interface ReleaseLocalStatus {
   confirmed: boolean
   confirmed_min_days?: number | null
   min_seeding_days: number
+  include_unseeded?: boolean
   kept_local_count: number
-  small_confirm_items: ReleaseSmallConfirmItem[]
 }
 
 /** GET /status 返回数据（兼容顶层与分组载荷）。 */
@@ -188,7 +181,6 @@ export interface CirvelStatusData {
   attention_items?: AttentionItem[]
   recent_activities?: Array<RecentCleanupActivity | SubscribeBackfillActivity>
   kept_local_count?: number
-  small_confirm_items?: ReleaseSmallConfirmItem[]
   linked_cleanup?: { attention_items?: AttentionItem[]; recent_activities?: RecentCleanupActivity[] }
   release_local?: ReleaseLocalStatus
   transfer_refresh?: { attention_items?: AttentionItem[] }
@@ -197,7 +189,7 @@ export interface CirvelStatusData {
   stats?: { week_added_titles: number; week_freed_bytes: number; total_freed_bytes: number } | null
 }
 
-/** 与后端 PUT /api/v1/plugin/Cirvel 对齐的 16 字段配置契约。 */
+/** 与后端 PUT /api/v1/plugin/Cirvel 对齐的 17 字段配置契约。 */
 export interface CirvelPluginConfig {
   enabled: boolean
   plugin_key?: string
@@ -210,6 +202,7 @@ export interface CirvelPluginConfig {
   cloud_mappings: CloudPathMappingInput[]
   release_local_enabled: boolean
   release_local_min_days: number
+  release_local_include_unseeded: boolean
   protected_tags: string
   ingest_notify_enabled: boolean
   play_notify_enabled: boolean
@@ -229,11 +222,7 @@ export interface PendingViewItem {
   metaIsPath?: boolean
   timeLabel: string
   retryable: boolean
-  preventIgnore?: boolean
   createdAt: number
-  releaseGroupId?: string
-  localSizeLabel?: string
-  cloudSizeLabel?: string
 }
 
 export interface ActivityDetailEntry {
@@ -312,7 +301,13 @@ export interface CirvelStatusViewModel {
   connection: { connected: boolean; lastMessageRelative?: string; serverName?: string; pluginKey: string }
   stats: CirvelHeroStats
   keptLocalCount: number
-  releaseLocal: { enabled: boolean; confirmed: boolean; confirmedMinDays: number | null; minSeedingDays: number }
+  releaseLocal: {
+    enabled: boolean
+    confirmed: boolean
+    confirmedMinDays: number | null
+    minSeedingDays: number
+    includeUnseeded: boolean
+  }
   newArrivals: NewArrivalItem[]
   pendingItems: PendingViewItem[]
   activities: ActivityViewItem[]

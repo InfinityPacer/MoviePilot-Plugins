@@ -9,7 +9,6 @@ import type {
   RecentCleanupActivity,
   ReleasePreviewGroup,
   ReleasePreviewReadyResponse,
-  ReleaseSmallConfirmItem,
   SubscribeBackfillActivity,
 } from '@/types/cirvel'
 
@@ -230,26 +229,15 @@ function buildMockSubscribeActivities(base: number): SubscribeBackfillActivity[]
   ]
 }
 
-function buildMockAttentions(base: number): {
-  attentions: AttentionItem[]
-  smalls: ReleaseSmallConfirmItem[]
-} {
-  const small: ReleaseSmallConfirmItem = {
-    group_id: 'movie:tmdb:890201',
-    title: 'Winter Lanterns in the Mist of Northern Fjords',
-    year: 2025,
-    local_size: Math.round(22.8 * GIB),
-    cloud_size: Math.round(6.4 * GIB),
-    reason: '网盘文件比本地小很多，确认后再决定保留本地还是仍然释放',
-  }
-  const attentions: AttentionItem[] = [
+function buildMockAttentions(base: number): AttentionItem[] {
+  return [
     {
-      item_id: `release_small:${small.group_id}`,
-      title: small.title,
-      category: 'release_confirm',
-      reason: small.reason,
+      item_id: 'release_unconfirmed',
+      title: '待确认释放清单',
+      category: 'release_unconfirmed',
+      reason: '释放本地已开启但尚未确认释放清单，确认前不会自动删除本地文件',
       location: null,
-      size: small.local_size,
+      size: null,
       retryable: false,
       created_at: base - 1080,
     },
@@ -264,6 +252,17 @@ function buildMockAttentions(base: number): {
       created_at: base - 1560,
     },
     {
+      item_id: 'task:mock-manual',
+      title: 'Winter Lanterns in the Mist of Northern Fjords',
+      year: 2025,
+      category: 'manual_check',
+      reason: '源文件大小与整理记录不一致，可能是重新下载的版本，请手动核对',
+      location: '/downloads/movies/Winter.Lanterns.2025.2160p.UHD.mkv',
+      size: Math.round(22.8 * GIB),
+      retryable: false,
+      created_at: base - 2100,
+    },
+    {
       item_id: 'task:mock-qb-offline',
       title: '静默轨道',
       category: 'downloader_offline',
@@ -274,7 +273,6 @@ function buildMockAttentions(base: number): {
       created_at: base - 720,
     },
   ]
-  return { attentions, smalls: [small] }
 }
 
 /** 构造包含真实边界态的测试状态快照（含故障动态、待办、待确认释放等）。 */
@@ -288,7 +286,7 @@ export function buildMockStatusData(
 
   if (scenario === 'first-install') return empty
 
-  const { attentions, smalls } = buildMockAttentions(nowSec)
+  const attentions = buildMockAttentions(nowSec)
   return {
     ...empty,
     connection: {
@@ -301,14 +299,13 @@ export function buildMockStatusData(
     attention_items: scenario === 'many-pending' ? attentions : [],
     recent_activities: [...buildMockRecentActivities(nowSec), ...buildMockSubscribeActivities(nowSec)],
     kept_local_count: 2,
-    small_confirm_items: scenario === 'many-pending' ? smalls : [],
     release_local: {
-      enabled: false,
+      enabled: scenario === 'many-pending',
       confirmed: false,
       confirmed_min_days: null,
       min_seeding_days: 7,
+      include_unseeded: false,
       kept_local_count: 2,
-      small_confirm_items: scenario === 'many-pending' ? smalls : [],
     },
     stats: {
       week_added_titles: 12,
@@ -377,7 +374,7 @@ export function buildMockCloudPreview(req: CloudMappingPreviewRequest): CloudMap
   }
 }
 
-export function buildMockReleasePreview(minDays = 7): ReleasePreviewReadyResponse {
+export function buildMockReleasePreview(minDays = 7, includeUnseeded = false): ReleasePreviewReadyResponse {
   const groups: ReleasePreviewGroup[] = [
     {
       group_id: 'movie:tmdb:890101',
@@ -402,9 +399,23 @@ export function buildMockReleasePreview(minDays = 7): ReleasePreviewReadyRespons
       torrent_names: ['Harbor.Beacon.S01'],
     },
   ]
+  if (includeUnseeded) {
+    groups.push({
+      group_id: 'movie:tmdb:890105',
+      unit_key: 'movie:tmdb:890105',
+      title: '无风海域',
+      year: 2024,
+      media_type: 'movie',
+      item_count: 1,
+      estimated_freed_bytes: Math.round(18.5 * GIB),
+      seeding_days: null,
+      torrent_names: [],
+    })
+  }
   return {
     state: 'ready',
     min_seeding_days: minDays,
+    include_unseeded: includeUnseeded,
     total_groups: groups.length,
     total_estimated_freed_bytes: groups.reduce((acc, g) => acc + g.estimated_freed_bytes, 0),
     groups,

@@ -10,18 +10,26 @@ describe('statusMapper', () => {
   const fixedNowMs = 1_735_300_000_000
   const fixedNowSec = Math.floor(fixedNowMs / 1000)
 
-  it('maps 401 admin_required in both server diagnostics and attention_items', () => {
+  it('maps structured admin_required category and retryable without guessing from item_id or prose', () => {
     const status = buildEmptyStatusData()
     status.connection.connected = true
-    status.servers = [{ name: '客厅 Plex', error: '401 admin_required', libraries_error: null }]
+    status.servers = [{ name: '客厅 Plex', error: 'admin_required', libraries_error: null }]
     status.attention_items = [
       {
-        item_id: 'release_admin_required',
+        item_id: 'srv-token-check',
         title: '释放本地核验受阻',
-        category: 'manual_check',
+        category: 'admin_required',
         reason: 'admin_required',
         retryable: true,
         created_at: fixedNowSec - 300,
+      },
+      {
+        item_id: 'release_admin_required',
+        title: '待确认释放清单',
+        category: 'manual_check',
+        reason: '这条普通说明提及管理员令牌与 401，但结构化分类是 manual_check',
+        retryable: false,
+        created_at: fixedNowSec - 400,
       },
     ]
 
@@ -30,17 +38,23 @@ describe('statusMapper', () => {
     expect(vm.serverNotices[0].tone).toBe('error')
     expect(vm.serverNotices[0].title).toContain('不是管理员令牌')
 
-    expect(vm.pendingItems).toHaveLength(1)
-    expect(vm.pendingItems[0].category).toBe('admin_required')
-    expect(vm.pendingItems[0].group).toBe('decision')
-    expect(vm.pendingItems[0].reason).toContain('管理员令牌')
+    const byId = new Map(vm.pendingItems.map(item => [item.id, item]))
+    const adminItem = byId.get('srv-token-check')!
+    expect(adminItem.category).toBe('admin_required')
+    expect(adminItem.group).toBe('decision')
+    expect(adminItem.reason).toContain('管理员令牌')
+    const adminSpec = getPendingRenderSpec(adminItem)
+    expect(adminSpec.tone).toBe('error')
+    expect(adminSpec.actions.map(a => a.id)).toEqual(['recheck', 'ignore'])
 
-    const spec = getPendingRenderSpec(vm.pendingItems[0])
-    expect(spec.tone).toBe('error')
-    expect(spec.actions.map(a => a.id)).toEqual(['recheck', 'ignore'])
+    // 即使 item_id、title 和 reason 带旧关键字，也不猜测状态，严格服从 category/retryable
+    const manualItem = byId.get('release_admin_required')!
+    expect(manualItem.category).toBe('manual_check')
+    expect(manualItem.group).toBe('decision')
+    expect(getPendingRenderSpec(manualItem).actions.map(a => a.id)).toEqual(['ignore'])
   })
 
-  it('synthesizes unconfirmed release reminder when release_local is enabled but unconfirmed', () => {
+  it('synthesizes unconfirmed release reminder and preserves release_local.include_unseeded', () => {
     const status = buildEmptyStatusData()
     status.connection.connected = true
     status.servers = [{ name: '客厅 Plex', error: null, libraries_error: null }]
@@ -49,11 +63,12 @@ describe('statusMapper', () => {
       confirmed: false,
       confirmed_min_days: null,
       min_seeding_days: 7,
+      include_unseeded: true,
       kept_local_count: 0,
-      small_confirm_items: [],
     }
 
     const vm = mapCirvelStatusToViewModel(status, fixedNowMs)
+    expect(vm.releaseLocal.includeUnseeded).toBe(true)
     expect(vm.pendingItems).toHaveLength(1)
     expect(vm.pendingItems[0].category).toBe('release_unconfirmed')
     expect(vm.pendingItems[0].title).toBe('待确认释放清单')
@@ -70,8 +85,8 @@ describe('statusMapper', () => {
       confirmed: false,
       confirmed_min_days: null,
       min_seeding_days: 7,
+      include_unseeded: false,
       kept_local_count: 0,
-      small_confirm_items: [],
     }
     status.attention_items = [
       {
@@ -104,7 +119,7 @@ describe('statusMapper', () => {
 
     const decisions = vm.pendingItems.filter(item => item.group === 'decision')
     const waiting = vm.pendingItems.filter(item => item.group === 'waiting')
-    expect(decisions.length).toBe(2)
+    expect(decisions.length).toBe(3)
     expect(waiting.length).toBe(1)
     expect(waiting[0].category).toBe('downloader_offline')
   })
@@ -130,36 +145,36 @@ describe('statusMapper', () => {
     expect(vm.pendingItems[0].subtitle).toBe('2024')
   })
 
-  it('guards release_phase2 items out of decision/ignore so sources and torrents cannot be orphaned', () => {
+  it('derives actions solely from structured category and retryable without id prefix parsing', () => {
     const status = buildEmptyStatusData()
     status.connection.connected = true
     status.servers = [{ name: '客厅 Plex' }]
     status.attention_items = [
       {
-        item_id: 'task:release_p2_movie:tmdb:100',
+        item_id: 'task:custom-manual-100',
         title: '静默轨道',
         year: 2025,
         category: 'manual_check',
-        reason: '等待 Plex 摘除本地版本登记',
-        retryable: true,
+        reason: 'Plex 未开启允许删除媒体，暂未删除本地版本',
+        retryable: false,
         created_at: fixedNowSec - 30,
       },
       {
-        item_id: 'task:release_p2_movie:tmdb:101',
+        item_id: 'task:any-disk-offline',
         title: '深海信号',
         year: 2024,
         category: 'disk_offline',
-        reason: '删除本地媒体文件失败',
-        retryable: false,
+        reason: '本地媒体目录暂时不可写',
+        retryable: true,
         created_at: fixedNowSec - 60,
       },
       {
-        item_id: 'task:release_p2_movie:tmdb:102',
+        item_id: 'task:any-unsafe',
         title: '冬日灯塔',
         year: 2023,
-        category: 'protected_tag',
-        reason: '种子带有保护标签「H&R」',
-        retryable: true,
+        category: 'unsafe',
+        reason: '安全核验未通过，已跳过释放',
+        retryable: false,
         created_at: fixedNowSec - 90,
       },
     ]
@@ -167,22 +182,17 @@ describe('statusMapper', () => {
     const vm = mapCirvelStatusToViewModel(status, fixedNowMs)
     const byId = new Map(vm.pendingItems.map(item => [item.id, item]))
 
-    const waitingManual = byId.get('task:release_p2_movie:tmdb:100')!
-    expect(waitingManual.source).toBe('release_local')
-    expect(waitingManual.group).toBe('waiting')
-    expect(waitingManual.preventIgnore).toBe(true)
-    expect(getPendingRenderSpec(waitingManual).actions.map(a => a.id)).toEqual(['retry'])
+    const manualItem = byId.get('task:custom-manual-100')!
+    expect(manualItem.group).toBe('decision')
+    expect(getPendingRenderSpec(manualItem).actions.map(a => a.id)).toEqual(['ignore'])
 
-    const waitingNonRetryable = byId.get('task:release_p2_movie:tmdb:101')!
-    expect(waitingNonRetryable.group).toBe('waiting')
-    expect(waitingNonRetryable.preventIgnore).toBe(true)
-    const nonRetrySpec = getPendingRenderSpec(waitingNonRetryable)
-    expect(nonRetrySpec.actions).toEqual([])
-    expect(nonRetrySpec.waitingHint).toBe('等待自动继续')
+    const waitingRetryable = byId.get('task:any-disk-offline')!
+    expect(waitingRetryable.group).toBe('waiting')
+    expect(getPendingRenderSpec(waitingRetryable).actions.map(a => a.id)).toEqual(['retry', 'ignore'])
 
-    const protectedTagP2 = byId.get('task:release_p2_movie:tmdb:102')!
-    expect(protectedTagP2.group).toBe('decision')
-    expect(protectedTagP2.preventIgnore).toBe(true)
-    expect(getPendingRenderSpec(protectedTagP2).actions.map(a => a.id)).toEqual(['recheck'])
+    const unsafeItem = byId.get('task:any-unsafe')!
+    expect(unsafeItem.group).toBe('decision')
+    expect(getPendingRenderSpec(unsafeItem).tone).toBe('error')
+    expect(getPendingRenderSpec(unsafeItem).actions.map(a => a.id)).toEqual(['ignore'])
   })
 })

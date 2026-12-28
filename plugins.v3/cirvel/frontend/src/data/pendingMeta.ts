@@ -3,80 +3,37 @@ import type { PendingActionId, PendingViewItem } from '@/types/cirvel'
 export interface PendingActionSpec {
   id: PendingActionId
   label: string
-  variant: 'tonal' | 'ghost' | 'danger-text'
+  variant: 'tonal' | 'ghost'
 }
 
 export interface PendingRenderSpec {
   icon: string
   tone: 'warning' | 'error'
   actions: PendingActionSpec[]
-  waitingHint?: string
-}
-
-/** 识别释放本地二阶段收尾任务，防止前端渲染会孤立源文件与种子的忽略操作。 */
-export function isReleasePhase2Item(item: { item_id?: string; id?: string; category?: string }): boolean {
-  const id = (item.item_id ?? item.id ?? '').trim()
-  return (
-    item.category === 'release_phase2' ||
-    id.startsWith('task:release_p2_') ||
-    id.startsWith('release_p2_') ||
-    id.startsWith('task:release_phase2') ||
-    id.startsWith('release_phase2')
-  )
 }
 
 const IGNORE_ONLY: PendingActionSpec[] = [{ id: 'ignore', label: '忽略', variant: 'ghost' }]
 const retryOrIgnore = (retryable: boolean, id: 'retry' | 'recheck', label: string): PendingActionSpec[] =>
   retryable ? [{ id, label, variant: 'tonal' }, ...IGNORE_ONLY] : IGNORE_ONLY
 
-const CATEGORY_MAP: Record<string, { icon: string; tone: 'warning' | 'error'; mode: 'retry' | 'recheck' | 'ignore' }> =
-  {
-    admin_required: { icon: 'mdi-shield-key-outline', tone: 'error', mode: 'recheck' },
-    unsafe: { icon: 'mdi-shield-alert-outline', tone: 'error', mode: 'ignore' },
-    protected_tag: { icon: 'mdi-shield-lock-outline', tone: 'warning', mode: 'recheck' },
-    cloud_ambiguous: { icon: 'mdi-file-multiple', tone: 'warning', mode: 'ignore' },
-    downloader_offline: { icon: 'mdi-download-network-outline', tone: 'warning', mode: 'retry' },
-    disk_offline: { icon: 'mdi-folder-alert-outline', tone: 'error', mode: 'retry' },
-    cloud_rate_limit: { icon: 'mdi-cloud-alert-outline', tone: 'warning', mode: 'retry' },
-    torrent_active: { icon: 'mdi-download-circle-outline', tone: 'warning', mode: 'ignore' },
-  }
+const CATEGORY_MAP: Record<string, { icon: string; tone: 'warning' | 'error'; retryAction: 'retry' | 'recheck' }> = {
+  admin_required: { icon: 'mdi-shield-key-outline', tone: 'error', retryAction: 'recheck' },
+  unsafe: { icon: 'mdi-shield-alert-outline', tone: 'error', retryAction: 'recheck' },
+  protected_tag: { icon: 'mdi-shield-lock-outline', tone: 'warning', retryAction: 'recheck' },
+  cloud_ambiguous: { icon: 'mdi-file-multiple', tone: 'warning', retryAction: 'recheck' },
+  downloader_offline: { icon: 'mdi-download-network-outline', tone: 'warning', retryAction: 'retry' },
+  disk_offline: { icon: 'mdi-folder-alert-outline', tone: 'error', retryAction: 'retry' },
+  cloud_rate_limit: { icon: 'mdi-cloud-alert-outline', tone: 'warning', retryAction: 'retry' },
+  torrent_active: { icon: 'mdi-download-circle-outline', tone: 'warning', retryAction: 'retry' },
+}
 
+/** 仅依据结构化 category、source 与 retryable 决定待办呈现与可用操作。 */
 export function getPendingRenderSpec(item: PendingViewItem): PendingRenderSpec {
   if (item.category === 'release_unconfirmed') {
     return {
       icon: 'mdi-clipboard-check-outline',
       tone: 'warning',
       actions: [{ id: 'open_settings', label: '前往设置', variant: 'tonal' }],
-    }
-  }
-  if (item.category === 'release_confirm') {
-    return {
-      icon: 'mdi-alert-outline',
-      tone: 'warning',
-      actions: [
-        { id: 'keep_local', label: '保留本地', variant: 'tonal' },
-        { id: 'force_release', label: '仍然释放', variant: 'danger-text' },
-      ],
-    }
-  }
-  if (item.preventIgnore || isReleasePhase2Item(item)) {
-    const meta = CATEGORY_MAP[item.category] ?? {
-      icon: 'mdi-clock-outline',
-      tone: 'warning' as const,
-      mode: 'retry' as const,
-    }
-    const actions: PendingActionSpec[] = item.retryable
-      ? [
-          meta.mode === 'recheck'
-            ? { id: 'recheck', label: '重新检查', variant: 'tonal' }
-            : { id: 'retry', label: '立即重试', variant: 'tonal' },
-        ]
-      : []
-    return {
-      icon: meta.icon,
-      tone: meta.tone,
-      actions,
-      waitingHint: actions.length === 0 ? (item.group === 'waiting' ? '等待自动继续' : '等待条件恢复') : undefined,
     }
   }
   if (item.source === 'transfer_refresh') {
@@ -87,17 +44,22 @@ export function getPendingRenderSpec(item: PendingViewItem): PendingRenderSpec {
     }
   }
   if (item.source === 'plexmatch') {
-    return { icon: 'mdi-folder-alert-outline', tone: 'warning', actions: IGNORE_ONLY }
+    return {
+      icon: 'mdi-folder-alert-outline',
+      tone: 'warning',
+      actions: retryOrIgnore(item.retryable, 'recheck', '重新检查'),
+    }
   }
   const meta = CATEGORY_MAP[item.category] ?? {
     icon: 'mdi-alert-circle-outline',
     tone: 'warning' as const,
-    mode: 'retry' as const,
+    retryAction: 'retry' as const,
   }
-  const actions =
-    meta.mode === 'ignore'
-      ? IGNORE_ONLY
-      : retryOrIgnore(item.retryable, meta.mode, meta.mode === 'recheck' ? '重新检查' : '立即重试')
+  const actions = retryOrIgnore(
+    item.retryable,
+    meta.retryAction,
+    meta.retryAction === 'recheck' ? '重新检查' : '立即重试',
+  )
   return { icon: meta.icon, tone: meta.tone, actions }
 }
 

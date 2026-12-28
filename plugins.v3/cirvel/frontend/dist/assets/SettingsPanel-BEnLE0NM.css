@@ -277,40 +277,50 @@
   line-height: 1.45;
 }
 
-.cv-nested-block[data-v-3fabdcfe] {
+.cv-nested-block[data-v-f560d6cd] {
   border-block-start: 1px solid var(--mp-border-subtle, rgba(var(--v-theme-on-surface), 0.07));
   background: var(--mp-list-group-bg, rgba(var(--v-theme-on-surface), 0.032));
   padding-inline: 1.5rem 1.125rem;
 }
-.cv-nested-item[data-v-3fabdcfe] {
+.cv-nested-item[data-v-f560d6cd] {
   padding-block: 0.875rem;
 }
-.cv-nested-item + .cv-nested-item[data-v-3fabdcfe] {
+.cv-nested-item + .cv-nested-item[data-v-f560d6cd] {
   border-block-start: 1px solid var(--mp-border-subtle, rgba(var(--v-theme-on-surface), 0.07));
 }
-.cv-nested-item--split[data-v-3fabdcfe] {
+.cv-nested-item--split[data-v-f560d6cd] {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   gap: 0.75rem 1.25rem;
   align-items: center;
 }
-.cv-days-input[data-v-3fabdcfe] {
+.cv-checklist-head[data-v-f560d6cd] {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.5rem 1rem;
+}
+.cv-checklist-head__copy[data-v-f560d6cd] {
+  flex: 1 1 16rem;
+}
+.cv-days-input[data-v-f560d6cd] {
   inline-size: 7rem;
 }
-.cv-release-list[data-v-3fabdcfe] {
+.cv-release-list[data-v-f560d6cd] {
   overscroll-behavior: contain;
 }
-.cv-release-row[data-v-3fabdcfe] {
+.cv-release-row[data-v-f560d6cd] {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
   gap: 0.75rem;
   padding-block: 0.55rem;
 }
-.cv-release-row--bordered[data-v-3fabdcfe] {
+.cv-release-row--bordered[data-v-f560d6cd] {
   border-block-start: 1px solid var(--mp-border, rgba(var(--v-theme-on-surface), 0.1));
 }
-.cv-stale-notice[data-v-3fabdcfe] {
+.cv-stale-notice[data-v-f560d6cd] {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -321,15 +331,15 @@
   background: var(--mp-warning-soft, rgba(245, 158, 11, 0.1));
 }
 @container (width <= 680px) {
-.cv-nested-block[data-v-3fabdcfe] {
+.cv-nested-block[data-v-f560d6cd] {
     padding-inline: 1.25rem 0.9375rem;
 }
-.cv-days-input[data-v-3fabdcfe] {
+.cv-days-input[data-v-f560d6cd] {
     inline-size: 6.25rem;
 }
 }
 
-.cv-settings-panel[data-v-7e1ec28d] {
+.cv-settings-panel[data-v-57ad175d] {
   container-type: inline-size;
   min-inline-size: 0;
 }

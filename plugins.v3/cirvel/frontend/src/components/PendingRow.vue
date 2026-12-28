@@ -35,11 +35,11 @@ const spec = computed(() => getPendingRenderSpec(props.item))
       </div>
     </div>
 
-    <div v-if="spec.actions.length > 0 || spec.waitingHint" class="cv-pending-row__actions">
+    <div v-if="spec.actions.length > 0" class="cv-pending-row__actions">
       <VBtn
         v-for="action in spec.actions"
         :key="action.id"
-        :color="action.variant === 'tonal' ? 'primary' : action.variant === 'danger-text' ? 'error' : 'default'"
+        :color="action.variant === 'tonal' ? 'primary' : 'default'"
         :variant="action.variant === 'tonal' ? 'tonal' : 'text'"
         size="small"
         :loading="busy"
@@ -48,9 +48,6 @@ const spec = computed(() => getPendingRenderSpec(props.item))
       >
         {{ action.label }}
       </VBtn>
-      <span v-if="spec.actions.length === 0 && spec.waitingHint" class="cv-meta cv-no-shrink">{{
-        spec.waitingHint
-      }}</span>
     </div>
   </article>
 </template>

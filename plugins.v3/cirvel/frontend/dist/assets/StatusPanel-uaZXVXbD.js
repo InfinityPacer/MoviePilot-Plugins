@@ -1,6 +1,7 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
-import { _ as _export_sfc, g as getPendingRenderSpec, s as splitBreakablePath, u as useHostBridge, e as ensureSentencePeriod, b as clampTitleBeforeYear } from './layout-BKIS7Bkp.js';
-import { u as useCirvelStatus, O as OnboardingGuide, N as NewArrivalsStrip } from './useCirvelState-0HsX2NqK.js';
+import { _ as _export_sfc, u as useHostBridge, e as ensureSentencePeriod } from './layout-Cd7WCD32.js';
+import { u as useCirvelStatus, O as OnboardingGuide, N as NewArrivalsStrip } from './useCirvelState-B51BBB7y.js';
+import { g as getPendingRenderSpec, s as splitBreakablePath, c as clampTitleBeforeYear } from './pendingMeta-JkHdbab1.js';
 
 const {defineComponent:_defineComponent$2} = await importShared('vue');
 
@@ -118,10 +119,6 @@ const _hoisted_9$1 = {
   key: 0,
   class: "cv-pending-row__actions"
 };
-const _hoisted_10$1 = {
-  key: 0,
-  class: "cv-meta cv-no-shrink"
-};
 const {computed: computed$1} = await importShared('vue');
 const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
   __name: "PendingRow",
@@ -182,11 +179,11 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
             __props.item.timeLabel ? (_openBlock$1(), _createElementBlock$1("span", _hoisted_8$1, _toDisplayString$1(__props.item.timeLabel), 1)) : _createCommentVNode$1("", true)
           ])) : _createCommentVNode$1("", true)
         ]),
-        spec.value.actions.length > 0 || spec.value.waitingHint ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_9$1, [
+        spec.value.actions.length > 0 ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_9$1, [
           (_openBlock$1(true), _createElementBlock$1(_Fragment$1, null, _renderList$1(spec.value.actions, (action) => {
             return _openBlock$1(), _createBlock$1(_component_VBtn, {
               key: action.id,
-              color: action.variant === "tonal" ? "primary" : action.variant === "danger-text" ? "error" : "default",
+              color: action.variant === "tonal" ? "primary" : "default",
               variant: action.variant === "tonal" ? "tonal" : "text",
               size: "small",
               loading: __props.busy,
@@ -198,15 +195,14 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
               ]),
               _: 2
             }, 1032, ["color", "variant", "loading", "disabled", "onClick"]);
-          }), 128)),
-          spec.value.actions.length === 0 && spec.value.waitingHint ? (_openBlock$1(), _createElementBlock$1("span", _hoisted_10$1, _toDisplayString$1(spec.value.waitingHint), 1)) : _createCommentVNode$1("", true)
+          }), 128))
         ])) : _createCommentVNode$1("", true)
       ], 2);
     };
   }
 });
 
-const PendingRow = /* @__PURE__ */ _export_sfc(_sfc_main$1, [["__scopeId", "data-v-337962d7"]]);
+const PendingRow = /* @__PURE__ */ _export_sfc(_sfc_main$1, [["__scopeId", "data-v-ff7b783f"]]);
 
 const {defineComponent:_defineComponent} = await importShared('vue');
 
@@ -361,8 +357,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
       busyIds,
       refresh,
       retryPendingItem,
-      ignorePendingItem,
-      decideReleaseSmall
+      ignorePendingItem
     } = useCirvelStatus(bridge.getApi, bridge.getPluginId, bridge.getToast);
     const showAllDecisions = ref(false);
     const waitingExpanded = ref(false);
@@ -376,9 +371,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
       () => showAllDecisions.value || decisionItems.value.length <= decisionLimit.value ? decisionItems.value : decisionItems.value.slice(0, decisionLimit.value)
     );
     const hiddenDecisions = computed(() => Math.max(0, decisionItems.value.length - visibleDecisions.value.length));
-    const hasReleaseConfirm = computed(
-      () => decisionItems.value.some((i) => i.category === "release_confirm" || i.category === "release_unconfirmed")
-    );
+    const hasUnconfirmedRelease = computed(() => decisionItems.value.some((i) => i.category === "release_unconfirmed"));
     const visibleWaiting = computed(
       () => showAllWaiting.value || waitingItems.value.length <= WAITING_INIT ? waitingItems.value : waitingItems.value.slice(0, WAITING_INIT)
     );
@@ -448,16 +441,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
     async function handlePendingAction(item, actionId) {
       if (actionId === "open_settings") return emit("openSettings");
       if (actionId === "retry" || actionId === "recheck") return retryPendingItem(item);
-      if (actionId === "keep_local") return decideReleaseSmall(item, "keep_local");
       if (actionId === "ignore") return ignorePendingItem(item);
-      const confirmed = await bridge.confirm({
-        type: "warn",
-        title: "确认释放本地文件",
-        content: `确定后会删掉「${item.title}」本地 ${item.localSizeLabel || "本地"} 的文件与关联种子，网盘版本只有 ${item.cloudSizeLabel || "较小版本"}，删除后无法恢复。`,
-        confirmText: "仍然释放",
-        cancelText: "取消"
-      });
-      if (confirmed) await decideReleaseSmall(item, "force_release");
     }
     async function triggerRefresh() {
       await refresh();
@@ -624,7 +608,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                       _: 1
                     })
                   ]),
-                  hasReleaseConfirm.value ? (_openBlock(), _createElementBlock("span", _hoisted_15, "确认前不会自动删除文件")) : _createCommentVNode("", true)
+                  hasUnconfirmedRelease.value ? (_openBlock(), _createElementBlock("span", _hoisted_15, "确认前不会自动删除文件")) : _createCommentVNode("", true)
                 ]),
                 _createVNode(_component_VCard, {
                   variant: cardVariant.value,
@@ -959,6 +943,6 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
   }
 });
 
-const StatusPanel = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-c4197945"]]);
+const StatusPanel = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-a73d7fde"]]);
 
 export { StatusPanel as S };
