@@ -179,14 +179,16 @@ def test_lifecycle_two_plugindata_keys_single_cleanup_service_and_cold_start_gua
     expected_keys = {
         "enabled", "plugin_key", "transfer_refresh_enabled", "subscribe_backfill_enabled",
         "plexmatch_enabled", "linked_cleanup_enabled", "cloud_delete_enabled", "cloud_strm_remove_enabled",
-        "cloud_mappings", "release_local_enabled", "release_local_min_days", "protected_tags",
-        "ingest_notify_enabled", "play_notify_enabled", "delete_notify_enabled", "alert_notify_enabled",
+        "cloud_mappings", "release_local_enabled", "release_local_min_days", "release_local_include_unseeded",
+        "protected_tags", "ingest_notify_enabled", "play_notify_enabled", "delete_notify_enabled",
+        "alert_notify_enabled",
     }
     assert set(form_defaults.keys()) == expected_keys
 
     routes = {(r["path"], tuple(r["methods"])) for r in plugin.get_api()}
     assert ("/release/list", ("POST",)) not in routes
     assert ("/release/result", ("POST",)) not in routes
+    assert ("/release/confirm-small", ("POST",)) not in routes
     assert ("/cloud-mappings", ("PUT",)) not in routes
     assert ("/cloud-mappings", ("GET",)) not in routes
     assert set(store.keys()) <= {DATA_KEY_RUNTIME_STATE, DATA_KEY_ACTIVITY_LOG}

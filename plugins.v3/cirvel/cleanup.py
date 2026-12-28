@@ -382,8 +382,8 @@ class LocalCleanup:
             {"plex_delete", "history_source_cleanup", "deferred_cross_seed", "cloud_delete", "cloud_strm_remove"}
         )
         jobs = self._store.list_jobs(kinds=base_kinds)
-        stuck_p2 = [j for j in self._store.list_jobs(kinds=frozenset({"release_phase2"})) if j.last_reason]
-        all_tasks = sorted([*jobs, *stuck_p2], key=lambda j: j.created_at)
+        stuck_rel = [j for j in self._store.list_jobs(kinds=frozenset({"release_cleanup"})) if j.last_reason]
+        all_tasks = sorted([*jobs, *stuck_rel], key=lambda j: j.created_at)
         merged = {a.item_id: a for a in self._store.list_attention(exclude_prefixes=("refresh_", "plexmatch_"))}
         for j in all_tasks:
             if j.last_reason:
@@ -1115,7 +1115,7 @@ class LocalCleanup:
         histories_to_delete: Sequence[int],
         roots: Sequence[str],
     ) -> tuple[list[CleanupFileRecord], list[CleanupTorrentRecord], list[str], list[int], list[str]]:
-        """释放本地第二阶段共用源文件/种子清理编排：检查下载器、离线目录冲突、保护标签、执行清理与延迟辅种。"""
+        """释放本地成功移除本地版并保留 STRM 后复用清理：检查下载器、离线目录冲突、保护标签、清源与延迟辅种。"""
         inv = self._downloaders.inspect_all()
         off_dls: set[str] = set()
         for s in specs:

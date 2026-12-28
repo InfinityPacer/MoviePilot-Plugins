@@ -12,20 +12,22 @@ from typing import Any
 
 import pytest
 
-from app.plugins.cirvel.plex_api import PlexServerEndpoint
+from app.plugins.cirvel.plex_api import PlexServerEndpoint, normalize_plex_rating_key
 from app.plugins.cirvel.schemas import PlexLibraryInfo, PlexServerStatus
 from app.schemas.system import MediaServerConf, ServiceInfo
 from tests.v3.cirvel._helpers import make_test_plex_api
 
 PLUGIN_DIR = Path(__file__).resolve().parents[3] / "plugins.v3" / "cirvel"
 FIXTURE_PATH = Path(__file__).resolve().parent / "fixtures" / "v1-strm-check.json"
+DUP_NATIVE_FIXTURE_PATH = Path(__file__).resolve().parent / "fixtures" / "plex-duplicate-native.json"
 
 
 def test_plex_api_has_zero_full_library_pagination_methods() -> None:
-    """守门：plex_api.py 绝不保留任何整库分页接口、while 翻页循环或禁用 Plex 路径。"""
+    """守门：plex_api.py 禁止无条件整库分页接口与禁用路径；仅允许 fetch_duplicate_items 带 duplicate=1 分页。"""
     src = (PLUGIN_DIR / "plex_api.py").read_text(encoding="utf-8")
     tree = ast.parse(src)
-    method_names = {n.name for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    funcs = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    method_names = {n.name for n in funcs}
     forbidden = {
         "fetch_section_active_parts",
         "iter_section_media_items",
@@ -34,7 +36,11 @@ def test_plex_api_has_zero_full_library_pagination_methods() -> None:
         "collect_section_strm_dirs",
     }
     assert not (method_names & forbidden), f"发现禁止的整库分页接口：{method_names & forbidden}"
-    assert not any(isinstance(n, ast.While) for n in ast.walk(tree)), "plex_api.py 不得出现 while 分页循环"
+    while_owners = [fn.name for fn in funcs if any(isinstance(sub, ast.While) for sub in ast.walk(fn))]
+    assert while_owners == ["fetch_duplicate_items"], f"只允许 fetch_duplicate_items 存在分页循环：{while_owners}"
+    dup_fn = next(fn for fn in funcs if fn.name == "fetch_duplicate_items")
+    dup_src = ast.get_source_segment(src, dup_fn) or ""
+    assert '"/library/all"' in dup_src and '"duplicate": 1' in dup_src and "SUPPORTED_SECTION_TYPES" in dup_src
     for bad in ("file%3D=", "/folder", "refresh_library_by_items"):
         assert bad not in src, f"plex_api.py 出现禁用 Plex 路径/调用：{bad}"
 
@@ -258,3 +264,101 @@ def test_v1_strm_check_contract_fixture() -> None:
     api_native, _ = make_test_plex_api(lambda *a: (404, {}), include_headers=True)
     res_native = api_native.check_strm(ep, strm_part_id=456, local_part_id=123, trigger="manual")
     assert res_native.status == "unsupported_server" and res_native.reason == "native_plex"
+
+
+def test_duplicate_items_native_fixture_pagination_and_rating_key_normalization() -> None:
+    """对照真实脱敏 PMS 样本 plex-duplicate-native.json 校验 duplicate=1 分页、编号归一化与按库批读。"""
+    assert normalize_plex_rating_key("11") == "11"
+    assert normalize_plex_rating_key("/library/metadata/11") == "11"
+    assert normalize_plex_rating_key("/library/metadata/29/children") == "29"
+    assert normalize_plex_rating_key("/library/metadata/29/children/") == "29"
+    assert normalize_plex_rating_key("") is None
+    assert normalize_plex_rating_key("/library/sections/1") is None
+
+    native = json.loads(DUP_NATIVE_FIXTURE_PATH.read_text(encoding="utf-8"))
+    movie_p1 = native["1"]
+    movie_p2 = {
+        "MediaContainer": {
+            "size": 1,
+            "totalSize": 2,
+            "offset": 1,
+            "Metadata": [
+                {
+                    "ratingKey": "12",
+                    "type": "movie",
+                    "librarySectionID": 5,
+                    "year": 2026,
+                    "title": "DemoTwo",
+                    "Media": [
+                        {
+                            "id": 90,
+                            "Part": [
+                                {"id": 91, "size": 1000, "file": "/library/local/DemoTwo/cd1.mp4"},
+                                {"id": 92, "size": 1000, "file": "/library/local/DemoTwo/cd2.mp4"},
+                            ],
+                        },
+                        {"id": 95, "Part": [{"id": 96, "size": 84, "file": "/library/cloud/DemoTwo/DemoTwo.strm"}]},
+                    ],
+                }
+            ],
+        }
+    }
+    movie_p1_paged = {
+        "MediaContainer": {**movie_p1["MediaContainer"], "totalSize": 2},
+    }
+    ep_p1_paged = {
+        "MediaContainer": {**native["4"]["MediaContainer"], "totalSize": 1},
+    }
+
+    def handler(method: str, host: str, path: str, headers: dict, query: dict, body: Any):
+        if path == "/library/all":
+            assert query.get("duplicate") == "1"
+            assert query.get("includeGuids") == "1"
+            if query.get("type") == "1":
+                return 200, (movie_p1_paged if query.get("X-Plex-Container-Start") == "0" else movie_p2)
+            if query.get("type") == "4":
+                return 200, ep_p1_paged
+        if path == "/library/sections/5/all" and query.get("id") == "11,404":
+            return 200, movie_p1
+        if path == "/library/sections/6/all" and query.get("show.id") == "29":
+            return 200, ep_p1_paged
+        return 200, {"MediaContainer": {"totalSize": 0, "Metadata": []}}
+
+    api, adapter = make_test_plex_api(
+        handler,
+        include_headers=True,
+        ms_oper_factory=lambda: SimpleNamespace(
+            exists=lambda **kw: SimpleNamespace(item_id="/library/metadata/29/children", library="6")
+        ),
+    )
+    ep = PlexServerEndpoint("MainPlex", "http://plex:32400", "TOK")
+    movies = api.fetch_duplicate_items(ep, media_type="movie", page_size=1)
+    assert [m.rating_key for m in movies] == ["11", "12"]
+    assert movies[0].section_id == "5" and movies[0].year == 2026
+    assert [(p.part_id, p.media_id, p.is_strm, p.media_part_count) for p in movies[0].parts] == [
+        (7, 7, False, 1),
+        (16, 16, True, 1),
+    ]
+    assert [(p.part_id, p.media_part_count) for p in movies[1].parts if not p.is_strm] == [(91, 2), (92, 2)]
+
+    eps = api.fetch_duplicate_items(ep, media_type="show", page_size=10)
+    assert len(eps) == 1
+    assert eps[0].rating_key == "31" and eps[0].grandparent_rating_key == "29"
+    assert eps[0].section_id == "6" and eps[0].season == 1 and eps[0].episode == 1
+    assert eps[0].show_title == "Series"
+
+    # fetch_items_by_keys 兼容 /library/metadata/<id> 并在单次批读中省略已销毁条目（不走 GET /library/metadata/）
+    by_keys = api.fetch_items_by_keys(ep, "5", "movie", ["/library/metadata/11", "404"])
+    assert list(by_keys.keys()) == ["11"]
+    assert not any(c["method"] == "GET" and c["path"].startswith("/library/metadata/") for c in adapter.calls)
+
+    # find_work_items 对带 /library/metadata/29/children 的 MediaServerItem 缓存编号正确归一化
+    srv = PlexServerStatus(
+        name="MainPlex",
+        host="http://plex:32400",
+        server_id="s1",
+        libraries=[PlexLibraryInfo(id="6", title="TV", type="show", locations=["/library/local"])],
+    )
+    found_show_eps = api.find_work_items(ep, srv, media_type="show", title="Series", section_ids=["6"])
+    assert [e.rating_key for e in found_show_eps] == ["31"]
+    assert any(c["path"] == "/library/sections/6/all" and c["query"].get("show.id") == "29" for c in adapter.calls)

@@ -13,7 +13,6 @@ AttentionCategory = Literal[
     "protected_tag",
     "cloud_ambiguous",
     "cloud_rate_limit",
-    "release_confirm",
     "release_unconfirmed",
     "admin_required",
     "unsafe",
@@ -28,7 +27,7 @@ PendingJobKind = Literal[
     "cloud_strm_remove",
     "keep_strm_finish",
     "release_run",
-    "release_phase2",
+    "release_cleanup",
 ]
 
 
@@ -263,30 +262,9 @@ class CloudMappingPreviewData(BaseModel):
     plex_error: Optional[str] = None
 
 
-class ReleaseSmallConfirmItem(BaseModel):
-    model_config = ConfigDict(extra="ignore")
-    group_id: str
-    unit_key: str = ""
-    title: str
-    year: Optional[int] = None
-    media_type: Optional[MediaTypeKind] = None
-    poster: Optional[str] = None
-    server_id: Optional[str] = None
-    server_name: str = ""
-    local_size: int = Field(ge=0)
-    cloud_size: int = Field(ge=0)
-    checked_at: int
-    strm_sizes: dict[str, int] = Field(default_factory=dict)
-    local_paths: list[str] = Field(default_factory=list)
-    files: list[dict[str, Any]] = Field(default_factory=list)
-    extra_history_ids: list[int] = Field(default_factory=list)
-    reason: str
-    created_at: float
-
-
 class ReleasePreviewGroup(BaseModel):
     group_id: str
-    unit_key: str = ""
+    unit_keys: list[str] = Field(min_length=1)
     title: str
     year: Optional[int] = None
     media_type: Optional[MediaTypeKind] = None
@@ -305,6 +283,7 @@ class ReleasePreviewData(BaseModel):
     enabled: bool = False
     confirmed: bool = False
     min_seeding_days: int = Field(default=7, ge=0, le=365)
+    include_unseeded: bool = False
     total_groups: int = Field(default=0, ge=0)
     total_estimated_freed_bytes: int = Field(default=0, ge=0)
     groups: list[ReleasePreviewGroup] = Field(default_factory=list)
@@ -316,12 +295,8 @@ class ReleasePreviewData(BaseModel):
 class ReleaseConfirmRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
     min_seeding_days: int = Field(ge=0, le=365)
+    include_unseeded: bool
     keep_local_unit_keys: list[str] = Field(default_factory=list)
-
-
-class ReleaseSmallDecisionRequest(BaseModel):
-    group_id: str
-    action: Literal["force_release", "keep_local"]
 
 
 class ReleaseRestoreKeptRequest(BaseModel):
@@ -333,9 +308,9 @@ class ReleaseLocalStatus(BaseModel):
     confirmed: bool = False
     confirmed_min_days: Optional[int] = None
     min_seeding_days: int = Field(default=7, ge=0, le=365)
+    include_unseeded: bool = False
     kept_local_count: int = Field(default=0, ge=0)
     active_jobs: list[PendingJob] = Field(default_factory=list)
-    small_confirm_items: list[ReleaseSmallConfirmItem] = Field(default_factory=list)
 
 
 class HostCompatStatus(BaseModel):

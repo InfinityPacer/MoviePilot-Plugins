@@ -68,7 +68,6 @@ from .schemas import (
     ReleaseLocalStatus,
     ReleasePreviewData,
     ReleaseRestoreKeptRequest,
-    ReleaseSmallDecisionRequest,
 )
 from .store import (
     DEFAULT_PROTECTED_TAGS,
@@ -100,6 +99,7 @@ _DEFAULT_CFG: dict[str, Any] = {
     "cloud_mappings": [],
     "release_local_enabled": False,
     "release_local_min_days": DEFAULT_RELEASE_MIN_DAYS,
+    "release_local_include_unseeded": False,
     "protected_tags": "H&R",
     "ingest_notify_enabled": False,
     "play_notify_enabled": False,
@@ -229,7 +229,6 @@ class Cirvel(_PluginBase):
             plex_api=self._plex_api,
             downloaders=self._downloaders,
             cleanup=self._cleanup,
-            delete_sync=self._delete_sync,
             notifier=self._notifier,
             servers_provider=self._get_servers,
             media_roots_provider=lambda: self._get_directory_roots()[0],
@@ -363,6 +362,7 @@ class Cirvel(_PluginBase):
         self._release.configure(
             enabled=enabled and cfg["release_local_enabled"],
             min_seeding_days=cfg["release_local_min_days"],
+            include_unseeded=cfg["release_local_include_unseeded"],
             release_flag=cfg["release_local_enabled"],
         )
         self._transfer_refresh.configure(enabled=enabled and cfg["transfer_refresh_enabled"])
@@ -412,6 +412,7 @@ class Cirvel(_PluginBase):
                     "cloud_delete_enabled",
                     "cloud_strm_remove_enabled",
                     "release_local_enabled",
+                    "release_local_include_unseeded",
                     "ingest_notify_enabled",
                     "play_notify_enabled",
                     "delete_notify_enabled",
@@ -600,13 +601,6 @@ class Cirvel(_PluginBase):
                 self.api_release_confirm,
                 ["POST"],
                 "确认释放清单并立即开跑",
-                host_schemas.Response[ReleaseLocalStatus],
-            ),
-            (
-                "/release/confirm-small",
-                self.api_release_confirm_small,
-                ["POST"],
-                "处理网盘较小条目决定",
                 host_schemas.Response[ReleaseLocalStatus],
             ),
             (
@@ -886,14 +880,16 @@ class Cirvel(_PluginBase):
             "release_unsupported_server",
             "release_unclaimed",
             "release_secure_required",
-        }:
+        } or tid.startswith(("release_delete_forbidden:", "release_delete_readonly:")):
             self._get_servers(force_refresh=True)
             self._store.clear_attention(
                 "release_admin_required",
                 "release_unsupported_server",
                 "release_unclaimed",
                 "release_secure_required",
+                tid,
             )
+            self._release.reset_cooldown()
             self._schedule_once(
                 JOB_ID_RELEASE_MANUAL,
                 lambda: self._release.run_cycle(trigger="manual"),
@@ -918,10 +914,7 @@ class Cirvel(_PluginBase):
     def api_ignore_task(self, request: CleanupTaskActionRequest) -> host_schemas.Response[CirvelStatusData]:
         if self.is_clone:
             return host_schemas.Response(success=False, message="不支持分身操作", data=self.get_status())
-        if (raw := request.task_id.strip()).startswith("release_small:"):
-            ok, msg, _ = self._release.decide_small_group(raw, "keep_local")
-            return host_schemas.Response(success=ok, message=msg, data=self.get_status())
-        ok = self._store.ignore_job_or_attention(raw)
+        ok = self._store.ignore_job_or_attention(request.task_id.strip())
         return host_schemas.Response(
             success=ok, message="已忽略该项" if ok else "未找到对应的待处理项", data=self.get_status()
         )
@@ -953,6 +946,7 @@ class Cirvel(_PluginBase):
         self,
         min_seeding_days: Optional[int] = Query(default=None, ge=0, le=365),
         protected_tags: Optional[str] = Query(default=None),
+        include_unseeded: Optional[bool] = Query(default=None),
         cursor: Optional[str] = Query(default=None),
         limit: int = Query(default=100, ge=1, le=500),
     ) -> host_schemas.Response[ReleasePreviewData]:
@@ -960,6 +954,7 @@ class Cirvel(_PluginBase):
             lambda: self._release.get_preview(
                 min_seeding_days=min_seeding_days,
                 protected_tags=protected_tags,
+                include_unseeded=include_unseeded,
                 cursor=cursor,
                 limit=limit,
             )
@@ -974,19 +969,12 @@ class Cirvel(_PluginBase):
             data = await asyncio.to_thread(
                 self._release.confirm_release,
                 min_seeding_days=request.min_seeding_days,
+                include_unseeded=request.include_unseeded,
                 keep_local_unit_keys=request.keep_local_unit_keys,
             )
             return host_schemas.Response(success=True, message="已确认释放本地清单", data=data)
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
-
-    async def api_release_confirm_small(
-        self, request: ReleaseSmallDecisionRequest
-    ) -> host_schemas.Response[ReleaseLocalStatus]:
-        if self.is_clone:
-            return host_schemas.Response(success=False, message="不支持分身操作")
-        ok, msg, st = await asyncio.to_thread(self._release.decide_small_group, request.group_id, request.action)
-        return host_schemas.Response(success=ok, message=msg, data=st)
 
     async def api_release_restore_kept(
         self, request: Optional[ReleaseRestoreKeptRequest] = Body(default=None)

@@ -466,8 +466,8 @@ def _default_release_state() -> dict[str, Any]:
     return {
         "confirmed": False,
         "confirmed_min_days": None,
+        "confirmed_include_unseeded": False,
         "kept_unit_keys": [],
-        "small_confirms": {},
     }
 
 
@@ -568,11 +568,10 @@ class StateStore:
         rl["confirmed"] = bool(src.get("confirmed", False))
         cmd = src.get("confirmed_min_days")
         rl["confirmed_min_days"] = int(cmd) if isinstance(cmd, int) and not isinstance(cmd, bool) and cmd >= 0 else None
+        rl["confirmed_include_unseeded"] = bool(src.get("confirmed_include_unseeded", False))
         rl["kept_unit_keys"] = list(
             dict.fromkeys(str(k) for k in (src.get("kept_unit_keys") or ()) if isinstance(k, str) and k)
         )
-        if isinstance(src.get("small_confirms"), dict):
-            rl["small_confirms"] = {str(k): v for k, v in src["small_confirms"].items() if isinstance(v, dict)}
         return rl
 
     def _load_activity_locked(self, al: dict[str, Any], now: float) -> None:
@@ -612,7 +611,6 @@ class StateStore:
         return {
             **self._release,
             "kept_unit_keys": list(self._release["kept_unit_keys"]),
-            "small_confirms": dict(self._release["small_confirms"]),
         }
 
     def save_runtime_state(self) -> None:
@@ -820,14 +818,7 @@ class StateStore:
         changed = False
         with self._lock:
             if (target := self._jobs.get(tid)) is not None:
-                # 已进入 release_phase2 的收尾任务不允许直接忽略，避免孤立源文件与下载器种子
-                if target.kind == "release_phase2":
-                    return False
-                matching = [
-                    k
-                    for k, v in self._jobs.items()
-                    if v.kind != "release_phase2" and (k == tid or self._same_job_group(target, v))
-                ]
+                matching = [k for k, v in self._jobs.items() if k == tid or self._same_job_group(target, v)]
                 for jid in matching:
                     self._jobs.pop(jid, None)
                     changed = True

@@ -1,13 +1,15 @@
 """
-薄 Plex 接口客户端与 Cirvel 对外校验客户端（零整库分页）。
+薄 Plex 接口客户端与 Cirvel 对外校验客户端。
 
 复用宿主 MediaServerHelper 读取配置、令牌、身份与媒体库清单，单点 _request 合并 X-Plex-Token，
-仅提供作品点查、局部刷新、/activities、/status/sessions、带 X-Cirvel-Skip-Hook: 1 的 DELETE、
-单页抽样（Start: 0, Size: 200）与 POST /cirvel/api/v1/strm/check。
+仅提供作品点查、按条目编号读取、duplicate=1 电影/单集多版本筛选分页、局部刷新、/activities、
+/status/sessions、带 X-Cirvel-Skip-Hook: 1 的 DELETE、单页抽样（Start: 0, Size: 200）
+与 POST /cirvel/api/v1/strm/check，严禁无条件整库分页。
 """
 
 from __future__ import annotations
 
+import re
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -33,6 +35,7 @@ _EX_FD = (
     "summary,tagline,art,thumb,parentArt,parentThumb,"
     "grandparentArt,grandparentThumb,banner,viewOffset,viewCount,lastViewedAt"
 )
+_METADATA_KEY_RE = re.compile(r"^(?:/library/metadata/)?(\d+)(?:/children)?/?$")
 
 
 def _is_int(v: Any) -> bool:
@@ -41,6 +44,17 @@ def _is_int(v: Any) -> bool:
 
 def _pos_int(raw: Any) -> Optional[int]:
     return int(raw) if (_is_int(raw) and raw > 0) or (isinstance(raw, str) and raw.isdigit() and int(raw) > 0) else None
+
+
+def normalize_plex_rating_key(raw: Any) -> Optional[str]:
+    """统一解析纯数字与 /library/metadata/<id>(/children) 形式的 Plex 条目编号。"""
+    if raw is None or isinstance(raw, bool):
+        return None
+    text = str(raw).strip()
+    if not (m := _METADATA_KEY_RE.match(text)):
+        return None
+    val = int(m.group(1))
+    return str(val) if val > 0 else None
 
 
 def _canonical_guids(raw: Any) -> tuple[str, ...]:
@@ -92,6 +106,7 @@ class PlexPartInfo:
     size: Optional[int]
     is_strm: bool
     media_id: Optional[int] = None
+    media_part_count: int = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,6 +122,7 @@ class PlexMediaItemInfo:
     guids: tuple[str, ...]
     show_guids: tuple[str, ...]
     parts: tuple[PlexPartInfo, ...]
+    grandparent_rating_key: Optional[str] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -429,19 +445,32 @@ class PlexApi:
 
     @staticmethod
     def _extract_items(
-        raw_items: Sequence[dict[str, Any]], *, section_id: str, section_type: str, show_guids: tuple[str, ...] = ()
+        raw_items: Sequence[dict[str, Any]],
+        *,
+        section_id: Optional[str],
+        section_type: str,
+        show_guids: tuple[str, ...] = (),
     ) -> list[PlexMediaItemInfo]:
         out = []
         for raw in raw_items:
-            if raw.get("deletedAt") or not (rk := str(raw.get("ratingKey") or "").strip()):
+            if raw.get("deletedAt") or not (rk := normalize_plex_rating_key(raw.get("ratingKey"))):
                 continue
+            sec_id = (
+                section_id
+                if section_id is not None
+                else str(raw.get("librarySectionID") if raw.get("librarySectionID") is not None else "").strip()
+            )
             parts: list[PlexPartInfo] = []
             for m in raw.get("Media") if isinstance(raw.get("Media"), list) else ():
                 if not isinstance(m, dict) or m.get("deletedAt"):
                     continue
-                for p in m.get("Part") if isinstance(m.get("Part"), list) else ():
-                    if not isinstance(p, dict) or p.get("deletedAt"):
-                        continue
+                raw_parts = [
+                    p
+                    for p in (m.get("Part") if isinstance(m.get("Part"), list) else ())
+                    if isinstance(p, dict) and not p.get("deletedAt")
+                ]
+                part_count = len(raw_parts)
+                for p in raw_parts:
                     pf = normalize_posix_path(str(p.get("file") or ""))
                     if not pf or is_vlib_path(pf):
                         continue
@@ -454,13 +483,14 @@ class PlexApi:
                             size=psz,
                             is_strm=pf.lower().endswith(".strm"),
                             media_id=_pos_int(m.get("id")),
+                            media_part_count=part_count,
                         )
                     )
             if parts:
                 out.append(
                     PlexMediaItemInfo(
                         rating_key=rk,
-                        section_id=section_id,
+                        section_id=sec_id,
                         section_type=section_type,
                         title=str(raw.get("title") or "").strip(),
                         show_title=str(raw.get("grandparentTitle") or "").strip() or None,
@@ -470,9 +500,69 @@ class PlexApi:
                         guids=_canonical_guids(raw.get("Guid")),
                         show_guids=show_guids,
                         parts=tuple(parts),
+                        grandparent_rating_key=normalize_plex_rating_key(raw.get("grandparentRatingKey")),
                     )
                 )
         return out
+
+    def fetch_duplicate_items(
+        self,
+        ep: PlexServerEndpoint,
+        *,
+        media_type: Literal["movie", "show"],
+        page_size: int = 200,
+    ) -> list[PlexMediaItemInfo]:
+        """仅拉取真实 PMS duplicate=1 的电影（type=1）或单集（type=4）多版本筛选分页。"""
+        mtype = SUPPORTED_SECTION_TYPES[media_type]
+        step = max(1, min(500, int(page_size)))
+        start = 0
+        seen: set[tuple[str, str]] = set()
+        results: list[PlexMediaItemInfo] = []
+        with self._http_scope(use_session=True) as http:
+            while True:
+                resp = self._request(
+                    ep,
+                    "get",
+                    "/library/all",
+                    params={
+                        "type": mtype,
+                        "duplicate": 1,
+                        "includeGuids": 1,
+                        "excludeElements": _EX_EL,
+                        "excludeFields": _EX_FD,
+                        "X-Plex-Container-Start": start,
+                        "X-Plex-Container-Size": step,
+                    },
+                    http=http,
+                )
+                if resp.status_code != 200:
+                    raise self._http_error(resp, "筛选多版本条目")
+                mc = self._json_dict(resp).get("MediaContainer")
+                if not isinstance(mc, dict):
+                    raise PlexClientError("Plex 返回的多版本条目格式异常")
+                raw = (
+                    [m for m in (mc.get("Metadata") or ()) if isinstance(m, dict)]
+                    if isinstance(mc.get("Metadata") or [], list)
+                    else []
+                )
+                if not raw:
+                    break
+                added = 0
+                for info in self._extract_items(raw, section_id=None, section_type=media_type):
+                    key = (info.section_id, info.rating_key)
+                    if info.section_id and key not in seen:
+                        seen.add(key)
+                        results.append(info)
+                        added += 1
+                total = int(mc["totalSize"]) if _is_int(mc.get("totalSize")) else None
+                start += len(raw)
+                if total is not None and start >= total:
+                    break
+                if total is None and len(raw) < step:
+                    break
+                if added == 0 and _is_int(mc.get("offset")) and int(mc["offset"]) + len(raw) <= start - len(raw):
+                    break
+        return results
 
     def fetch_items_by_keys(
         self,
@@ -484,7 +574,7 @@ class PlexApi:
         batch_size: int = 50,
     ) -> dict[str, PlexMediaItemInfo]:
         mtype = SUPPORTED_SECTION_TYPES.get(section_type)
-        unique = list(dict.fromkeys(str(k).strip() for k in rating_keys if str(k).strip()))
+        unique = list(dict.fromkeys(rk for k in rating_keys if (rk := normalize_plex_rating_key(k))))
         if mtype is None or not unique:
             return {}
         res = {}
@@ -512,7 +602,7 @@ class PlexApi:
         season: Optional[int] = None,
         show_guids: tuple[str, ...] = (),
     ) -> list[PlexMediaItemInfo]:
-        if not (rk := str(show_rk or "").strip()):
+        if not (rk := normalize_plex_rating_key(show_rk)):
             return []
         params: dict[str, Any] = {
             "type": 4,
@@ -525,7 +615,9 @@ class PlexApi:
             params["season.index"] = int(season)
         _, raw = self._query_section_once(ep, section_id, params, "单剧分集")
         filtered = [
-            m for m in raw if not m.get("grandparentRatingKey") or str(m.get("grandparentRatingKey")).strip() == rk
+            m
+            for m in raw
+            if not m.get("grandparentRatingKey") or normalize_plex_rating_key(m.get("grandparentRatingKey")) == rk
         ]
         return self._extract_items(filtered, section_id=section_id, section_type="show", show_guids=show_guids)
 
@@ -584,15 +676,15 @@ class PlexApi:
             )
         except Exception:  # noqa: BLE001
             cached = None
-        if cached and cached.item_id:
+        if cached and (cached_rk := normalize_plex_rating_key(cached.item_id)):
             target_libs = [lib for lib in cand_libs if not cached.library or lib.id == str(cached.library)] or cand_libs
             for lib in target_libs:
                 if media_type == "movie":
-                    for info in self.fetch_items_by_keys(ep, lib.id, "movie", [str(cached.item_id)]).values():
+                    for info in self.fetch_items_by_keys(ep, lib.id, "movie", [cached_rk]).values():
                         if guids_compatible(info.guids, wanted):
                             found[(lib.id, info.rating_key)] = info
                 else:
-                    _add_show(lib.id, str(cached.item_id), tuple(wanted))
+                    _add_show(lib.id, cached_rk, tuple(wanted))
 
         ptype = 1 if media_type == "movie" else 2
         terms = list(
@@ -752,8 +844,9 @@ class PlexApi:
     def delete_media_version(
         self, ep: PlexServerEndpoint, rating_key: str, media_id: int
     ) -> Literal["deleted", "not_found", "forbidden", "bad_request"]:
+        rk = normalize_plex_rating_key(rating_key) or str(rating_key).strip()
         resp = self._request(
-            ep, "delete", f"/library/metadata/{rating_key}/media/{media_id}", extra_headers={"X-Cirvel-Skip-Hook": "1"}
+            ep, "delete", f"/library/metadata/{rk}/media/{media_id}", extra_headers={"X-Cirvel-Skip-Hook": "1"}
         )
         if (
             out := {200: "deleted", 204: "deleted", 404: "not_found", 403: "forbidden", 400: "bad_request"}.get(
@@ -761,7 +854,7 @@ class PlexApi:
             )
         ) is not None:
             return out  # type: ignore[return-value]
-        raise self._http_error(resp, "从 Plex 移除 STRM 版本")
+        raise self._http_error(resp, "从 Plex 移除媒体版本")
 
     def check_strm(
         self,
