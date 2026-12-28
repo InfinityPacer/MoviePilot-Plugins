@@ -908,14 +908,14 @@ class StateStore:
         self._stats_daily = {d: v for d, v in self._stats_daily.items() if d in keep}
         return self._stats_daily.setdefault(_day_key(now), {"freed_bytes": 0, "cleaned_count": 0, "added_keys": []})
 
-    def add_recent(self, activity: RecentCleanupActivity) -> bool:
+    def add_recent(self, activity: RecentCleanupActivity) -> None:
         merge_req = activity.activity_id.startswith("req:")
         merge_win = activity.activity_id.startswith(("hash:", "win:"))
         with self._lock:
             if activity.activity_id.startswith(("ingest:", "alert:")) and any(
                 i.activity_id == activity.activity_id for i in self._recent
             ):
-                return False
+                return
             existing, kept = None, []
             for item in self._recent:
                 same_id = item.activity_id == activity.activity_id
@@ -948,7 +948,6 @@ class StateStore:
                     self._stats_freed += fd
                     self._stats_cleaned += cd
         self.save_activity_log()
-        return True
 
     def list_recent(self) -> list[RecentCleanupActivity]:
         with self._lock:
