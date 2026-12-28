@@ -25,7 +25,16 @@ from app.sdk.config import settings as host_settings
 from app.sdk.logging import logger
 from app.sdk.string import StringUtils
 
-from .schemas import AttentionItem, CirvelConnectionStatus, CirvelStatsStatus, MediaTypeKind, PendingJob, PendingJobKind, RecentCleanupActivity, SubscribeBackfillActivity
+from .schemas import (
+    AttentionItem,
+    CirvelConnectionStatus,
+    CirvelStatsStatus,
+    MediaTypeKind,
+    PendingJob,
+    PendingJobKind,
+    RecentCleanupActivity,
+    SubscribeBackfillActivity,
+)
 
 DATA_KEY_RUNTIME_STATE = "runtime_state"
 DATA_KEY_ACTIVITY_LOG = "activity_log"
@@ -52,10 +61,13 @@ def normalize_host(host: str) -> str:
     if not c.startswith(("http://", "https://")):
         c = f"http://{c}"
     try:
-        p, port = urlsplit(c), urlsplit(c).port
+        p = urlsplit(c)
+        port = p.port
     except ValueError:
         return ""
-    if p.scheme.lower() not in {"http", "https"} or not p.hostname or (port is not None and not (0 < port <= 65535)):
+    if p.scheme.lower() not in {"http", "https"} or not p.hostname:
+        return ""
+    if port is not None and not (0 < port <= 65535):
         return ""
     h = f"[{p.hostname}]" if ":" in p.hostname else p.hostname
     return f"{p.scheme.lower()}://{h}{f':{port}' if port is not None else ''}"
@@ -63,7 +75,9 @@ def normalize_host(host: str) -> str:
 
 def normalize_posix_path(path: str) -> str:
     raw = (path or "").strip().replace("\\", "/")
-    return (PurePosixPath("/" + raw.lstrip("/")).as_posix() if raw.startswith("/") else PurePosixPath(raw).as_posix()) if raw else ""
+    if not raw:
+        return ""
+    return PurePosixPath("/" + raw.lstrip("/")).as_posix() if raw.startswith("/") else PurePosixPath(raw).as_posix()
 
 
 def parent_dir(path: str) -> str:
@@ -98,11 +112,15 @@ def file_folder_tail(segs: Sequence[str]) -> tuple[str, ...]:
 
 def is_relative_to(path: str, ancestor: str, *, strict: bool = False) -> bool:
     p, a = normalize_posix_path(path), normalize_posix_path(ancestor)
-    return bool(p and a and not (strict and p == a) and (p.startswith("/") if a == "/" else (p == a or p.startswith(a + "/"))))
+    if not p or not a or (strict and p == a):
+        return False
+    return p.startswith("/") if a == "/" else (p == a or p.startswith(a + "/"))
 
 
 def as_mapping(value: Any) -> Mapping[str, Any]:
-    return value.model_dump(mode="python") if isinstance(value, BaseModel) else (value if isinstance(value, Mapping) else {})
+    if isinstance(value, BaseModel):
+        return value.model_dump(mode="python")
+    return value if isinstance(value, Mapping) else {}
 
 
 def parse_optional_int(value: Any) -> Optional[int]:
@@ -113,13 +131,15 @@ def parse_optional_int(value: Any) -> Optional[int]:
 
 
 def parse_positive_int(value: Any) -> Optional[int]:
-    return val if (val := parse_optional_int(value)) is not None and val > 0 else None
+    val = parse_optional_int(value)
+    return val if val is not None and val > 0 else None
 
 
 def split_title_year(raw_title: str, explicit_year: Optional[int] = None) -> tuple[str, Optional[int]]:
     text, year = (raw_title or "").strip(), explicit_year
-    if (m := _TRAILING_YEAR_RE.search(text)) and 1800 <= (p := int(m.group(1))) <= 2100 and (s := text[: m.start()].strip()):
-        return s, (p if year is None else year)
+    if (m := _TRAILING_YEAR_RE.search(text)) and 1800 <= (p := int(m.group(1))) <= 2100:
+        if stripped := text[: m.start()].strip():
+            return stripped, (p if year is None else year)
     return text, year
 
 
@@ -138,7 +158,9 @@ def format_size(size: Optional[int]) -> str:
 
 
 def format_season_label(season: Optional[int]) -> Optional[str]:
-    return None if (season is None or isinstance(season, bool) or season < 0) else ("特别篇" if season == 0 else f"第 {season} 季")
+    if season is None or isinstance(season, bool) or season < 0:
+        return None
+    return "特别篇" if season == 0 else f"第 {season} 季"
 
 
 def format_episode_ranges(episodes: Sequence[int]) -> str:
@@ -159,18 +181,31 @@ def format_episode_ranges(episodes: Sequence[int]) -> str:
 def parse_protected_tags(raw: Any) -> list[str]:
     if raw is None:
         return list(DEFAULT_PROTECTED_TAGS)
-    seq = [str(x).strip() for x in raw] if isinstance(raw, (list, tuple, set)) else [p.strip() for p in _TAG_SPLIT_RE.split(str(raw))]
+    if isinstance(raw, (list, tuple, set)):
+        seq = [str(x).strip() for x in raw]
+    else:
+        seq = [p.strip() for p in _TAG_SPLIT_RE.split(str(raw))]
     seen: set[str] = set()
-    return [x for x in seq if x and (k := x.casefold()) not in seen and not seen.add(k)]
+    out: list[str] = []
+    for x in seq:
+        if x and (k := x.casefold()) not in seen:
+            seen.add(k)
+            out.append(x)
+    return out
 
 
 def is_local_storage(storage: Optional[str]) -> bool:
-    return not (s := str(storage or "").strip()) or s == "local"
+    s = str(storage or "").strip()
+    return not s or s == "local"
 
 
 def record_media_type(raw_type: Any) -> Optional[MediaTypeKind]:
     c = str(raw_type or "").strip().lower()
-    return "movie" if c in {"电影", "movie"} else ("tv" if c in {"电视剧", "show", "tv", "episode"} else None)
+    if c in {"电影", "movie"}:
+        return "movie"
+    if c in {"电视剧", "show", "tv", "episode"}:
+        return "tv"
+    return None
 
 
 def parse_plex_guids(raw_guids: Any) -> tuple[Optional[int], Optional[str], Optional[str]]:
@@ -194,7 +229,8 @@ def parse_plex_guids(raw_guids: Any) -> tuple[Optional[int], Optional[str], Opti
 def extract_fileitem_meta(fileitem: Any) -> tuple[Optional[int], Optional[int], Optional[int]]:
     if not isinstance(fileitem, Mapping):
         return None, None, None
-    sz, fid = parse_optional_int(fileitem.get("size")), fileitem.get("fileid")
+    sz = parse_optional_int(fileitem.get("size"))
+    fid = fileitem.get("fileid")
     if isinstance(fid, str) and ":" in fid:
         d, _, i = fid.partition(":")
         return sz, parse_optional_int(d), parse_optional_int(i)
@@ -202,15 +238,21 @@ def extract_fileitem_meta(fileitem: Any) -> tuple[Optional[int], Optional[int], 
 
 
 def host_video_extensions() -> frozenset[str]:
-    return frozenset((t if t.startswith(".") else f".{t}") for x in (host_settings.RMT_MEDIAEXT or ()) if (t := str(x or "").strip().lower()))
+    exts = []
+    for x in (host_settings.RMT_MEDIAEXT or ()):
+        if t := str(x or "").strip().lower():
+            exts.append(t if t.startswith(".") else f".{t}")
+    return frozenset(exts)
 
 
 def is_video_path(path: str, video_exts: frozenset[str]) -> bool:
-    return bool((s := PurePosixPath(normalize_posix_path(path)).suffix.lower()) and s in video_exts)
+    s = PurePosixPath(normalize_posix_path(path)).suffix.lower()
+    return bool(s and s in video_exts)
 
 
 def is_strm_or_video(filename: str, video_exts: frozenset[str]) -> bool:
-    return (low := filename.lower()).endswith(".strm") or PurePosixPath(low).suffix in video_exts
+    low = filename.lower()
+    return low.endswith(".strm") or PurePosixPath(low).suffix in video_exts
 
 
 def strip_strm_suffix(name: str) -> str:
@@ -242,7 +284,10 @@ def parse_transfer_date(raw_date: Any) -> Optional[float]:
 
 
 def is_record_newer_than(raw_date: Any, after_ts: Optional[float]) -> bool:
-    return after_ts is not None and (ts := parse_transfer_date(raw_date)) is not None and ts > after_ts
+    if after_ts is None:
+        return False
+    ts = parse_transfer_date(raw_date)
+    return ts is not None and ts > after_ts
 
 
 def dir_tree_has_media(root_dir: str, video_exts: frozenset[str], *, on_error: bool = True) -> bool:
@@ -265,7 +310,9 @@ def _probe_dir(path: str) -> tuple[Literal["nonempty", "empty", "missing", "unre
         return "unreadable", None
 
 
-def check_path_gone(path: str, *, roots: Sequence[str] = (), allow_empty_root: bool = False, expected_dev: Optional[int] = None) -> Literal["present", "gone", "unreadable"]:
+def check_path_gone(
+    path: str, *, roots: Sequence[str] = (), allow_empty_root: bool = False, expected_dev: Optional[int] = None,
+) -> Literal["present", "gone", "unreadable"]:
     if not (norm := normalize_posix_path(path)):
         return "unreadable"
     try:
@@ -275,9 +322,14 @@ def check_path_gone(path: str, *, roots: Sequence[str] = (), allow_empty_root: b
         pass
     except OSError:
         return "unreadable"
-    if matched := [r for raw in roots if (r := normalize_posix_path(raw)) and r != "/" and is_relative_to(norm, r, strict=True)]:
+    matched = [r for raw in roots if (r := normalize_posix_path(raw)) and r != "/" and is_relative_to(norm, r, strict=True)]
+    if matched:
         state, dev = _probe_dir(max(matched, key=lambda r: len(path_parts(r))))
-        return "gone" if (state == "nonempty" or (state == "empty" and (allow_empty_root or (expected_dev is not None and dev == expected_dev)))) else "unreadable"
+        if state == "nonempty":
+            return "gone"
+        if state == "empty" and (allow_empty_root or (expected_dev is not None and dev == expected_dev)):
+            return "gone"
+        return "unreadable"
     cur, first_dev = PurePosixPath(norm).parent, None
     while (cs := cur.as_posix()) and cs != "/":
         state, dev = _probe_dir(cs)
@@ -327,10 +379,31 @@ def _recent_days(now: float, days: int) -> set[str]:
 
 def activity_summary(act: RecentCleanupActivity) -> str:
     reasons = list(dict.fromkeys(t.reason for t in act.kept_torrents if t.reason))
-    kept_txt = f"保留 {len(act.kept_torrents)} 个种子（{'，'.join(reasons)}）" if (act.kept_torrents and reasons) else (f"保留 {len(act.kept_torrents)} 个种子" if act.kept_torrents else "")
+    if act.kept_torrents and reasons:
+        kept_txt = f"保留 {len(act.kept_torrents)} 个种子（{'，'.join(reasons)}）"
+    elif act.kept_torrents:
+        kept_txt = f"保留 {len(act.kept_torrents)} 个种子"
+    else:
+        kept_txt = ""
     lc = sum(1 for f in act.deleted_files if is_local_storage(f.storage))
     cc = len(act.deleted_files) - lc
-    parts = [p for p in (f"删除 {lc} 个本地文件" if lc else "", f"删除 {cc} 个网盘文件" if cc else "", f"移除 {len(act.removed_torrents)} 个种子" if act.removed_torrents else "", kept_txt, f"清理 {len(act.removed_dirs)} 个空文件夹" if act.removed_dirs else "", f"清理 {act.deleted_history_count} 条整理记录" if act.deleted_history_count > 1 else ("清理整理记录" if act.deleted_history_count == 1 else ""), *act.kept_notes) if p]
+    hist_txt = (
+        f"清理 {act.deleted_history_count} 条整理记录"
+        if act.deleted_history_count > 1
+        else ("清理整理记录" if act.deleted_history_count == 1 else "")
+    )
+    parts = [
+        p for p in (
+            f"删除 {lc} 个本地文件" if lc else "",
+            f"删除 {cc} 个网盘文件" if cc else "",
+            f"移除 {len(act.removed_torrents)} 个种子" if act.removed_torrents else "",
+            kept_txt,
+            f"清理 {len(act.removed_dirs)} 个空文件夹" if act.removed_dirs else "",
+            hist_txt,
+            *act.kept_notes,
+        )
+        if p
+    ]
     return "，".join(parts) if parts else "已完成核对，无需删除额外内容"
 
 
@@ -338,7 +411,8 @@ def _merge_activities(a: RecentCleanupActivity, b: RecentCleanupActivity) -> Rec
     files = {(f.storage, f.path): f for f in [*a.deleted_files, *b.deleted_files]}
     rem = {(t.downloader, t.hash or t.name): t for t in [*a.removed_torrents, *b.removed_torrents]}
     kept = {(t.downloader, t.hash or t.name): t for t in [*a.kept_torrents, *b.kept_torrents] if (t.downloader, t.hash or t.name) not in rem}
-    hids, dirs = list(dict.fromkeys([*a.deleted_history_ids, *b.deleted_history_ids])), list(dict.fromkeys([*a.removed_dirs, *b.removed_dirs]))
+    hids = list(dict.fromkeys([*a.deleted_history_ids, *b.deleted_history_ids]))
+    dirs = list(dict.fromkeys([*a.removed_dirs, *b.removed_dirs]))
     unmatched, notes = 0, []
     for n in (*a.kept_notes, *b.kept_notes):
         if m := _UNMATCHED_NOTE_RE.match(n):
@@ -346,29 +420,56 @@ def _merge_activities(a: RecentCleanupActivity, b: RecentCleanupActivity) -> Rec
         elif n and n not in notes:
             notes.append(n)
     if unmatched:
-        notes.append("没有找到对应的整理记录，未改动源文件和种子" if unmatched == 1 else f"共 {unmatched} 个文件没有找到对应的整理记录，未改动源文件和种子")
+        notes.append(
+            "没有找到对应的整理记录，未改动源文件和种子"
+            if unmatched == 1
+            else f"共 {unmatched} 个文件没有找到对应的整理记录，未改动源文件和种子"
+        )
     keys = list(dict.fromkeys([*a.counted_item_keys, *b.counted_item_keys]))
     merged = RecentCleanupActivity(
-        activity_id=a.activity_id, kind="release_local" if "release_local" in {a.kind, b.kind} else a.kind,
-        title=a.title or b.title, year=a.year if a.year is not None else b.year, media_type=a.media_type or b.media_type,
-        poster=a.poster or b.poster, backdrop=a.backdrop or b.backdrop,
+        activity_id=a.activity_id,
+        kind="release_local" if "release_local" in {a.kind, b.kind} else a.kind,
+        title=a.title or b.title,
+        year=a.year if a.year is not None else b.year,
+        media_type=a.media_type or b.media_type,
+        poster=a.poster or b.poster,
+        backdrop=a.backdrop or b.backdrop,
         item_count=len(keys) if (a.counted_item_keys and b.counted_item_keys) else a.item_count + b.item_count,
-        counted_item_keys=keys, summary="", deleted_files=list(files.values()), removed_torrents=list(rem.values()),
-        kept_torrents=list(kept.values()), kept_notes=notes, removed_dirs=dirs, deleted_history_count=len(hids),
-        deleted_history_ids=hids, freed_bytes=sum(f.freed_size for f in files.values()), completed_at=max(a.completed_at, b.completed_at),
+        counted_item_keys=keys,
+        summary="",
+        deleted_files=list(files.values()),
+        removed_torrents=list(rem.values()),
+        kept_torrents=list(kept.values()),
+        kept_notes=notes,
+        removed_dirs=dirs,
+        deleted_history_count=len(hids),
+        deleted_history_ids=hids,
+        freed_bytes=sum(f.freed_size for f in files.values()),
+        completed_at=max(a.completed_at, b.completed_at),
     )
     return merged.model_copy(update={"summary": activity_summary(merged)})
 
 
 def _default_release_state() -> dict[str, Any]:
-    return {"confirmed": False, "confirmed_min_days": None, "kept_unit_keys": [], "small_confirms": {}, "scan_cursor": None, "retry_units": {}}
+    return {
+        "confirmed": False,
+        "confirmed_min_days": None,
+        "kept_unit_keys": [],
+        "small_confirms": {},
+        "scan_cursor": None,
+        "retry_units": {},
+        "last_full_reset_at": 0.0,
+    }
 
 
 class StateStore:
     """统一管理 PluginData 的两个键：runtime_state 与 activity_log。"""
 
     def __init__(self, *, get_data: Callable[[str], Any], save_data: Callable[[str, Any], None], clock: Callable[[], float] = time.time) -> None:
-        self._get_data, self._save_data, self._clock, self._lock = get_data, save_data, clock, threading.RLock()
+        self._get_data = get_data
+        self._save_data = save_data
+        self._clock = clock
+        self._lock = threading.RLock()
         self._conn: dict[str, Any] = {"last_message_at": None, "last_server_uuid": None, "last_server_name": None}
         self._seen_hooks: dict[tuple[str, str], None] = {}
         self._dl_roots: dict[str, list[str]] = {}
@@ -380,7 +481,8 @@ class StateStore:
         self._sub_done, self._last_conn_save = False, 0.0
         self._recent: deque[RecentCleanupActivity] = deque(maxlen=MAX_LOG_ITEMS)
         self._sub_acts: deque[SubscribeBackfillActivity] = deque(maxlen=MAX_LOG_ITEMS)
-        self._stats_since, self._stats_freed, self._stats_cleaned = float(clock()), 0, 0
+        self._stats_since = float(clock())
+        self._stats_freed, self._stats_cleaned = 0, 0
         self._stats_daily: dict[str, dict[str, Any]] = {}
 
     @staticmethod
@@ -396,54 +498,146 @@ class StateStore:
         return out
 
     def load(self) -> None:
-        rt = raw if isinstance(raw := self._get_data(DATA_KEY_RUNTIME_STATE), dict) else {}
-        al = raw if isinstance(raw := self._get_data(DATA_KEY_ACTIVITY_LOG), dict) else {}
+        raw_rt = self._get_data(DATA_KEY_RUNTIME_STATE)
+        raw_al = self._get_data(DATA_KEY_ACTIVITY_LOG)
+        rt = raw_rt if isinstance(raw_rt, dict) else {}
+        al = raw_al if isinstance(raw_al, dict) else {}
         now = float(self._clock())
         with self._lock:
-            c = rt.get("connection") if isinstance(rt.get("connection"), dict) else {}
-            ts = c.get("last_message_at")
-            self._conn = {"last_message_at": float(ts) if isinstance(ts, (int, float)) and not isinstance(ts, bool) else None, "last_server_uuid": c["last_server_uuid"] if isinstance(c.get("last_server_uuid"), str) else None, "last_server_name": c["last_server_name"] if isinstance(c.get("last_server_name"), str) else None}
-            self._seen_hooks = {(p[0], p[1]): None for p in (rt.get("seen_hooks") or ())[-MAX_SEEN_HOOKS:] if isinstance(p, (list, tuple)) and len(p) == 2 and all(isinstance(x, str) and x for x in p)}
-            self._dl_roots = {dl: sorted({n for p in ps if isinstance(p, str) and (n := normalize_posix_path(p))}) for dl, ps in (rt.get("downloader_roots") or {}).items() if isinstance(dl, str) and isinstance(ps, list)} if isinstance(rt.get("downloader_roots"), dict) else {}
-            self._keep_dirs = {md: {**e, "mp_dir": md} for e in (rt.get("keep_strm_dirs") or ()) if isinstance(e, dict) and (md := normalize_posix_path(str(e.get("mp_dir") or "")))}
-            self._jobs = {j.job_id: j for j in self._valid(PendingJob, rt.get("pending_jobs"))}
-            self._att = {a.item_id: a for a in self._valid(AttentionItem, rt.get("attention_items"))}
-            rl = _default_release_state()
-            if isinstance(src := rt.get("release_local"), dict):
-                rl["confirmed"] = bool(src.get("confirmed", False))
-                cmd = src.get("confirmed_min_days")
-                rl["confirmed_min_days"] = int(cmd) if isinstance(cmd, int) and not isinstance(cmd, bool) and cmd >= 0 else None
-                rl["kept_unit_keys"] = list(dict.fromkeys(str(k) for k in (src.get("kept_unit_keys") or ()) if isinstance(k, str) and k))
-                if isinstance(src.get("small_confirms"), dict):
-                    rl["small_confirms"] = {str(k): v for k, v in src["small_confirms"].items() if isinstance(v, dict)}
-                if isinstance(cur := src.get("scan_cursor"), dict) and isinstance(cur.get("date"), str) and isinstance(cur.get("id"), int):
-                    rl["scan_cursor"] = {"date": cur["date"], "id": int(cur["id"])}
-                if isinstance(src.get("retry_units"), dict):
-                    rl["retry_units"] = dict(list(((str(k), {"retry_at": v["retry_at"], "reason": str(v.get("reason") or ""), **({"media_id": str(v["media_id"])} if v.get("media_id") else {}), **({"title": str(v["title"])} if v.get("title") else {})}) for k, v in src["retry_units"].items() if isinstance(v, dict) and isinstance(v.get("retry_at"), str)))[:MAX_RETRY_UNITS])
-            self._release, self._sub_done = rl, bool(rt.get("subscribe_backfill_done", False))
-            self._ignored_roots = {n for r in (rt.get("ignored_unmatched_roots") or ()) if isinstance(r, str) and (n := normalize_posix_path(r))}
-            self._recent = deque(self._valid(RecentCleanupActivity, al.get("recent_activities"))[-MAX_LOG_ITEMS:], maxlen=MAX_LOG_ITEMS)
-            self._sub_acts = deque(self._valid(SubscribeBackfillActivity, al.get("subscribe_activities"))[-MAX_LOG_ITEMS:], maxlen=MAX_LOG_ITEMS)
-            rs = al.get("stats") if isinstance(al.get("stats"), dict) else {}
-            since = rs.get("since")
-            self._stats_since = float(since) if isinstance(since, (int, float)) and not isinstance(since, bool) and since > 0 else now
-            self._stats_freed, self._stats_cleaned = max(0, int(rs.get("total_freed_bytes") or 0)), max(0, int(rs.get("total_cleaned_count") or 0))
-            keep = _recent_days(now, STATS_RETENTION_DAYS)
-            self._stats_daily = {d: {"freed_bytes": max(0, int(e.get("freed_bytes") or 0)), "cleaned_count": max(0, int(e.get("cleaned_count") or 0)), "added_keys": list(dict.fromkeys(str(k) for k in (e.get("added_keys") or ()) if isinstance(k, str) and k))} for d, e in (rs.get("daily") or {}).items() if isinstance(d, str) and d in keep and isinstance(e, dict)} if isinstance(rs.get("daily"), dict) else {}
+            self._load_runtime_locked(rt)
+            self._load_activity_locked(al, now)
+
+    def _load_runtime_locked(self, rt: dict[str, Any]) -> None:
+        c = rt.get("connection") if isinstance(rt.get("connection"), dict) else {}
+        ts = c.get("last_message_at")
+        self._conn = {
+            "last_message_at": float(ts) if isinstance(ts, (int, float)) and not isinstance(ts, bool) else None,
+            "last_server_uuid": c["last_server_uuid"] if isinstance(c.get("last_server_uuid"), str) else None,
+            "last_server_name": c["last_server_name"] if isinstance(c.get("last_server_name"), str) else None,
+        }
+        self._seen_hooks = {
+            (p[0], p[1]): None
+            for p in (rt.get("seen_hooks") or ())[-MAX_SEEN_HOOKS:]
+            if isinstance(p, (list, tuple)) and len(p) == 2 and all(isinstance(x, str) and x for x in p)
+        }
+        raw_roots = rt.get("downloader_roots")
+        self._dl_roots = (
+            {
+                dl: sorted({n for p in ps if isinstance(p, str) and (n := normalize_posix_path(p))})
+                for dl, ps in raw_roots.items()
+                if isinstance(dl, str) and isinstance(ps, list)
+            }
+            if isinstance(raw_roots, dict)
+            else {}
+        )
+        self._keep_dirs = {
+            md: {**e, "mp_dir": md}
+            for e in (rt.get("keep_strm_dirs") or ())
+            if isinstance(e, dict) and (md := normalize_posix_path(str(e.get("mp_dir") or "")))
+        }
+        self._jobs = {j.job_id: j for j in self._valid(PendingJob, rt.get("pending_jobs"))}
+        self._att = {a.item_id: a for a in self._valid(AttentionItem, rt.get("attention_items"))}
+        self._release = self._parse_release_state(rt.get("release_local"))
+        self._sub_done = bool(rt.get("subscribe_backfill_done", False))
+        self._ignored_roots = {
+            n for r in (rt.get("ignored_unmatched_roots") or ())
+            if isinstance(r, str) and (n := normalize_posix_path(r))
+        }
+
+    @staticmethod
+    def _parse_release_state(src: Any) -> dict[str, Any]:
+        rl = _default_release_state()
+        if not isinstance(src, dict):
+            return rl
+        rl["confirmed"] = bool(src.get("confirmed", False))
+        cmd = src.get("confirmed_min_days")
+        rl["confirmed_min_days"] = int(cmd) if isinstance(cmd, int) and not isinstance(cmd, bool) and cmd >= 0 else None
+        rl["kept_unit_keys"] = list(dict.fromkeys(str(k) for k in (src.get("kept_unit_keys") or ()) if isinstance(k, str) and k))
+        if isinstance(src.get("small_confirms"), dict):
+            rl["small_confirms"] = {str(k): v for k, v in src["small_confirms"].items() if isinstance(v, dict)}
+        cur = src.get("scan_cursor")
+        if isinstance(cur, dict) and isinstance(cur.get("date"), str) and isinstance(cur.get("id"), int):
+            rl["scan_cursor"] = {"date": cur["date"], "id": int(cur["id"])}
+        lfr = src.get("last_full_reset_at")
+        if isinstance(lfr, (int, float)) and not isinstance(lfr, bool) and lfr >= 0:
+            rl["last_full_reset_at"] = float(lfr)
+        if isinstance(src.get("retry_units"), dict):
+            ru: dict[str, dict[str, str]] = {}
+            for k, v in src["retry_units"].items():
+                if len(ru) >= MAX_RETRY_UNITS:
+                    break
+                if isinstance(v, dict) and isinstance(v.get("retry_at"), str):
+                    entry = {"retry_at": v["retry_at"], "reason": str(v.get("reason") or "")}
+                    if v.get("media_id"):
+                        entry["media_id"] = str(v["media_id"])
+                    if v.get("title"):
+                        entry["title"] = str(v["title"])
+                    ru[str(k)] = entry
+            rl["retry_units"] = ru
+        return rl
+
+    def _load_activity_locked(self, al: dict[str, Any], now: float) -> None:
+        self._recent = deque(self._valid(RecentCleanupActivity, al.get("recent_activities"))[-MAX_LOG_ITEMS:], maxlen=MAX_LOG_ITEMS)
+        self._sub_acts = deque(self._valid(SubscribeBackfillActivity, al.get("subscribe_activities"))[-MAX_LOG_ITEMS:], maxlen=MAX_LOG_ITEMS)
+        rs = al.get("stats") if isinstance(al.get("stats"), dict) else {}
+        since = rs.get("since")
+        self._stats_since = float(since) if isinstance(since, (int, float)) and not isinstance(since, bool) and since > 0 else now
+        self._stats_freed = max(0, int(rs.get("total_freed_bytes") or 0))
+        self._stats_cleaned = max(0, int(rs.get("total_cleaned_count") or 0))
+        keep = _recent_days(now, STATS_RETENTION_DAYS)
+        raw_daily = rs.get("daily")
+        self._stats_daily = (
+            {
+                d: {
+                    "freed_bytes": max(0, int(e.get("freed_bytes") or 0)),
+                    "cleaned_count": max(0, int(e.get("cleaned_count") or 0)),
+                    "added_keys": list(dict.fromkeys(str(k) for k in (e.get("added_keys") or ()) if isinstance(k, str) and k)),
+                }
+                for d, e in raw_daily.items()
+                if isinstance(d, str) and d in keep and isinstance(e, dict)
+            }
+            if isinstance(raw_daily, dict)
+            else {}
+        )
 
     def _release_copy_locked(self) -> dict[str, Any]:
-        return {**self._release, "kept_unit_keys": list(self._release["kept_unit_keys"]), "small_confirms": dict(self._release["small_confirms"]), "scan_cursor": dict(self._release["scan_cursor"]) if self._release["scan_cursor"] else None, "retry_units": {k: dict(v) for k, v in self._release["retry_units"].items()}}
+        return {
+            **self._release,
+            "kept_unit_keys": list(self._release["kept_unit_keys"]),
+            "small_confirms": dict(self._release["small_confirms"]),
+            "scan_cursor": dict(self._release["scan_cursor"]) if self._release["scan_cursor"] else None,
+            "retry_units": {k: dict(v) for k, v in self._release["retry_units"].items()},
+        }
 
     def save_runtime_state(self) -> None:
         with self._lock:
-            payload = {"connection": dict(self._conn), "seen_hooks": [[u, e] for u, e in list(self._seen_hooks)[-MAX_SEEN_HOOKS:]], "downloader_roots": {k: list(v) for k, v in self._dl_roots.items()}, "keep_strm_dirs": list(self._keep_dirs.values()), "pending_jobs": {k: v.model_dump(mode="json") for k, v in self._jobs.items()}, "attention_items": {k: v.model_dump(mode="json") for k, v in self._att.items()}, "release_local": self._release_copy_locked(), "ignored_unmatched_roots": sorted(self._ignored_roots), "subscribe_backfill_done": self._sub_done}
+            payload = {
+                "connection": dict(self._conn),
+                "seen_hooks": [[u, e] for u, e in list(self._seen_hooks)[-MAX_SEEN_HOOKS:]],
+                "downloader_roots": {k: list(v) for k, v in self._dl_roots.items()},
+                "keep_strm_dirs": list(self._keep_dirs.values()),
+                "pending_jobs": {k: v.model_dump(mode="json") for k, v in self._jobs.items()},
+                "attention_items": {k: v.model_dump(mode="json") for k, v in self._att.items()},
+                "release_local": self._release_copy_locked(),
+                "ignored_unmatched_roots": sorted(self._ignored_roots),
+                "subscribe_backfill_done": self._sub_done,
+            }
         self._save_data(DATA_KEY_RUNTIME_STATE, payload)
 
     def save_activity_log(self) -> None:
         with self._lock:
             keep = _recent_days(float(self._clock()), STATS_RETENTION_DAYS)
             self._stats_daily = {d: v for d, v in self._stats_daily.items() if d in keep}
-            payload = {"recent_activities": [a.model_dump(mode="json") for a in self._recent], "subscribe_activities": [a.model_dump(mode="json") for a in self._sub_acts], "stats": {"since": self._stats_since, "total_freed_bytes": self._stats_freed, "total_cleaned_count": self._stats_cleaned, "daily": {k: {**v, "added_keys": list(v["added_keys"])} for k, v in self._stats_daily.items()}}}
+            payload = {
+                "recent_activities": [a.model_dump(mode="json") for a in self._recent],
+                "subscribe_activities": [a.model_dump(mode="json") for a in self._sub_acts],
+                "stats": {
+                    "since": self._stats_since,
+                    "total_freed_bytes": self._stats_freed,
+                    "total_cleaned_count": self._stats_cleaned,
+                    "daily": {k: {**v, "added_keys": list(v["added_keys"])} for k, v in self._stats_daily.items()},
+                },
+            }
         try:
             self._save_data(DATA_KEY_ACTIVITY_LOG, payload)
         except Exception as exc:  # noqa: BLE001
@@ -451,12 +645,22 @@ class StateStore:
 
     def get_connection(self, plugin_key: str) -> CirvelConnectionStatus:
         with self._lock:
-            return CirvelConnectionStatus(connected=self._conn["last_message_at"] is not None, last_message_at=self._conn["last_message_at"], last_server_uuid=self._conn["last_server_uuid"], last_server_name=self._conn["last_server_name"], plugin_key=plugin_key)
+            return CirvelConnectionStatus(
+                connected=self._conn["last_message_at"] is not None,
+                last_message_at=self._conn["last_message_at"],
+                last_server_uuid=self._conn["last_server_uuid"],
+                last_server_name=self._conn["last_server_name"],
+                plugin_key=plugin_key,
+            )
 
     def record_contact(self, server_uuid: Optional[str], server_name: Optional[str], *, force_persist: bool = False) -> None:
         now = float(self._clock())
         with self._lock:
-            changed = self._conn["last_message_at"] is None or (server_uuid and server_uuid != self._conn["last_server_uuid"]) or (server_name and server_name != self._conn["last_server_name"])
+            changed = (
+                self._conn["last_message_at"] is None
+                or (server_uuid and server_uuid != self._conn["last_server_uuid"])
+                or (server_name and server_name != self._conn["last_server_name"])
+            )
             self._conn["last_message_at"] = now
             if server_uuid:
                 self._conn["last_server_uuid"] = server_uuid
@@ -504,6 +708,10 @@ class StateStore:
         with self._lock:
             return dl in self._dl_roots
 
+    def downloader_roots_for(self, dl: str) -> tuple[str, ...]:
+        with self._lock:
+            return tuple(self._dl_roots.get(dl) or ())
+
     def all_downloader_roots(self) -> tuple[str, ...]:
         with self._lock:
             return tuple(sorted({p for ps in self._dl_roots.values() for p in ps}))
@@ -524,15 +732,20 @@ class StateStore:
 
     def list_jobs(self, *, kinds: Optional[frozenset[PendingJobKind]] = None) -> list[PendingJob]:
         with self._lock:
-            return sorted((j.model_copy(deep=True) for j in self._jobs.values() if kinds is None or j.kind in kinds), key=lambda j: j.created_at)
+            return sorted(
+                (j.model_copy(deep=True) for j in self._jobs.values() if kinds is None or j.kind in kinds),
+                key=lambda j: j.created_at,
+            )
 
     def get_job(self, job_id: str) -> Optional[PendingJob]:
         with self._lock:
-            return j.model_copy(deep=True) if (j := self._jobs.get(job_id)) is not None else None
+            j = self._jobs.get(job_id)
+            return j.model_copy(deep=True) if j is not None else None
 
     def put_job(self, job: PendingJob, *, seen_hook: Optional[tuple[str, str]] = None) -> None:
         with self._lock:
-            prev_job, prev_seen = self._jobs.get(job.job_id), (dict(self._seen_hooks) if seen_hook else None)
+            prev_job = self._jobs.get(job.job_id)
+            prev_seen = dict(self._seen_hooks) if seen_hook else None
             self._jobs[job.job_id] = job.model_copy(deep=True)
             if seen_hook:
                 self._seen_hooks[seen_hook] = None
@@ -541,7 +754,10 @@ class StateStore:
             try:
                 self.save_runtime_state()
             except Exception:
-                self._jobs.pop(job.job_id, None) if prev_job is None else self._jobs.__setitem__(job.job_id, prev_job)
+                if prev_job is None:
+                    self._jobs.pop(job.job_id, None)
+                else:
+                    self._jobs[job.job_id] = prev_job
                 if prev_seen is not None:
                     self._seen_hooks = prev_seen
                 raise
@@ -559,7 +775,8 @@ class StateStore:
             if (target := self._jobs.get(tid)) is None:
                 return None
             for jid, j in list(self._jobs.items()):
-                if jid == tid or (target.group_key and j.group_key == target.group_key and j.last_reason == target.last_reason):
+                same_group = bool(target.group_key and j.group_key == target.group_key and j.last_reason == target.last_reason)
+                if jid == tid or same_group:
                     self._jobs[jid] = j.model_copy(update={"retry_after": 0.0, "manual_retry_only": False})
             updated = self._jobs[tid].model_copy(deep=True)
         self.save_runtime_state()
@@ -569,7 +786,11 @@ class StateStore:
         raw, tid, changed = task_id.strip(), task_id.strip().removeprefix("task:"), False
         with self._lock:
             if (target := self._jobs.get(tid)) is not None:
-                for jid in [k for k, v in self._jobs.items() if k == tid or (target.group_key and v.group_key == target.group_key and v.last_reason == target.last_reason)]:
+                matching = [
+                    k for k, v in self._jobs.items()
+                    if k == tid or (target.group_key and v.group_key == target.group_key and v.last_reason == target.last_reason)
+                ]
+                for jid in matching:
                     self._jobs.pop(jid, None)
                     changed = True
             changed = (self._att.pop(raw, None) is not None) or changed
@@ -583,7 +804,8 @@ class StateStore:
     def add_attention(self, item: AttentionItem) -> None:
         def _mut() -> None:
             self._att[item.item_id] = item
-            for stale in sorted(self._att.values(), key=lambda x: x.created_at)[: max(0, len(self._att) - MAX_ATTENTION_ITEMS)]:
+            excess = max(0, len(self._att) - MAX_ATTENTION_ITEMS)
+            for stale in sorted(self._att.values(), key=lambda x: x.created_at)[:excess]:
                 self._att.pop(stale.item_id, None)
         self._save_rt_after(_mut)
 
@@ -596,11 +818,18 @@ class StateStore:
 
     def get_attention(self, item_id: str) -> Optional[AttentionItem]:
         with self._lock:
-            return it.model_copy(deep=True) if (it := self._att.get(item_id.strip())) is not None else None
+            it = self._att.get(item_id.strip())
+            return it.model_copy(deep=True) if it is not None else None
 
     def list_attention(self, *, prefix: Optional[str] = None, exclude_prefixes: Sequence[str] = ()) -> list[AttentionItem]:
         with self._lock:
-            return sorted((a.model_copy(deep=True) for a in self._att.values() if (prefix is None or a.item_id.startswith(prefix)) and not any(a.item_id.startswith(ep) for ep in exclude_prefixes)), key=lambda a: a.created_at, reverse=True)
+            items = [
+                a.model_copy(deep=True)
+                for a in self._att.values()
+                if (prefix is None or a.item_id.startswith(prefix))
+                and not any(a.item_id.startswith(ep) for ep in exclude_prefixes)
+            ]
+            return sorted(items, key=lambda a: a.created_at, reverse=True)
 
     def get_release_state(self) -> dict[str, Any]:
         with self._lock:
@@ -608,6 +837,16 @@ class StateStore:
 
     def update_release_state(self, mutator: Callable[[dict[str, Any]], Any]) -> Any:
         return self._save_rt_after(lambda: mutator(self._release))
+
+    def pop_release_retry_unit(self, key: str) -> bool:
+        """仅当 retry_units 中实际存在该键时才移除并写盘，避免空删写放大。"""
+        with self._lock:
+            ru = self._release.get("retry_units")
+            if not isinstance(ru, dict) or key not in ru:
+                return False
+            ru.pop(key, None)
+        self.save_runtime_state()
+        return True
 
     def is_root_ignored(self, root: str) -> bool:
         with self._lock:
@@ -637,13 +876,18 @@ class StateStore:
         return self._stats_daily.setdefault(_day_key(now), {"freed_bytes": 0, "cleaned_count": 0, "added_keys": []})
 
     def add_recent(self, activity: RecentCleanupActivity) -> bool:
-        merge_req, merge_win = activity.activity_id.startswith("req:"), activity.activity_id.startswith(("hash:", "win:"))
+        merge_req = activity.activity_id.startswith("req:")
+        merge_win = activity.activity_id.startswith(("hash:", "win:"))
         with self._lock:
-            if activity.activity_id.startswith(("ingest:", "alert:", "delcard:")) and any(i.activity_id == activity.activity_id for i in self._recent):
+            if activity.activity_id.startswith(("ingest:", "alert:", "delcard:")) and any(
+                i.activity_id == activity.activity_id for i in self._recent
+            ):
                 return False
             existing, kept = None, []
             for item in self._recent:
-                if item.activity_id == activity.activity_id and (merge_req or (merge_win and abs(activity.completed_at - item.completed_at) <= _HIST_MERGE_WIN)):
+                same_id = item.activity_id == activity.activity_id
+                in_win = merge_win and abs(activity.completed_at - item.completed_at) <= _HIST_MERGE_WIN
+                if same_id and (merge_req or in_win):
                     existing = item
                 else:
                     kept.append(item)
@@ -652,12 +896,20 @@ class StateStore:
             self._recent = deque(kept[-MAX_LOG_ITEMS:], maxlen=MAX_LOG_ITEMS)
             if final.kind in {"plex_delete", "history_source_cleanup", "cloud_delete", "release_local"}:
                 fd = max(0, final.freed_bytes - (existing.freed_bytes if existing else 0))
-                eff = lambda a: bool(a.deleted_files or a.removed_torrents or a.kept_torrents or a.removed_dirs or a.deleted_history_count or any("已从 Plex 移除 STRM 版本" in n for n in a.kept_notes))
-                cd = int(eff(final) and not (existing and eff(existing)))
+
+                def _eff(a: RecentCleanupActivity) -> bool:
+                    return bool(
+                        a.deleted_files or a.removed_torrents or a.kept_torrents or a.removed_dirs
+                        or a.deleted_history_count or any("已从 Plex 移除 STRM 版本" in n for n in a.kept_notes)
+                    )
+
+                cd = int(_eff(final) and not (existing and _eff(existing)))
                 if fd or cd:
                     b = self._bucket_locked(float(self._clock()))
-                    b["freed_bytes"], b["cleaned_count"] = b["freed_bytes"] + fd, b["cleaned_count"] + cd
-                    self._stats_freed, self._stats_cleaned = self._stats_freed + fd, self._stats_cleaned + cd
+                    b["freed_bytes"] += fd
+                    b["cleaned_count"] += cd
+                    self._stats_freed += fd
+                    self._stats_cleaned += cd
         self.save_activity_log()
         return True
 
@@ -686,4 +938,11 @@ class StateStore:
         with self._lock:
             wd = _recent_days(float(self._clock()), STATS_WINDOW_DAYS)
             wb = [b for d, b in self._stats_daily.items() if d in wd]
-            return CirvelStatsStatus(week_added_titles=len({k for b in wb for k in b["added_keys"]}), week_freed_bytes=sum(b["freed_bytes"] for b in wb), week_cleaned_count=sum(b["cleaned_count"] for b in wb), total_freed_bytes=self._stats_freed, total_cleaned_count=self._stats_cleaned, since=self._stats_since)
+            return CirvelStatsStatus(
+                week_added_titles=len({k for b in wb for k in b["added_keys"]}),
+                week_freed_bytes=sum(b["freed_bytes"] for b in wb),
+                week_cleaned_count=sum(b["cleaned_count"] for b in wb),
+                total_freed_bytes=self._stats_freed,
+                total_cleaned_count=self._stats_cleaned,
+                since=self._stats_since,
+            )

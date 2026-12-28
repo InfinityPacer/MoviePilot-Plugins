@@ -238,3 +238,77 @@ def test_cloud_mapping_preview_and_refuse_directory_delete() -> None:
         assert False, "不应允许删除文件夹"
     except Exception as exc:
         assert "文件夹" in str(exc)
+
+
+def test_cloud_301_episode_long_show_and_over_500_transfers_retransfer_guard(tmp_path: Path) -> None:
+    """
+    回归：
+    1. 301 集长剧无映射走整理记录分支删第 1 集，不被 200 条截断，精准删除对应网盘视频；
+    2. 延后重试的网盘删除：期间新增超过 500 条其他整理记录后第 506 条重整理了同一文件，
+       即使事件缺少 GUID 也能经游标分页查全，绝不误删新网盘视频。
+    """
+    clock = FakeClock(1766700000.0)
+    old_ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(clock.now - 3600))
+    chain = _FakeCloudChain({
+        ("115", "/cloud/tv/LongAnime/Season 01/LongAnime.S01E001.mkv"): FileItem(
+            storage="115", type="file", path="/cloud/tv/LongAnime/Season 01/LongAnime.S01E001.mkv", name="LongAnime.S01E001.mkv", size=3000,
+        ),
+        ("115", "/cloud/movies/ReAdded (2023)/ReAdded.mkv"): FileItem(
+            storage="115", type="file", path="/cloud/movies/ReAdded (2023)/ReAdded.mkv", name="ReAdded.mkv", size=4000,
+        ),
+    })
+    storage = CloudStorage(chain_factory=lambda: chain, helper_factory=_FakeStorageHelper)
+    api, _ = make_test_plex_api(lambda *a: (200, {}))
+    data: dict[str, Any] = {}
+    store = StateStore(get_data=data.get, save_data=data.__setitem__, clock=clock)
+    mgr = CloudCleaner(store=store, plex_api=api, servers_provider=lambda: ([], {}), storage=storage, clock=clock)
+
+    # 1. 301 集长剧，第 1 集 id 最小 -> 无映射走整理记录分支应精准匹配并删除第 1 集
+    for ep_no in range(1, 302):
+        insert_transfer_row(
+            src=str(tmp_path / f"la_ep{ep_no:03d}.mkv"),
+            dest=f"/cloud/tv/LongAnime/Season 01/LongAnime.S01E{ep_no:03d}.mkv",
+            dest_storage="115", type="电视剧", title="LongAnime", year="2010",
+            media_source="themoviedb", media_id="30199", seasons="S01", episodes=f"E{ep_no:03d}",
+            date=old_ts,
+        )
+    mgr.configure(delete_enabled=True, strm_remove_enabled=False, raw_mappings=[])
+    ev_301 = IntegrationEvent(
+        event_id="ev-cloud-301", type="media.deleted", time=int(clock.now),
+        item=IntegrationEventItem(type="episode", show_title="LongAnime", year=2010, season=1, episode=1, guids=["tmdb://30199"]),
+        deleted_parts=[IntegrationEventPart(path="/strm_unmapped/LongAnime/Season 01/LongAnime.S01E001.strm", kind="strm", size=3000)],
+    )
+    for j in mgr.build_forward_delete_jobs("id:s1", ev_301):
+        store.put_job(j)
+    mgr.process_due_jobs()
+    assert len(chain.deleted_items) == 1
+    assert chain.deleted_items[0].path == "/cloud/tv/LongAnime/Season 01/LongAnime.S01E001.mkv"
+
+    # 2. 延后重试场景：事件时间后插入 505 条其他影片 + 第 506 条重整理 ReAdded.mkv（事件无 GUID，强测分页查全）
+    for i in range(505):
+        t_other = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(clock.now + 10 + i))
+        insert_transfer_row(
+            src=str(tmp_path / f"other_{i}.mkv"),
+            dest=f"/cloud/movies/Other{i}/Other{i}.mkv",
+            dest_storage="115", title=f"Other{i}", year="2023",
+            media_source="themoviedb", media_id=str(85000 + i), date=t_other,
+        )
+    t_readded = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(clock.now + 600))
+    insert_transfer_row(
+        src=str(tmp_path / "readded_new.mkv"),
+        dest="/cloud/movies/ReAdded (2023)/ReAdded.mkv",
+        dest_storage="115", title="ReAdded", year="2023",
+        media_source="themoviedb", media_id="99506", date=t_readded,
+    )
+    mgr.configure(delete_enabled=True, strm_remove_enabled=False, raw_mappings=[{"plex_prefix": "/strm/movies", "storage": "115", "cloud_prefix": "/cloud/movies"}])
+    ev_re = IntegrationEvent(
+        event_id="ev-readded", type="media.deleted", time=int(clock.now),
+        item=IntegrationEventItem(type="movie", title="", year=2023, guids=[]),
+        deleted_parts=[IntegrationEventPart(path="/strm/movies/ReAdded (2023)/ReAdded.mkv.strm", kind="strm", size=4000)],
+    )
+    for j in mgr.build_forward_delete_jobs("id:s1", ev_re):
+        store.put_job(j)
+    mgr.process_due_jobs()
+    # 绝不可误删第 506 条重整理的新网盘视频！
+    assert len(chain.deleted_items) == 1
+    assert ("115", "/cloud/movies/ReAdded (2023)/ReAdded.mkv") in chain.files

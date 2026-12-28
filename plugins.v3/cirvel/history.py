@@ -8,7 +8,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -24,12 +24,27 @@ from .store import fold_name, is_local_storage, normalize_posix_path, parse_plex
 
 _TH = table(
     "transferhistory",
-    column("id", Integer), column("src", String), column("src_storage", String), column("src_fileitem", JSON),
-    column("dest", String), column("dest_storage", String), column("dest_fileitem", JSON),
-    column("mode", String), column("type", String), column("category", String),
-    column("title", String), column("year", String), column("media_source", String), column("media_id", String),
-    column("seasons", String), column("episodes", String), column("image", String),
-    column("downloader", String), column("download_hash", String), column("status", Boolean), column("date", String),
+    column("id", Integer),
+    column("src", String),
+    column("src_storage", String),
+    column("src_fileitem", JSON),
+    column("dest", String),
+    column("dest_storage", String),
+    column("dest_fileitem", JSON),
+    column("mode", String),
+    column("type", String),
+    column("category", String),
+    column("title", String),
+    column("year", String),
+    column("media_source", String),
+    column("media_id", String),
+    column("seasons", String),
+    column("episodes", String),
+    column("image", String),
+    column("downloader", String),
+    column("download_hash", String),
+    column("status", Boolean),
+    column("date", String),
 )
 _COLS = tuple(_TH.c)
 
@@ -73,13 +88,16 @@ def dedup_latest_by_dest(rows: Sequence[TransferRow]) -> list[TransferRow]:
     """同一目标路径存在多次成功整理（洗版/重整）时，仅保留最新主键记录。"""
     latest: dict[tuple[str, str], TransferRow] = {}
     for r in rows:
-        key = ("local" if is_local_storage(r.dest_storage) else str(r.dest_storage or "").strip(), fold_name(normalize_posix_path(str(r.dest or ""))))
+        st_key = "local" if is_local_storage(r.dest_storage) else str(r.dest_storage or "").strip()
+        key = (st_key, fold_name(normalize_posix_path(str(r.dest or ""))))
         if key not in latest or r.id > latest[key].id:
             latest[key] = r
     return list(latest.values())
 
 
-def build_local_transfer_page_stmt(*, cursor: Optional[tuple[str, int]] = None, cutoff_date: Optional[str] = None, limit: int = 200) -> Any:
+def build_local_transfer_page_stmt(
+    *, cursor: Optional[tuple[str, int]] = None, cutoff_date: Optional[str] = None, limit: int = 200,
+) -> Any:
     conds: list[Any] = [_TH.c.status.is_(True), _local_dest_cond(), _TH.c.date.is_not(None)]
     if cutoff_date is not None:
         conds.append(_TH.c.date <= cutoff_date)
@@ -88,7 +106,9 @@ def build_local_transfer_page_stmt(*, cursor: Optional[tuple[str, int]] = None, 
     return select(*_COLS).where(*conds).order_by(_TH.c.date.asc(), _TH.c.id.asc()).limit(max(1, int(limit)))
 
 
-def fetch_local_transfer_page(*, cursor: Optional[tuple[str, int]] = None, cutoff_date: Optional[str] = None, limit: int = 200) -> list[TransferRow]:
+def fetch_local_transfer_page(
+    *, cursor: Optional[tuple[str, int]] = None, cutoff_date: Optional[str] = None, limit: int = 200,
+) -> list[TransferRow]:
     """按 (date, id) 复合游标升序分页读取本地成功整理记录。"""
     stmt = build_local_transfer_page_stmt(cursor=cursor, cutoff_date=cutoff_date, limit=limit)
     return run_sync_transaction(lambda s: [_to_row(r) for r in s.execute(stmt).all()])
@@ -136,20 +156,40 @@ def fetch_transfers_by_dest(dest: str) -> list[TransferRow]:
     return run_sync_transaction(lambda s: [_to_row(r) for r in s.execute(stmt).all()])
 
 
-def build_transfers_after_date_stmt(cutoff_date: str, *, limit: int = 500) -> Any:
-    """按 date > cutoff_date 走 ix_transferhistory_date_id，避免按无索引 dest 扫全表。"""
-    return select(*_COLS).where(_TH.c.date > cutoff_date).order_by(_TH.c.date.asc(), _TH.c.id.asc()).limit(max(1, int(limit)))
+def build_transfers_after_date_stmt(
+    cutoff_date: str, *, cursor: Optional[tuple[str, int]] = None, limit: int = 500,
+) -> Any:
+    """按 date > cutoff_date 与 (date, id) 游标走 ix_transferhistory_date_id，支持分页取全。"""
+    conds: list[Any] = [_TH.c.date > cutoff_date]
+    if cursor is not None:
+        conds.append(tuple_(_TH.c.date, _TH.c.id) > (cursor[0], int(cursor[1])))
+    return select(*_COLS).where(*conds).order_by(_TH.c.date.asc(), _TH.c.id.asc()).limit(max(1, int(limit)))
 
 
-def fetch_transfers_after_date(cutoff_date: str, *, limit: int = 500) -> list[TransferRow]:
+def iter_transfers_after_date(cutoff_date: str, *, page_size: int = 500) -> Iterator[TransferRow]:
+    """按 (date, id) 游标分页读取 cutoff_date 之后全部成功整理记录，不设 500 条硬截断。"""
     if not (cutoff_date or "").strip():
-        return []
-    stmt = build_transfers_after_date_stmt(cutoff_date, limit=limit)
-    rows = run_sync_transaction(lambda s: [_to_row(r) for r in s.execute(stmt).all()])
-    return [r for r in rows if r.status is True]
+        return
+    cursor: Optional[tuple[str, int]] = None
+    step = max(1, int(page_size))
+    while True:
+        stmt = build_transfers_after_date_stmt(cutoff_date, cursor=cursor, limit=step)
+        page = run_sync_transaction(lambda s: [_to_row(r) for r in s.execute(stmt).all()])
+        if not page:
+            break
+        for row in page:
+            if row.status is True:
+                yield row
+        last = page[-1]
+        if last.date is None or len(page) < step:
+            break
+        cursor = (str(last.date), int(last.id))
 
 
-def build_transfers_by_identity_stmt(*, media_source: Optional[str] = None, media_id: Optional[str] = None, title: Optional[str] = None, year: Optional[str] = None, limit: int = 2000) -> Any:
+def build_transfers_by_identity_stmt(
+    *, media_source: Optional[str] = None, media_id: Optional[str] = None,
+    title: Optional[str] = None, year: Optional[str] = None, limit: Optional[int] = None,
+) -> Any:
     """只按索引列 media_source+media_id 或 title 查询，避免 SQLite 误选 status_date 索引。"""
     if media_source and media_id:
         conds: list[Any] = [_TH.c.media_source == str(media_source), _TH.c.media_id == str(media_id)]
@@ -159,16 +199,23 @@ def build_transfers_by_identity_stmt(*, media_source: Optional[str] = None, medi
             conds.append(_TH.c.year == str(year))
     else:
         raise ValueError("missing identity")
-    return select(*_COLS).where(*conds).order_by(_TH.c.id.desc()).limit(max(1, int(limit)))
+    stmt = select(*_COLS).where(*conds).order_by(_TH.c.id.desc())
+    if limit is not None and int(limit) > 0:
+        stmt = stmt.limit(int(limit))
+    return stmt
 
 
 def fetch_transfers_by_identity(
     *, media_source: Optional[str] = None, media_id: Optional[str] = None, title: Optional[str] = None,
-    year: Optional[str] = None, dest_local_only: bool = False, dest_cloud_only: bool = False, limit: int = 200,
+    year: Optional[str] = None, dest_local_only: bool = False, dest_cloud_only: bool = False,
+    limit: Optional[int] = None,
 ) -> list[TransferRow]:
+    """按作品身份或片名取全匹配成功记录，不因超过 200 集截断长剧旧集。"""
     if not ((media_source and media_id) or title):
         return []
-    stmt = build_transfers_by_identity_stmt(media_source=media_source, media_id=media_id, title=title, year=year, limit=max(2000, int(limit)))
+    stmt = build_transfers_by_identity_stmt(
+        media_source=media_source, media_id=media_id, title=title, year=year, limit=None,
+    )
     rows = run_sync_transaction(lambda s: [_to_row(r) for r in s.execute(stmt).all()])
     out = [
         r for r in rows
@@ -176,7 +223,7 @@ def fetch_transfers_by_identity(
         and (not dest_local_only or is_local_storage(r.dest_storage))
         and (not dest_cloud_only or not is_local_storage(r.dest_storage))
     ]
-    return out[: max(1, int(limit))]
+    return out[: int(limit)] if (limit is not None and int(limit) > 0) else out
 
 
 def fetch_transfers_by_guids(
@@ -186,24 +233,71 @@ def fetch_transfers_by_guids(
     """按 Plex GUID 列表或标题索引查询成功整理记录并去重。"""
     rows, seen = [], set()
     tid, iid, tvdb = parse_plex_guids(guids)
-    for src, mid in ((MediaSource.TMDB.value, str(tid) if tid else None), (MediaSource.IMDb.value, iid), (MediaSource.TVDB.value, tvdb)):
-        if mid:
-            for r in fetch_transfers_by_identity(media_source=src, media_id=mid, dest_local_only=dest_local_only, dest_cloud_only=dest_cloud_only):
-                if r.id not in seen:
-                    seen.add(r.id)
-                    rows.append(r)
+    identities = (
+        (MediaSource.TMDB.value, str(tid) if tid else None),
+        (MediaSource.IMDb.value, iid),
+        (MediaSource.TVDB.value, tvdb),
+    )
+    for src, mid in identities:
+        if not mid:
+            continue
+        for r in fetch_transfers_by_identity(
+            media_source=src, media_id=mid, dest_local_only=dest_local_only, dest_cloud_only=dest_cloud_only,
+        ):
+            if r.id not in seen:
+                seen.add(r.id)
+                rows.append(r)
     if not rows and title:
-        rows = fetch_transfers_by_identity(title=title, year=year, dest_local_only=dest_local_only, dest_cloud_only=dest_cloud_only)
+        rows = fetch_transfers_by_identity(
+            title=title, year=year, dest_local_only=dest_local_only, dest_cloud_only=dest_cloud_only,
+        )
         if not rows and year:
-            rows = fetch_transfers_by_identity(title=title, dest_local_only=dest_local_only, dest_cloud_only=dest_cloud_only)
+            rows = fetch_transfers_by_identity(
+                title=title, dest_local_only=dest_local_only, dest_cloud_only=dest_cloud_only,
+            )
     return rows
 
 
+def is_latest_local_for_dest(rec: TransferRow) -> bool:
+    """确认 rec 是同 dest 路径下最新的一条成功本地整理记录，防止洗版后旧记录误删新版本。"""
+    dest_norm = normalize_posix_path(str(rec.dest or ""))
+    if not dest_norm:
+        return False
+    dest_fold = fold_name(dest_norm)
+    peers: list[TransferRow] = []
+    if rec.media_source and rec.media_id:
+        peers = fetch_transfers_by_identity(
+            media_source=rec.media_source, media_id=rec.media_id, dest_local_only=True,
+        )
+    elif rec.title:
+        peers = fetch_transfers_by_identity(
+            title=rec.title, year=rec.year, dest_local_only=True,
+        )
+    else:
+        peers = [r for r in fetch_transfers_by_dest(dest_norm) if is_local_storage(r.dest_storage)]
+    if not any(r.id == rec.id for r in peers):
+        # 兜底：若按身份查不到自身（如历史标题曾改名），再按 dest 核对是否已有更新的记录
+        peers = [*peers, *(r for r in fetch_transfers_by_dest(dest_norm) if is_local_storage(r.dest_storage))]
+    return not any(
+        r.id > rec.id and fold_name(normalize_posix_path(str(r.dest or ""))) == dest_fold
+        for r in peers
+    )
+
+
 def fetch_local_tv_tmdb_page(*, after_id: int = 0, limit: int = 500) -> list[TransferRow]:
-    stmt = select(*_COLS).where(
-        _TH.c.status.is_(True), _TH.c.type == MediaType.TV.value, _TH.c.media_source == MediaSource.TMDB.value,
-        _TH.c.media_id.is_not(None), _local_dest_cond(), _TH.c.id > int(after_id),
-    ).order_by(_TH.c.id.asc()).limit(max(1, int(limit)))
+    stmt = (
+        select(*_COLS)
+        .where(
+            _TH.c.status.is_(True),
+            _TH.c.type == MediaType.TV.value,
+            _TH.c.media_source == MediaSource.TMDB.value,
+            _TH.c.media_id.is_not(None),
+            _local_dest_cond(),
+            _TH.c.id > int(after_id),
+        )
+        .order_by(_TH.c.id.asc())
+        .limit(max(1, int(limit)))
+    )
     return run_sync_transaction(lambda s: [_to_row(r) for r in s.execute(stmt).all()])
 
 

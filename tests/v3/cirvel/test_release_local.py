@@ -345,13 +345,16 @@ def test_50_episode_pack_single_eval_250_deleted_skip_preview_error_recovery_and
     )
     rel.configure(enabled=True, min_seeding_days=7)
 
-    # A. 预览构建抛异常 -> 立即退出 building，绝不卡死
+    # A. 预览构建抛异常 -> 缓存 30s 错误态，下次 get_preview 直接抛 ValueError（不重返 building）
     p_start = rel.get_preview(min_seeding_days=7)
     assert p_start.state == "building"
     rel.build_preview_snapshot(7)
-    assert rel._preview.state != "building", "预览异常后必须退出 building 状态"
+    assert rel._preview.state == "error"
+    with pytest.raises(ValueError, match="transient server failure"):
+        rel.get_preview(min_seeding_days=7)
 
-    # B. 恢复后预览：50 集整季包 _eval_group 仅评估 1 轮，skipped_notes 汇总 BadPlex 错误，翻页保留 seeding_groups
+    # B. 过 30s 缓存期后恢复预览：50 集整季包仅评估 1 轮，skipped_notes 含 BadPlex，翻页保留 seeding_groups
+    clock.advance(31.0)
     boom[0] = False
     pack_eval_count = [0]
     orig_eval = rel._eval_group
@@ -384,12 +387,22 @@ def test_50_episode_pack_single_eval_250_deleted_skip_preview_error_recovery_and
     restored_cnt, _ = rel.restore_kept(["movie:themoviedb:70252"])
     assert restored_cnt == 1 and rel._preview.state == "idle", "restore_kept 后必须立即失效预览缓存"
 
-    # D. run_cycle：50 集包仅评估 1 轮且 retry_units 仅占 1 槽；连续翻页越过 250 条已删旧记录直接释放第 251/252 条！
+    # D. run_cycle：50 集包仅评估 1 轮且 no_strm 不占 retry_units；连续翻页越过 250 条已删旧记录直接释放第 251/252 条，且按页落盘！
     pack_eval_count[0] = 0
+    rt_writes = [0]
+    orig_save_rt = store.save_runtime_state
+
+    def _spy_save_rt() -> None:
+        rt_writes[0] += 1
+        orig_save_rt()
+
+    store.save_runtime_state = _spy_save_rt  # type: ignore[method-assign]
     rel.run_cycle(trigger="manual")
     assert pack_eval_count[0] == 1, f"50 集整季包 run_cycle 应仅评估 1 轮，实际 {pack_eval_count[0]}"
-    assert len(store.get_release_state()["retry_units"]) == 1, "50 集整季包在 retry_units 只应占 1 槽"
+    assert len(store.get_release_state()["retry_units"]) == 0, "no_strm 不应占用 retry_units"
     assert not f251.exists() and not f252.exists(), "单轮应连续越过 250 条 skip_permanent 并直接释放第 251/252 条"
+    # 300+ 行扫描 + 2 次释放 Phase 1 落盘，按页批量落盘总写盘次数远小于行数（<= 20，绝非 300+）
+    assert rt_writes[0] <= 20, f"游标应按页批量落盘，实际写盘 {rt_writes[0]} 次"
 
 
 def test_401_admin_required_online_token_self_healing_without_restart(tmp_path: Path) -> None:
@@ -642,7 +655,7 @@ def test_release_multi_episode_same_strm_size_dedup_and_targeted_library_new(tmp
     rel.run_cycle(trigger="scheduled")
     assert multi_file.exists() and checked_pairs == []
 
-    # 发 DoubleEp 的 library.new -> 仅唤醒 DoubleEp，无关 OtherShow 的 retry_at 不变！
+    # 模拟 library.new 到达：按外部编号查整理记录将 DoubleEp 入队复查，无关 OtherShow 不受影响
     before_other = store.get_release_state()["retry_units"]["h:999999"]["retry_at"]
     ep2_has_strm[0] = True
     rel.notify_library_new({"Extra": {"guids": ["tmdb://9001"]}, "Metadata": {"grandparentTitle": "DoubleEp"}})
@@ -650,10 +663,273 @@ def test_release_multi_episode_same_strm_size_dedup_and_targeted_library_new(tmp
 
     rel.run_cycle(trigger="scheduled")
     assert (201, 101) in checked_pairs and (202, 102) in checked_pairs
-    # 因同 STRM 路径去重后总网盘大小为 2500 < 4000 -> 正确进入 small_confirms 而非绕过！
     assert multi_file.exists()
     assert len(rel.get_status().small_confirm_items) == 1
     assert rel.get_status().small_confirm_items[0].cloud_size == 2500
+
+
+def test_release_offline_roots_overlap_vs_unrelated_upgrade_guard_subtitle_pack_and_phase2_retry(tmp_path: Path) -> None:
+    """
+    综合回归：
+    1. 离线下载器按 downloader_roots 重叠判断：共用目录根退避 600s 护 H&R，无关目录根不挡住在线正常释放；
+    2. 洗版同 dest（旧 30 天 + 新 1 天带 H&R）绝不删新版本文件；
+    3. 带 .srt 外挂字幕整理记录的种子正常释放并在 Phase 2 一并清字幕整理记录；
+    4. 整季包删掉代表集后，通过 hash:<hash> 键其余集仍能正常释放，且预览排除含保留项的整季包；
+    5. Phase 2 若 Phase 1 本地文件未删成则补删，失败退避 600s 并出现在 cleanup.get_status() 待处理列表。
+    """
+    clock = FakeClock(1766700000.0)
+    d30 = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(clock.now - 30 * 86400))
+    d10 = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(clock.now - 10 * 86400))
+    d1 = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(clock.now - 1 * 86400))
+
+    shared_root = tmp_path / "downloads" / "shared"
+    other_root = tmp_path / "downloads" / "unrelated"
+    media_root = tmp_path / "media"
+
+    # A. 洗版同 dest：旧 30 天记录 + 新 1 天 H&R 记录
+    up_dl_old = shared_root / "Up_Old"
+    up_dl_new = shared_root / "Up_New"
+    up_media = media_root / "UpFilm (2020)"
+    for d in (up_dl_old, up_dl_new, up_media, other_root):
+        d.mkdir(parents=True)
+    up_src_new = up_dl_new / "UpFilm.mkv"
+    up_dest = up_media / "UpFilm.mkv"
+    up_src_new.write_bytes(b"N" * 4000)
+    up_dest.write_bytes(b"N" * 4000)
+    st_up = os.lstat(up_src_new)
+    insert_transfer_row(src=str(up_dl_old / "UpFilm.mkv"), dest=str(up_dest), dest_storage="local", mode="move", title="UpFilm", year="2020", media_source="themoviedb", media_id="61001", date=d30)
+    insert_transfer_row(src=str(up_src_new), dest=str(up_dest), dest_storage="local", mode="link", title="UpFilm", year="2020", media_source="themoviedb", media_id="61001", date=d1, src_fileitem={"size": st_up.st_size, "fileid": f"{st_up.st_dev}:{st_up.st_ino}"}, downloader="QB_On", download_hash="up_hr")
+
+    # B. 带 .srt 外挂字幕的电影（验证同目录离线下载器挡住 vs 无关目录离线下载器放行 + Phase 2 清字幕记录）
+    sub_dl = shared_root / "SubMovie"
+    sub_media = media_root / "SubMovie (2021)"
+    sub_dl.mkdir(parents=True)
+    sub_media.mkdir(parents=True)
+    sub_src_vid = sub_dl / "SubMovie.mkv"
+    sub_src_srt = sub_dl / "SubMovie.chs.srt"
+    sub_dest_vid = sub_media / "SubMovie.mkv"
+    sub_dest_srt = sub_media / "SubMovie.chs.srt"
+    sub_src_vid.write_bytes(b"S" * 4096)
+    sub_src_srt.write_bytes(b"1\n00:00:01,000 --> 00:00:02,000\nsub\n")
+    sub_dest_vid.write_bytes(b"S" * 4096)
+    sub_dest_srt.write_bytes(b"1\n00:00:01,000 --> 00:00:02,000\nsub\n")
+    st_sub = os.lstat(sub_src_vid)
+    hid_sub_vid = insert_transfer_row(src=str(sub_src_vid), dest=str(sub_dest_vid), dest_storage="local", title="SubMovie", year="2021", media_source="themoviedb", media_id="61002", date=d10, src_fileitem={"size": st_sub.st_size, "fileid": f"{st_sub.st_dev}:{st_sub.st_ino}"}, downloader="QB_On", download_hash="sub_h1")
+    hid_sub_srt = insert_transfer_row(src=str(sub_src_srt), dest=str(sub_dest_srt), dest_storage="local", title="SubMovie", year="2021", media_source="themoviedb", media_id="61002", date=d10, downloader="QB_On", download_hash="sub_h1")
+
+    # C. 2 集整季包（代表集 E01 被删后，剩余 E02 仍经 hash:pack2 正常释放；且任一集在 kept 中时不进预览）
+    pk_dl = shared_root / "TwoPack"
+    pk_media = media_root / "TwoShow" / "Season 01"
+    pk_dl.mkdir(parents=True)
+    pk_media.mkdir(parents=True)
+    e1_src, e2_src = pk_dl / "S01E01.mkv", pk_dl / "S01E02.mkv"
+    e1_dst, e2_dst = pk_media / "S01E01.mkv", pk_media / "S01E02.mkv"
+    for f in (e1_src, e2_src, e1_dst, e2_dst):
+        f.write_bytes(b"T" * 3000)
+    st_e1, st_e2 = os.lstat(e1_src), os.lstat(e2_src)
+    hid_e1 = insert_transfer_row(src=str(e1_src), dest=str(e1_dst), dest_storage="local", type="电视剧", title="TwoShow", year="2022", media_source="themoviedb", media_id="61003", seasons="S01", episodes="E01", date=d10, src_fileitem={"size": st_e1.st_size, "fileid": f"{st_e1.st_dev}:{st_e1.st_ino}"}, downloader="QB_On", download_hash="pack2")
+    insert_transfer_row(src=str(e2_src), dest=str(e2_dst), dest_storage="local", type="电视剧", title="TwoShow", year="2022", media_source="themoviedb", media_id="61003", seasons="S01", episodes="E02", date=d10, src_fileitem={"size": st_e2.st_size, "fileid": f"{st_e2.st_dev}:{st_e2.st_ino}"}, downloader="QB_On", download_hash="pack2")
+
+    sub_detached = [False]
+    pack_playing = [True]
+
+    def handler(method: str, host: str, path: str, headers: dict, query: dict, body: Any):
+        if path == "/status/sessions":
+            return 200, {"MediaContainer": {"Metadata": ([{"ratingKey": "931"}] if pack_playing[0] else [])}}
+        if path == "/cirvel/api/v1/strm/check":
+            return 200, {"status": "usable", "size": 5000}
+        if path == "/library/sections/1/refresh" or path == "/library/sections/2/refresh":
+            return 200, {}
+        if path == "/library/sections/1/all":
+            g, rid = query.get("guid"), query.get("id")
+            if g == "tmdb://61001" or rid == "910":
+                return 200, {"MediaContainer": {"totalSize": 1, "Metadata": [{"ratingKey": "910", "title": "UpFilm", "year": 2020, "Guid": [{"id": "tmdb://61001"}], "Media": [{"id": 1, "Part": [{"id": 9101, "file": str(up_dest), "size": 4000}]}, {"id": 2, "Part": [{"id": 9102, "file": "/strm/UpFilm.strm", "size": 5000}]}]}]}}
+            if g == "tmdb://61002" or rid == "920":
+                ml = [{"id": 4, "Part": [{"id": 9202, "file": "/strm/SubMovie.strm", "size": 5000}]}]
+                if not sub_detached[0]:
+                    ml.insert(0, {"id": 3, "Part": [{"id": 9201, "file": str(sub_dest_vid), "size": 4096}]})
+                return 200, {"MediaContainer": {"totalSize": 1, "Metadata": [{"ratingKey": "920", "title": "SubMovie", "year": 2021, "Guid": [{"id": "tmdb://61002"}], "Media": ml}]}}
+        if path == "/library/sections/2/all":
+            if query.get("type") == "2" and query.get("guid") == "tmdb://61003":
+                return 200, {"MediaContainer": {"totalSize": 1, "Metadata": [{"ratingKey": "930", "title": "TwoShow", "year": 2022, "Guid": [{"id": "tmdb://61003"}]}]}}
+            if query.get("show.id") == "930":
+                return 200, {"MediaContainer": {"totalSize": 2, "Metadata": [
+                    {"ratingKey": "931", "grandparentRatingKey": "930", "parentIndex": 1, "index": 1, "Media": [{"id": 5, "Part": [{"id": 9311, "file": str(e1_dst), "size": 3000}]}, {"id": 6, "Part": [{"id": 9312, "file": "/strm/TwoShow/E01.strm", "size": 5000}]}]},
+                    {"ratingKey": "932", "grandparentRatingKey": "930", "parentIndex": 1, "index": 2, "Media": [{"id": 7, "Part": [{"id": 9321, "file": str(e2_dst), "size": 3000}]}, {"id": 8, "Part": [{"id": 9322, "file": "/strm/TwoShow/E02.strm", "size": 5000}]}]},
+                ]}}
+        return 200, {"MediaContainer": {"totalSize": 0, "Metadata": []}}
+
+    qb_on = FakeDownloaderClient(
+        torrents=[
+            {"hash": "up_hr", "name": "UpFilm", "size": 4000, "save_path": str(shared_root), "content_path": str(up_dl_new), "completion_on": int(clock.now - 86400), "amount_left": 0, "state": "uploading", "tags": "H&R"},
+            {"hash": "sub_h1", "name": "SubMovie", "size": 4130, "save_path": str(shared_root), "content_path": str(sub_dl), "completion_on": int(clock.now - 10 * 86400), "amount_left": 0, "state": "uploading", "tags": ""},
+            {"hash": "pack2", "name": "TwoPack", "size": 6000, "save_path": str(shared_root), "content_path": str(pk_dl), "completion_on": int(clock.now - 10 * 86400), "amount_left": 0, "state": "uploading", "tags": ""},
+        ],
+        files_by_hash={
+            "up_hr": [{"id": 0, "name": "Up_New/UpFilm.mkv", "size": 4000, "priority": 1}],
+            "sub_h1": [{"id": 0, "name": "SubMovie/SubMovie.mkv", "size": 4096, "priority": 1}, {"id": 1, "name": "SubMovie/SubMovie.chs.srt", "size": 34, "priority": 1}],
+            "pack2": [{"id": 0, "name": "TwoPack/S01E01.mkv", "size": 3000, "priority": 1}, {"id": 1, "name": "TwoPack/S01E02.mkv", "size": 3000, "priority": 1}],
+        },
+        online=True,
+    )
+    qb_off = FakeDownloaderClient(torrents=[], files_by_hash={}, online=False)
+    helper = FakeDownloaderHelper({"QB_On": ("qbittorrent", qb_on, True), "QB_Off": ("qbittorrent", qb_off, True)})
+    api, _ = make_test_plex_api(handler, include_headers=True, ms_oper_factory=lambda: SimpleNamespace(exists=lambda **kw: None))
+    data: dict[str, Any] = {}
+    store = StateStore(get_data=data.get, save_data=data.__setitem__, clock=clock)
+    srv = PlexServerStatus(name="MainPlex", host="http://plex:32400", server_id="s1", libraries=[
+        PlexLibraryInfo(id="1", title="Movies", type="movie", locations=[str(media_root), "/strm"]),
+        PlexLibraryInfo(id="2", title="TV", type="show", locations=[str(media_root), "/strm"]),
+    ], libraries_synced_at=1.0)
+    ep = PlexServerEndpoint("MainPlex", "http://plex:32400", "TOK")
+    dl = DownloaderClient(helper_factory=lambda: helper, remove_torrents_fn=lambda **kw: qb_on.delete_torrents(delete_file=kw["delete_file"], ids=kw["hashs"]))
+    ds = DeleteSync(plex_api=api, store=store, servers_provider=lambda: ([srv], {"MainPlex": ep}), roots_provider=lambda: ((str(media_root),), ()), schedule_once=lambda *a: True, clock=clock)
+    cleanup = LocalCleanup(store=store, downloaders=dl, delete_sync=ds, servers_provider=lambda: [srv], roots_provider=lambda: (str(shared_root), str(media_root)), media_roots_provider=lambda: (str(media_root),), exclude_words_provider=lambda: (), schedule_once=lambda *a: True, clock=clock)
+    rel = ReleaseLocal(
+        store=store, plex_api=api, downloaders=dl, cleanup=cleanup, delete_sync=ds,
+        notifier=Notifier(post_message_fn=lambda **kw: None),
+        servers_provider=lambda: ([srv], {"MainPlex": ep}), media_roots_provider=lambda: (str(media_root),),
+        download_roots_provider=lambda: (str(shared_root),), exclude_words_provider=lambda: (),
+        schedule_once=lambda *a: True, clock=clock,
+    )
+    rel.configure(enabled=True, min_seeding_days=7)
+
+    # 1. 同目录根离线下载器（QB_Off 在 shared_root）-> 退避 600s，绝不释放 SubMovie 也不误删洗版新版本 UpFilm
+    store.record_downloader_roots("QB_Off", [str(shared_root)])
+    rel.confirm_release(min_seeding_days=7)
+    rel.run_cycle(trigger="manual")
+    assert up_dest.exists() and up_src_new.exists(), "洗版旧记录绝不可误删新版本"
+    assert sub_dest_vid.exists(), "同目录根离线下载器必须暂缓释放"
+    assert "hash:sub_h1" in store.get_release_state()["retry_units"]
+
+    # 2. 改为无关目录根离线下载器（QB_Off 只在 unrelated）-> 在线下载器 SubMovie 照常释放（跳过 .srt 匹配），洗版 UpFilm 仍不动！
+    store._dl_roots["QB_Off"] = [str(other_root)]
+    # 验证预览排除任一集在 kept_unit_keys 中的整季包 TwoShow（E02 保留 -> 整包不进预览）
+    store.update_release_state(lambda s: s["kept_unit_keys"].append("tv:themoviedb:61003:S01:E02"))
+    rel.build_preview_snapshot(7)
+    prev_titles = [g.title for g in rel.get_preview(min_seeding_days=7).groups]
+    assert "TwoShow" not in prev_titles and "SubMovie" in prev_titles
+    store.update_release_state(lambda s: s["kept_unit_keys"].clear())
+
+    clock.advance(601.0)
+    rel.run_cycle(trigger="manual")
+    assert up_dest.exists() and up_src_new.exists(), "洗版新版本（1天 H&R）仍完好无损"
+    assert not sub_dest_vid.exists(), "无关离线下载器不得挡住在线 SubMovie 释放（且 .srt 不阻断释放）"
+    assert "hash:pack2" in store.get_release_state()["retry_units"], "整季包 TwoShow 应以 hash:pack2 占位"
+
+    # 3. 模拟 Phase 2 时本地文件未删成且 unlink 抛 OSError -> 退避 600s 且出现在 cleanup.get_status() 待处理列表
+    p2_job = store.list_jobs(kinds=frozenset({"release_phase2"}))[0]
+    sub_dest_vid.write_bytes(b"S" * 4096)
+    from unittest.mock import patch
+    with patch("os.unlink", side_effect=OSError("disk busy")):
+        assert rel.process_phase2_job(p2_job.job_id) is False
+    stuck = store.get_job(p2_job.job_id)
+    assert stuck is not None and stuck.category == "disk_offline" and (stuck.retry_after - clock.now) >= 599.0
+    assert any(t.job_id == p2_job.job_id for t in cleanup.get_status().tasks)
+
+    # 4. 恢复磁盘 -> Phase 2 补删文件并推进摘除 -> 同时清理视频与 .srt 字幕两条整理记录！
+    assert rel.process_phase2_job(p2_job.job_id) is False  # 补删完成并重发刷扫
+    assert not sub_dest_vid.exists()
+    sub_detached[0] = True
+    clock.advance(20.0)
+    assert rel.process_phase2_job(p2_job.job_id) is True
+    assert fetch_transfer_by_id(hid_sub_vid) is None
+    assert fetch_transfer_by_id(hid_sub_srt) is None, "Phase 2 必须一并清理同组外挂字幕整理记录"
+
+    # 5. 删掉 TwoShow 代表集 E01 整理记录 + 种子取消 E01 勾选 -> 停止播放后，hash:pack2 仍找到剩余 E02 并成功释放！
+    from app.db.oper.transferhistory import TransferHistoryOper
+    TransferHistoryOper().delete(hid_e1)
+    qb_on.files_by_hash["pack2"][0]["priority"] = 0
+    pack_playing[0] = False
+    clock.advance(601.0)
+    rel.run_cycle(trigger="scheduled")
+    assert not e2_dst.exists(), "代表集 E01 被删后，剩余集 E02 仍须经 hash:pack2 正常释放"
+
+
+def test_release_400_no_strm_does_not_starve_cursor_and_retry_full_still_advances(tmp_path: Path) -> None:
+    """
+    回归：
+    - 400 部无 STRM 本地片排在前面，且 retry_units 已有 30 条到期项（超过重试单轮额度 25）甚至占满 2000 条时，
+      新游标扫描拥有独立额度，持续推进并释放第 401 部有 STRM 的本地片；
+    - 随后收到第 1 部的 library.new 后按作品编号查询整理记录精准入队，下轮即完成释放。
+    """
+    clock = FakeClock(1766700000.0)
+    d10 = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(clock.now - 10 * 86400))
+    media_root = tmp_path / "media"
+    media_root.mkdir()
+
+    # 400 部本地片（第 1..400 部先无 STRM），第 401 部有 STRM
+    first_file = media_root / "LocalOnly_000 (2020)" / "LocalOnly_000.mkv"
+    for i in range(400):
+        d = media_root / f"LocalOnly_{i:03d} (2020)"
+        d.mkdir()
+        fp = d / f"LocalOnly_{i:03d}.mkv"
+        fp.write_bytes(b"L" * 1024)
+        insert_transfer_row(
+            src=str(tmp_path / f"lo_src_{i}.mkv"), dest=str(fp), dest_storage="local", mode="move",
+            title=f"LocalOnly_{i:03d}", year="2020", media_source="themoviedb", media_id=str(40000 + i),
+            date=time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(clock.now - 12 * 86400 + i)),
+        )
+    has_strm_dir = media_root / "HasStrm (2020)"
+    has_strm_dir.mkdir()
+    has_strm_file = has_strm_dir / "HasStrm.mkv"
+    has_strm_file.write_bytes(b"H" * 2048)
+    insert_transfer_row(
+        src=str(tmp_path / "hs_src.mkv"), dest=str(has_strm_file), dest_storage="local", mode="move",
+        title="HasStrm", year="2020", media_source="themoviedb", media_id="49999", date=d10,
+    )
+
+    first_has_strm = [False]
+
+    def handler(method: str, host: str, path: str, headers: dict, query: dict, body: Any):
+        if path == "/status/sessions":
+            return 200, {"MediaContainer": {"Metadata": []}}
+        if path == "/cirvel/api/v1/strm/check":
+            return 200, {"status": "usable", "size": 3000}
+        if path == "/library/sections/1/refresh":
+            return 200, {}
+        if path == "/library/sections/1/all":
+            g = query.get("guid")
+            if g == "tmdb://49999":
+                return 200, {"MediaContainer": {"totalSize": 1, "Metadata": [{"ratingKey": "499", "title": "HasStrm", "year": 2020, "Guid": [{"id": "tmdb://49999"}], "Media": [{"id": 1, "Part": [{"id": 4991, "file": str(has_strm_file), "size": 2048}]}, {"id": 2, "Part": [{"id": 4992, "file": "/strm/HasStrm.strm", "size": 3000}]}]}]}}
+            if g == "tmdb://40000" and first_has_strm[0]:
+                return 200, {"MediaContainer": {"totalSize": 1, "Metadata": [{"ratingKey": "400", "title": "LocalOnly_000", "year": 2020, "Guid": [{"id": "tmdb://40000"}], "Media": [{"id": 3, "Part": [{"id": 4001, "file": str(first_file), "size": 1024}]}, {"id": 4, "Part": [{"id": 4002, "file": "/strm/LocalOnly_000.strm", "size": 3000}]}]}]}}
+        return 200, {"MediaContainer": {"totalSize": 0, "Metadata": []}}
+
+    api, _ = make_test_plex_api(handler, include_headers=True, ms_oper_factory=lambda: SimpleNamespace(exists=lambda **kw: None))
+    data: dict[str, Any] = {}
+    store = StateStore(get_data=data.get, save_data=data.__setitem__, clock=clock)
+    srv = PlexServerStatus(name="MainPlex", host="http://plex:32400", server_id="s1", libraries=[PlexLibraryInfo(id="1", title="Movies", type="movie", locations=[str(media_root), "/strm"])], libraries_synced_at=1.0)
+    ep = PlexServerEndpoint("MainPlex", "http://plex:32400", "TOK")
+    dl = DownloaderClient(helper_factory=lambda: FakeDownloaderHelper({}))
+    ds = DeleteSync(plex_api=api, store=store, servers_provider=lambda: ([srv], {"MainPlex": ep}), roots_provider=lambda: ((str(media_root),), ()), schedule_once=lambda *a: True, clock=clock)
+    cleanup = LocalCleanup(store=store, downloaders=dl, delete_sync=ds, servers_provider=lambda: [srv], roots_provider=lambda: (str(media_root),), media_roots_provider=lambda: (str(media_root),), exclude_words_provider=lambda: (), schedule_once=lambda *a: True, clock=clock)
+    rel = ReleaseLocal(
+        store=store, plex_api=api, downloaders=dl, cleanup=cleanup, delete_sync=ds,
+        notifier=Notifier(post_message_fn=lambda **kw: None),
+        servers_provider=lambda: ([srv], {"MainPlex": ep}), media_roots_provider=lambda: (str(media_root),),
+        download_roots_provider=lambda: (str(media_root),), exclude_words_provider=lambda: (),
+        schedule_once=lambda *a: True, clock=clock,
+    )
+    rel.configure(enabled=True, min_seeding_days=7)
+    rel.confirm_release(min_seeding_days=7)
+
+    # 预填满 MAX_RETRY_UNITS 条未到期重试项，验证 retry_units 满时游标照样推进、且 no_strm 不占槽
+    from app.plugins.cirvel.history import TransferRow
+    for k in range(MAX_RETRY_UNITS):
+        rel._reg_retry(f"h:{900000 + k}", retry_at=clock.now + 7200.0, reason="seeding", rec=TransferRow(id=900000 + k))
+
+    # 每轮 50 组上限，跑 9 轮走完 400 部 no_strm 并释放第 401 部 HasStrm（绝不饿死！）
+    for _ in range(9):
+        rel.run_cycle(trigger="scheduled")
+    assert not has_strm_file.exists(), "400 部 no_strm 且 retry_units 占满时，游标仍应正常推进并释放第 401 部"
+    assert first_file.exists()
+
+    # 收到第 1 部 LocalOnly_000 的 library.new -> 查整理记录精准入队，下一轮即释放！
+    first_has_strm[0] = True
+    rel.notify_library_new({"Extra": {"guids": ["tmdb://40000"]}, "Metadata": {"title": "LocalOnly_000", "year": 2020}})
+    rel.run_cycle(trigger="scheduled")
+    assert not first_file.exists(), "library.new 应按外部编号查整理记录将已越过的本地片入队复查并释放"
 
 
 def test_release_unified_seeding_playback_avoid_multi_strm_fallback_and_restore_kept(tmp_path: Path) -> None:

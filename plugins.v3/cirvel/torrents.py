@@ -338,7 +338,14 @@ class TorrentIndex:
             fid = int(rid) if isinstance(rid, int) and not isinstance(rid, bool) else None
             rel = rn.replace("\\", "/").lstrip("/")
             full = (PurePosixPath(t.raw_save_path.replace("\\", "/")) / rel).as_posix() if t.raw_save_path else rn.replace("\\", "/")
-            entries.append(TorrentFileEntry(fid, rn, _canonical_rel(t.downloader_type, t.name, t.raw_save_path, t.raw_content_path, rn), map_downloader_return_path(full, downloader_name=t.downloader, service=svc), max(0, int(_field(item, "size") or 0)), wanted))
+            entries.append(TorrentFileEntry(
+                file_id=fid,
+                raw_name=rn,
+                canonical_rel_path=_canonical_rel(t.downloader_type, t.name, t.raw_save_path, t.raw_content_path, rn),
+                mapped_path=map_downloader_return_path(full, downloader_name=t.downloader, service=svc),
+                size=max(0, int(_field(item, "size") or 0)),
+                wanted=wanted,
+            ))
         if not entries:
             raise DownloaderQueryError(f"下载器「{t.downloader}」返回的种子文件列表为空")
         t._files = entries
@@ -348,8 +355,14 @@ class TorrentIndex:
 class DownloaderClient:
     """对接宿主 DownloaderHelper、ChainBase.remove_torrents 与 downloader_task_locks。"""
 
-    def __init__(self, *, helper_factory: Callable[[], DownloaderHelper] = DownloaderHelper, remove_torrents_fn: Optional[Callable[..., bool]] = None, on_roots_observed: Optional[Callable[[str, Sequence[str]], None]] = None) -> None:
-        self._helper_factory, self._remove_torrents_fn, self._on_roots_observed = helper_factory, remove_torrents_fn, on_roots_observed
+    def __init__(
+        self, *, helper_factory: Callable[[], DownloaderHelper] = DownloaderHelper,
+        remove_torrents_fn: Optional[Callable[..., bool]] = None,
+        on_roots_observed: Optional[Callable[[str, Sequence[str]], None]] = None,
+    ) -> None:
+        self._helper_factory = helper_factory
+        self._remove_torrents_fn = remove_torrents_fn
+        self._on_roots_observed = on_roots_observed
 
     def _require_active(self, name: str, svc: Optional[ServiceInfo]) -> ServiceInfo:
         if svc is None or svc.instance is None:
@@ -389,7 +402,13 @@ class DownloaderClient:
             except Exception as exc:  # noqa: BLE001
                 logger.warning(f"Cirvel 查询下载器「{name}」失败：{exc}")
                 unavail[name] = f"下载器「{name}」暂时连不上"
-        return TorrentIndex(enabled_configs=enabled, services=services, torrents_by_downloader=by_dl, unavailable_downloaders=unavail, disabled_downloaders=[n for n, c in all_cfgs.items() if not c.enabled])
+        return TorrentIndex(
+            enabled_configs=enabled,
+            services=services,
+            torrents_by_downloader=by_dl,
+            unavailable_downloaders=unavail,
+            disabled_downloaders=[n for n, c in all_cfgs.items() if not c.enabled],
+        )
 
     def list_statuses(self) -> list[tuple[str, str, bool]]:
         helper = self._helper_factory()
