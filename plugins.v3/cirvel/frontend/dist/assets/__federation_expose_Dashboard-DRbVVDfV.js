@@ -1,6 +1,6 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
-import { u as useCirvelStatus, C as CirvelStage } from './useCirvelState-0HsX2NqK.js';
-import { u as useHostBridge, _ as _export_sfc } from './layout-BKIS7Bkp.js';
+import { u as useCirvelStatus, C as CirvelStage } from './useCirvelState-B51BBB7y.js';
+import { u as useHostBridge, _ as _export_sfc } from './layout-Cd7WCD32.js';
 
 const {defineComponent:_defineComponent} = await importShared('vue');
 

@@ -21,9 +21,11 @@ const props = withDefaults(
   defineProps<{
     enabled: boolean
     minDays: number
+    includeUnseeded: boolean
     protectedTags?: string[]
     confirmed: boolean
     confirmedMinDays: number | null
+    confirmedIncludeUnseeded: boolean
     keptLocalCount: number
     runtimeActionsEnabled: boolean
     runtimeActionBlockedReason: string | null
@@ -38,6 +40,7 @@ const props = withDefaults(
 
 const emit = defineEmits<{
   'update:minDays': [number]
+  'update:includeUnseeded': [boolean]
   confirmed: [ReleaseLocalStatus | null]
   'kept-restored': [number]
 }>()
@@ -66,6 +69,8 @@ const requiresConfirm = computed(() =>
     confirmed: props.confirmed,
     confirmedMinDays: props.confirmedMinDays,
     draftMinDays: props.minDays,
+    confirmedIncludeUnseeded: props.confirmedIncludeUnseeded,
+    draftIncludeUnseeded: props.includeUnseeded,
   }),
 )
 const currentProtectedTagsSig = computed(() => protectedTagsSignature(props.protectedTags))
@@ -76,12 +81,25 @@ const minDaysChanged = computed(
     preview.value.minSeedingDays !== null &&
     preview.value.minSeedingDays !== normalizeSeedDays(props.minDays),
 )
+const includeUnseededChanged = computed(
+  () =>
+    preview.value.phase === 'ready' &&
+    preview.value.includeUnseeded !== null &&
+    preview.value.includeUnseeded !== props.includeUnseeded,
+)
 const protectedTagsChanged = computed(
   () =>
     preview.value.phase === 'ready' &&
     preview.value.protectedTagsSig !== null &&
     preview.value.protectedTagsSig !== currentProtectedTagsSig.value,
 )
+const staleNoticeText = computed(() => {
+  const changed: string[] = []
+  if (minDaysChanged.value) changed.push('最少做种天数')
+  if (includeUnseededChanged.value) changed.push('释放范围')
+  if (protectedTagsChanged.value) changed.push('保护标签')
+  return changed.length > 0 ? `${changed.join('、')}已改动，请先刷新清单核对后再确认。` : null
+})
 const keepSet = computed(() => new Set(keepLocalUnitKeys.value))
 const excludedItems = computed(() =>
   keepSet.value.size ? preview.value.groups.filter(i => keepSet.value.has(resolveReleaseUnitKey(i))) : [],
@@ -116,10 +134,14 @@ const formatSubtitle = (item: ReleasePreviewGroup) =>
     .filter(Boolean)
     .join(' · ')
 
-const formatDaysMeta = (item: ReleasePreviewGroup) =>
-  item.seeding_days !== null && item.seeding_days !== undefined
-    ? `${item.torrent_names.length > 0 ? '已做种' : '整理满'} ${Math.floor(item.seeding_days)} 天`
-    : ''
+const formatDaysMeta = (item: ReleasePreviewGroup) => {
+  if (item.seeding_days !== null && item.seeding_days !== undefined) {
+    return item.torrent_names.length > 0
+      ? `已做种 ${Math.floor(item.seeding_days)} 天`
+      : `整理满 ${Math.floor(item.seeding_days)} 天 · 仅移除媒体库本地版本`
+  }
+  return item.torrent_names.length === 0 ? '无关联种子 · 仅移除媒体库本地版本' : ''
+}
 
 /** 只读异步预览（严禁旁路保存配置），支持 building 轮询与 ready 分页。 */
 async function fetchPreview(options?: { cursor?: string; resetKept?: boolean }) {
@@ -132,17 +154,19 @@ async function fetchPreview(options?: { cursor?: string; resetKept?: boolean }) 
   else if (preview.value.phase !== 'building') loadingInitial.value = true
 
   const reqDays = normalizeSeedDays(props.minDays)
+  const reqIncludeUnseeded = props.includeUnseeded
   const reqTagsSig = currentProtectedTagsSig.value
   try {
     const res = await props.api.getReleasePreview({
       min_seeding_days: reqDays,
       protected_tags: reqTagsSig,
+      include_unseeded: reqIncludeUnseeded,
       cursor: options?.cursor,
       limit: 100,
     })
     if (seq !== loadSeq) return
     if (!res.ok || !res.data) {
-      const adminErr = isAdminRequiredError(res)
+      const adminErr = !res.ok && isAdminRequiredError(res)
       preview.value = {
         ...preview.value,
         phase: 'error',
@@ -160,6 +184,7 @@ async function fetchPreview(options?: { cursor?: string; resetKept?: boolean }) 
         scanned: res.data.scanned,
         total: res.data.total,
         minSeedingDays: res.data.min_seeding_days ?? reqDays,
+        includeUnseeded: res.data.include_unseeded ?? reqIncludeUnseeded,
         protectedTagsSig: reqTagsSig,
         errorMessage: null,
         isAdminRequired: false,
@@ -167,7 +192,10 @@ async function fetchPreview(options?: { cursor?: string; resetKept?: boolean }) 
       pollTimer = setTimeout(() => void fetchPreview(), 1000)
       return
     }
-    preview.value = applyReadyPreview(preview.value, res.data, append, reqTagsSig)
+    preview.value = applyReadyPreview(preview.value, res.data, append, {
+      protectedTagsSig: reqTagsSig,
+      includeUnseeded: reqIncludeUnseeded,
+    })
   } finally {
     if (seq === loadSeq) {
       loadingInitial.value = false
@@ -177,16 +205,24 @@ async function fetchPreview(options?: { cursor?: string; resetKept?: boolean }) 
 }
 
 watch(
-  checklistVisible,
-  vis => {
+  [checklistVisible, () => props.includeUnseeded] as const,
+  ([vis, nextInclude], [prevVis, prevInclude]) => {
+    if (!vis) {
+      stopPolling()
+      return
+    }
+    const opened = !prevVis
+    const scopeChanged = Boolean(prevVis) && nextInclude !== prevInclude
     if (
-      vis &&
-      (preview.value.phase === 'idle' ||
-        preview.value.minSeedingDays !== normalizeSeedDays(props.minDays) ||
-        preview.value.protectedTagsSig !== currentProtectedTagsSig.value)
-    )
+      (opened &&
+        (preview.value.phase === 'idle' ||
+          preview.value.minSeedingDays !== normalizeSeedDays(props.minDays) ||
+          preview.value.includeUnseeded !== nextInclude ||
+          preview.value.protectedTagsSig !== currentProtectedTagsSig.value)) ||
+      (scopeChanged && preview.value.includeUnseeded !== nextInclude)
+    ) {
       void fetchPreview({ resetKept: true })
-    else if (!vis) stopPolling()
+    }
   },
   { immediate: true },
 )
@@ -207,26 +243,19 @@ function excludeItem(item: ReleasePreviewGroup) {
 
 async function handleConfirm() {
   if (!props.runtimeActionsEnabled || confirming.value) return
-  if (minDaysChanged.value && protectedTagsChanged.value) {
-    props.toast?.info?.('最少做种天数和保护标签已改动，请先刷新清单核对后再确认')
-    return
-  }
-  if (minDaysChanged.value) {
-    props.toast?.info?.('最少做种天数已改动，请先点「按新天数刷新清单」核对后再确认')
-    return
-  }
-  if (protectedTagsChanged.value) {
-    props.toast?.info?.('保护标签已改动，请先点「刷新释放清单」核对后再确认')
+  if (staleNoticeText.value) {
+    props.toast?.info?.(staleNoticeText.value)
     return
   }
   const count = effectiveCount.value
+  const unseededHint = props.includeUnseeded ? '（含无做种任务，无关联时只移除媒体库本地版本）' : ''
   const accepted = await props.confirmDialog({
     type: 'warn',
     title: requiresConfirm.value ? '确认开始自动释放本地' : '确认更新释放本地清单',
     content:
       count > 0
-        ? `确认后会释放清单里的 ${count} 部影片（预计腾出 ${totalSpaceLabel.value}），后续影片做种满 ${props.minDays} 天自动释放，删除后无法恢复。`
-        : `当前没有立即释放的影片，确认后会在后续影片做种满 ${props.minDays} 天时自动释放，删除后无法恢复。`,
+        ? `确认后会释放清单里的 ${count} 部影片（预计腾出 ${totalSpaceLabel.value}），后续满足条件${unseededHint}会自动通过 Plex 删除本地版本，需 Plex 开启「允许删除媒体」且本地目录可写，删除后无法恢复。`
+        : `当前没有立即释放的影片，确认后会在后续影片满足条件${unseededHint}时自动释放，删除后无法恢复。`,
     confirmText: '确认开始',
     cancelText: '取消',
   })
@@ -238,6 +267,8 @@ async function handleConfirm() {
       {
         minSeedingDays: normalizeSeedDays(props.minDays),
         previewMinDays: preview.value.minSeedingDays,
+        includeUnseeded: props.includeUnseeded,
+        previewIncludeUnseeded: preview.value.includeUnseeded,
         protectedTagsSig: currentProtectedTagsSig.value,
         previewProtectedTagsSig: preview.value.protectedTagsSig,
         keepLocalUnitKeys: keepLocalUnitKeys.value,
@@ -296,7 +327,8 @@ async function handleRestoreKept() {
         <div class="cv-setting-row__copy">
           <label for="cv-min-seed-days" class="cv-sub-title cv-setting-label">最少做种天数</label>
           <div class="cv-desc mt-1">
-            仅处理仍在下载器做种的已整理本地影片，种子无完成时间时按整理时间算，0 表示不等。
+            关联做种任务满这个天数后才释放，无完成时间按整理时间算，0 表示不等。做种已满天数的影片后续补上
+            STRM，核验通过会直接释放。
           </div>
           <div v-if="minDaysChanged" class="mt-2">
             <VBtn
@@ -326,14 +358,32 @@ async function handleRestoreKept() {
         />
       </div>
 
+      <div class="cv-nested-item cv-nested-item--split">
+        <div class="cv-setting-row__copy">
+          <label for="cv-release-include-unseeded" class="cv-sub-title cv-setting-label">
+            同时释放没有做种任务的本地文件
+          </label>
+          <div class="cv-desc mt-1">
+            没有做种任务或无法确认关联种子的本地版本也会释放，但只移除 Plex 媒体库本地版本，不动下载源和种子。
+          </div>
+        </div>
+        <VSwitch
+          id="cv-release-include-unseeded"
+          :model-value="includeUnseeded"
+          color="primary"
+          hide-details
+          @update:model-value="emit('update:includeUnseeded', Boolean($event))"
+        />
+      </div>
+
       <div v-if="checklistVisible" class="cv-nested-item d-flex flex-column ga-3">
-        <div class="d-flex flex-wrap align-center justify-space-between ga-2">
-          <div class="cv-setting-row__copy">
+        <div class="cv-checklist-head">
+          <div class="cv-setting-row__copy cv-checklist-head__copy">
             <div class="cv-sub-title">{{ requiresConfirm ? '待确认释放清单' : '待释放清单' }}</div>
             <div class="cv-desc mt-1">
               {{
                 requiresConfirm
-                  ? '首次打开、重开或调低天数需先核对清单，不想释放的点「保留本地」。'
+                  ? '首次打开、重开、调低天数或扩大释放范围需先核对清单，不想释放的点「保留本地」。'
                   : '接下来会自动释放的影片，不想释放的点「保留本地」。'
               }}
             </div>
@@ -349,13 +399,9 @@ async function handleRestoreKept() {
           </VChip>
         </div>
 
-        <div v-if="protectedTagsChanged" class="cv-stale-notice" role="status">
+        <div v-if="protectedTagsChanged || includeUnseededChanged" class="cv-stale-notice" role="status">
           <VIcon icon="mdi-alert-circle-outline" color="warning" size="16" class="cv-no-shrink" />
-          <span class="flex-grow-1 cv-desc">{{
-            minDaysChanged
-              ? '最少做种天数和保护标签已改动，请先刷新清单核对后再确认。'
-              : '保护标签已改动，请先刷新清单核对后再确认。'
-          }}</span>
+          <span class="flex-grow-1 cv-desc">{{ staleNoticeText }}</span>
           <VBtn
             color="primary"
             size="small"
@@ -374,7 +420,7 @@ async function handleRestoreKept() {
               {{
                 preview.total > 0
                   ? `正在生成只读释放清单，已核对 ${preview.scanned} / ${preview.total}`
-                  : '正在核对做种影片，生成只读释放清单…'
+                  : '正在核对媒体库本地与 STRM 副本，生成只读释放清单…'
               }}
             </div>
             <VProgressLinear
@@ -428,7 +474,11 @@ async function handleRestoreKept() {
             </div>
           </template>
           <div v-else class="cv-desc">
-            当前没有立即释放的影片，确认后会在后续影片做种满 {{ minDays }} 天时自动释放。
+            {{
+              includeUnseeded
+                ? '当前没有立即释放的影片，确认后会在后续影片满足条件时自动释放，无关联种子时只移除媒体库本地版本。'
+                : `当前没有立即释放的影片，确认后会在后续影片做种满 ${minDays} 天且核验通过时自动释放。`
+            }}
           </div>
         </div>
 
@@ -463,7 +513,7 @@ async function handleRestoreKept() {
               size="small"
               variant="flat"
               :loading="confirming"
-              :disabled="!runtimeActionsEnabled || preview.phase !== 'ready'"
+              :disabled="!runtimeActionsEnabled || loadingInitial || preview.phase !== 'ready'"
               @click="handleConfirm"
             >
               {{ requiresConfirm ? '确认释放清单' : '确认更新清单' }}
@@ -474,7 +524,11 @@ async function handleRestoreKept() {
 
       <div v-if="(!checklistVisible && confirmed) || keptLocalCount > 0" class="cv-nested-item d-flex flex-column ga-2">
         <div v-if="!checklistVisible && confirmed" class="d-flex flex-wrap align-center justify-space-between ga-2">
-          <span class="cv-desc">已开启自动释放，符合条件的影片会自动腾出空间。</span>
+          <span class="cv-desc">{{
+            includeUnseeded
+              ? '已开启自动释放（含无做种任务，无关联时只移除媒体库本地版本）。'
+              : '已开启自动释放，满足条件的本地版本会通过 Plex 自动移除。'
+          }}</span>
           <VBtn
             color="default"
             size="x-small"
@@ -524,6 +578,16 @@ async function handleRestoreKept() {
   grid-template-columns: minmax(0, 1fr) auto;
   gap: 0.75rem 1.25rem;
   align-items: center;
+}
+.cv-checklist-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.5rem 1rem;
+}
+.cv-checklist-head__copy {
+  flex: 1 1 16rem;
 }
 .cv-days-input {
   inline-size: 7rem;

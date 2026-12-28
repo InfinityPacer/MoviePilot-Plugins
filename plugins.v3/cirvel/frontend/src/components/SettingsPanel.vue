@@ -81,6 +81,7 @@ const cloudValidation = ref({
 })
 const releaseConfirmed = ref(false)
 const releaseConfirmedMinDays = ref<number | null>(null)
+const releaseConfirmedIncludeUnseeded = ref(false)
 const keptLocalCount = ref(0)
 
 const cardVariant = computed(() => (props.nestedInDialog ? 'flat' : 'elevated'))
@@ -111,6 +112,7 @@ const needsSaveBeforeReleaseConfirm = computed(
     draft.enabled !== baseline.value.enabled ||
     draft.releaseLocalEnabled !== baseline.value.releaseLocalEnabled ||
     normalizeSeedDays(draft.releaseLocalMinDays) !== normalizeSeedDays(baseline.value.releaseLocalMinDays) ||
+    draft.releaseLocalIncludeUnseeded !== baseline.value.releaseLocalIncludeUnseeded ||
     protectedTagsSignature(draft.protectedTags) !== protectedTagsSignature(baseline.value.protectedTags),
 )
 
@@ -134,6 +136,7 @@ onMounted(async () => {
   if (rl) {
     releaseConfirmed.value = Boolean(rl.confirmed)
     releaseConfirmedMinDays.value = rl.confirmed_min_days ?? (rl.confirmed ? rl.min_seeding_days : null)
+    releaseConfirmedIncludeUnseeded.value = rl.confirmed ? Boolean(rl.include_unseeded) : false
   }
   keptLocalCount.value = Math.max(0, res.data.kept_local_count ?? rl?.kept_local_count ?? 0)
 })
@@ -187,6 +190,7 @@ async function saveReleaseConfigBeforeConfirm(): Promise<{ ok: boolean; message?
     enabled: draft.enabled,
     releaseLocalEnabled: true,
     releaseLocalMinDays: normalizedMinDays,
+    releaseLocalIncludeUnseeded: draft.releaseLocalIncludeUnseeded,
     protectedTags: normalizedTags,
   }
   const payload = serializeConfigPayload(nextDraft)
@@ -202,6 +206,8 @@ async function saveReleaseConfigBeforeConfirm(): Promise<{ ok: boolean; message?
 function handleReleaseConfirmed(status: ReleaseLocalStatus | null) {
   releaseConfirmed.value = true
   releaseConfirmedMinDays.value = status?.confirmed_min_days ?? normalizeSeedDays(draft.releaseLocalMinDays)
+  releaseConfirmedIncludeUnseeded.value =
+    status?.include_unseeded !== undefined ? Boolean(status.include_unseeded) : draft.releaseLocalIncludeUnseeded
   if (status) keptLocalCount.value = Math.max(0, status.kept_local_count ?? keptLocalCount.value)
 }
 
@@ -224,10 +230,15 @@ async function commitSave(): Promise<boolean> {
         confirmed: releaseConfirmed.value,
         confirmedMinDays: releaseConfirmedMinDays.value,
         nextMinDays: draft.releaseLocalMinDays,
+        confirmedIncludeUnseeded: releaseConfirmedIncludeUnseeded.value,
+        nextIncludeUnseeded: draft.releaseLocalIncludeUnseeded,
       })
     ) {
       releaseConfirmed.value = false
       releaseConfirmedMinDays.value = null
+      releaseConfirmedIncludeUnseeded.value = false
+    } else {
+      releaseConfirmedIncludeUnseeded.value = draft.releaseLocalIncludeUnseeded
     }
     if (draft.enabled && !draft.pluginKey.trim()) {
       const statusRes = await cirvelApi.getStatus()
@@ -431,14 +442,16 @@ defineExpose({
               v-model="draft.releaseLocalEnabled"
               title="释放本地"
               badge="会删文件"
-              description="本地和 STRM 都有的影片，做种满天数后删掉本地文件和种子，只留 STRM。"
+              description="同一部电影或同一集的 STRM 可访问且单文件字节数相等时，通过 Plex 删除本地版本并清理关联下载，需 Plex 开启「允许删除媒体」且目录可写。"
             />
             <ReleaseLocalSection
               :enabled="draft.releaseLocalEnabled"
               :min-days="draft.releaseLocalMinDays"
+              :include-unseeded="draft.releaseLocalIncludeUnseeded"
               :protected-tags="draft.protectedTags"
               :confirmed="releaseConfirmed"
               :confirmed-min-days="releaseConfirmedMinDays"
+              :confirmed-include-unseeded="releaseConfirmedIncludeUnseeded"
               :kept-local-count="keptLocalCount"
               :runtime-actions-enabled="runtimeActionsEnabled"
               :runtime-action-blocked-reason="runtimeActionBlockedReason"
@@ -448,6 +461,7 @@ defineExpose({
               :confirm-dialog="bridge.confirm"
               :save-before-confirm="saveReleaseConfigBeforeConfirm"
               @update:min-days="draft.releaseLocalMinDays = $event"
+              @update:include-unseeded="draft.releaseLocalIncludeUnseeded = $event"
               @confirmed="handleReleaseConfirmed"
               @kept-restored="keptLocalCount = $event"
             />

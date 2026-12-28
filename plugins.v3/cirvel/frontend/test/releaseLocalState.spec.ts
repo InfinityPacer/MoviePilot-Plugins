@@ -11,29 +11,131 @@ import {
 import type { ReleasePreviewBuildingResponse, ReleasePreviewReadyResponse } from '@/types/cirvel'
 
 describe('releaseLocalState', () => {
-  it('determines when confirmation is required across enable, lower, and raise transitions', () => {
+  it('determines when confirmation is required across enable, days, and include_unseeded transitions', () => {
     expect(
-      needsReleaseConfirmation({ enabled: false, confirmed: false, confirmedMinDays: null, draftMinDays: 7 }),
+      needsReleaseConfirmation({
+        enabled: false,
+        confirmed: false,
+        confirmedMinDays: null,
+        draftMinDays: 7,
+        confirmedIncludeUnseeded: false,
+        draftIncludeUnseeded: false,
+      }),
     ).toBe(false)
-    expect(needsReleaseConfirmation({ enabled: true, confirmed: false, confirmedMinDays: null, draftMinDays: 7 })).toBe(
-      true,
-    )
-    expect(needsReleaseConfirmation({ enabled: true, confirmed: true, confirmedMinDays: 7, draftMinDays: 7 })).toBe(
-      false,
-    )
-    expect(needsReleaseConfirmation({ enabled: true, confirmed: true, confirmedMinDays: 7, draftMinDays: 14 })).toBe(
-      false,
-    )
-    expect(needsReleaseConfirmation({ enabled: true, confirmed: true, confirmedMinDays: 7, draftMinDays: 3 })).toBe(
-      true,
-    )
+    expect(
+      needsReleaseConfirmation({
+        enabled: true,
+        confirmed: false,
+        confirmedMinDays: null,
+        draftMinDays: 7,
+        confirmedIncludeUnseeded: false,
+        draftIncludeUnseeded: false,
+      }),
+    ).toBe(true)
+    expect(
+      needsReleaseConfirmation({
+        enabled: true,
+        confirmed: true,
+        confirmedMinDays: 7,
+        draftMinDays: 7,
+        confirmedIncludeUnseeded: false,
+        draftIncludeUnseeded: false,
+      }),
+    ).toBe(false)
+    expect(
+      needsReleaseConfirmation({
+        enabled: true,
+        confirmed: true,
+        confirmedMinDays: 7,
+        draftMinDays: 14,
+        confirmedIncludeUnseeded: false,
+        draftIncludeUnseeded: false,
+      }),
+    ).toBe(false)
+    expect(
+      needsReleaseConfirmation({
+        enabled: true,
+        confirmed: true,
+        confirmedMinDays: 7,
+        draftMinDays: 3,
+        confirmedIncludeUnseeded: false,
+        draftIncludeUnseeded: false,
+      }),
+    ).toBe(true)
+    // 扩大范围纳入无种本地文件必须重新预览确认；收窄范围则不必重新确认
+    expect(
+      needsReleaseConfirmation({
+        enabled: true,
+        confirmed: true,
+        confirmedMinDays: 7,
+        draftMinDays: 7,
+        confirmedIncludeUnseeded: false,
+        draftIncludeUnseeded: true,
+      }),
+    ).toBe(true)
+    expect(
+      needsReleaseConfirmation({
+        enabled: true,
+        confirmed: true,
+        confirmedMinDays: 7,
+        draftMinDays: 7,
+        confirmedIncludeUnseeded: true,
+        draftIncludeUnseeded: false,
+      }),
+    ).toBe(false)
   })
 
-  it('mirrors backend PUT confirmation linkage rules', () => {
-    expect(canKeepConfirmedOnSave({ enabled: false, confirmed: true, confirmedMinDays: 7, nextMinDays: 7 })).toBe(false)
-    expect(canKeepConfirmedOnSave({ enabled: true, confirmed: true, confirmedMinDays: 7, nextMinDays: 5 })).toBe(false)
-    expect(canKeepConfirmedOnSave({ enabled: true, confirmed: true, confirmedMinDays: 7, nextMinDays: 7 })).toBe(true)
-    expect(canKeepConfirmedOnSave({ enabled: true, confirmed: true, confirmedMinDays: 7, nextMinDays: 10 })).toBe(true)
+  it('mirrors backend PUT confirmation linkage rules including include_unseeded scope expansion', () => {
+    expect(
+      canKeepConfirmedOnSave({
+        enabled: false,
+        confirmed: true,
+        confirmedMinDays: 7,
+        nextMinDays: 7,
+        confirmedIncludeUnseeded: false,
+        nextIncludeUnseeded: false,
+      }),
+    ).toBe(false)
+    expect(
+      canKeepConfirmedOnSave({
+        enabled: true,
+        confirmed: true,
+        confirmedMinDays: 7,
+        nextMinDays: 5,
+        confirmedIncludeUnseeded: false,
+        nextIncludeUnseeded: false,
+      }),
+    ).toBe(false)
+    expect(
+      canKeepConfirmedOnSave({
+        enabled: true,
+        confirmed: true,
+        confirmedMinDays: 7,
+        nextMinDays: 7,
+        confirmedIncludeUnseeded: false,
+        nextIncludeUnseeded: true,
+      }),
+    ).toBe(false)
+    expect(
+      canKeepConfirmedOnSave({
+        enabled: true,
+        confirmed: true,
+        confirmedMinDays: 7,
+        nextMinDays: 7,
+        confirmedIncludeUnseeded: true,
+        nextIncludeUnseeded: false,
+      }),
+    ).toBe(true)
+    expect(
+      canKeepConfirmedOnSave({
+        enabled: true,
+        confirmed: true,
+        confirmedMinDays: 7,
+        nextMinDays: 10,
+        confirmedIncludeUnseeded: false,
+        nextIncludeUnseeded: false,
+      }),
+    ).toBe(true)
   })
 
   it('handles building -> ready -> paginated append without duplicating unit keys', () => {
@@ -43,6 +145,7 @@ describe('releaseLocalState', () => {
     const page1: ReleasePreviewReadyResponse = {
       state: 'ready',
       min_seeding_days: 7,
+      include_unseeded: true,
       total_groups: 2,
       total_estimated_freed_bytes: 50_000,
       groups: [
@@ -73,9 +176,13 @@ describe('releaseLocalState', () => {
       next_cursor: 'cur-2',
     }
 
-    const snap1 = applyReadyPreview(createEmptyPreviewSnapshot(), page1, false, 'H&R,保种')
+    const snap1 = applyReadyPreview(createEmptyPreviewSnapshot(), page1, false, {
+      protectedTagsSig: 'H&R,保种',
+      includeUnseeded: true,
+    })
     expect(snap1.phase).toBe('ready')
     expect(snap1.protectedTagsSig).toBe('H&R,保种')
+    expect(snap1.includeUnseeded).toBe(true)
     expect(snap1.groups).toHaveLength(1)
     expect(snap1.seedingCount).toBe(1)
     expect(snap1.nextCursor).toBe('cur-2')
@@ -92,7 +199,7 @@ describe('releaseLocalState', () => {
           media_type: 'movie',
           item_count: 1,
           estimated_freed_bytes: 30_000,
-          seeding_days: 12,
+          seeding_days: null,
           torrent_names: [],
         },
       ],
@@ -104,7 +211,7 @@ describe('releaseLocalState', () => {
     expect(snap2.nextCursor).toBeNull()
   })
 
-  it('saves before confirming and always passes min_seeding_days', async () => {
+  it('saves before confirming and always passes min_seeding_days and include_unseeded', async () => {
     const order: string[] = []
     const saveBeforeConfirm = vi.fn(async () => {
       order.push('save')
@@ -120,8 +227,8 @@ describe('releaseLocalState', () => {
           confirmed: true,
           confirmed_min_days: 10,
           min_seeding_days: 10,
+          include_unseeded: true,
           kept_local_count: 1,
-          small_confirm_items: [],
         },
       }
     })
@@ -130,6 +237,8 @@ describe('releaseLocalState', () => {
       {
         minSeedingDays: 10,
         previewMinDays: 10,
+        includeUnseeded: true,
+        previewIncludeUnseeded: true,
         keepLocalUnitKeys: ['movie:tmdb:1'],
         needsSave: true,
       },
@@ -140,13 +249,21 @@ describe('releaseLocalState', () => {
     expect(order).toEqual(['save', 'confirm'])
     expect(confirmRelease).toHaveBeenCalledWith({
       min_seeding_days: 10,
+      include_unseeded: true,
       keep_local_unit_keys: ['movie:tmdb:1'],
     })
   })
 
-  it('surfaces 409 conflict and 401 admin_required explicitly', async () => {
+  it('surfaces 409 conflict and structured 401 admin_required without guessing from prose', async () => {
     const conflictOutcome = await executeReleaseConfirmFlow(
-      { minSeedingDays: 7, previewMinDays: 7, keepLocalUnitKeys: [], needsSave: false },
+      {
+        minSeedingDays: 7,
+        previewMinDays: 7,
+        includeUnseeded: false,
+        previewIncludeUnseeded: false,
+        keepLocalUnitKeys: [],
+        needsSave: false,
+      },
       {
         saveBeforeConfirm: vi.fn(async () => ({ ok: true })),
         confirmRelease: vi.fn(async () => ({ ok: false as const, data: null, message: 'mismatch', status: 409 })),
@@ -157,7 +274,14 @@ describe('releaseLocalState', () => {
     expect(conflictOutcome.message).toContain('重新预览')
 
     const adminOutcome = await executeReleaseConfirmFlow(
-      { minSeedingDays: 7, previewMinDays: 7, keepLocalUnitKeys: [], needsSave: false },
+      {
+        minSeedingDays: 7,
+        previewMinDays: 7,
+        includeUnseeded: false,
+        previewIncludeUnseeded: false,
+        keepLocalUnitKeys: [],
+        needsSave: false,
+      },
       {
         saveBeforeConfirm: vi.fn(async () => ({ ok: true })),
         confirmRelease: vi.fn(async () => ({
@@ -173,8 +297,16 @@ describe('releaseLocalState', () => {
     expect(adminOutcome.adminRequired).toBe(true)
     expect(adminOutcome.message).toContain('管理员令牌')
 
-    const cnAdminOutcome = await executeReleaseConfirmFlow(
-      { minSeedingDays: 7, previewMinDays: 7, keepLocalUnitKeys: [], needsSave: false },
+    // 纯中文提示无结构化 401/admin_required 错误码时不猜测状态，原样展示后端消息
+    const plainProseOutcome = await executeReleaseConfirmFlow(
+      {
+        minSeedingDays: 7,
+        previewMinDays: 7,
+        includeUnseeded: false,
+        previewIncludeUnseeded: false,
+        keepLocalUnitKeys: [],
+        needsSave: false,
+      },
       {
         saveBeforeConfirm: vi.fn(async () => ({ ok: true })),
         confirmRelease: vi.fn(async () => ({
@@ -184,18 +316,41 @@ describe('releaseLocalState', () => {
         })),
       },
     )
-    expect(cnAdminOutcome.ok).toBe(false)
-    expect(cnAdminOutcome.adminRequired).toBe(true)
+    expect(plainProseOutcome.ok).toBe(false)
+    expect(plainProseOutcome.adminRequired).toBeUndefined()
+    expect(plainProseOutcome.message).toBe('请使用管理员令牌访问 Plex')
   })
 
-  it('aborts confirm when preview days do not match current draft days', async () => {
+  it('aborts confirm when preview days or include_unseeded do not match current draft', async () => {
     const confirmRelease = vi.fn()
-    const outcome = await executeReleaseConfirmFlow(
-      { minSeedingDays: 5, previewMinDays: 7, keepLocalUnitKeys: [], needsSave: false },
+    const daysOutcome = await executeReleaseConfirmFlow(
+      {
+        minSeedingDays: 5,
+        previewMinDays: 7,
+        includeUnseeded: false,
+        previewIncludeUnseeded: false,
+        keepLocalUnitKeys: [],
+        needsSave: false,
+      },
       { saveBeforeConfirm: vi.fn(async () => ({ ok: true })), confirmRelease },
     )
-    expect(outcome.ok).toBe(false)
-    expect(outcome.conflict).toBe(true)
+    expect(daysOutcome.ok).toBe(false)
+    expect(daysOutcome.conflict).toBe(true)
+
+    const scopeOutcome = await executeReleaseConfirmFlow(
+      {
+        minSeedingDays: 7,
+        previewMinDays: 7,
+        includeUnseeded: true,
+        previewIncludeUnseeded: false,
+        keepLocalUnitKeys: [],
+        needsSave: true,
+      },
+      { saveBeforeConfirm: vi.fn(async () => ({ ok: true })), confirmRelease },
+    )
+    expect(scopeOutcome.ok).toBe(false)
+    expect(scopeOutcome.conflict).toBe(true)
+    expect(scopeOutcome.message).toContain('释放范围已改动')
     expect(confirmRelease).not.toHaveBeenCalled()
   })
 
@@ -206,6 +361,8 @@ describe('releaseLocalState', () => {
       {
         minSeedingDays: 7,
         previewMinDays: 7,
+        includeUnseeded: false,
+        previewIncludeUnseeded: false,
         protectedTagsSig: 'H&R,保种',
         previewProtectedTagsSig: 'H&R',
         keepLocalUnitKeys: [],
@@ -229,14 +386,16 @@ describe('releaseLocalState', () => {
         confirmed: true,
         confirmed_min_days: 7,
         min_seeding_days: 7,
+        include_unseeded: false,
         kept_local_count: 0,
-        small_confirm_items: [],
       },
     }))
     const outcome = await executeReleaseConfirmFlow(
       {
         minSeedingDays: 7,
         previewMinDays: 7,
+        includeUnseeded: false,
+        previewIncludeUnseeded: false,
         protectedTagsSig: '',
         previewProtectedTagsSig: '',
         keepLocalUnitKeys: [],

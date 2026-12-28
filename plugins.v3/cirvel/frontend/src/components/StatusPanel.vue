@@ -79,7 +79,6 @@ const {
   refresh,
   retryPendingItem,
   ignorePendingItem,
-  decideReleaseSmall,
 } = useCirvelStatus(bridge.getApi, bridge.getPluginId, bridge.getToast)
 
 const showAllDecisions = ref(false)
@@ -97,9 +96,7 @@ const visibleDecisions = computed(() =>
     : decisionItems.value.slice(0, decisionLimit.value),
 )
 const hiddenDecisions = computed(() => Math.max(0, decisionItems.value.length - visibleDecisions.value.length))
-const hasReleaseConfirm = computed(() =>
-  decisionItems.value.some(i => i.category === 'release_confirm' || i.category === 'release_unconfirmed'),
-)
+const hasUnconfirmedRelease = computed(() => decisionItems.value.some(i => i.category === 'release_unconfirmed'))
 const visibleWaiting = computed(() =>
   showAllWaiting.value || waitingItems.value.length <= WAITING_INIT
     ? waitingItems.value
@@ -188,16 +185,7 @@ function toggleActivity(item: ActivityViewItem) {
 async function handlePendingAction(item: PendingViewItem, actionId: PendingActionId) {
   if (actionId === 'open_settings') return emit('openSettings')
   if (actionId === 'retry' || actionId === 'recheck') return retryPendingItem(item)
-  if (actionId === 'keep_local') return decideReleaseSmall(item, 'keep_local')
   if (actionId === 'ignore') return ignorePendingItem(item)
-  const confirmed = await bridge.confirm({
-    type: 'warn',
-    title: '确认释放本地文件',
-    content: `确定后会删掉「${item.title}」本地 ${item.localSizeLabel || '本地'} 的文件与关联种子，网盘版本只有 ${item.cloudSizeLabel || '较小版本'}，删除后无法恢复。`,
-    confirmText: '仍然释放',
-    cancelText: '取消',
-  })
-  if (confirmed) await decideReleaseSmall(item, 'force_release')
 }
 
 async function triggerRefresh() {
@@ -295,7 +283,7 @@ defineExpose({ refresh: triggerRefresh, refreshing, snapshot, activeDecisionCoun
                   activeDecisionCount
                 }}</VChip>
               </div>
-              <span v-if="hasReleaseConfirm" class="cv-meta cv-canvas-note">确认前不会自动删除文件</span>
+              <span v-if="hasUnconfirmedRelease" class="cv-meta cv-canvas-note">确认前不会自动删除文件</span>
             </div>
 
             <VCard :variant="cardVariant" :class="cardClass">
@@ -574,6 +562,7 @@ defineExpose({ refresh: triggerRefresh, refreshing, snapshot, activeDecisionCoun
   font-size: var(--mp-text-caption, 0.75rem);
   font-weight: 600;
   line-height: 1.45;
+  white-space: nowrap;
 }
 .cv-main-grid {
   display: grid;

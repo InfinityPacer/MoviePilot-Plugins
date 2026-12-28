@@ -1,6 +1,6 @@
 import type { CirvelPluginConfig, CloudPathMappingInput } from '@/types/cirvel'
 
-/** 本地表单编辑态配置结构，与后端 16 个持久化字段一一对应。 */
+/** 本地表单编辑态配置结构，与后端 17 个持久化字段一一对应。 */
 export interface CirvelConfigDraft {
   enabled: boolean
   pluginKey: string
@@ -13,6 +13,7 @@ export interface CirvelConfigDraft {
   cloudMappings: CloudPathMappingInput[]
   releaseLocalEnabled: boolean
   releaseLocalMinDays: number
+  releaseLocalIncludeUnseeded: boolean
   protectedTags: string[]
   ingestNotifyEnabled: boolean
   playNotifyEnabled: boolean
@@ -29,6 +30,7 @@ const BOOL_FIELD_KEYS: Array<keyof CirvelConfigDraft> = [
   'cloudDeleteEnabled',
   'cloudStrmRemoveEnabled',
   'releaseLocalEnabled',
+  'releaseLocalIncludeUnseeded',
   'ingestNotifyEnabled',
   'playNotifyEnabled',
   'deleteNotifyEnabled',
@@ -104,6 +106,7 @@ export function normalizeConfigDraft(raw?: Record<string, unknown> | null): Cirv
     cloudMappings: normalizeCloudMappings(s.cloud_mappings),
     releaseLocalEnabled: boolOr(s.release_local_enabled, boolOr(s.release_local, false)),
     releaseLocalMinDays: normalizeSeedDays(s.release_local_min_days),
+    releaseLocalIncludeUnseeded: boolOr(s.release_local_include_unseeded, false),
     protectedTags: 'protected_tags' in s ? parseProtectedTags(s.protected_tags) : ['H&R'],
     ingestNotifyEnabled: boolOr(s.ingest_notify_enabled, false),
     playNotifyEnabled: boolOr(s.play_notify_enabled, false),
@@ -145,6 +148,7 @@ export function serializeConfigPayload(draft: CirvelConfigDraft): CirvelPluginCo
     cloud_mappings,
     release_local_enabled: draft.releaseLocalEnabled,
     release_local_min_days: normalizeSeedDays(draft.releaseLocalMinDays),
+    release_local_include_unseeded: draft.releaseLocalIncludeUnseeded,
     protected_tags: draft.protectedTags.join(','),
     ingest_notify_enabled: draft.ingestNotifyEnabled,
     play_notify_enabled: draft.playNotifyEnabled,

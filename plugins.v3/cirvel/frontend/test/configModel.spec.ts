@@ -14,7 +14,7 @@ import {
 } from '@/data/configModel'
 
 describe('configModel', () => {
-  it('normalizes defaults for all 16 persisted config fields without mock keys', () => {
+  it('normalizes defaults for all 17 persisted config fields without mock keys', () => {
     const draft = normalizeConfigDraft(null)
     expect(draft).toEqual({
       enabled: true,
@@ -28,6 +28,7 @@ describe('configModel', () => {
       cloudMappings: [],
       releaseLocalEnabled: false,
       releaseLocalMinDays: 7,
+      releaseLocalIncludeUnseeded: false,
       protectedTags: ['H&R'],
       ingestNotifyEnabled: false,
       playNotifyEnabled: false,
@@ -36,7 +37,7 @@ describe('configModel', () => {
     })
   })
 
-  it('round-trips all 16 fields including cloud_mappings and delete_notify_enabled', () => {
+  it('round-trips all 17 fields including release_local_include_unseeded and delete_notify_enabled', () => {
     const raw = {
       enabled: false,
       plugin_key: 'a'.repeat(48),
@@ -52,6 +53,7 @@ describe('configModel', () => {
       ],
       release_local_enabled: true,
       release_local_min_days: 14,
+      release_local_include_unseeded: true,
       protected_tags: 'H&R，保种, H&R',
       ingest_notify_enabled: true,
       play_notify_enabled: true,
@@ -61,6 +63,7 @@ describe('configModel', () => {
 
     const draft = normalizeConfigDraft(raw)
     expect(draft.protectedTags).toEqual(['H&R', '保种'])
+    expect(draft.releaseLocalIncludeUnseeded).toBe(true)
     expect(draft.cloudMappings).toEqual([
       { plex_prefix: '/strm/movies', storage: 'u115', cloud_prefix: '/Movies', server_id: 'srv-1' },
     ])
@@ -80,10 +83,12 @@ describe('configModel', () => {
       'plugin_key',
       'protected_tags',
       'release_local_enabled',
+      'release_local_include_unseeded',
       'release_local_min_days',
       'subscribe_backfill_enabled',
       'transfer_refresh_enabled',
     ])
+    expect(payload.release_local_include_unseeded).toBe(true)
     expect(payload.delete_notify_enabled).toBe(true)
     expect(payload.protected_tags).toBe('H&R,保种')
     expect(payload.cloud_mappings).toHaveLength(1)
@@ -113,9 +118,10 @@ describe('configModel', () => {
     expect(countConfigDiffs(draft, base)).toBe(0)
 
     draft.deleteNotifyEnabled = true
+    draft.releaseLocalIncludeUnseeded = true
     draft.cloudMappings[0].cloud_prefix = '/media/movies'
     expect(base.cloudMappings[0].cloud_prefix).toBe('/media')
-    expect(countConfigDiffs(draft, base)).toBe(2)
+    expect(countConfigDiffs(draft, base)).toBe(3)
     expect(cloudMappingsSignature(draft.cloudMappings)).not.toBe(cloudMappingsSignature(base.cloudMappings))
   })
 

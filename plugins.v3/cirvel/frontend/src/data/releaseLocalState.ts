@@ -14,6 +14,7 @@ export interface ReleasePreviewSnapshot {
   scanned: number
   total: number
   minSeedingDays: number | null
+  includeUnseeded: boolean | null
   protectedTagsSig: string | null
   groups: ReleasePreviewGroup[]
   seedingCount: number
@@ -30,6 +31,7 @@ export const createEmptyPreviewSnapshot = (): ReleasePreviewSnapshot => ({
   scanned: 0,
   total: 0,
   minSeedingDays: null,
+  includeUnseeded: null,
   protectedTagsSig: null,
   groups: [],
   seedingCount: 0,
@@ -50,8 +52,13 @@ export function needsReleaseConfirmation(p: {
   confirmed: boolean
   confirmedMinDays: number | null
   draftMinDays: number
+  confirmedIncludeUnseeded: boolean
+  draftIncludeUnseeded: boolean
 }): boolean {
-  return p.enabled && (!p.confirmed || (p.confirmedMinDays !== null && p.draftMinDays < p.confirmedMinDays))
+  if (!p.enabled) return false
+  if (!p.confirmed) return true
+  if (p.confirmedMinDays !== null && p.draftMinDays < p.confirmedMinDays) return true
+  return !p.confirmedIncludeUnseeded && p.draftIncludeUnseeded
 }
 
 export function canKeepConfirmedOnSave(p: {
@@ -59,23 +66,25 @@ export function canKeepConfirmedOnSave(p: {
   confirmed: boolean
   confirmedMinDays: number | null
   nextMinDays: number
+  confirmedIncludeUnseeded: boolean
+  nextIncludeUnseeded: boolean
 }): boolean {
-  return p.enabled && p.confirmed && p.confirmedMinDays !== null && p.nextMinDays >= p.confirmedMinDays
+  if (!p.enabled || !p.confirmed || p.confirmedMinDays === null) return false
+  if (p.nextMinDays < p.confirmedMinDays) return false
+  return p.confirmedIncludeUnseeded || !p.nextIncludeUnseeded
 }
 
 export const resolveReleaseUnitKey = (item: ReleasePreviewGroup): string => item.unit_key || item.group_id
 
-export const isAdminRequiredError = (r: { status?: number; code?: string; message?: string }): boolean =>
-  (r.status === 401 && (!r.code || r.code === 'admin_required')) ||
-  r.code === 'admin_required' ||
-  Boolean(r.message?.toLowerCase().includes('admin_required')) ||
-  Boolean(r.message?.includes('管理员令牌'))
+/** 仅依据结构化 HTTP 状态码与错误码识别非管理员令牌错误。 */
+export const isAdminRequiredError = (r: { status?: number; code?: string }): boolean =>
+  r.code === 'admin_required' || (r.status === 401 && !r.code)
 
 export function applyReadyPreview(
   current: ReleasePreviewSnapshot,
   data: ReleasePreviewReadyResponse,
   append: boolean,
-  protectedTagsSig?: string | null,
+  options?: { protectedTagsSig?: string | null; includeUnseeded?: boolean | null },
 ): ReleasePreviewSnapshot {
   const incoming = data.groups ?? []
   const groups = append
@@ -86,12 +95,16 @@ export function applyReadyPreview(
         ),
       ]
     : [...incoming]
+  const resolvedIncludeUnseeded =
+    data.include_unseeded ??
+    (options?.includeUnseeded !== undefined ? options.includeUnseeded : current.includeUnseeded)
   return {
     phase: 'ready',
     scanned: data.total_groups,
     total: data.total_groups,
     minSeedingDays: data.min_seeding_days,
-    protectedTagsSig: protectedTagsSig !== undefined ? protectedTagsSig : current.protectedTagsSig,
+    includeUnseeded: resolvedIncludeUnseeded,
+    protectedTagsSig: options?.protectedTagsSig !== undefined ? options.protectedTagsSig : current.protectedTagsSig,
     groups,
     seedingCount: data.seeding_groups?.length ?? 0,
     totalGroups: data.total_groups,
@@ -111,11 +124,13 @@ export interface ReleaseConfirmOutcome {
   message: string
 }
 
-/** 确认释放清单状态机：按需先保存再调用 POST /release/confirm（必传 min_seeding_days），处理 409 与 401。 */
+/** 确认释放清单状态机：按需先保存再调用 POST /release/confirm（必传 min_seeding_days 与 include_unseeded），处理 409 与 401。 */
 export async function executeReleaseConfirmFlow(
   params: {
     minSeedingDays: number
     previewMinDays: number | null
+    includeUnseeded: boolean
+    previewIncludeUnseeded: boolean | null
     protectedTagsSig?: string | null
     previewProtectedTagsSig?: string | null
     keepLocalUnitKeys: string[]
@@ -128,6 +143,9 @@ export async function executeReleaseConfirmFlow(
 ): Promise<ReleaseConfirmOutcome> {
   if (params.previewMinDays !== null && params.previewMinDays !== params.minSeedingDays) {
     return { ok: false, conflict: true, message: '最少做种天数已改动，请先刷新清单核对后再确认。' }
+  }
+  if (params.previewIncludeUnseeded !== null && params.previewIncludeUnseeded !== params.includeUnseeded) {
+    return { ok: false, conflict: true, message: '释放范围已改动，请先刷新清单核对后再确认。' }
   }
   if (
     params.previewProtectedTagsSig !== undefined &&
@@ -144,6 +162,7 @@ export async function executeReleaseConfirmFlow(
   }
   const req: ReleaseConfirmRequest = {
     min_seeding_days: params.minSeedingDays,
+    include_unseeded: params.includeUnseeded,
     ...(params.keepLocalUnitKeys.length > 0 ? { keep_local_unit_keys: [...params.keepLocalUnitKeys] } : {}),
   }
   const res = await deps.confirmRelease(req)

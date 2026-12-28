@@ -17,6 +17,7 @@ const BOOL_FIELD_KEYS = [
   "cloudDeleteEnabled",
   "cloudStrmRemoveEnabled",
   "releaseLocalEnabled",
+  "releaseLocalIncludeUnseeded",
   "ingestNotifyEnabled",
   "playNotifyEnabled",
   "deleteNotifyEnabled",
@@ -80,6 +81,7 @@ function normalizeConfigDraft(raw) {
     cloudMappings: normalizeCloudMappings(s.cloud_mappings),
     releaseLocalEnabled: boolOr(s.release_local_enabled, boolOr(s.release_local, false)),
     releaseLocalMinDays: normalizeSeedDays(s.release_local_min_days),
+    releaseLocalIncludeUnseeded: boolOr(s.release_local_include_unseeded, false),
     protectedTags: "protected_tags" in s ? parseProtectedTags(s.protected_tags) : ["H&R"],
     ingestNotifyEnabled: boolOr(s.ingest_notify_enabled, false),
     playNotifyEnabled: boolOr(s.play_notify_enabled, false),
@@ -115,6 +117,7 @@ function serializeConfigPayload(draft) {
     cloud_mappings,
     release_local_enabled: draft.releaseLocalEnabled,
     release_local_min_days: normalizeSeedDays(draft.releaseLocalMinDays),
+    release_local_include_unseeded: draft.releaseLocalIncludeUnseeded,
     protected_tags: draft.protectedTags.join(","),
     ingest_notify_enabled: draft.ingestNotifyEnabled,
     play_notify_enabled: draft.playNotifyEnabled,
@@ -474,96 +477,6 @@ function extractErrorInfo(error, fallback) {
   return { message: fallback, status, code };
 }
 
-function isReleasePhase2Item(item) {
-  const id = (item.item_id ?? item.id ?? "").trim();
-  return item.category === "release_phase2" || id.startsWith("task:release_p2_") || id.startsWith("release_p2_") || id.startsWith("task:release_phase2") || id.startsWith("release_phase2");
-}
-const IGNORE_ONLY = [{ id: "ignore", label: "忽略", variant: "ghost" }];
-const retryOrIgnore = (retryable, id, label) => retryable ? [{ id, label, variant: "tonal" }, ...IGNORE_ONLY] : IGNORE_ONLY;
-const CATEGORY_MAP = {
-  admin_required: { icon: "mdi-shield-key-outline", tone: "error", mode: "recheck" },
-  unsafe: { icon: "mdi-shield-alert-outline", tone: "error", mode: "ignore" },
-  protected_tag: { icon: "mdi-shield-lock-outline", tone: "warning", mode: "recheck" },
-  cloud_ambiguous: { icon: "mdi-file-multiple", tone: "warning", mode: "ignore" },
-  downloader_offline: { icon: "mdi-download-network-outline", tone: "warning", mode: "retry" },
-  disk_offline: { icon: "mdi-folder-alert-outline", tone: "error", mode: "retry" },
-  cloud_rate_limit: { icon: "mdi-cloud-alert-outline", tone: "warning", mode: "retry" },
-  torrent_active: { icon: "mdi-download-circle-outline", tone: "warning", mode: "ignore" }
-};
-function getPendingRenderSpec(item) {
-  if (item.category === "release_unconfirmed") {
-    return {
-      icon: "mdi-clipboard-check-outline",
-      tone: "warning",
-      actions: [{ id: "open_settings", label: "前往设置", variant: "tonal" }]
-    };
-  }
-  if (item.category === "release_confirm") {
-    return {
-      icon: "mdi-alert-outline",
-      tone: "warning",
-      actions: [
-        { id: "keep_local", label: "保留本地", variant: "tonal" },
-        { id: "force_release", label: "仍然释放", variant: "danger-text" }
-      ]
-    };
-  }
-  if (item.preventIgnore || isReleasePhase2Item(item)) {
-    const meta2 = CATEGORY_MAP[item.category] ?? {
-      icon: "mdi-clock-outline",
-      tone: "warning",
-      mode: "retry"
-    };
-    const actions2 = item.retryable ? [
-      meta2.mode === "recheck" ? { id: "recheck", label: "重新检查", variant: "tonal" } : { id: "retry", label: "立即重试", variant: "tonal" }
-    ] : [];
-    return {
-      icon: meta2.icon,
-      tone: meta2.tone,
-      actions: actions2,
-      waitingHint: actions2.length === 0 ? item.group === "waiting" ? "等待自动继续" : "等待条件恢复" : void 0
-    };
-  }
-  if (item.source === "transfer_refresh") {
-    return {
-      icon: "mdi-folder-search-outline",
-      tone: "warning",
-      actions: retryOrIgnore(item.retryable, "recheck", "重新检查")
-    };
-  }
-  if (item.source === "plexmatch") {
-    return { icon: "mdi-folder-alert-outline", tone: "warning", actions: IGNORE_ONLY };
-  }
-  const meta = CATEGORY_MAP[item.category] ?? {
-    icon: "mdi-alert-circle-outline",
-    tone: "warning",
-    mode: "retry"
-  };
-  const actions = meta.mode === "ignore" ? IGNORE_ONLY : retryOrIgnore(item.retryable, meta.mode, meta.mode === "recheck" ? "重新检查" : "立即重试");
-  return { icon: meta.icon, tone: meta.tone, actions };
-}
-function splitBreakablePath(path) {
-  return path.split(/(?<=[/._])/).filter(Boolean);
-}
-function clampTitleBeforeYear(title, maxUnits) {
-  let units = 0;
-  let cutIndex = title.length;
-  for (let i = 0; i < title.length; i += 1) {
-    units += title.charCodeAt(i) > 11903 ? 2 : 1;
-    if (units > maxUnits) {
-      cutIndex = i;
-      break;
-    }
-  }
-  if (cutIndex >= title.length) return title;
-  const sliced = title.slice(0, cutIndex).trimEnd();
-  if (/^[A-Za-z0-9]/.test(title[cutIndex] || "")) {
-    const lastSpace = sliced.lastIndexOf(" ");
-    if (lastSpace > sliced.length * 0.55) return `${sliced.slice(0, lastSpace)}…`;
-  }
-  return `${sliced}…`;
-}
-
 const SILENT_OPTIONS = { feedback: "silent" };
 const STATUS_SYNC_EVENT = "cirvel:status-changed";
 function isEnvelope(value) {
@@ -634,10 +547,6 @@ function createCirvelApi(getApi, getPluginId) {
       "protected_tags"
     ]),
     confirmReleaseLocal: (body) => request("post", `${base()}/release/confirm`, "确认释放本地失败，请稍后重试", body),
-    decideReleaseSmall: (groupId, action) => request("post", `${base()}/release/confirm-small`, "提交处理决定失败，请稍后重试", {
-      group_id: groupId,
-      action
-    }),
     restoreKeptReleaseLocal: (unitKeys) => request(
       "post",
       `${base()}/release/restore-kept`,
@@ -689,4 +598,4 @@ function subscribeCirvelStatusChanged(listener) {
   return () => window.removeEventListener(STATUS_SYNC_EVENT, listener);
 }
 
-export { serializeConfigPayload as A, CirvelMark as C, PluginKeyBox as P, _export_sfc as _, CirvelWordmark as a, clampTitleBeforeYear as b, createCirvelApi as c, splitBytesValue as d, ensureSentencePeriod as e, formatBytes as f, getPendingRenderSpec as g, formatTrimmedNumber as h, formatLastMessageText as i, formatProxiedMediaUrl as j, formatRelativeTime as k, isReleasePhase2Item as l, formatClockTime as m, formatDayGroup as n, subscribeCirvelStatusChanged as o, notifyCirvelStatusChanged as p, cloudMappingsSignature as q, resolveHostGlobalImageCache as r, splitBreakablePath as s, protectedTagsSignature as t, useHostBridge as u, normalizeSeedDays as v, normalizeConfigDraft as w, countConfigDiffs as x, cloneConfigDraft as y, parseProtectedTags as z };
+export { CirvelMark as C, PluginKeyBox as P, _export_sfc as _, CirvelWordmark as a, formatTrimmedNumber as b, createCirvelApi as c, formatLastMessageText as d, ensureSentencePeriod as e, formatBytes as f, formatProxiedMediaUrl as g, formatRelativeTime as h, formatClockTime as i, formatDayGroup as j, subscribeCirvelStatusChanged as k, cloudMappingsSignature as l, normalizeSeedDays as m, notifyCirvelStatusChanged as n, normalizeConfigDraft as o, protectedTagsSignature as p, countConfigDiffs as q, resolveHostGlobalImageCache as r, splitBytesValue as s, cloneConfigDraft as t, useHostBridge as u, parseProtectedTags as v, serializeConfigPayload as w };

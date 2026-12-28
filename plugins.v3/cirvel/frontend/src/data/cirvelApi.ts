@@ -112,6 +112,7 @@ export function createCirvelApi(getApi: () => HostPluginApi | null, getPluginId:
     getReleasePreview: (params?: {
       min_seeding_days?: number
       protected_tags?: string
+      include_unseeded?: boolean
       cursor?: string
       limit?: number
     }) =>
@@ -120,11 +121,6 @@ export function createCirvelApi(getApi: () => HostPluginApi | null, getPluginId:
       ]),
     confirmReleaseLocal: (body: ReleaseConfirmRequest) =>
       request<ReleaseLocalStatus>('post', `${base()}/release/confirm`, '确认释放本地失败，请稍后重试', body),
-    decideReleaseSmall: (groupId: string, action: 'force_release' | 'keep_local') =>
-      request<ReleaseLocalStatus>('post', `${base()}/release/confirm-small`, '提交处理决定失败，请稍后重试', {
-        group_id: groupId,
-        action,
-      }),
     restoreKeptReleaseLocal: (unitKeys?: string[]) =>
       request<ReleaseLocalStatus>(
         'post',

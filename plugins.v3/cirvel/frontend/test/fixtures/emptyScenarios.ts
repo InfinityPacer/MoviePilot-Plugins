@@ -25,14 +25,13 @@ export function buildEmptyStatusData(_scenario?: CirvelScenarioId): CirvelStatus
     attention_items: [],
     recent_activities: [],
     kept_local_count: 0,
-    small_confirm_items: [],
     release_local: {
       enabled: false,
       confirmed: false,
       confirmed_min_days: null,
       min_seeding_days: 7,
+      include_unseeded: false,
       kept_local_count: 0,
-      small_confirm_items: [],
     },
   }
 }

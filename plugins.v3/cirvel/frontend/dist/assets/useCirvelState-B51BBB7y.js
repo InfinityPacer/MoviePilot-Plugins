@@ -1,5 +1,5 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
-import { _ as _export_sfc, P as PluginKeyBox, e as ensureSentencePeriod, f as formatBytes, d as splitBytesValue, h as formatTrimmedNumber, i as formatLastMessageText, C as CirvelMark, a as CirvelWordmark, j as formatProxiedMediaUrl, k as formatRelativeTime, l as isReleasePhase2Item, m as formatClockTime, n as formatDayGroup, o as subscribeCirvelStatusChanged, r as resolveHostGlobalImageCache, p as notifyCirvelStatusChanged, c as createCirvelApi } from './layout-BKIS7Bkp.js';
+import { _ as _export_sfc, P as PluginKeyBox, e as ensureSentencePeriod, f as formatBytes, s as splitBytesValue, b as formatTrimmedNumber, d as formatLastMessageText, C as CirvelMark, a as CirvelWordmark, g as formatProxiedMediaUrl, h as formatRelativeTime, i as formatClockTime, j as formatDayGroup, k as subscribeCirvelStatusChanged, r as resolveHostGlobalImageCache, c as createCirvelApi, n as notifyCirvelStatusChanged } from './layout-Cd7WCD32.js';
 
 const {defineComponent:_defineComponent$2} = await importShared('vue');
 
@@ -1004,11 +1004,6 @@ const WAITING_CATS = /* @__PURE__ */ new Set([
   "cloud_rate_limit",
   "torrent_active"
 ]);
-const RELEASE_PHASE2_DECISION_CATS = /* @__PURE__ */ new Set([
-  "protected_tag",
-  "admin_required",
-  "unsafe"
-]);
 const DETAIL_HEADINGS = {
   library_new: "入库详情",
   cloud_delete: "已删除网盘文件",
@@ -1016,16 +1011,6 @@ const DETAIL_HEADINGS = {
   server_alert: "故障说明"
 };
 const ADMIN_FALLBACK = "MoviePilot 里的 Plex 令牌不是服务器管理员令牌，请更换管理员令牌后再试。";
-const isAdminSignal = (text) => text.toLowerCase().includes("admin_required") || text.includes("401") || text.includes("管理员令牌");
-function resolveCategory(item) {
-  if (item.category === "release_unconfirmed" || item.item_id.includes("release_unconfirmed") || item.item_id.includes("confirm_pending") || item.title.includes("待确认释放清单")) {
-    return "release_unconfirmed";
-  }
-  if (item.category === "admin_required" || item.item_id.includes("admin_required") || isAdminSignal(item.reason)) {
-    return "admin_required";
-  }
-  return item.category;
-}
 function normalizeTitle(rawTitle, existingYear) {
   let clean = rawTitle.trim().replace(/[（(]\.plexmatch[）)]$/i, "").trim() || rawTitle.trim();
   let year = existingYear ?? void 0;
@@ -1066,45 +1051,26 @@ function hasSizeInText(text, sizeLabel) {
   const n = Number(m[1]);
   return Number.isFinite(n) && (text.includes(`${n.toFixed(2)} ${m[2]}`) || text.includes(`${n.toFixed(1)} ${m[2]}`));
 }
-function mapAttentionItem(item, source, smallMap, nowMs) {
-  let effSource = source;
-  let releaseGroupId;
-  let small;
-  const releasePhase2 = isReleasePhase2Item(item);
-  if (releasePhase2) {
-    effSource = "release_local";
-  } else if (item.item_id.startsWith("release_small:")) {
-    effSource = "release_local";
-    releaseGroupId = item.item_id.slice("release_small:".length);
-    small = smallMap.get(releaseGroupId);
-  } else if (item.item_id.startsWith("release_")) effSource = "release_local";
-  else if (item.item_id.startsWith("refresh_")) effSource = "transfer_refresh";
-  else if (item.item_id.startsWith("plexmatch")) effSource = "plexmatch";
-  const category = resolveCategory(item);
-  const group = releasePhase2 ? RELEASE_PHASE2_DECISION_CATS.has(category) ? "decision" : "waiting" : effSource === "transfer_refresh" || effSource === "plexmatch" || !WAITING_CATS.has(category) ? "decision" : "waiting";
+function mapAttentionItem(item, source, nowMs) {
+  const category = item.category;
+  const group = source === "transfer_refresh" || source === "plexmatch" || !WAITING_CATS.has(category) ? "decision" : "waiting";
   let meta;
   let metaIsPath = false;
-  if (small) {
-    const l = formatBytes(small.local_size);
-    const c = formatBytes(small.cloud_size);
-    if (!hasSizeInText(item.reason, l) || !hasSizeInText(item.reason, c)) meta = `本地 ${l} · 网盘 ${c}`;
-  } else {
-    const parts = [];
-    if (item.location && !item.reason.includes(item.location)) {
-      parts.push(item.location);
-      metaIsPath = item.location.startsWith("/");
-    }
-    if (item.size && item.size > 0) {
-      const sz = formatBytes(item.size);
-      if (sz && !hasSizeInText(item.reason, sz)) parts.push(sz);
-    }
-    if (parts.length) meta = parts.join(" · ");
+  const parts = [];
+  if (item.location && !item.reason.includes(item.location)) {
+    parts.push(item.location);
+    metaIsPath = item.location.startsWith("/");
   }
-  const { title, year } = normalizeTitle(item.title, item.year ?? small?.year);
-  const rawReason = category === "admin_required" && item.reason.trim().toLowerCase() === "admin_required" ? ADMIN_FALLBACK : item.reason;
+  if (item.size && item.size > 0) {
+    const sz = formatBytes(item.size);
+    if (sz && !hasSizeInText(item.reason, sz)) parts.push(sz);
+  }
+  if (parts.length) meta = parts.join(" · ");
+  const { title, year } = normalizeTitle(item.title, item.year);
+  const rawReason = category === "admin_required" && (!item.reason.trim() || item.reason.trim().toLowerCase() === "admin_required") ? ADMIN_FALLBACK : item.reason;
   return {
     id: item.item_id,
-    source: effSource,
+    source,
     category,
     group,
     title,
@@ -1114,11 +1080,7 @@ function mapAttentionItem(item, source, smallMap, nowMs) {
     metaIsPath,
     timeLabel: item.created_at > 0 ? formatRelativeTime(item.created_at, nowMs) : "",
     retryable: item.retryable,
-    preventIgnore: releasePhase2 || void 0,
-    createdAt: item.created_at,
-    releaseGroupId,
-    localSizeLabel: small ? formatBytes(small.local_size) : void 0,
-    cloudSizeLabel: small ? formatBytes(small.cloud_size) : void 0
+    createdAt: item.created_at
   };
 }
 function mapCleanupActivity(act, nowMs, useCache) {
@@ -1216,7 +1178,7 @@ function buildServerNotices(status) {
   for (const srv of servers) {
     if (srv.error) {
       notices.push(
-        isAdminSignal(srv.error) ? {
+        srv.error.trim().toLowerCase() === "admin_required" ? {
           id: `plex-admin:${srv.name}`,
           tone: "error",
           title: `「${srv.name}」不是管理员令牌`,
@@ -1243,9 +1205,6 @@ function buildServerNotices(status) {
   return notices;
 }
 function mapCirvelStatusToViewModel(status, nowMs = Date.now(), useCache = false) {
-  const smallMap = /* @__PURE__ */ new Map();
-  for (const s of [...status.small_confirm_items ?? [], ...status.release_local?.small_confirm_items ?? []])
-    smallMap.set(s.group_id, s);
   const seenPending = /* @__PURE__ */ new Set();
   const pendingItems = [];
   const sources = [
@@ -1258,7 +1217,7 @@ function mapCirvelStatusToViewModel(status, nowMs = Date.now(), useCache = false
     for (const item of list) {
       if (seenPending.has(item.item_id)) continue;
       seenPending.add(item.item_id);
-      pendingItems.push(mapAttentionItem(item, src, smallMap, nowMs));
+      pendingItems.push(mapAttentionItem(item, src, nowMs));
     }
   }
   const rl = status.release_local;
@@ -1328,7 +1287,8 @@ function mapCirvelStatusToViewModel(status, nowMs = Date.now(), useCache = false
       enabled: Boolean(rl?.enabled),
       confirmed: Boolean(rl?.confirmed),
       confirmedMinDays: rl?.confirmed_min_days ?? null,
-      minSeedingDays: rl?.min_seeding_days ?? 7
+      minSeedingDays: rl?.min_seeding_days ?? 7,
+      includeUnseeded: Boolean(rl?.include_unseeded)
     },
     newArrivals,
     pendingItems,
@@ -1344,7 +1304,7 @@ const createEmptyStatusViewModel = () => ({
   connection: { connected: false, pluginKey: "" },
   stats: { weekAddedTitles: 0, weekFreedBytes: 0, totalFreedBytes: 0 },
   keptLocalCount: 0,
-  releaseLocal: { enabled: false, confirmed: false, confirmedMinDays: null, minSeedingDays: 7 },
+  releaseLocal: { enabled: false, confirmed: false, confirmedMinDays: null, minSeedingDays: 7, includeUnseeded: false },
   newArrivals: [],
   pendingItems: [],
   activities: []
@@ -1429,19 +1389,7 @@ function useCirvelStatus(getApi, getPluginId, getToast) {
     refresh: () => refreshing.value ? Promise.resolve() : fetchStatus({ forceRefresh: true }),
     silentPoll: () => refreshing.value || isLoading.value ? Promise.resolve() : fetchStatus({ silent: true }),
     retryPendingItem: (item) => runTaskAction(item, "retry"),
-    ignorePendingItem: (item) => runTaskAction(item, "ignore"),
-    decideReleaseSmall: (item, action) => runBusy(item.id, async () => {
-      const res = await api.decideReleaseSmall(item.releaseGroupId || item.id.replace(/^release_small:/, ""), action);
-      if (res.ok) {
-        getToast()?.success?.(
-          res.message || (action === "force_release" ? "已开始释放本地文件" : "已保留本地，不再自动释放")
-        );
-        await fetchStatus({ silent: true });
-        notifyCirvelStatusChanged();
-      } else {
-        getToast()?.error?.(res.message);
-      }
-    })
+    ignorePendingItem: (item) => runTaskAction(item, "ignore")
   };
 }
 
