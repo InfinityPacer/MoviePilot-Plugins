@@ -378,7 +378,7 @@ export function buildMockReleasePreview(minDays = 7, includeUnseeded = false): R
   const groups: ReleasePreviewGroup[] = [
     {
       group_id: 'movie:tmdb:890101',
-      unit_key: 'movie:tmdb:890101',
+      unit_keys: ['movie:tmdb:890101'],
       title: '静默轨道',
       year: 2025,
       media_type: 'movie',
@@ -389,7 +389,7 @@ export function buildMockReleasePreview(minDays = 7, includeUnseeded = false): R
     },
     {
       group_id: 'tv:tmdb:890103:s1',
-      unit_key: 'tv:tmdb:890103:s1',
+      unit_keys: Array.from({ length: 12 }, (_, i) => `tv:tmdb:890103:S01:E${String(i + 1).padStart(2, '0')}`),
       title: '港口信号灯 第 1 季',
       year: 2025,
       media_type: 'tv',
@@ -402,7 +402,7 @@ export function buildMockReleasePreview(minDays = 7, includeUnseeded = false): R
   if (includeUnseeded) {
     groups.push({
       group_id: 'movie:tmdb:890105',
-      unit_key: 'movie:tmdb:890105',
+      unit_keys: ['movie:tmdb:890105'],
       title: '无风海域',
       year: 2024,
       media_type: 'movie',

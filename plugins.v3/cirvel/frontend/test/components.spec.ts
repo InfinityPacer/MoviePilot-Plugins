@@ -353,6 +353,11 @@ describe('Cirvel components integration', () => {
     await flushPromises()
     expect(wrapper.text()).toContain('恢复已保留本地的 1 项')
 
+    // 保留整个剧集包，确认时带上每集的键。
+    await keepButtons[1].trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('恢复已保留本地的 2 项')
+
     // 点击确认：先保存 release_local_include_unseeded=true，再 POST /release/confirm 携带 include_unseeded=true 与 keep_local_unit_keys
     const confirmBtn = wrapper.findAll('button').find(b => b.text().includes('确认释放清单'))
     expect(confirmBtn).toBeDefined()
@@ -374,7 +379,10 @@ describe('Cirvel components integration', () => {
       {
         min_seeding_days: 7,
         include_unseeded: true,
-        keep_local_unit_keys: ['movie:tmdb:890105'],
+        keep_local_unit_keys: [
+          'movie:tmdb:890105',
+          ...Array.from({ length: 12 }, (_, i) => `tv:tmdb:890103:S01:E${String(i + 1).padStart(2, '0')}`),
+        ],
       },
       expect.anything(),
     )
@@ -472,7 +480,7 @@ describe('Cirvel components integration', () => {
     const GIB = 1024 ** 3
     const page1Groups = Array.from({ length: 100 }, (_, i) => ({
       group_id: `g-${i}`,
-      unit_key: `u-${i}`,
+      unit_keys: [`u-${i}`],
       title: `影片 ${i + 1}`,
       year: 2024,
       media_type: 'movie' as const,
@@ -524,7 +532,7 @@ describe('Cirvel components integration', () => {
     await flushPromises()
 
     // 初始展示全量 300 部与 2.93 TB，而非仅已加载的 100 部
-    expect(wrapper.text()).toContain('300 部 · 腾出 2.93 TB')
+    expect(wrapper.text()).toContain('300 部 · 预计腾出 2.93 TB')
 
     // 排除第 1 部（10 GB）后，Chip 与确认框均按总量扣减显示 299 部与 2.92 TB
     const keepBtn = wrapper.findAll('button').find(b => b.text().trim() === '保留本地')
@@ -532,7 +540,7 @@ describe('Cirvel components integration', () => {
     await keepBtn!.trigger('click')
     await flushPromises()
 
-    expect(wrapper.text()).toContain('299 部 · 腾出 2.92 TB')
+    expect(wrapper.text()).toContain('299 部 · 预计腾出 2.92 TB')
 
     const confirmBtn = wrapper.findAll('button').find(b => b.text().includes('确认释放清单'))
     expect(confirmBtn).toBeDefined()

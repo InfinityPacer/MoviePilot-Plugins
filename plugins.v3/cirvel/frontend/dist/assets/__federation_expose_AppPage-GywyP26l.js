@@ -1,5 +1,5 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
-import { S as SettingsPanel, C as CirvelSaveBar } from './SettingsPanel-C_ya4hEZ.js';
+import { S as SettingsPanel, C as CirvelSaveBar } from './SettingsPanel-C4Dmgpm6.js';
 import { c as createEmptyStatusViewModel, C as CirvelStage } from './useCirvelState-DU1-3mzE.js';
 import { S as StatusPanel } from './StatusPanel-DaaYEzXc.js';
 import { u as useHostBridge, c as createCirvelApi, _ as _export_sfc } from './layout-Cd7WCD32.js';

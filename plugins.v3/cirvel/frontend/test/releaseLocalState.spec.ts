@@ -151,7 +151,7 @@ describe('releaseLocalState', () => {
       groups: [
         {
           group_id: 'g1',
-          unit_key: 'u1',
+          unit_keys: ['u1'],
           title: '片一',
           year: 2024,
           media_type: 'movie',
@@ -164,6 +164,7 @@ describe('releaseLocalState', () => {
       seeding_groups: [
         {
           group_id: 's1',
+          unit_keys: ['s1'],
           title: '还在做种',
           year: 2025,
           media_type: 'movie',
@@ -193,7 +194,7 @@ describe('releaseLocalState', () => {
         page1.groups[0],
         {
           group_id: 'g2',
-          unit_key: 'u2',
+          unit_keys: ['u2'],
           title: '片二',
           year: 2025,
           media_type: 'movie',
@@ -207,7 +208,7 @@ describe('releaseLocalState', () => {
     }
 
     const snap2 = applyReadyPreview(snap1, page2, true)
-    expect(snap2.groups.map(g => g.unit_key)).toEqual(['u1', 'u2'])
+    expect(snap2.groups.flatMap(g => g.unit_keys)).toEqual(['u1', 'u2'])
     expect(snap2.nextCursor).toBeNull()
   })
 

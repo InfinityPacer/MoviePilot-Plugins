@@ -1125,16 +1125,10 @@ function canKeepConfirmedOnSave(p) {
   if (p.nextMinDays < p.confirmedMinDays) return false;
   return p.confirmedIncludeUnseeded || !p.nextIncludeUnseeded;
 }
-const resolveReleaseUnitKey = (item) => item.unit_key || item.group_id;
 const isAdminRequiredError = (r) => r.code === "admin_required" || r.status === 401 && !r.code;
 function applyReadyPreview(current, data, append, options) {
   const incoming = data.groups ?? [];
-  const groups = append ? [
-    ...current.groups,
-    ...incoming.filter(
-      (item) => !current.groups.some((prev) => resolveReleaseUnitKey(prev) === resolveReleaseUnitKey(item))
-    )
-  ] : [...incoming];
+  const groups = append ? [...current.groups, ...incoming.filter((item) => !current.groups.some((prev) => prev.group_id === item.group_id))] : [...incoming];
   const resolvedIncludeUnseeded = data.include_unseeded ?? (options?.includeUnseeded !== void 0 ? options.includeUnseeded : current.includeUnseeded);
   return {
     phase: "ready",
@@ -1345,12 +1339,9 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
       return changed.length > 0 ? `${changed.join("、")}已改动，请先刷新清单核对后再确认。` : null;
     });
     const keepSet = computed$1(() => new Set(keepLocalUnitKeys.value));
-    const excludedItems = computed$1(
-      () => keepSet.value.size ? preview.value.groups.filter((i) => keepSet.value.has(resolveReleaseUnitKey(i))) : []
-    );
-    const activeItems = computed$1(
-      () => keepSet.value.size ? preview.value.groups.filter((i) => !keepSet.value.has(resolveReleaseUnitKey(i))) : preview.value.groups
-    );
+    const isExcluded = (item) => item.unit_keys.some((key) => keepSet.value.has(key));
+    const excludedItems = computed$1(() => preview.value.groups.filter(isExcluded));
+    const activeItems = computed$1(() => preview.value.groups.filter((item) => !isExcluded(item)));
     const excludedCount = computed$1(() => excludedItems.value.length);
     const effectiveCount = computed$1(
       () => Math.max(activeItems.value.length, preview.value.totalGroups - excludedItems.value.length)
@@ -1455,8 +1446,7 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
       }
     );
     function excludeItem(item) {
-      const key = resolveReleaseUnitKey(item);
-      if (!keepSet.value.has(key)) keepLocalUnitKeys.value = [...keepLocalUnitKeys.value, key];
+      keepLocalUnitKeys.value = [.../* @__PURE__ */ new Set([...keepLocalUnitKeys.value, ...item.unit_keys])];
     }
     async function handleConfirm() {
       if (!props.runtimeActionsEnabled || confirming.value) return;
@@ -1469,7 +1459,7 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
       const accepted = await props.confirmDialog({
         type: "warn",
         title: requiresConfirm.value ? "确认开始自动释放本地" : "确认更新释放本地清单",
-        content: count > 0 ? `确认后会释放清单里的 ${count} 部影片（预计腾出 ${totalSpaceLabel.value}），后续满足条件${unseededHint}会自动通过 Plex 删除本地版本，需 Plex 开启「允许删除媒体」且本地目录可写，删除后无法恢复。` : `当前没有立即释放的影片，确认后会在后续影片满足条件${unseededHint}时自动释放，删除后无法恢复。`,
+        content: count > 0 ? `确认后先核验清单里的 ${count} 部影片（预计腾出 ${totalSpaceLabel.value}）。现在和今后符合条件的本地版本${unseededHint}都会通过 Plex 自动删除，无法恢复。STRM 无法打开或文件大小不一致时会跳过。` : `当前没有候选影片。确认后，今后符合条件的本地版本${unseededHint}会通过 Plex 自动删除，无法恢复。`,
         confirmText: "确认开始",
         cancelText: "取消"
       });
@@ -1600,7 +1590,7 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
               _createElementVNode$1("div", _hoisted_7$1, [
                 _createElementVNode$1("div", _hoisted_8$1, [
                   _createElementVNode$1("div", _hoisted_9$1, _toDisplayString$1(requiresConfirm.value ? "待确认释放清单" : "待释放清单"), 1),
-                  _createElementVNode$1("div", _hoisted_10$1, _toDisplayString$1(requiresConfirm.value ? "请先核对清单。不想释放的影片，点「保留本地」。本地和 STRM 分放在两个库时，MoviePilot 需同步这两个库。释放后只保留 STRM 库的海报。" : "接下来会自动释放的影片，不想释放的点「保留本地」。"), 1)
+                  _createElementVNode$1("div", _hoisted_10$1, _toDisplayString$1(requiresConfirm.value ? "请先核对候选影片。不想释放的点「保留本地」。本地和 STRM 分放在两个库时，MoviePilot 需同步这两个库。释放后只保留 STRM 库的海报。" : "核验通过后才会自动释放。不想释放的点「保留本地」。"), 1)
                 ]),
                 preview.value.phase === "ready" ? (_openBlock$1(), _createBlock(_component_VChip, {
                   key: 0,
@@ -1610,7 +1600,7 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
                   class: "cv-num cv-no-shrink"
                 }, {
                   default: _withCtx$1(() => [
-                    _createTextVNode$1(_toDisplayString$1(effectiveCount.value) + " 部 · 腾出 " + _toDisplayString$1(totalSpaceLabel.value), 1)
+                    _createTextVNode$1(_toDisplayString$1(effectiveCount.value) + " 部 · 预计腾出 " + _toDisplayString$1(totalSpaceLabel.value), 1)
                   ]),
                   _: 1
                 })) : _createCommentVNode$1("", true)
@@ -1723,7 +1713,7 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
                   ])) : _createCommentVNode$1("", true)
                 ], 64)) : (_openBlock$1(), _createElementBlock$1("div", _hoisted_26, _toDisplayString$1(__props.includeUnseeded ? "当前没有立即释放的影片，确认后会在后续影片满足条件时自动释放，无关联种子时只移除媒体库本地版本。" : `当前没有立即释放的影片，确认后会在后续影片做种满 ${__props.minDays} 天且核验通过时自动释放。`), 1))
               ]),
-              preview.value.seedingCount > 0 ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_27, " 另有 " + _toDisplayString$1(preview.value.seedingCount) + " 部仍在做种期内，满 " + _toDisplayString$1(__props.minDays) + " 天后自动释放。 ", 1)) : _createCommentVNode$1("", true),
+              preview.value.seedingCount > 0 ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_27, " 另有 " + _toDisplayString$1(preview.value.seedingCount) + " 部仍在做种期内，满 " + _toDisplayString$1(__props.minDays) + " 天且核验通过后自动释放。 ", 1)) : _createCommentVNode$1("", true),
               preview.value.skippedNotes.length > 0 ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_28, _toDisplayString$1(_unref$1(ensureSentencePeriod)(preview.value.skippedNotes.join(" · "))), 1)) : _createCommentVNode$1("", true),
               _createElementVNode$1("div", _hoisted_29, [
                 _createElementVNode$1("div", _hoisted_30, [
@@ -1817,7 +1807,7 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
   }
 });
 
-const ReleaseLocalSection = /* @__PURE__ */ _export_sfc(_sfc_main$1, [["__scopeId", "data-v-adc3c015"]]);
+const ReleaseLocalSection = /* @__PURE__ */ _export_sfc(_sfc_main$1, [["__scopeId", "data-v-74dccc37"]]);
 
 const {defineComponent:_defineComponent} = await importShared('vue');
 

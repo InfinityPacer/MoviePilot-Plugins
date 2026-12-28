@@ -12,7 +12,6 @@ import {
   isAdminRequiredError,
   isBuildingPreview,
   needsReleaseConfirmation,
-  resolveReleaseUnitKey,
   type ReleasePreviewSnapshot,
 } from '@/data/releaseLocalState'
 import type { HostConfirm, HostToast, ReleaseLocalStatus, ReleasePreviewGroup } from '@/types/cirvel'
@@ -101,14 +100,9 @@ const staleNoticeText = computed(() => {
   return changed.length > 0 ? `${changed.join('、')}已改动，请先刷新清单核对后再确认。` : null
 })
 const keepSet = computed(() => new Set(keepLocalUnitKeys.value))
-const excludedItems = computed(() =>
-  keepSet.value.size ? preview.value.groups.filter(i => keepSet.value.has(resolveReleaseUnitKey(i))) : [],
-)
-const activeItems = computed(() =>
-  keepSet.value.size
-    ? preview.value.groups.filter(i => !keepSet.value.has(resolveReleaseUnitKey(i)))
-    : preview.value.groups,
-)
+const isExcluded = (item: ReleasePreviewGroup) => item.unit_keys.some(key => keepSet.value.has(key))
+const excludedItems = computed(() => preview.value.groups.filter(isExcluded))
+const activeItems = computed(() => preview.value.groups.filter(item => !isExcluded(item)))
 const excludedCount = computed(() => excludedItems.value.length)
 // 分页仅拉取前一批时按快照总量扣除用户本次排除项，确保总数与预计腾出容量准确。
 const effectiveCount = computed(() =>
@@ -237,8 +231,8 @@ watch(
 )
 
 function excludeItem(item: ReleasePreviewGroup) {
-  const key = resolveReleaseUnitKey(item)
-  if (!keepSet.value.has(key)) keepLocalUnitKeys.value = [...keepLocalUnitKeys.value, key]
+  // 做种任务移除后整季可能拆成单集，每一集都要保留。
+  keepLocalUnitKeys.value = [...new Set([...keepLocalUnitKeys.value, ...item.unit_keys])]
 }
 
 async function handleConfirm() {
@@ -254,8 +248,8 @@ async function handleConfirm() {
     title: requiresConfirm.value ? '确认开始自动释放本地' : '确认更新释放本地清单',
     content:
       count > 0
-        ? `确认后会释放清单里的 ${count} 部影片（预计腾出 ${totalSpaceLabel.value}），后续满足条件${unseededHint}会自动通过 Plex 删除本地版本，需 Plex 开启「允许删除媒体」且本地目录可写，删除后无法恢复。`
-        : `当前没有立即释放的影片，确认后会在后续影片满足条件${unseededHint}时自动释放，删除后无法恢复。`,
+        ? `确认后先核验清单里的 ${count} 部影片（预计腾出 ${totalSpaceLabel.value}）。现在和今后符合条件的本地版本${unseededHint}都会通过 Plex 自动删除，无法恢复。STRM 无法打开或文件大小不一致时会跳过。`
+        : `当前没有候选影片。确认后，今后符合条件的本地版本${unseededHint}会通过 Plex 自动删除，无法恢复。`,
     confirmText: '确认开始',
     cancelText: '取消',
   })
@@ -383,8 +377,8 @@ async function handleRestoreKept() {
             <div class="cv-desc mt-1">
               {{
                 requiresConfirm
-                  ? '请先核对清单。不想释放的影片，点「保留本地」。本地和 STRM 分放在两个库时，MoviePilot 需同步这两个库。释放后只保留 STRM 库的海报。'
-                  : '接下来会自动释放的影片，不想释放的点「保留本地」。'
+                  ? '请先核对候选影片。不想释放的点「保留本地」。本地和 STRM 分放在两个库时，MoviePilot 需同步这两个库。释放后只保留 STRM 库的海报。'
+                  : '核验通过后才会自动释放。不想释放的点「保留本地」。'
               }}
             </div>
           </div>
@@ -395,7 +389,7 @@ async function handleRestoreKept() {
             variant="tonal"
             class="cv-num cv-no-shrink"
           >
-            {{ effectiveCount }} 部 · 腾出 {{ totalSpaceLabel }}
+            {{ effectiveCount }} 部 · 预计腾出 {{ totalSpaceLabel }}
           </VChip>
         </div>
 
@@ -483,7 +477,7 @@ async function handleRestoreKept() {
         </div>
 
         <div v-if="preview.seedingCount > 0" class="cv-meta cv-num">
-          另有 {{ preview.seedingCount }} 部仍在做种期内，满 {{ minDays }} 天后自动释放。
+          另有 {{ preview.seedingCount }} 部仍在做种期内，满 {{ minDays }} 天且核验通过后自动释放。
         </div>
         <div v-if="preview.skippedNotes.length > 0" class="cv-meta cv-pretty">
           {{ ensureSentencePeriod(preview.skippedNotes.join(' · ')) }}
