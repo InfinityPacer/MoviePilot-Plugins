@@ -702,8 +702,9 @@ class StateStore:
         while len(self._seen_hooks) > MAX_SEEN_HOOKS:
             self._seen_hooks.pop(next(iter(self._seen_hooks)))
 
-    def mark_hook_seen(self, suid: str, eid: str) -> None:
-        self.put_jobs((), seen_hook=(suid, eid))
+    def mark_hook_seen(self, suid: str, eid: str) -> bool:
+        """原子登记并持久化去重标记；已存在返回 False，首次落盘返回 True，失败回滚并抛错。"""
+        return self.put_jobs((), seen_hook=(suid, eid))
 
     def record_downloader_roots(self, dl: str, roots: Sequence[str]) -> None:
         with self._lock:
@@ -756,11 +757,13 @@ class StateStore:
         jobs: Sequence[PendingJob],
         *,
         seen_hook: Optional[tuple[str, str]] = None,
-    ) -> None:
-        """同一次事件派生的全部任务与去重标记在单次落盘内整批提交，保存失败时全部回滚。"""
+    ) -> bool:
+        """同一次事件派生的全部任务与去重标记在单次落盘内整批提交，失败全量回滚；去重标记已存在则返回 False。"""
         if not jobs and seen_hook is None:
-            return
+            return True
         with self._lock:
+            if seen_hook is not None and seen_hook in self._seen_hooks:
+                return False
             prev_jobs: dict[str, Optional[PendingJob]] = {}
             for job in jobs:
                 if job.job_id not in prev_jobs:
@@ -781,9 +784,10 @@ class StateStore:
                 if prev_seen is not None:
                     self._seen_hooks = prev_seen
                 raise
+            return True
 
-    def put_job(self, job: PendingJob, *, seen_hook: Optional[tuple[str, str]] = None) -> None:
-        self.put_jobs((job,), seen_hook=seen_hook)
+    def put_job(self, job: PendingJob) -> None:
+        self.put_jobs((job,))
 
     def remove_job(self, job_id: str) -> Optional[PendingJob]:
         with self._lock:

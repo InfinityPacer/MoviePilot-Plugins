@@ -7,14 +7,16 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from fastapi import FastAPI
 from starlette.requests import Request
 
-from app.plugins.cirvel import _MAX_HOOK_THUMB_BYTES
+from app.plugins.cirvel import Cirvel, _MAX_HOOK_THUMB_BYTES
 from app.plugins.cirvel.schemas import PendingJob
 from app.plugins.cirvel.store import DATA_KEY_ACTIVITY_LOG, DATA_KEY_RUNTIME_STATE, MAX_SEEN_HOOKS, StateStore
 from app.schemas.system import MediaServerConf, ServiceInfo
@@ -22,6 +24,89 @@ from app.schemas.types import MediaType
 from tests.v3.cirvel._helpers import FakeClock, make_plugin
 
 HOOK_FIXTURE_PATH = Path(__file__).resolve().parent / "fixtures" / "moviepilot-hook-v1.json"
+
+
+def _build_plugin_app(plugin: Cirvel) -> FastAPI:
+    """按宿主 app/adapters/web/plugin/routes.py 方式挂载插件匿名路由，用于实码 ASGI / BackgroundTask 验证。"""
+    app = FastAPI()
+    for spec in plugin.get_api():
+        api = dict(spec)
+        allow_anonymous = api.pop("allow_anonymous", False)
+        api.pop("auth", None)
+        if allow_anonymous:
+            app.router.add_api_route(**api)
+    return app
+
+
+def _build_multipart_body(payload: dict[str, Any], *, thumb: bytes | None = None) -> tuple[bytes, str]:
+    boundary = "----CirvelTestBoundary"
+    chunks = [
+        f'--{boundary}\r\nContent-Disposition: form-data; name="payload"\r\nContent-Type: application/json\r\n\r\n'.encode(),
+        json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        b"\r\n",
+    ]
+    if thumb is not None:
+        chunks.extend([
+            f'--{boundary}\r\nContent-Disposition: form-data; name="thumb"; filename="thumb.jpg"\r\nContent-Type: image/jpeg\r\n\r\n'.encode(),
+            thumb,
+            b"\r\n",
+        ])
+    chunks.append(f"--{boundary}--\r\n".encode())
+    return b"".join(chunks), boundary
+
+
+async def _asgi_post_hook(
+    app: FastAPI,
+    payload: dict[str, Any],
+    *,
+    key: str,
+    thumb: bytes | None = None,
+    on_response_sent: asyncio.Event | None = None,
+) -> SimpleNamespace:
+    """经真实 FastAPI/Starlette ASGI 发送 POST /hook，并在响应体送出瞬间通知 on_response_sent。"""
+    raw, boundary = _build_multipart_body(payload, thumb=thumb)
+    headers = [
+        (b"content-type", f"multipart/form-data; boundary={boundary}".encode()),
+        (b"x-cirvel-key", key.encode("utf-8")),
+    ]
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/hook",
+        "raw_path": b"/hook",
+        "query_string": b"",
+        "headers": headers,
+    }
+    sent_req = False
+
+    async def receive() -> dict[str, Any]:
+        nonlocal sent_req
+        if sent_req:
+            return {"type": "http.request", "body": b"", "more_body": False}
+        sent_req = True
+        return {"type": "http.request", "body": raw, "more_body": False}
+
+    status_code = 0
+    body_chunks: list[bytes] = []
+
+    async def send(message: dict[str, Any]) -> None:
+        nonlocal status_code
+        if message["type"] == "http.response.start":
+            status_code = int(message["status"])
+        elif message["type"] == "http.response.body":
+            body_chunks.append(bytes(message.get("body") or b""))
+            if not message.get("more_body", False) and on_response_sent is not None:
+                on_response_sent.set()
+
+    await app(scope, receive, send)
+    return SimpleNamespace(status_code=status_code, body=b"".join(body_chunks))
+
+
+def _post_hook(plugin: Cirvel, payload: dict[str, Any], *, key: str, thumb: bytes | None = None) -> SimpleNamespace:
+    return asyncio.run(_asgi_post_hook(_build_plugin_app(plugin), payload, key=key, thumb=thumb))
 
 
 def _json_request(body: dict[str, Any], *, key: str = "") -> Request:
@@ -171,7 +256,7 @@ def test_server_alert_records_activity_even_when_notify_disabled() -> None:
             },
         },
     }
-    resp = asyncio.run(plugin.api_cirvel_hook(_multipart_request(alert_payload, key=key)))
+    resp = _post_hook(plugin, alert_payload, key=key)
     assert resp.status_code == 200
     assert sent_msgs == []
     recent = plugin.get_status().linked_cleanup.recent_activities
@@ -179,7 +264,7 @@ def test_server_alert_records_activity_even_when_notify_disabled() -> None:
 
     plugin.init_plugin({"enabled": True, "plugin_key": key, "alert_notify_enabled": True})
     alert_payload2 = {**alert_payload, "Extra": {**alert_payload["Extra"], "event_id": "alert-ev-2"}}
-    resp2 = asyncio.run(plugin.api_cirvel_hook(_multipart_request(alert_payload2, key=key)))
+    resp2 = _post_hook(plugin, alert_payload2, key=key)
     assert resp2.status_code == 200
     assert len(sent_msgs) == 1
     assert sent_msgs[0]["notice_type"] == "server_alert"
@@ -227,7 +312,7 @@ def test_deleted_card_notification_and_thumb_attachment(tmp_path) -> None:
             },
         },
     }
-    resp = asyncio.run(plugin.api_cirvel_hook(_multipart_request(del_card, key=key, thumb=b"\xff\xd8\xffFAKEJPG")))
+    resp = _post_hook(plugin, del_card, key=key, thumb=b"\xff\xd8\xffFAKEJPG")
     assert resp.status_code == 200
     assert len(captured) == 1
     assert captured[0]["notice_type"] == "media_deleted"
@@ -347,18 +432,206 @@ def test_store_put_jobs_single_save_rollback_and_single_job_reuse() -> None:
     assert store.is_hook_seen("u-new", "ev-only-seen") is False
     assert store.is_hook_seen("u-old", "e-0") is True
     with pytest.raises(RuntimeError, match="disk full"):
-        store.put_job(PendingJob(job_id="single-1", kind="plex_delete", title="S1", created_at=6.0), seen_hook=("u-new", "ev-s1"))
-    assert store.get_job("single-1") is None and store.is_hook_seen("u-new", "ev-s1") is False
+        store.put_job(PendingJob(job_id="single-1", kind="plex_delete", title="S1", created_at=6.0))
+    assert store.get_job("single-1") is None
 
-    # 恢复后重投整批：仅 1 次保存全部提交
+    # 恢复后重投整批：仅 1 次保存全部提交，且重复 seen_hook 原子跳过不重存
     fail_rt[0] = False
     before_saves = rt_saves[0]
-    store.put_jobs(batch, seen_hook=("u-new", "ev-batch"))
+    assert store.put_jobs(batch, seen_hook=("u-new", "ev-batch")) is True
+    assert rt_saves[0] - before_saves == 1
+    assert store.put_jobs(batch, seen_hook=("u-new", "ev-batch")) is False
+    assert store.mark_hook_seen("u-new", "ev-batch") is False
     assert rt_saves[0] - before_saves == 1
     assert store.get_job("upd-1") is not None and store.get_job("upd-1").title == "After"
     assert store.get_job("new-1") is not None and store.get_job("new-2") is not None
     assert store.is_hook_seen("u-new", "ev-batch") is True
     assert store.is_hook_seen("u-old", "e-0") is False
+
+
+def test_hook_card_background_delivery_dedups_slow_retry_concurrency_and_failure_rollback() -> None:
+    """
+    经真实 FastAPI/Starlette ASGI 路由验证响应后后台补图与先落去重（零 sleep）：
+    1. 播放与删除卡片补图慢于 10s（用 threading.Event 阻塞）时，/hook 先落去重并立即返回 200，
+       在补图尚未结束期间收到同 event_id 重投也只补图并推送一次；
+    2. 两个同 event_id 并发请求同时越过 is_hook_seen 竞态进入 mark_hook_seen，也仅落盘并推送一次；
+    3. 去重落盘失败返回 503，不触发后台补图/推送且不记去重，存储恢复后重投正常推送一次。
+    """
+    fixture = json.loads(HOOK_FIXTURE_PATH.read_text(encoding="utf-8"))
+    samples = fixture["hook"]["samples"]
+    server_uuid = fixture["status"]["request"]["server_uuid"]
+    key = "z" * 48
+
+    plugin, _, _, _ = make_plugin(lambda *a: (200, {}), ms_helper_factory=lambda: _ms_helper(server_uuid))
+    plugin.init_plugin({
+        "enabled": True, "plugin_key": key,
+        "play_notify_enabled": True, "delete_notify_enabled": True,
+    })
+    # 先建立联系，排除 record_contact 首次保存对计数的影响
+    assert asyncio.run(plugin.api_cirvel_status(_json_request({"server_uuid": server_uuid}, key=key))).status_code == 200
+    app = _build_plugin_app(plugin)
+
+    sent_msgs: list[dict[str, Any]] = []
+    obtain_calls: list[dict[str, Any]] = []
+    plugin.post_message = lambda **kw: sent_msgs.append(kw)
+
+    # 1. 慢补图期间收到重投：分别覆盖播放卡（剧集）与删除卡
+    for case_name, sample_key, expected_notice in (
+        ("slow-play", "media_play", "media_play"),
+        ("slow-del", "media_deleted_card", "media_deleted"),
+    ):
+        sent_msgs.clear()
+        obtain_calls.clear()
+        img_started = threading.Event()
+        img_release = threading.Event()
+
+        def _slow_obtain(**kw: Any) -> str:
+            obtain_calls.append(kw)
+            img_started.set()
+            assert img_release.wait(timeout=5.0), "测试等待释放慢补图超时"
+            return "https://image.tmdb.org/t/p/w1280/slow-ok.jpg"
+
+        plugin._notifier._obtain_img = _slow_obtain
+        ev = copy.deepcopy(samples[sample_key])
+        ev["Extra"]["event_id"] = f"{case_name}-ev-1"
+        ev["Extra"]["card"].pop("image_url", None)
+
+        async def _run_slow_retry() -> None:
+            resp1_sent = asyncio.Event()
+            task1 = asyncio.create_task(_asgi_post_hook(app, ev, key=key, on_response_sent=resp1_sent))
+            # HTTP 200 必须在慢补图结束前就已经发出
+            await asyncio.wait_for(resp1_sent.wait(), timeout=5.0)
+            assert await asyncio.to_thread(img_started.wait, 5.0) is True
+            assert sent_msgs == []
+            assert plugin._store.is_hook_seen(server_uuid, ev["Extra"]["event_id"]) is True
+
+            # 模拟 Cirvel 10s 超时后重投同一事件：此时第一次后台补图仍阻塞在 img_release
+            r_retry = await _asgi_post_hook(app, ev, key=key)
+            assert r_retry.status_code == 200
+
+            img_release.set()
+            r_first = await task1
+            assert r_first.status_code == 200
+
+        asyncio.run(_run_slow_retry())
+        assert len(obtain_calls) == 1
+        assert len(sent_msgs) == 1
+        assert sent_msgs[0]["notice_type"] == expected_notice
+        assert sent_msgs[0]["image"] == "https://image.tmdb.org/t/p/w1280/slow-ok.jpg"
+
+    # 2. 并发同事件竞态：两个请求同时越过 is_hook_seen 并在 _get_servers 屏障对齐后同时抢占 mark_hook_seen
+    sent_msgs.clear()
+    obtain_calls.clear()
+    plugin._notifier._obtain_img = lambda **kw: (obtain_calls.append(kw), "https://image.tmdb.org/t/p/w1280/race.jpg")[1]
+    barrier = threading.Barrier(2, timeout=5.0)
+    orig_get_servers = plugin._get_servers
+
+    def _barrier_get_servers(*, force_refresh: bool = False):
+        barrier.wait()
+        return orig_get_servers(force_refresh=force_refresh)
+
+    rt_saves = [0]
+    orig_save = plugin.save_data
+
+    def _counting_save(k: str, v: Any, plugin_id: Any = None) -> None:
+        if k == DATA_KEY_RUNTIME_STATE:
+            rt_saves[0] += 1
+        orig_save(k, v, plugin_id)
+
+    race_ev = copy.deepcopy(samples["media_play"])
+    race_ev["Extra"]["event_id"] = "race-ev-1"
+    race_ev["Extra"]["card"].pop("image_url", None)
+
+    plugin._get_servers = _barrier_get_servers
+    plugin.save_data = _counting_save
+
+    async def _run_race():
+        return await asyncio.gather(
+            _asgi_post_hook(app, race_ev, key=key),
+            _asgi_post_hook(app, race_ev, key=key),
+        )
+
+    try:
+        r_a, r_b = asyncio.run(_run_race())
+    finally:
+        plugin._get_servers = orig_get_servers
+        plugin.save_data = orig_save
+
+    assert r_a.status_code == 200 and r_b.status_code == 200
+    assert rt_saves[0] == 1
+    assert len(obtain_calls) == 1
+    assert len(sent_msgs) == 1
+
+    # 3. 去重落盘失败：返回 503、不补图也不投递、不记去重；恢复后重投恰好投递一次
+    for sample_key, ev_id in (("media_play", "fail-play-1"), ("media_deleted_card", "fail-del-1")):
+        sent_msgs.clear()
+        obtain_calls.clear()
+        fail_ev = copy.deepcopy(samples[sample_key])
+        fail_ev["Extra"]["event_id"] = ev_id
+        fail_ev["Extra"]["card"].pop("image_url", None)
+
+        plugin.save_data = (
+            lambda k, v, plugin_id=None: (_ for _ in ()).throw(RuntimeError("storage down"))
+            if k == DATA_KEY_RUNTIME_STATE
+            else orig_save(k, v, plugin_id)
+        )
+        r_fail = asyncio.run(_asgi_post_hook(app, fail_ev, key=key))
+        assert r_fail.status_code == 503
+        assert json.loads(r_fail.body) == {"error": "storage_unavailable"}
+        assert obtain_calls == []
+        assert sent_msgs == []
+        assert plugin._store.is_hook_seen(server_uuid, ev_id) is False
+
+        plugin.save_data = orig_save
+        r_ok = asyncio.run(_asgi_post_hook(app, fail_ev, key=key))
+        assert r_ok.status_code == 200
+        assert plugin._store.is_hook_seen(server_uuid, ev_id) is True
+        assert len(obtain_calls) == 1
+        assert len(sent_msgs) == 1
+
+    # 4. library.new 持久业务（如 handle_library_new）抛错时绝不提前记去重，修复后重投仍能完整处理并推送一次
+    plugin.init_plugin({
+        "enabled": True, "plugin_key": key,
+        "subscribe_backfill_enabled": True, "ingest_notify_enabled": True,
+    })
+    sent_msgs.clear()
+    obtain_calls.clear()
+    backfill_calls = [0]
+    fail_backfill = [True]
+
+    def _flaky_backfill(p: dict[str, Any]) -> None:
+        backfill_calls[0] += 1
+        if fail_backfill[0]:
+            raise RuntimeError("subscribe db busy")
+
+    plugin._subscribe_backfill.handle_library_new = _flaky_backfill
+    ln_ev = copy.deepcopy(samples["library_new_movie"])
+    ln_ev["Extra"]["event_id"] = "ln-flaky-1"
+    ln_ev["Extra"]["card"] = {
+        "kind": "movie",
+        "title": "星际穿越 (2014)",
+        "subtitle": "新增科幻电影",
+        "rows": [],
+        "quotes": [],
+        "footer": "Home Plex",
+    }
+
+    with pytest.raises(RuntimeError, match="subscribe db busy"):
+        asyncio.run(_asgi_post_hook(app, ln_ev, key=key))
+    assert backfill_calls[0] == 1
+    assert plugin._store.is_hook_seen(server_uuid, "ln-flaky-1") is False
+    assert sent_msgs == []
+    assert plugin._store.get_stats().week_added_titles == 0
+
+    fail_backfill[0] = False
+    r_ln_ok = asyncio.run(_asgi_post_hook(app, ln_ev, key=key))
+    assert r_ln_ok.status_code == 200
+    assert backfill_calls[0] == 2
+    assert plugin._store.is_hook_seen(server_uuid, "ln-flaky-1") is True
+    assert plugin._store.get_stats().week_added_titles == 1
+    assert len(sent_msgs) == 1 and sent_msgs[0]["notice_type"] == "ingest_library"
+
+    plugin.stop_service()
 
 
 def test_hook_multi_job_batch_single_save_rollback_and_redelivery() -> None:
@@ -475,13 +748,14 @@ def test_moviepilot_hook_v1_fixture_contract(tmp_path: Path) -> None:
     assert r_unk.status_code == fixture["status"]["responses"]["server_unknown"]["status"]
     assert json.loads(r_unk.body)["server_known"] is False
 
-    # 2. hook samples 逐项校验
+    # 2. hook samples 逐项校验（经真实 FastAPI/Starlette ASGI 路由执行响应与后台投递）
+    app = _build_plugin_app(plugin)
     samples = hook_spec["samples"]
-    r_del_movie = asyncio.run(plugin.api_cirvel_hook(_multipart_request(samples["media_deleted_movie"], key=key)))
+    r_del_movie = asyncio.run(_asgi_post_hook(app, samples["media_deleted_movie"], key=key))
     assert r_del_movie.status_code == hook_spec["responses"]["ok"]
-    r_del_ep = asyncio.run(plugin.api_cirvel_hook(_multipart_request(samples["media_deleted_episode"], key=key)))
+    r_del_ep = asyncio.run(_asgi_post_hook(app, samples["media_deleted_episode"], key=key))
     assert r_del_ep.status_code == hook_spec["responses"]["ok"]
-    r_del_strm = asyncio.run(plugin.api_cirvel_hook(_multipart_request(samples["media_deleted_strm_unmatched"], key=key)))
+    r_del_strm = asyncio.run(_asgi_post_hook(app, samples["media_deleted_strm_unmatched"], key=key))
     assert r_del_strm.status_code == hook_spec["responses"]["ok"]
 
     jobs = plugin._store.list_jobs(kinds=frozenset({"plex_delete"}))
@@ -494,11 +768,12 @@ def test_moviepilot_hook_v1_fixture_contract(tmp_path: Path) -> None:
     je = by_path["/media/shows/The Office/Season 01/S01E01.mkv"]
     assert je.payload["item_type"] == "episode" and je.payload["media_title"] == "The Office" and je.year == 2005
     js = by_path["/media/strm/Unmatched Cut/Unmatched Cut.strm"]
-    assert js.payload["part_kind"] == "strm" and js.payload["allow_cloud_record"] is True
+    assert js.payload["part_kind"] == "strm"
+    assert js.payload["has_remaining_local"] is False and js.payload["paired_deleted_local"] is False
     assert js.payload["guids"] == [] and js.payload["part_size"] is None
 
     # 3. media_deleted_card 样例：发删除通知不建 plex_delete 任务
-    r_del_card = asyncio.run(plugin.api_cirvel_hook(_multipart_request(samples["media_deleted_card"], key=key)))
+    r_del_card = asyncio.run(_asgi_post_hook(app, samples["media_deleted_card"], key=key))
     assert r_del_card.status_code == hook_spec["responses"]["ok"]
     assert len(plugin._store.list_jobs(kinds=frozenset({"plex_delete"}))) == 3
     del_msg = sent_msgs[-1]
@@ -511,7 +786,7 @@ def test_moviepilot_hook_v1_fixture_contract(tmp_path: Path) -> None:
     assert del_msg["rich_content"].footer == del_card_spec["footer"]
 
     # 4. media_play 样例：发播放通知并核对所有字段；去掉 image_url 时按剧集补图
-    r_play = asyncio.run(plugin.api_cirvel_hook(_multipart_request(samples["media_play"], key=key)))
+    r_play = asyncio.run(_asgi_post_hook(app, samples["media_play"], key=key))
     assert r_play.status_code == hook_spec["responses"]["ok"]
     play_msg = sent_msgs[-1]
     play_card_spec = samples["media_play"]["Extra"]["card"]
@@ -529,7 +804,7 @@ def test_moviepilot_hook_v1_fixture_contract(tmp_path: Path) -> None:
     play_no_img = copy.deepcopy(samples["media_play"])
     play_no_img["Extra"]["event_id"] = "play-fallback-tv-1"
     play_no_img["Extra"]["card"].pop("image_url", None)
-    assert asyncio.run(plugin.api_cirvel_hook(_multipart_request(play_no_img, key=key))).status_code == 200
+    assert asyncio.run(_asgi_post_hook(app, play_no_img, key=key)).status_code == 200
     assert obtain_calls[-1]["mediaid"] == 19885 and obtain_calls[-1]["mtype"] == MediaType.TV
 
     # 5. thumb 大小边界：超出 thumb_max_bytes (512 KiB) 被忽略，不超过则落临时文件
@@ -539,25 +814,25 @@ def test_moviepilot_hook_v1_fixture_contract(tmp_path: Path) -> None:
     del_thumb_over["Metadata"]["Guid"] = []
     del_thumb_over["Extra"]["card"].pop("image_url", None)
     assert asyncio.run(
-        plugin.api_cirvel_hook(_multipart_request(del_thumb_over, key=key, thumb=b"0" * (hook_spec["thumb_max_bytes"] + 1)))
+        _asgi_post_hook(app, del_thumb_over, key=key, thumb=b"0" * (hook_spec["thumb_max_bytes"] + 1))
     ).status_code == 200
     assert sent_msgs[-1]["image"] is None and sent_msgs[-1]["native_image"] is False
 
     del_thumb_ok = copy.deepcopy(del_thumb_over)
     del_thumb_ok["Extra"]["event_id"] = "thumb-ok-1"
     assert asyncio.run(
-        plugin.api_cirvel_hook(_multipart_request(del_thumb_ok, key=key, thumb=b"\xff\xd8\xffOK"))
+        _asgi_post_hook(app, del_thumb_ok, key=key, thumb=b"\xff\xd8\xffOK")
     ).status_code == 200
     assert sent_msgs[-1]["native_image"] is True and Path(str(sent_msgs[-1]["image"])).exists()
 
     # 6. library_new 4 份样例 + duplicate_event_id + unknown_event + disabled 404
     for sname in ("library_new_movie", "library_new_episode", "library_new_season", "library_new_summary"):
-        r_ln = asyncio.run(plugin.api_cirvel_hook(_multipart_request(samples[sname], key=key)))
+        r_ln = asyncio.run(_asgi_post_hook(app, samples[sname], key=key))
         assert r_ln.status_code == hook_spec["responses"]["ok"]
-    assert asyncio.run(plugin.api_cirvel_hook(_multipart_request(samples["media_play"], key=key))).status_code == hook_spec["plugin_behavior"]["duplicate_event_id"]
+    assert asyncio.run(_asgi_post_hook(app, samples["media_play"], key=key)).status_code == hook_spec["plugin_behavior"]["duplicate_event_id"]
     unknown_ev = {"event": "media.scrobble", "Server": {"title": "Home Plex", "uuid": server_uuid}, "Extra": {"event_id": "unk-1"}}
-    assert asyncio.run(plugin.api_cirvel_hook(_multipart_request(unknown_ev, key=key))).status_code == hook_spec["plugin_behavior"]["unknown_event"]
+    assert asyncio.run(_asgi_post_hook(app, unknown_ev, key=key)).status_code == hook_spec["plugin_behavior"]["unknown_event"]
 
     plugin.init_plugin({"enabled": False, "plugin_key": key})
-    assert asyncio.run(plugin.api_cirvel_hook(_multipart_request(samples["media_play"], key=key))).status_code == hook_spec["plugin_behavior"]["plugin_disabled_or_uninstalled"]
+    assert asyncio.run(_asgi_post_hook(app, samples["media_play"], key=key)).status_code == hook_spec["plugin_behavior"]["plugin_disabled_or_uninstalled"]
     plugin.stop_service()

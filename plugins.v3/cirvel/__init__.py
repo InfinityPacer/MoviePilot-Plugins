@@ -17,6 +17,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import Body, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
+from starlette.background import BackgroundTask
 
 from app import schemas as host_schemas
 from app.chain.subscribe import SubscribeChain
@@ -731,8 +732,14 @@ class Cirvel(_PluginBase):
             else float(self._clock())
         )
 
-        if event_type in {"library.new", "media.play", "media.stop", "server.alert"}:
+        is_deleted_card = (
+            event_type == "media.deleted"
+            and parsed_ev is None
+            and str(extra.get("kind") or "").strip().lower() == "deleted_card"
+        )
+        if event_type in {"library.new", "media.play", "media.stop", "server.alert"} or is_deleted_card:
             card = extract_card(payload)
+            should_deliver = False
             if event_type == "library.new":
                 if self._subscribe_backfill.enabled:
                     await asyncio.to_thread(self._subscribe_backfill.handle_library_new, payload)
@@ -748,29 +755,25 @@ class Cirvel(_PluginBase):
                         extra=extra,
                         year=parse_optional_int(meta.get("year")),
                     )
-                    if await asyncio.to_thread(self._store.add_recent, act) and self._notifier.ingest_enabled:
-                        await asyncio.to_thread(
-                            self._notifier.deliver_card,
-                            event_type,
-                            payload,
-                            fallback_server=srv_lbl,
-                            thumb_bytes=thumb_bytes,
-                            endpoint=ep,
-                        )
+                    should_deliver = bool(
+                        await asyncio.to_thread(self._store.add_recent, act) and self._notifier.ingest_enabled
+                    )
             elif event_type == "server.alert":
                 # 故障事件先写入状态页动态，再按 alert_notify_enabled 决定是否推送消息
                 if card is not None:
                     act = build_card_activity(card, event_id=eid, completed_at=ev_time, kind="server_alert")
-                    if await asyncio.to_thread(self._store.add_recent, act) and self._notifier.alert_enabled:
-                        await asyncio.to_thread(
-                            self._notifier.deliver_card,
-                            event_type,
-                            payload,
-                            fallback_server=srv_lbl,
-                            endpoint=ep,
-                        )
-            elif card is not None and self._notifier.play_enabled:
-                await asyncio.to_thread(
+                    should_deliver = bool(
+                        await asyncio.to_thread(self._store.add_recent, act) and self._notifier.alert_enabled
+                    )
+            else:
+                should_deliver = card is not None and self._notifier.is_event_enabled(event_type)
+            # 完成持久业务后原子落盘去重并应答 200，再由 Starlette 响应后台任务补图与推送，避免慢补图触发重投重复发通知
+            try:
+                claimed = await asyncio.to_thread(self._store.mark_hook_seen, suid, eid)
+            except Exception:  # noqa: BLE001
+                return JSONResponse(status_code=503, content={"error": "storage_unavailable"})
+            bg = (
+                BackgroundTask(
                     self._notifier.deliver_card,
                     event_type,
                     payload,
@@ -778,25 +781,10 @@ class Cirvel(_PluginBase):
                     thumb_bytes=thumb_bytes,
                     endpoint=ep,
                 )
-            await asyncio.to_thread(self._store.mark_hook_seen, suid, eid)
-            return JSONResponse(status_code=200, content={"status": "accepted"})
-
-        if (
-            event_type == "media.deleted"
-            and parsed_ev is None
-            and str(extra.get("kind") or "").strip().lower() == "deleted_card"
-        ):
-            if extract_card(payload) is not None and self._notifier.delete_enabled:
-                await asyncio.to_thread(
-                    self._notifier.deliver_card,
-                    "media.deleted",
-                    payload,
-                    fallback_server=srv_lbl,
-                    thumb_bytes=thumb_bytes,
-                    endpoint=ep,
-                )
-            await asyncio.to_thread(self._store.mark_hook_seen, suid, eid)
-            return JSONResponse(status_code=200, content={"status": "accepted"})
+                if (claimed and should_deliver)
+                else None
+            )
+            return JSONResponse(status_code=200, content={"status": "accepted"}, background=bg)
 
         if event_type != "media.deleted" or parsed_ev is None:
             return JSONResponse(status_code=200, content={"status": "ignored", "reason": "unsupported_event"})
@@ -807,10 +795,10 @@ class Cirvel(_PluginBase):
             *self._cloud.build_forward_delete_jobs(f"id:{suid}", parsed_ev),
         ]
         try:
-            await asyncio.to_thread(self._store.put_jobs, jobs, seen_hook=(suid, eid))
+            claimed = await asyncio.to_thread(self._store.put_jobs, jobs, seen_hook=(suid, eid))
         except Exception:  # noqa: BLE001
             return JSONResponse(status_code=503, content={"error": "storage_unavailable"})
-        if jobs:
+        if claimed and jobs:
             self._schedule_once(_JOB_ID_CLEANUP_NOW, self._run_pending_cleanup_now, "执行联动清理待办", 0.0)
         return JSONResponse(status_code=200, content={"status": "accepted"})
 

@@ -20,7 +20,6 @@ from app.chain.storage import StorageChain
 from app.schemas.file import FileItem
 from app.sdk.services import StorageHelper
 
-from .delete_sync import history_deleted_fields
 from .history import fetch_newer_transfers_for_dest, fetch_transfers_by_guids
 from .plex_api import (
     SUPPORTED_SECTION_TYPES,
@@ -608,14 +607,11 @@ class CloudCleaner:
             return None
         now = float(self._clock())
         hid = parse_optional_int(data.get("history_id"))
-        fields = history_deleted_fields()
         title, year = split_title_year(
             str(data.get("title") or "").strip() or PurePosixPath(dest).stem,
             parse_positive_int(data.get("year")),
         )
-        ep_m = (
-            _EP_NUM_RE.search(str(data.get("episodes") or "")) if ("episodes" in fields or "episodes" in data) else None
-        )
+        ep_m = _EP_NUM_RE.search(str(data.get("episodes") or ""))
         raw_src = str(data.get("media_source") or "").strip() or None
         raw_mid = str(data.get("media_id") or "").strip() or None
         season = (
@@ -635,8 +631,8 @@ class CloudCleaner:
                 "title": title or None,
                 "year": year,
                 "media_type": record_media_type(data.get("type")),
-                "media_source": raw_src if ("media_source" in fields or "media_source" in data) else None,
-                "media_id": raw_mid if ("media_id" in fields or "media_id" in data) else None,
+                "media_source": raw_src,
+                "media_id": raw_mid,
                 "season": season,
                 "episode": int(ep_m.group(0)) if ep_m else None,
                 "poster": str(data.get("image") or "").strip() or None,

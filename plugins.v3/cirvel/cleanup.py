@@ -412,30 +412,16 @@ class LocalCleanup:
         video_exts, now = host_video_extensions(), float(self._clock())
         locals_ = [p for p in event.deleted_parts if _is_local_part(p)]
         strms = [p for p in event.deleted_parts if _is_strm_part(p)]
-        has_local_rem = any(_is_local_part(p) for p in event.remaining_parts)
+        has_remaining_local = any(_is_local_part(p) for p in event.remaining_parts)
         rem_strms = [{"path": p.path, "size": p.size} for p in event.remaining_parts if _is_strm_part(p)]
         lstems = {
             (file_folder_tail(s), fold_name(media_stem(s[-1], video_exts)))
             for lp in locals_
             if len(s := path_parts(lp.path)) >= 2
         }
-        # (part, part_kind, allow_cloud_record, cloud_record_only, allow_source_cleanup, silent_unmatched)
-        chosen: list[tuple[IntegrationEventPart, str, bool, bool, bool, bool]] = [
-            (p, "local", False, False, True, False) for p in locals_
+        chosen: list[tuple[IntegrationEventPart, str]] = [(p, "local") for p in locals_] + [
+            (p, "strm") for p in strms
         ]
-        for sp in strms:
-            s = path_parts(sp.path)
-            paired_local = len(s) >= 2 and (file_folder_tail(s), fold_name(media_stem(s[-1], video_exts))) in lstems
-            chosen.append(
-                (
-                    sp,
-                    "strm",
-                    True,
-                    has_local_rem or paired_local,
-                    not has_local_rem,
-                    paired_local,
-                )
-            )
         it = event.item
         mtype: Optional[MediaTypeKind] = (
             "tv" if (it and it.type == "episode") else ("movie" if (it and it.type == "movie") else None)
@@ -445,37 +431,42 @@ class LocalCleanup:
         ek = f"{server_key}:{event.event_id}"
         gkey = f"req:{server_key}:{event.request_id}" if event.request_id else f"ev:{ek}"
         ev_time = float(event.time) if (event.time and event.time > 0) else now
-        return [
-            PendingJob(
-                job_id=f"plex:{ek}:{idx}",
-                kind="plex_delete",
-                title=_event_title(event, p),
-                year=myear,
-                media_type=mtype,
-                created_at=now,
-                location=p.path,
-                size=p.size,
-                group_key=gkey,
-                payload={
-                    "server_key": server_key,
-                    "event_key": ek,
-                    "request_id": event.request_id,
-                    "part_path": p.path,
-                    "part_kind": pk,
-                    "part_size": p.size,
-                    "event_time": ev_time,
-                    "media_title": mtitle or None,
-                    "item_type": it.type if it else None,
-                    "guids": list(it.guids) if it else [],
-                    "allow_cloud_record": allow_cloud,
-                    "cloud_record_only": cloud_only,
-                    "allow_source_cleanup": allow_src,
-                    "silent_unmatched": silent_unmatched,
-                    "remaining_strms": rem_strms if pk == "strm" else [],
-                },
+        out: list[PendingJob] = []
+        for idx, (p, pk) in enumerate(chosen):
+            paired_deleted_local = (
+                pk == "strm"
+                and len(s := path_parts(p.path)) >= 2
+                and (file_folder_tail(s), fold_name(media_stem(s[-1], video_exts))) in lstems
             )
-            for idx, (p, pk, allow_cloud, cloud_only, allow_src, silent_unmatched) in enumerate(chosen)
-        ]
+            out.append(
+                PendingJob(
+                    job_id=f"plex:{ek}:{idx}",
+                    kind="plex_delete",
+                    title=_event_title(event, p),
+                    year=myear,
+                    media_type=mtype,
+                    created_at=now,
+                    location=p.path,
+                    size=p.size,
+                    group_key=gkey,
+                    payload={
+                        "server_key": server_key,
+                        "event_key": ek,
+                        "request_id": event.request_id,
+                        "part_path": p.path,
+                        "part_kind": pk,
+                        "part_size": p.size,
+                        "event_time": ev_time,
+                        "media_title": mtitle or None,
+                        "item_type": it.type if it else None,
+                        "guids": list(it.guids) if it else [],
+                        "has_remaining_local": has_remaining_local if pk == "strm" else False,
+                        "paired_deleted_local": paired_deleted_local,
+                        "remaining_strms": rem_strms if pk == "strm" else [],
+                    },
+                )
+            )
+        return out
 
     def enqueue_history_source_deleted(self, event_data: Any) -> Optional[PendingJob]:
         if not self.enabled:
@@ -884,7 +875,9 @@ class LocalCleanup:
         p = job.payload
         part_path = normalize_posix_path(str(p.get("part_path") or ""))
         is_local = str(p.get("part_kind") or "local") == "local"
-        cloud_only = (not is_local) and bool(p.get("cloud_record_only", False))
+        cloud_only = (not is_local) and (
+            bool(p.get("has_remaining_local", False)) or bool(p.get("paired_deleted_local", False))
+        )
         if len(path_parts(part_path)) < 2:
             return None, False
 
@@ -1215,17 +1208,19 @@ class LocalCleanup:
     def _run_plex_delete(self, job: PendingJob, get_inv: Callable[[], TorrentIndex]) -> bool:
         rec, local_present = self._find_history_for_plex_delete(job)
         now = float(self._clock())
+        is_local = str(job.payload.get("part_kind") or "local") == "local"
+        has_remaining_local = bool(job.payload.get("has_remaining_local", False))
+        paired_deleted_local = bool(job.payload.get("paired_deleted_local", False))
         if rec is None:
             self._store.remove_job(job.job_id)
-            if not job.payload.get("silent_unmatched"):
+            if not ((not is_local) and paired_deleted_local):
                 self._record_act(
                     job, now=now, kind="plex_delete", kept_notes=["没有找到对应的整理记录，未改动源文件和种子"]
                 )
             return True
-        is_local = str(job.payload.get("part_kind") or "local") == "local"
-        allow_cloud_record = (not is_local) and bool(job.payload.get("allow_cloud_record", True))
+        allow_cloud_record = not is_local
         can_clean_source = (
-            bool(job.payload.get("allow_source_cleanup", True))
+            (is_local or not has_remaining_local)
             and not local_present
             and is_local_storage(rec.src_storage)
         )
