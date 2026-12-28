@@ -19,3 +19,13 @@ def _wire_host_data_query_service():
     )
     yield
     reset_data_query_service()
+
+
+@pytest.fixture(autouse=True)
+def _clean_transfer_history():
+    from sqlalchemy import delete, table
+    from app.db.uow import run_sync_transaction
+
+    th = table("transferhistory")
+    run_sync_transaction(lambda s: s.execute(delete(th)))
+    yield

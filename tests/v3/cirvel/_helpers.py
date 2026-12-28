@@ -16,8 +16,8 @@ from requests.adapters import BaseAdapter
 
 from app.db.oper.transferhistory import TransferHistoryOper
 from app.plugins.cirvel import Cirvel
-from app.plugins.cirvel.plex_gateway import PlexGateway
-from app.plugins.cirvel.torrents import DownloaderBridge
+from app.plugins.cirvel.plex_api import PlexApi
+from app.plugins.cirvel.torrents import DownloaderClient
 from app.schemas.system import DownloaderConf, ServiceInfo
 
 
@@ -84,13 +84,13 @@ class FakeClock:
         self.now += seconds
 
 
-def make_test_gateway(
+def make_test_plex_api(
     handler: Callable[..., Any],
     *,
     include_headers: bool = False,
     ms_helper_factory: Any = None,
     ms_oper_factory: Any = None,
-) -> tuple[PlexGateway, FakePlexAdapter]:
+) -> tuple[PlexApi, FakePlexAdapter]:
     adapter = FakePlexAdapter(handler, include_headers=include_headers)
 
     def factory() -> requests.Session:
@@ -104,7 +104,7 @@ def make_test_gateway(
         kwargs["mediaserver_helper_factory"] = ms_helper_factory
     if ms_oper_factory is not None:
         kwargs["mediaserver_oper_factory"] = ms_oper_factory
-    return PlexGateway(**kwargs), adapter
+    return PlexApi(**kwargs), adapter
 
 
 class FakeDownloaderClient:
@@ -170,7 +170,6 @@ class FakeDownloaderClient:
 
 class FakeDownloaderHelper:
     def __init__(self, entries: dict[str, tuple[str, FakeDownloaderClient, bool]]) -> None:
-        # name -> (dl_type, client, enabled)
         self._entries = entries
 
     def get_configs(self, include_disabled: bool = False) -> dict[str, DownloaderConf]:
@@ -199,15 +198,15 @@ def make_plugin(
     *,
     store: Optional[dict[str, Any]] = None,
     clock: Any = None,
-    downloader_bridge: Optional[DownloaderBridge] = None,
-    cloud_storage_adapter: Any = None,
+    downloader_client: Optional[DownloaderClient] = None,
+    cloud_storage: Any = None,
     subscribe_chain_factory: Any = None,
     ms_helper_factory: Any = None,
     ms_oper_factory: Any = None,
     schedule_log: Optional[list[tuple[str, Callable[[], Any], str, float]]] = None,
     settle_seconds: float = 15.0,
 ) -> tuple[Cirvel, FakePlexAdapter, dict[str, Any], list[tuple[str, Callable[[], Any], str, float]]]:
-    gw, adapter = make_test_gateway(
+    api, adapter = make_test_plex_api(
         handler, include_headers=True, ms_helper_factory=ms_helper_factory, ms_oper_factory=ms_oper_factory,
     )
     data_store = store if store is not None else {}
@@ -218,9 +217,9 @@ def make_plugin(
         return True
 
     kwargs: dict[str, Any] = {
-        "gateway": gw,
-        "downloader_bridge": downloader_bridge,
-        "cloud_storage_adapter": cloud_storage_adapter,
+        "plex_api": api,
+        "downloader_client": downloader_client,
+        "cloud_storage": cloud_storage,
         "schedule_once_fn": _sched,
         "delete_sync_settle_seconds": settle_seconds,
         "clock": clock or FakeClock(),
@@ -251,7 +250,6 @@ def insert_transfer_row(**kwargs: Any) -> int:
         "date": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(1766000000)),
     }
     defaults.update(kwargs)
-    # oper.add() 会覆盖 date 为当前时间，这里若测试指定了 date 则通过 run_sync_transaction 精确写入
     custom_date = defaults.get("date")
     oper.add(**defaults)
     rec = oper.get_by_src(defaults["src"], defaults["src_storage"])

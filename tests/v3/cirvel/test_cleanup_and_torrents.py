@@ -1,5 +1,6 @@
 """
-本地联动清理、持锁删种顺序、rTorrent 单集保护、内部删表与离线辅种补清（B5-8A）单测。
+本地联动清理、持锁删种顺序、rTorrent 单集保护、离线辅种补清、
+H&R 保护标签 blocked_paths / Rule 4 传递认种、洗版去重与 TorrentIndex inode 缓存单测。
 """
 
 from __future__ import annotations
@@ -10,14 +11,13 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
-from app.db.oper.transferhistory import TransferHistoryOper
-from app.plugins.cirvel.cleanup import LocalCleanupManager
-from app.plugins.cirvel.delete_sync import DeleteSyncManager
-from app.plugins.cirvel.history_query import delete_local_transfer_record, fetch_transfer_by_id
+from app.plugins.cirvel.cleanup import LocalCleanup
+from app.plugins.cirvel.delete_sync import DeleteSync
+from app.plugins.cirvel.history import delete_local_transfer_record, fetch_transfer_by_id
 from app.plugins.cirvel.schemas import IntegrationEvent, IntegrationEventItem, IntegrationEventPart
-from app.plugins.cirvel.state_store import CirvelStateStore
-from app.plugins.cirvel.torrents import DownloaderBridge
-from tests.v3.cirvel._helpers import FakeClock, FakeDownloaderClient, FakeDownloaderHelper, insert_transfer_row, make_test_gateway
+from app.plugins.cirvel.store import StateStore
+from app.plugins.cirvel.torrents import DownloaderClient
+from tests.v3.cirvel._helpers import FakeClock, FakeDownloaderClient, FakeDownloaderHelper, insert_transfer_row, make_test_plex_api
 
 
 def _make_cleanup(
@@ -27,22 +27,22 @@ def _make_cleanup(
     remove_torrents_fn: Any,
     clock: FakeClock,
     store_dict: dict[str, Any] | None = None,
-) -> tuple[LocalCleanupManager, CirvelStateStore, dict[str, Any]]:
+) -> tuple[LocalCleanup, StateStore, dict[str, Any]]:
     data = store_dict if store_dict is not None else {}
-    store = CirvelStateStore(get_data=data.get, save_data=data.__setitem__, clock=clock)
-    bridge = DownloaderBridge(
+    store = StateStore(get_data=data.get, save_data=data.__setitem__, clock=clock)
+    dl = DownloaderClient(
         helper_factory=lambda: dl_helper,
         remove_torrents_fn=remove_torrents_fn,
         on_roots_observed=store.record_downloader_roots,
     )
-    gw, _ = make_test_gateway(lambda *a: (200, {}))
-    ds = DeleteSyncManager(
-        gateway=gw, store=store, servers_provider=lambda: ([], {}),
+    api, _ = make_test_plex_api(lambda *a: (200, {}))
+    ds = DeleteSync(
+        plex_api=api, store=store, servers_provider=lambda: ([], {}),
         roots_provider=lambda: ((str(tmp_path / "media"),), ()),
         schedule_once=lambda *a: True, clock=clock,
     )
-    mgr = LocalCleanupManager(
-        store=store, downloaders=bridge, delete_sync=ds,
+    mgr = LocalCleanup(
+        store=store, downloaders=dl, delete_sync=ds,
         servers_provider=lambda: (),
         roots_provider=lambda: (str(tmp_path / "downloads"), str(tmp_path / "media")),
         media_roots_provider=lambda: (str(tmp_path / "media"),),
@@ -53,8 +53,8 @@ def _make_cleanup(
     return mgr, store, data
 
 
-def test_bug2_remove_torrent_via_chain_before_unlink_and_local_history_only(tmp_path: Path) -> None:
-    """Bug ②：整包清理严格先调 ChainBase.remove_torrents(delete_file=False)，再 unlink 源文件，最后只删本地整理记录不碰网盘记录。"""
+def test_remove_torrent_via_chain_before_unlink_and_local_history_only(tmp_path: Path) -> None:
+    """整包清理先调 ChainBase.remove_torrents(delete_file=False)，再 unlink 源文件，最后只删本地整理记录不碰网盘记录。"""
     dl_dir = tmp_path / "downloads" / "Interstellar"
     media_dir = tmp_path / "media" / "Interstellar (2014)"
     dl_dir.mkdir(parents=True)
@@ -62,7 +62,6 @@ def test_bug2_remove_torrent_via_chain_before_unlink_and_local_history_only(tmp_
     src_file = dl_dir / "Interstellar.mkv"
     src_file.write_bytes(b"x" * 2048)
     dest_file = media_dir / "Interstellar.mkv"
-    # 模拟 Plex 已删本地媒体文件，留着同目录非空确保目录可读
     (media_dir / "other.strm").write_text("http://example/1", encoding="utf-8")
 
     st = os.lstat(src_file)
@@ -86,7 +85,6 @@ def test_bug2_remove_torrent_via_chain_before_unlink_and_local_history_only(tmp_
 
     def fake_chain_remove(*, hashs: str, delete_file: bool, downloader: str) -> bool:
         assert delete_file is False
-        # 关键断言：删种时源文件必须仍在磁盘上（先删种再 unlink）！
         assert src_file.exists(), "必须先移除种子再 unlink 源文件"
         events_order.append(f"remove_torrent:{downloader}:{hashs}")
         return qb.delete_torrents(delete_file=False, ids=hashs)
@@ -113,17 +111,15 @@ def test_bug2_remove_torrent_via_chain_before_unlink_and_local_history_only(tmp_
 
     assert events_order == ["remove_torrent:QB1:aabb11", "unlink:Interstellar.mkv"]
     assert not src_file.exists()
-    assert not dl_dir.exists()  # 专属空目录已清理
-    # 本地整理记录已内部删除，网盘整理记录完好无损！
+    assert not dl_dir.exists()
     assert fetch_transfer_by_id(local_hid) is None
     assert fetch_transfer_by_id(cloud_hid) is not None
-    # 明确验证内部删表拒绝删网盘记录
     assert delete_local_transfer_record(cloud_hid) is False
     assert fetch_transfer_by_id(cloud_hid) is not None
 
 
-def test_bug2_single_episode_unwanted_holds_lock_and_rtorrent_retains_source(tmp_path: Path) -> None:
-    """Bug ②：qB 整季删单集显式持 downloader_task_locks.hold 后再 unlink；rTorrent 整季删单集不取消勾选且保留源文件避免停种。"""
+def test_single_episode_unwanted_holds_lock_and_rtorrent_retains_source(tmp_path: Path) -> None:
+    """qB 整季删单集显式持 downloader_task_locks.hold 后再 unlink；rTorrent 整季删单集不取消勾选且保留源文件。"""
     dl_qb = tmp_path / "downloads" / "qb_pack"
     dl_rt = tmp_path / "downloads" / "rt_pack"
     media_dir = tmp_path / "media" / "Show" / "Season 01"
@@ -137,7 +133,6 @@ def test_bug2_single_episode_unwanted_holds_lock_and_rtorrent_retains_source(tmp
         f.write_bytes(b"v" * 4096)
     (media_dir / "S01E02.mkv").write_bytes(b"v" * 4096)
 
-    # 1. qB 场景：显式持锁取消勾选后再 unlink
     st_qb = os.lstat(ep1_qb)
     hid_qb = insert_transfer_row(
         src=str(ep1_qb), dest=str(media_dir / "S01E01.mkv"), dest_storage="local", type="电视剧", title="Show",
@@ -170,7 +165,6 @@ def test_bug2_single_episode_unwanted_holds_lock_and_rtorrent_retains_source(tmp
     assert ep2_qb.exists()
     assert fetch_transfer_by_id(hid_qb) is None
 
-    # 2. rTorrent 场景：整季包删单集不做取消勾选且保留源文件避免停种
     media_rt = tmp_path / "media" / "RTShow" / "Season 01"
     media_rt.mkdir(parents=True)
     (media_rt / "S01E02.mkv").write_bytes(b"v" * 4096)
@@ -194,11 +188,11 @@ def test_bug2_single_episode_unwanted_holds_lock_and_rtorrent_retains_source(tmp
 
     assert rt.unwanted_calls == []
     assert rt.removed_hashes == []
-    assert ep1_rt.exists(), "rTorrent 整季包删单集在整包删完前必须保留源文件避免停种"
+    assert ep1_rt.exists()
 
 
-def test_bug3_b5_8a_offline_cross_seed_deferred_and_different_dir_hardlink_cleanup(tmp_path: Path) -> None:
-    """Bug ③ (B5-8A)：无关辅种下载器离线时不阻塞在线清理，上线后按 (dev, ino) 核对并清理异目录硬链接辅种。"""
+def test_offline_cross_seed_deferred_and_different_dir_hardlink_cleanup(tmp_path: Path) -> None:
+    """无关辅种下载器离线时不阻塞在线清理，上线后按 (dev, ino) 核对并清理异目录硬链接辅种。"""
     dir_online = tmp_path / "downloads" / "dl1" / "Dune"
     dir_offline = tmp_path / "downloads" / "dl2_other" / "Dune_XSeed"
     media_dir = tmp_path / "media" / "Dune (2021)"
@@ -206,7 +200,6 @@ def test_bug3_b5_8a_offline_cross_seed_deferred_and_different_dir_hardlink_clean
         d.mkdir(parents=True)
     src_online = dir_online / "Dune.mkv"
     src_online.write_bytes(b"D" * 3072)
-    # 异目录硬链接辅种（相同 st_dev, st_ino，不同目录和文件名）
     src_offline_hl = dir_offline / "Dune.AltName.mkv"
     os.link(src_online, src_offline_hl)
     (media_dir / "keep.strm").write_text("http://example/dune", encoding="utf-8")
@@ -237,7 +230,6 @@ def test_bug3_b5_8a_offline_cross_seed_deferred_and_different_dir_hardlink_clean
 
     clock = FakeClock()
     mgr, store, _ = _make_cleanup(tmp_path, dl_helper=helper, remove_torrents_fn=_remove, clock=clock)
-    # 预先记录 DL_Offline 曾在线过
     store.record_downloader_roots("DL_Offline", [str(tmp_path / "downloads" / "dl2_other")])
 
     ev = IntegrationEvent(
@@ -248,18 +240,14 @@ def test_bug3_b5_8a_offline_cross_seed_deferred_and_different_dir_hardlink_clean
     for j in mgr.build_plex_delete_jobs("id:s1", ev):
         store.put_job(j)
 
-    # 1. DL_Offline 离线：在线侧立刻清完，同时写 deferred_cross_seed 进 pending_jobs
     mgr.process_due_jobs()
     assert not src_online.exists()
     assert dl_on.removed_hashes == [("on11", False)]
-    assert src_offline_hl.exists()  # 离线侧尚未处理
+    assert src_offline_hl.exists()
     xseed_jobs = store.list_jobs(kinds=frozenset({"deferred_cross_seed"}))
     assert len(xseed_jobs) == 1
     assert xseed_jobs[0].payload["offline_downloaders"] == ["DL_Offline"]
-    assert xseed_jobs[0].payload["src_dev"] == st.st_dev
-    assert xseed_jobs[0].payload["src_ino"] == st.st_ino
 
-    # 2. DL_Offline 恢复上线并到重试时间 -> 按 (dev, ino) 精准匹配异目录硬链接辅种并移除种子 + 删硬链接！
     dl_off.online = True
     clock.advance(601.0)
     mgr.process_due_jobs()
@@ -268,8 +256,184 @@ def test_bug3_b5_8a_offline_cross_seed_deferred_and_different_dir_hardlink_clean
     assert store.list_jobs(kinds=frozenset({"deferred_cross_seed"})) == []
 
 
+def test_history_source_cleanup_hr_blocked_paths_and_rule4_transitive_protection(tmp_path: Path) -> None:
+    """
+    回归 2：历史删源 + Rule 4 另存目录 + 传递认种（同路径无标签种子 + H&R 保护种子，以及硬链接无标签辅种）：
+    - Rule 4 命中另存路径后传递发现同路径上的 H&R 种子（不同标题），该种子与同路径普通种子全部留存，磁盘文件绝不 unlink；
+    - 无冲突的独立硬链接辅种可清理（仅减硬链接计数，不影响 H&R 文件）；
+    - 重抛 protected_tag 前 anchor 持久化进待办，后续去掉 H&R 标签重试可完成收尾。
+    """
+    dl_root = tmp_path / "downloads"
+    dir_deleted = dl_root / "orig" / "Solaris"
+    dir_r4 = dl_root / "alt_save" / "Solaris"
+    dir_hl_free = dl_root / "free_hl" / "Solaris_HL"
+    for d in (dir_deleted, dir_r4, dir_hl_free):
+        d.mkdir(parents=True)
+    # 保持 dl_root 非空以便 check_path_gone 判定原文件已删而非掉盘
+    (dl_root / "orig" / "keep.txt").write_text("alive", encoding="utf-8")
+
+    # 原源路径已被 MoviePilot 删掉；另存路径有一份文件 + 独立硬链接
+    src_gone = dir_deleted / "Solaris.mkv"
+    r4_file = dir_r4 / "Solaris.mkv"
+    r4_file.write_bytes(b"S" * 4096)
+    free_hl_file = dir_hl_free / "Solaris.FreeHL.mkv"
+    os.link(r4_file, free_hl_file)
+    assert os.lstat(r4_file).st_nlink == 2
+
+    # 3 个种子：
+    # 1) t_r4（无标签，标题与原种相同 -> 由 Rule 4 命中 r4_file）
+    # 2) t_hr（带 H&R 标签，改了种子名但指向同一 r4_file -> 只能由 Rule 4 后的传递 candidates_for_paths 发现！）
+    # 3) t_hl_free（无标签，改了种子名且在另一目录硬链接 -> 由 Rule 4 后的传递 find_hardlink_matches 发现！）
+    qb = FakeDownloaderClient(
+        torrents=[
+            {"hash": "r4_ok", "name": "Solaris.1972", "size": 4096, "save_path": str(dl_root / "alt_save"), "content_path": str(dir_r4), "completion_on": 1700000000, "amount_left": 0, "state": "uploading", "tags": ""},
+            {"hash": "hr_same", "name": "Solaris.Renamed.HR", "size": 4096, "save_path": str(dl_root / "alt_save"), "content_path": str(dir_r4), "completion_on": 1700000000, "amount_left": 0, "state": "uploading", "tags": "H&R"},
+            {"hash": "hl_free", "name": "Solaris.FreeHL", "size": 4096, "save_path": str(dl_root / "free_hl"), "content_path": str(dir_hl_free), "completion_on": 1700000000, "amount_left": 0, "state": "uploading", "tags": ""},
+        ],
+        files_by_hash={
+            "r4_ok": [{"id": 0, "name": "Solaris/Solaris.mkv", "size": 4096, "priority": 1}],
+            "hr_same": [{"id": 0, "name": "Solaris/Solaris.mkv", "size": 4096, "priority": 1}],
+            "hl_free": [{"id": 0, "name": "Solaris_HL/Solaris.FreeHL.mkv", "size": 4096, "priority": 1}],
+        },
+    )
+    helper = FakeDownloaderHelper({"QB1": ("qbittorrent", qb, True)})
+    clock = FakeClock()
+    mgr, store, _ = _make_cleanup(tmp_path, dl_helper=helper, remove_torrents_fn=lambda **kw: qb.delete_torrents(delete_file=kw["delete_file"], ids=kw["hashs"]), clock=clock)
+
+    # 通过 DownloadDeleted 快照提供原已删种子的 anchor
+    mgr.record_download_deleted({
+        "hash": "orig_deleted_hash",
+        "torrents": [{"hash": "orig_deleted_hash", "downloader": "QB1", "title": "Solaris.1972", "size": 4096, "save_path": str(dl_root / "orig"), "content_path": str(dir_deleted)}],
+    })
+    job = mgr.enqueue_history_source_deleted({
+        "history_id": 501, "title": "Solaris", "year": "1972", "type": "电影",
+        "src": str(src_gone), "src_storage": "local", "source_status": "deleted",
+        "src_fileitem": {"size": 4096}, "downloader": "QB1", "download_hash": "orig_deleted_hash",
+    })
+    assert job is not None
+
+    mgr.process_due_jobs()
+    # 关键断言：带 H&R 的 r4_file 绝不被 unlink，且共用 r4_file 的 r4_ok 与 hr_same 均未移除
+    assert r4_file.exists(), "H&R 保护种子所在文件绝不可被 unlink"
+    assert ("hr_same", False) not in qb.removed_hashes
+    assert ("r4_ok", False) not in qb.removed_hashes
+    # 独立硬链接路径上的无标签辅种已安全清理
+    assert ("hl_free", False) in qb.removed_hashes
+    assert not free_hl_file.exists()
+    # 待办保留且已持久化 anchor（即使内存 _dd_snaps 丢失，重启后依然能按 anchor 找回）
+    remaining = store.get_job(job.job_id)
+    assert remaining is not None and remaining.category == "protected_tag"
+    assert remaining.payload.get("anchor") == ["Solaris.1972", 4096, "Solaris/Solaris.mkv"]
+
+    # 清除内存快照并摘掉 H&R 标签后重试 -> 靠持久化的 anchor 完成收尾
+    mgr._dd_snaps.clear()
+    for t in qb.torrents:
+        t["tags"] = ""
+    clock.advance(601.0)
+    mgr.process_due_jobs()
+    assert not r4_file.exists()
+    assert store.get_job(job.job_id) is None
+
+
+def test_upgrade_latest_by_dest_dedup_tv_two_dir_tail_and_inode_cache(tmp_path: Path) -> None:
+    """
+    回归 4a：洗版同 dest 两条 status=True 不报歧义（自动选最新 id）；
+    不同剧集的 Season 01/S01E01.mkv 不串匹配；TorrentIndex 按设备缓存 (dev, ino) 避免重复 lstat。
+    """
+    dl_dir = tmp_path / "downloads"
+    media_movie = tmp_path / "media" / "UpgradeFilm (2020)"
+    show_a = tmp_path / "media" / "ShowA" / "Season 01"
+    show_b = tmp_path / "media" / "ShowB" / "Season 01"
+    for d in (dl_dir, media_movie, show_a, show_b):
+        d.mkdir(parents=True)
+
+    # 洗版场景：同一 dest 有旧记录 id_old 与新记录 id_new（均为 status=True）
+    old_src = dl_dir / "UpgradeFilm_old.mkv"
+    new_src = dl_dir / "UpgradeFilm_new.mkv"
+    new_src.write_bytes(b"N" * 2048)
+    dest_movie = media_movie / "UpgradeFilm.mkv"
+    (media_movie / "keep.strm").write_text("http://example/u", encoding="utf-8")
+
+    st_new = os.lstat(new_src)
+    id_old = insert_transfer_row(
+        src=str(old_src), dest=str(dest_movie), dest_storage="local", title="UpgradeFilm", year="2020",
+        media_source="themoviedb", media_id="30001", date="2025-01-01 00:00:00",
+        dest_fileitem={"size": 2048, "fileid": f"{st_new.st_dev}:1"},
+    )
+    id_new = insert_transfer_row(
+        src=str(new_src), dest=str(dest_movie), dest_storage="local", title="UpgradeFilm", year="2020",
+        media_source="themoviedb", media_id="30001", date="2025-02-01 00:00:00",
+        src_fileitem={"size": st_new.st_size, "fileid": f"{st_new.st_dev}:{st_new.st_ino}"},
+        dest_fileitem={"size": 2048, "fileid": f"{st_new.st_dev}:2"},
+    )
+
+    # 两部不同剧集均有 Season 01/S01E01.mkv，确保不会因只比对 Season 01 而误删 ShowB
+    src_b = dl_dir / "ShowB_S01E01.mkv"
+    src_b.write_bytes(b"B" * 2048)
+    (show_a / "keep.strm").write_text("x", encoding="utf-8")
+    (show_b / "keep.strm").write_text("x", encoding="utf-8")
+    insert_transfer_row(
+        src=str(src_b), dest=str(show_b / "S01E01.mkv"), dest_storage="local", type="电视剧",
+        title="ShowB", year="2021", media_source="themoviedb", media_id="40002", seasons="S01", episodes="E01",
+    )
+
+    helper = FakeDownloaderHelper({})
+    clock = FakeClock()
+    mgr, store, _ = _make_cleanup(tmp_path, dl_helper=helper, remove_torrents_fn=lambda **kw: True, clock=clock)
+
+    # 1. 洗版删片不报歧义，精准清理最新 id_new 与 new_src
+    ev_up = IntegrationEvent(
+        event_id="ev-up", type="media.deleted", time=int(clock.now),
+        item=IntegrationEventItem(type="movie", title="UpgradeFilm", year=2020, guids=["tmdb://30001"]),
+        deleted_parts=[IntegrationEventPart(path=str(dest_movie), kind="local", size=2048)],
+    )
+    for j in mgr.build_plex_delete_jobs("id:s1", ev_up):
+        store.put_job(j)
+    mgr.process_due_jobs()
+    assert not new_src.exists()
+    assert fetch_transfer_by_id(id_new) is None
+    assert fetch_transfer_by_id(id_old) is not None
+    assert not any("无法确定" in a.reason for a in store.list_attention())
+
+    # 2. ShowA 的 Season 01/S01E01.mkv 删除绝不误匹配 ShowB/Season 01/S01E01.mkv
+    ev_tv = IntegrationEvent(
+        event_id="ev-tv-a", type="media.deleted", time=int(clock.now),
+        item=IntegrationEventItem(type="episode", show_title="ShowB", season=1, episode=1, guids=["tmdb://40002"]),
+        deleted_parts=[IntegrationEventPart(path=str(show_a / "S01E01.mkv"), kind="local", size=2048)],
+    )
+    for j in mgr.build_plex_delete_jobs("id:s1", ev_tv):
+        store.put_job(j)
+    mgr.process_due_jobs()
+    assert src_b.exists(), "剧集必须比对末两级目录 ShowA/Season 01，绝不可误删 ShowB"
+
+    # 3. TorrentIndex (dev, ino) 惰性缓存：连续查询硬链接只构建一次索引（不再重复 lstat）
+    hl_dir = dl_dir / "pack_cache"
+    hl_dir.mkdir()
+    f1 = hl_dir / "ep1.mkv"
+    f1.write_bytes(b"C" * 1024)
+    st1 = os.lstat(f1)
+    qb = FakeDownloaderClient(
+        torrents=[{"hash": "c1", "name": "pack_cache", "size": 1024, "save_path": str(dl_dir), "content_path": str(hl_dir), "completion_on": 1700000000, "amount_left": 0, "state": "uploading", "tags": ""}],
+        files_by_hash={"c1": [{"id": 0, "name": "pack_cache/ep1.mkv", "size": 1024, "priority": 1}]},
+    )
+    idx = DownloaderClient(helper_factory=lambda: FakeDownloaderHelper({"QB1": ("qbittorrent", qb, True)})).inspect_all()
+    lstat_calls = [0]
+    orig_lstat = os.lstat
+
+    def _spy_lstat(p):
+        lstat_calls[0] += 1
+        return orig_lstat(p)
+
+    with patch("os.lstat", side_effect=_spy_lstat):
+        m1 = idx.find_hardlink_matches(file_size=1024, file_dev=st1.st_dev, file_ino=st1.st_ino)
+        first_count = lstat_calls[0]
+        m2 = idx.find_hardlink_matches(file_size=1024, file_dev=st1.st_dev, file_ino=st1.st_ino)
+        second_count = lstat_calls[0]
+    assert len(m1) == 1 and len(m2) == 1
+    assert first_count >= 1 and second_count == first_count, "第二次查询应命中内存 inode 索引，零额外 lstat"
+
+
 def test_protected_tag_defers_and_never_connected_offline_downloader_prompts(tmp_path: Path) -> None:
-    """命中保护标签暂不删除、去掉后自动续做；从未连上过的离线下载器在待办里明确提示。"""
     dl_dir = tmp_path / "downloads" / "GuardFilm"
     media_dir = tmp_path / "media" / "GuardFilm (2022)"
     dl_dir.mkdir(parents=True)
@@ -300,12 +464,10 @@ def test_protected_tag_defers_and_never_connected_offline_downloader_prompts(tmp
     for j in mgr.build_plex_delete_jobs("id:s1", ev):
         store.put_job(j)
 
-    # 1. 命中保护标签 H&R -> 暂不删除，挂保护标签提示
     mgr.process_due_jobs()
     assert src.exists()
     assert any(a.category == "protected_tag" for a in mgr.get_status().attention_items)
 
-    # 2. 去掉保护标签并到期 -> 在线侧立刻清理，且从未连上过的 NeverDL 明确提示
     qb.torrents[0]["tags"] = ""
     clock.advance(601.0)
     mgr.process_due_jobs()

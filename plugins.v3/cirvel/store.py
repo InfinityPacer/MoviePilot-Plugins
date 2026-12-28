@@ -1,7 +1,7 @@
 """
 Cirvel 插件统一状态存储与通用工具。
 
-PluginData 严格仅两个键：runtime_state 与 activity_log。
+PluginData 仅保留 runtime_state 与 activity_log 两个键。
 """
 
 from __future__ import annotations
@@ -45,6 +45,7 @@ _UNMATCHED_NOTE_RE = re.compile(r"^(?:共 (\d+) 个文件)?没有找到对应的
 SEASON_DIR_RE = re.compile(r"^(?:season\s*\d+|s\d{1,2}|specials|sps|特别篇|第\s*\d+\s*季)$", re.IGNORECASE)
 EPISODE_FILE_RE = re.compile(r"(?:^|[\s._\-\(\[])S\d{1,2}\s*E\d{1,3}(?:$|[\s._\-\)\]])|第\s*\d+\s*集", re.IGNORECASE)
 
+
 def normalize_host(host: str) -> str:
     if not (c := (host or "").strip()):
         return ""
@@ -59,34 +60,50 @@ def normalize_host(host: str) -> str:
     h = f"[{p.hostname}]" if ":" in p.hostname else p.hostname
     return f"{p.scheme.lower()}://{h}{f':{port}' if port is not None else ''}"
 
+
 def normalize_posix_path(path: str) -> str:
     raw = (path or "").strip().replace("\\", "/")
     return (PurePosixPath("/" + raw.lstrip("/")).as_posix() if raw.startswith("/") else PurePosixPath(raw).as_posix()) if raw else ""
+
 
 def parent_dir(path: str) -> str:
     n = normalize_posix_path(path)
     return "" if not n or n == "/" else normalize_posix_path(PurePosixPath(n).parent.as_posix())
 
+
 def path_parts(path: str) -> tuple[str, ...]:
     n = normalize_posix_path(path)
     return tuple(s for s in PurePosixPath(n).parts if s and s != "/") if n else ()
+
 
 def is_vlib_path(path: str) -> bool:
     n = normalize_posix_path(path)
     return n == _VLIB_PREFIX or n.startswith(f"{_VLIB_PREFIX}/")
 
+
 def fold_name(name: str) -> str:
     return name.casefold() if name.isascii() else unicodedata.normalize("NFC", name).casefold()
 
+
 def fold_parts(parts: Sequence[str]) -> tuple[str, ...]:
     return tuple(fold_name(s) for s in parts)
+
+
+def file_folder_tail(segs: Sequence[str]) -> tuple[str, ...]:
+    """提取文件父目录尾部用于比对：剧集季目录取末两级（剧名/季目录），其余取末一级。"""
+    if len(segs) >= 3 and SEASON_DIR_RE.match(segs[-2]):
+        return fold_parts(segs[-3:-1])
+    return fold_parts(segs[-2:-1]) if len(segs) >= 2 else ()
+
 
 def is_relative_to(path: str, ancestor: str, *, strict: bool = False) -> bool:
     p, a = normalize_posix_path(path), normalize_posix_path(ancestor)
     return bool(p and a and not (strict and p == a) and (p.startswith("/") if a == "/" else (p == a or p.startswith(a + "/"))))
 
+
 def as_mapping(value: Any) -> Mapping[str, Any]:
     return value.model_dump(mode="python") if isinstance(value, BaseModel) else (value if isinstance(value, Mapping) else {})
+
 
 def parse_optional_int(value: Any) -> Optional[int]:
     if value is None or isinstance(value, bool):
@@ -94,14 +111,17 @@ def parse_optional_int(value: Any) -> Optional[int]:
     head = str(value).strip().split(".", 1)[0]
     return StringUtils.str_int(head) if head.isdigit() else None
 
+
 def parse_positive_int(value: Any) -> Optional[int]:
     return val if (val := parse_optional_int(value)) is not None and val > 0 else None
+
 
 def split_title_year(raw_title: str, explicit_year: Optional[int] = None) -> tuple[str, Optional[int]]:
     text, year = (raw_title or "").strip(), explicit_year
     if (m := _TRAILING_YEAR_RE.search(text)) and 1800 <= (p := int(m.group(1))) <= 2100 and (s := text[: m.start()].strip()):
         return s, (p if year is None else year)
     return text, year
+
 
 def format_size(size: Optional[int]) -> str:
     if size is None or size < 0:
@@ -116,8 +136,10 @@ def format_size(size: Optional[int]) -> str:
             return f"{int(r) if r.is_integer() else f'{r:.1f}'} {u}"
     return "0 B"
 
+
 def format_season_label(season: Optional[int]) -> Optional[str]:
     return None if (season is None or isinstance(season, bool) or season < 0) else ("特别篇" if season == 0 else f"第 {season} 季")
+
 
 def format_episode_ranges(episodes: Sequence[int]) -> str:
     nums = sorted({int(e) for e in episodes if isinstance(e, int) and not isinstance(e, bool) and e > 0})
@@ -133,6 +155,7 @@ def format_episode_ranges(episodes: Sequence[int]) -> str:
     ranges.append(f"{s}" if s == prev else f"{s} 至 {prev}")
     return f"已有第 {'、'.join(ranges)} 集，不再重复下载"
 
+
 def parse_protected_tags(raw: Any) -> list[str]:
     if raw is None:
         return list(DEFAULT_PROTECTED_TAGS)
@@ -140,12 +163,15 @@ def parse_protected_tags(raw: Any) -> list[str]:
     seen: set[str] = set()
     return [x for x in seq if x and (k := x.casefold()) not in seen and not seen.add(k)]
 
+
 def is_local_storage(storage: Optional[str]) -> bool:
     return not (s := str(storage or "").strip()) or s == "local"
+
 
 def record_media_type(raw_type: Any) -> Optional[MediaTypeKind]:
     c = str(raw_type or "").strip().lower()
     return "movie" if c in {"电影", "movie"} else ("tv" if c in {"电视剧", "show", "tv", "episode"} else None)
+
 
 def parse_plex_guids(raw_guids: Any) -> tuple[Optional[int], Optional[str], Optional[str]]:
     tmdb_id, imdb_id, tvdb_id = None, None, None
@@ -164,6 +190,7 @@ def parse_plex_guids(raw_guids: Any) -> tuple[Optional[int], Optional[str], Opti
             tvdb_id = v
     return tmdb_id, imdb_id, tvdb_id
 
+
 def extract_fileitem_meta(fileitem: Any) -> tuple[Optional[int], Optional[int], Optional[int]]:
     if not isinstance(fileitem, Mapping):
         return None, None, None
@@ -173,27 +200,35 @@ def extract_fileitem_meta(fileitem: Any) -> tuple[Optional[int], Optional[int], 
         return sz, parse_optional_int(d), parse_optional_int(i)
     return sz, None, None
 
+
 def host_video_extensions() -> frozenset[str]:
     return frozenset((t if t.startswith(".") else f".{t}") for x in (host_settings.RMT_MEDIAEXT or ()) if (t := str(x or "").strip().lower()))
+
 
 def is_video_path(path: str, video_exts: frozenset[str]) -> bool:
     return bool((s := PurePosixPath(normalize_posix_path(path)).suffix.lower()) and s in video_exts)
 
+
 def is_strm_or_video(filename: str, video_exts: frozenset[str]) -> bool:
     return (low := filename.lower()).endswith(".strm") or PurePosixPath(low).suffix in video_exts
 
+
 def strip_strm_suffix(name: str) -> str:
     return name[:-5] if name.lower().endswith(".strm") else name
+
 
 def media_stem(filename: str, video_exts: frozenset[str]) -> str:
     name = strip_strm_suffix((filename or "").strip())
     return PurePosixPath(name).stem if PurePosixPath(name).suffix.lower() in video_exts else name
 
+
 def has_valid_size(size: Optional[int]) -> bool:
     return size is not None and size > 0
 
+
 def sizes_match(a: Optional[int], b: Optional[int]) -> bool:
     return not (has_valid_size(a) and has_valid_size(b)) or a == b
+
 
 def parse_transfer_date(raw_date: Any) -> Optional[float]:
     if raw_date is None:
@@ -205,14 +240,17 @@ def parse_transfer_date(raw_date: Any) -> Optional[float]:
     except ValueError:
         return None
 
+
 def is_record_newer_than(raw_date: Any, after_ts: Optional[float]) -> bool:
     return after_ts is not None and (ts := parse_transfer_date(raw_date)) is not None and ts > after_ts
+
 
 def dir_tree_has_media(root_dir: str, video_exts: frozenset[str], *, on_error: bool = True) -> bool:
     try:
         return any(is_strm_or_video(f, video_exts) for _c, _d, files in os.walk(root_dir) for f in files)
     except OSError:
         return on_error
+
 
 def _probe_dir(path: str) -> tuple[Literal["nonempty", "empty", "missing", "unreadable"], Optional[int]]:
     try:
@@ -225,6 +263,7 @@ def _probe_dir(path: str) -> tuple[Literal["nonempty", "empty", "missing", "unre
         return "missing", None
     except OSError:
         return "unreadable", None
+
 
 def check_path_gone(path: str, *, roots: Sequence[str] = (), allow_empty_root: bool = False, expected_dev: Optional[int] = None) -> Literal["present", "gone", "unreadable"]:
     if not (norm := normalize_posix_path(path)):
@@ -253,6 +292,7 @@ def check_path_gone(path: str, *, roots: Sequence[str] = (), allow_empty_root: b
         cur = cur.parent
     return "gone" if (first_dev is not None and expected_dev is not None and first_dev == expected_dev) else "unreadable"
 
+
 def rmdir_empty_dirs(file_paths: Sequence[str], stop_dir: str) -> list[str]:
     if not (ns := normalize_posix_path(stop_dir)):
         return []
@@ -276,11 +316,14 @@ def rmdir_empty_dirs(file_paths: Sequence[str], stop_dir: str) -> list[str]:
             continue
     return removed
 
+
 def _day_key(ts: float) -> str:
     return time.strftime("%Y-%m-%d", time.localtime(ts))
 
+
 def _recent_days(now: float, days: int) -> set[str]:
     return {_day_key(now - i * 86400.0) for i in range(days)}
+
 
 def activity_summary(act: RecentCleanupActivity) -> str:
     reasons = list(dict.fromkeys(t.reason for t in act.kept_torrents if t.reason))
@@ -289,6 +332,7 @@ def activity_summary(act: RecentCleanupActivity) -> str:
     cc = len(act.deleted_files) - lc
     parts = [p for p in (f"删除 {lc} 个本地文件" if lc else "", f"删除 {cc} 个网盘文件" if cc else "", f"移除 {len(act.removed_torrents)} 个种子" if act.removed_torrents else "", kept_txt, f"清理 {len(act.removed_dirs)} 个空文件夹" if act.removed_dirs else "", f"清理 {act.deleted_history_count} 条整理记录" if act.deleted_history_count > 1 else ("清理整理记录" if act.deleted_history_count == 1 else ""), *act.kept_notes) if p]
     return "，".join(parts) if parts else "已完成核对，无需删除额外内容"
+
 
 def _merge_activities(a: RecentCleanupActivity, b: RecentCleanupActivity) -> RecentCleanupActivity:
     files = {(f.storage, f.path): f for f in [*a.deleted_files, *b.deleted_files]}
@@ -315,11 +359,13 @@ def _merge_activities(a: RecentCleanupActivity, b: RecentCleanupActivity) -> Rec
     )
     return merged.model_copy(update={"summary": activity_summary(merged)})
 
+
 def _default_release_state() -> dict[str, Any]:
     return {"confirmed": False, "confirmed_min_days": None, "kept_unit_keys": [], "small_confirms": {}, "scan_cursor": None, "retry_units": {}}
 
-class CirvelStateStore:
-    """统一管理 PluginData 的唯一两个键：runtime_state 与 activity_log。"""
+
+class StateStore:
+    """统一管理 PluginData 的两个键：runtime_state 与 activity_log。"""
 
     def __init__(self, *, get_data: Callable[[str], Any], save_data: Callable[[str, Any], None], clock: Callable[[], float] = time.time) -> None:
         self._get_data, self._save_data, self._clock, self._lock = get_data, save_data, clock, threading.RLock()
@@ -373,7 +419,7 @@ class CirvelStateStore:
                 if isinstance(cur := src.get("scan_cursor"), dict) and isinstance(cur.get("date"), str) and isinstance(cur.get("id"), int):
                     rl["scan_cursor"] = {"date": cur["date"], "id": int(cur["id"])}
                 if isinstance(src.get("retry_units"), dict):
-                    rl["retry_units"] = dict(list(((str(k), {"retry_at": v["retry_at"], "reason": str(v.get("reason") or "")}) for k, v in src["retry_units"].items() if isinstance(v, dict) and isinstance(v.get("retry_at"), str)))[:MAX_RETRY_UNITS])
+                    rl["retry_units"] = dict(list(((str(k), {"retry_at": v["retry_at"], "reason": str(v.get("reason") or ""), **({"media_id": str(v["media_id"])} if v.get("media_id") else {}), **({"title": str(v["title"])} if v.get("title") else {})}) for k, v in src["retry_units"].items() if isinstance(v, dict) and isinstance(v.get("retry_at"), str)))[:MAX_RETRY_UNITS])
             self._release, self._sub_done = rl, bool(rt.get("subscribe_backfill_done", False))
             self._ignored_roots = {n for r in (rt.get("ignored_unmatched_roots") or ()) if isinstance(r, str) and (n := normalize_posix_path(r))}
             self._recent = deque(self._valid(RecentCleanupActivity, al.get("recent_activities"))[-MAX_LOG_ITEMS:], maxlen=MAX_LOG_ITEMS)

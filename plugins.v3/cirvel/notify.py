@@ -20,9 +20,9 @@ from app.sdk.config import settings as host_settings
 from app.sdk.logging import logger
 from app.sdk.notification import NotificationBlock, NotificationContent, NotificationField, PluginNotificationSample, PluginNotificationType
 
-from .plex_gateway import PlexGateway, PlexServerEndpoint
+from .plex_api import PlexApi, PlexServerEndpoint
 from .schemas import RecentCleanupActivity
-from .state_store import format_size, parse_optional_int, parse_plex_guids, split_title_year
+from .store import format_size, parse_optional_int, parse_plex_guids, split_title_year
 
 NOTICE_TYPE_INGEST = "ingest_library"
 NOTICE_TYPE_INGEST_SUMMARY = "ingest_summary"
@@ -46,6 +46,7 @@ _SPECS: tuple[tuple[str, str, str, str, dict[str, Any]], ...] = (
     (NOTICE_TYPE_ALERT, "故障", "故障提醒", "网盘限流暂停或媒体库目录不可用时发送", {"kind": "cloud_pause", "title": "网盘触发限流", "subtitle": "已暂停播放，预计 18:30 恢复", "rows": [{"label": "建议", "value": "稍等自动恢复"}], "quotes": [], "footer": "客厅 Plex"}),
 )
 
+
 def _check_url(raw: Any, *, whitelist_only: bool) -> Optional[str]:
     if not isinstance(raw, str) or not (url := raw.strip()) or any(ch.isspace() for ch in url):
         return None
@@ -63,18 +64,22 @@ def _check_url(raw: Any, *, whitelist_only: bool) -> Optional[str]:
         return url if (p.scheme.lower() == "https" and (host in _WHITELIST_HOSTS or host.endswith(".plex.tv"))) else None
     return url if p.scheme.lower() in {"http", "https"} else None
 
+
 def safe_whitelisted_image_url(raw: Any) -> Optional[str]:
     return _check_url(raw, whitelist_only=True)
+
 
 def extract_card(payload: Mapping[str, Any]) -> Optional[Mapping[str, Any]]:
     extra = payload.get("Extra") if isinstance(payload, Mapping) else None
     card = extra.get("card") if isinstance(extra, Mapping) else None
     return card if isinstance(card, Mapping) and str(card.get("title") or "").strip() else None
 
+
 def _notice_route(event_type: str, card: Mapping[str, Any]) -> Optional[tuple[str, str]]:
     if event_type == "library.new":
         return (NOTICE_TYPE_INGEST_SUMMARY if str(card.get("kind") or "").strip().lower() == "summary" else NOTICE_TYPE_INGEST), "入库"
     return {"media.play": (NOTICE_TYPE_PLAY, "播放"), "media.stop": (NOTICE_TYPE_PLAY, "播放"), "media.deleted": (NOTICE_TYPE_DELETE, "删除"), "server.alert": (NOTICE_TYPE_ALERT, "故障")}.get(event_type)
+
 
 @dataclass(frozen=True, slots=True)
 class PreparedNotification:
@@ -82,6 +87,7 @@ class PreparedNotification:
     title: str
     image: Optional[str]
     content: NotificationContent
+
 
 def card_to_notification(card: Mapping[str, Any], *, notice_type: str, subtitle_label: str = "入库", fallback_footer: Optional[str] = None) -> Optional[PreparedNotification]:
     if not isinstance(card, Mapping) or not (title := str(card.get("title") or "").strip()):
@@ -101,6 +107,7 @@ def card_to_notification(card: Mapping[str, Any], *, notice_type: str, subtitle_
     footer = str(card.get("footer") or "").strip() or (str(fallback_footer or "").strip() or None)
     return PreparedNotification(notice_type, title, safe_whitelisted_image_url(card.get("image_url")), NotificationContent(title=title, fields=fields, blocks=blocks, footer=footer))
 
+
 def extract_library_new_stat_key(payload: Mapping[str, Any]) -> Optional[str]:
     extra = payload.get("Extra") if isinstance(payload.get("Extra"), Mapping) else {}
     meta = payload.get("Metadata") if isinstance(payload.get("Metadata"), Mapping) else {}
@@ -114,6 +121,7 @@ def extract_library_new_stat_key(payload: Mapping[str, Any]) -> Optional[str]:
         s = parse_optional_int(extra.get("season") if extra.get("season") is not None else meta.get("parentIndex"))
         return f"show:{t.casefold()}:{y or ''}:{'' if s is None else s}" if t else None
     return None
+
 
 def build_card_activity(card: Mapping[str, Any], *, event_id: str, completed_at: float, kind: Literal["library_new", "server_alert"] = "library_new", extra: Optional[Mapping[str, Any]] = None, year: Optional[int] = None) -> RecentCleanupActivity:
     is_alert = kind == "server_alert"
@@ -131,6 +139,7 @@ def build_card_activity(card: Mapping[str, Any], *, event_id: str, completed_at:
     cnt = max(1, (parse_optional_int(extra.get("movie_count")) or 0) + (parse_optional_int(extra.get("show_count")) or 0)) if (is_sum and isinstance(extra, Mapping)) else 1
     return RecentCleanupActivity(activity_id=f"ingest:{event_id}", kind="library_new", title=clean_title, year=None if is_sum else act_year, media_type=mtype, backdrop=None if is_sum else safe_whitelisted_image_url(card.get("image_url")), item_count=cnt, summary=f"{base}（{qual}）" if qual else base, completed_at=completed_at)
 
+
 def build_plugin_notification_types() -> list[PluginNotificationType]:
     out = []
     for ntype, sub_lbl, name, desc, sample in _SPECS:
@@ -139,11 +148,12 @@ def build_plugin_notification_types() -> list[PluginNotificationType]:
         out.append(PluginNotificationType(type=ntype, name=name, description=desc, sample=PluginNotificationSample(title=prep.title, text=prep.content.plain_text(), image=prep.image, content=prep.content)))
     return out
 
-class NotifyRelay:
-    """四类通知直发器与三级图片闭环。"""
 
-    def __init__(self, *, post_message_fn: Callable[..., Any], obtain_specific_image_fn: Optional[Callable[..., Optional[str]]] = None, gateway: Optional[PlexGateway] = None, temp_dir_provider: Callable[[], Path] = lambda: Path(host_settings.TEMP_PATH)) -> None:
-        self._post_message_fn, self._obtain_img, self._gateway, self._temp_dir = post_message_fn, obtain_specific_image_fn, gateway, temp_dir_provider
+class Notifier:
+    """四类通知发送器与三级图片闭环。"""
+
+    def __init__(self, *, post_message_fn: Callable[..., Any], obtain_specific_image_fn: Optional[Callable[..., Optional[str]]] = None, plex_api: Optional[PlexApi] = None, temp_dir_provider: Callable[[], Path] = lambda: Path(host_settings.TEMP_PATH)) -> None:
+        self._post_message_fn, self._obtain_img, self._plex_api, self._temp_dir = post_message_fn, obtain_specific_image_fn, plex_api, temp_dir_provider
         self.ingest_enabled = self.play_enabled = self.delete_enabled = self.alert_enabled = False
 
     def configure(self, *, ingest: bool, play: bool, delete: bool, alert: bool) -> None:
@@ -179,7 +189,7 @@ class NotifyRelay:
         try:
             if not send_img and event_type != "server.alert":
                 art_path = str((payload.get("Extra") or {}).get("art_path") or "").strip() if isinstance(payload.get("Extra"), Mapping) else ""
-                raw_bytes = thumb_bytes or (self._gateway.fetch_art_bytes(endpoint, art_path) if (art_path and endpoint and self._gateway) else None)
+                raw_bytes = thumb_bytes or (self._plex_api.fetch_art_bytes(endpoint, art_path) if (art_path and endpoint and self._plex_api) else None)
                 if raw_bytes:
                     td = self._temp_dir()
                     td.mkdir(parents=True, exist_ok=True)
