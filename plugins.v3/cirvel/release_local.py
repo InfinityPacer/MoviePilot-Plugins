@@ -286,7 +286,7 @@ class ReleaseLocal:
                     skipped_notes=list(s.skipped_notes),
                 )
             if s.state != "building" or s.min_seeding_days != days:
-                self._preview = _PreviewSnap(min_seeding_days=days, state="building", total=count_local_transfers())
+                self._preview = _PreviewSnap(min_seeding_days=days, state="building", total=0)
                 need_build = True
             sc, tot = self._preview.scanned, self._preview.total
         if need_build:
@@ -301,6 +301,10 @@ class ReleaseLocal:
 
     def build_preview_snapshot(self, min_seeding_days: int) -> None:
         try:
+            tot = count_local_transfers()
+            with self._lock:
+                if self._preview.min_seeding_days == min_seeding_days and self._preview.state == "building":
+                    self._preview.total = tot
             now = float(self._clock())
             kept = set(self._store.get_release_state().get("kept_unit_keys") or ())
             servers, endpoints = self._servers_provider()
@@ -1022,6 +1026,7 @@ class ReleaseLocal:
                 strm_sizes=strm_sizes,
                 local_paths=[fp.local_mp_path for fp in plans],
                 files=specs,
+                extra_history_ids=aux_hids,
                 reason=f"网盘版本（{format_size(tot_cld)}）比本地文件（{format_size(tot_loc)}）小，确认后再释放",
                 created_at=now,
             )
@@ -1045,6 +1050,7 @@ class ReleaseLocal:
         self._phase1_unlink(
             gid=it.group_id, title=it.title, year=it.year, mtype=it.media_type,
             poster=it.poster, srv_name=it.server_name, specs=it.files, ep=ep,
+            extra_history_ids=it.extra_history_ids,
         )
 
     def _phase1_unlink(
@@ -1187,71 +1193,10 @@ class ReleaseLocal:
 
             if any(s.get("src_path") for s in specs):
                 try:
-                    inv = self._downloaders.inspect_all()
-                    off_dls: set[str] = set()
-                    for s in specs:
-                        if s.get("src_path"):
-                            blk, offs = inv.check_record_downloader(str(s.get("downloader") or "").strip() or None, block_disabled=True)
-                            if blk:
-                                raise DownloaderQueryError(blk)
-                            off_dls.update(offs)
-                    sorted_off = sorted(off_dls)
-                    mt_all, fids_all, dsz_all, vf_all = {}, {}, {}, {}
-                    deferred_meta: list[tuple[str, Optional[tuple[int, int, int]], Optional[tuple[str, int, str]], Optional[str]]] = []
-                    for s in specs:
-                        if not s.get("src_path"):
-                            continue
-                        sp = str(s["src_path"])
-                        ov, nv = self._cleanup.offline_root_conflicts([sp], sorted_off)
-                        if ov or nv:
-                            msg = (
-                                f"下载器（{'、'.join(nv)}）从未连接成功，无法确认目录归属，请检查配置后再清理"
-                                if nv
-                                else f"源文件位于离线下载器（{'、'.join(ov)}）目录内，恢复上线后再清理"
-                            )
-                            raise DownloaderQueryError(msg)
-                        mt, fi, ds, vf, st_info, anc, _ = self._cleanup.resolve_source_and_torrents(
-                            inv,
-                            src_path=sp,
-                            rec_dl=s.get("downloader"),
-                            rec_hash=s.get("download_hash"),
-                            src_exp_sz=s.get("src_size") or int(s.get("local_size") or 0),
-                            src_dev=s.get("src_dev"),
-                            src_ino=s.get("src_ino"),
-                            roots=self._dl_roots(),
-                        )
-                        mt_all.update(mt)
-                        vf_all.update(vf)
-                        for k, v in fi.items():
-                            fids_all.setdefault(k, set()).update(v)
-                        for k, v in ds.items():
-                            dsz_all[k] = max(dsz_all.get(k, 0), v)
-                        deferred_meta.append((sp, st_info, anc, s.get("download_hash")))
-                    ov2, nv2 = self._cleanup.offline_root_conflicts(list(vf_all), sorted_off)
-                    if ov2 or nv2:
-                        msg = (
-                            f"下载器（{'、'.join(nv2)}）从未连接成功，无法确认目录归属，请检查配置后再清理"
-                            if nv2
-                            else f"源文件位于离线下载器（{'、'.join(ov2)}）目录内，恢复上线后再清理"
-                        )
-                        raise DownloaderQueryError(msg)
-                    for k in sorted(mt_all):
-                        check_torrent_guard(mt_all[k], protected_tags_folded=self._cleanup.protected_tags_folded)
-                    sdel, rem_t, _, rdirs, dhids = self._cleanup.execute_local_cleanup_step(
-                        inventory=inv,
-                        matched=mt_all,
-                        file_ids=fids_all,
-                        del_sizes=dsz_all,
-                        video_files=vf_all,
-                        histories_to_delete=all_hids,
+                    sdel, rem_t, rdirs, dhids, extra_notes = self._cleanup.cleanup_release_sources(
+                        job=job, specs=specs, histories_to_delete=all_hids, roots=self._dl_roots(),
                     )
-                    if sorted_off and deferred_meta:
-                        for idx, (sp, st_info, anc, hh) in enumerate(deferred_meta):
-                            parent_j = job if len(deferred_meta) == 1 else job.model_copy(update={"job_id": f"{job.job_id}:{idx}"})
-                            self._cleanup.enqueue_deferred_cross_seed(
-                                parent=parent_j, offline_dls=sorted_off, src_path=sp, stat_info=st_info, anchor=anc, h_hash=hh,
-                            )
-                        notes.append(f"下载器（{'、'.join(sorted_off)}）当前离线，恢复后将自动补清辅种")
+                    notes.extend(extra_notes)
                 except Exception as exc:  # noqa: BLE001
                     cat = "downloader_offline" if isinstance(exc, DownloaderQueryError) else getattr(exc, "category", "manual_check")
                     self._store.put_job(job.model_copy(update={"retry_after": now + 600.0, "last_reason": str(exc), "category": cat}))

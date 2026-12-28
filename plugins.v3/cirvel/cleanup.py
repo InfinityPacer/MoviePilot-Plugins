@@ -829,6 +829,78 @@ class LocalCleanup:
                 overlap.append(dl)
         return overlap, never_seen
 
+    def offline_root_conflict_message(self, paths: Sequence[str], offline_dls: Sequence[str]) -> Optional[str]:
+        overlap, never_seen = self.offline_root_conflicts(paths, offline_dls)
+        if never_seen:
+            return f"下载器（{'、'.join(never_seen)}）从未连接成功，无法确认目录归属，请检查配置后再清理"
+        if overlap:
+            return f"源文件位于离线下载器（{'、'.join(overlap)}）目录内，恢复上线后再清理"
+        return None
+
+    def cleanup_release_sources(
+        self, *, job: PendingJob, specs: Sequence[Mapping[str, Any]],
+        histories_to_delete: Sequence[int], roots: Sequence[str],
+    ) -> tuple[list[CleanupFileRecord], list[CleanupTorrentRecord], list[str], list[int], list[str]]:
+        """释放本地第二阶段共用源文件/种子清理编排：检查下载器、离线目录冲突、保护标签、执行清理与延迟辅种。"""
+        inv = self._downloaders.inspect_all()
+        off_dls: set[str] = set()
+        for s in specs:
+            if s.get("src_path"):
+                blk, offs = inv.check_record_downloader(str(s.get("downloader") or "").strip() or None, block_disabled=True)
+                if blk:
+                    raise DownloaderQueryError(blk)
+                off_dls.update(offs)
+        sorted_off = sorted(off_dls)
+        mt_all: dict[tuple[str, str], TorrentSnapshot] = {}
+        fids_all: dict[tuple[str, str], set[int]] = {}
+        dsz_all: dict[tuple[str, str], int] = {}
+        vf_all: dict[str, int] = {}
+        deferred_meta: list[tuple[str, Optional[tuple[int, int, int]], Optional[tuple[str, int, str]], Optional[str]]] = []
+        for s in specs:
+            if not s.get("src_path"):
+                continue
+            sp = str(s["src_path"])
+            if conflict := self.offline_root_conflict_message([sp], sorted_off):
+                raise DownloaderQueryError(conflict)
+            mt, fi, ds, vf, st_info, anc, _ = self.resolve_source_and_torrents(
+                inv,
+                src_path=sp,
+                rec_dl=s.get("downloader"),
+                rec_hash=s.get("download_hash"),
+                src_exp_sz=s.get("src_size") or int(s.get("local_size") or 0),
+                src_dev=s.get("src_dev"),
+                src_ino=s.get("src_ino"),
+                roots=roots,
+            )
+            mt_all.update(mt)
+            vf_all.update(vf)
+            for k, v in fi.items():
+                fids_all.setdefault(k, set()).update(v)
+            for k, v in ds.items():
+                dsz_all[k] = max(dsz_all.get(k, 0), v)
+            deferred_meta.append((sp, st_info, anc, s.get("download_hash")))
+        if conflict2 := self.offline_root_conflict_message(list(vf_all), sorted_off):
+            raise DownloaderQueryError(conflict2)
+        for k in sorted(mt_all):
+            check_torrent_guard(mt_all[k], protected_tags_folded=self.protected_tags_folded)
+        sdel, rem_t, _, rdirs, dhids = self.execute_local_cleanup_step(
+            inventory=inv,
+            matched=mt_all,
+            file_ids=fids_all,
+            del_sizes=dsz_all,
+            video_files=vf_all,
+            histories_to_delete=histories_to_delete,
+        )
+        notes: list[str] = []
+        if sorted_off and deferred_meta:
+            for idx, (sp, st_info, anc, hh) in enumerate(deferred_meta):
+                parent_j = job if len(deferred_meta) == 1 else job.model_copy(update={"job_id": f"{job.job_id}:{idx}"})
+                self.enqueue_deferred_cross_seed(
+                    parent=parent_j, offline_dls=sorted_off, src_path=sp, stat_info=st_info, anchor=anc, h_hash=hh,
+                )
+            notes.append(f"下载器（{'、'.join(sorted_off)}）当前离线，恢复后将自动补清辅种")
+        return sdel, rem_t, rdirs, dhids, notes
+
     def _delete_companion_histories(self, *, removed_paths: Sequence[str], rec: TransferRow, job: PendingJob) -> list[int]:
         if not removed_paths:
             return []
@@ -877,13 +949,8 @@ class LocalCleanup:
         for k in sorted(matched):
             check_torrent_guard(matched[k], protected_tags_folded=self.protected_tags_folded)
         # 若待删源路径落在离线下载器根目录内（或离线下载器从未记录根目录），暂缓删源防止误伤离线 H&R 辅种
-        overlap_off, never_off = self.offline_root_conflicts([src, *vfiles], off_dls)
-        if overlap_off or never_off:
-            if never_off:
-                msg = f"下载器（{'、'.join(never_off)}）从未连接成功，无法确认目录归属，请检查配置后再清理"
-            else:
-                msg = f"源文件位于离线下载器（{'、'.join(overlap_off)}）目录内，恢复上线后再清理"
-            raise CleanupError(msg, category="downloader_offline", retry_delay=RETRY_INTERVAL_SECONDS, location=src)
+        if conflict := self.offline_root_conflict_message([src, *vfiles], off_dls):
+            raise CleanupError(conflict, category="downloader_offline", retry_delay=RETRY_INTERVAL_SECONDS, location=src)
         src_stop = (
             max((r for r in roots if is_relative_to(src, r, strict=True)), key=lambda r: len(path_parts(r)), default=None)
             if (not matched and src)
