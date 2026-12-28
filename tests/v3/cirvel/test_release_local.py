@@ -1372,3 +1372,139 @@ def test_release_cross_downloader_closure_playback_avoid_multi_strm_fallback_and
     rel.run_cycle(trigger="scheduled")
     assert checked_strms == [501, 502]
     assert not dest.exists()
+
+
+def test_release_only_deferred_cross_seed_runs_without_linked_cleanup_and_403_attentions(tmp_path: Path) -> None:
+    """
+    Carbon §3 & §4.1 回归：
+    1. 仅开启 release_local_enabled（linked_cleanup_enabled=False）时，释放本地产生的 deferred_cross_seed
+       携带 source='release_local'，下载器恢复后由 cleanup.process_due_jobs 正常补清，不永久卡死；
+    2. 403 unclaimed 与 403 secure_required 挂 manual_check 提示并停止本轮空转，点击重试可自愈。
+    """
+    clock = FakeClock(1766700000.0)
+    d10 = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(clock.now - 10 * 86400))
+
+    dl_on_dir = tmp_path / "downloads" / "on" / "OnlyRel"
+    dl_off_dir = tmp_path / "downloads" / "off" / "OnlyRel_XS"
+    media_dir = tmp_path / "media" / "OnlyRel (2022)"
+    for d in (dl_on_dir, dl_off_dir, media_dir):
+        d.mkdir(parents=True)
+    src_on = dl_on_dir / "OnlyRel.mkv"
+    src_on.write_bytes(b"R" * 4096)
+    src_off = dl_off_dir / "OnlyRel.XS.mkv"
+    os.link(src_on, src_off)
+    dest = media_dir / "OnlyRel.mkv"
+    dest.write_bytes(b"R" * 4096)
+    st = os.lstat(src_on)
+    insert_transfer_row(
+        src=str(src_on), dest=str(dest), dest_storage="local", title="OnlyRel", year="2022",
+        media_source="themoviedb", media_id="92001", date=d10,
+        src_fileitem={"size": st.st_size, "fileid": f"{st.st_dev}:{st.st_ino}"},
+        downloader="QB_On", download_hash="orel1",
+    )
+
+    check_mode = ["unclaimed"]
+    detached = [False]
+
+    def handler(method: str, host: str, path: str, headers: dict, query: dict, body: Any):
+        if path == "/identity":
+            return 200, {"MediaContainer": {"machineIdentifier": "mid-rel"}}
+        if path == "/library/sections":
+            return 200, {"MediaContainer": {"Directory": [{"key": "1", "title": "Movies", "type": "movie", "Location": [{"path": str(tmp_path / "media")}, {"path": "/strm"}]}]}}
+        if path == "/status/sessions":
+            return 200, {"MediaContainer": {"Metadata": []}}
+        if path == "/library/sections/1/refresh":
+            return 200, {}
+        if path == "/library/sections/1/all":
+            ml = [{"id": 2, "Part": [{"id": 9202, "file": "/strm/OnlyRel.strm", "size": 5000}]}]
+            if not detached[0]:
+                ml.insert(0, {"id": 1, "Part": [{"id": 9201, "file": str(dest), "size": 4096}]})
+            return 200, {"MediaContainer": {"totalSize": 1, "Metadata": [{
+                "ratingKey": "920", "title": "OnlyRel", "year": 2022, "Guid": [{"id": "tmdb://92001"}], "Media": ml,
+            }]}}
+        if path == "/cirvel/api/v1/strm/check":
+            if check_mode[0] == "unclaimed":
+                return 403, {"error": "unclaimed", "message": "server unclaimed"}
+            if check_mode[0] == "secure_required":
+                return 403, {"error": "secure_required", "message": "https required"}
+            return 200, {"status": "usable", "size": 5000}
+        return 200, {"MediaContainer": {"totalSize": 0, "Metadata": []}}
+
+    qb_on = FakeDownloaderClient(
+        torrents=[{"hash": "orel1", "name": "OnlyRel", "size": 4096, "save_path": str(tmp_path / "downloads" / "on"), "content_path": str(dl_on_dir), "completion_on": int(clock.now - 10 * 86400), "amount_left": 0, "state": "uploading", "tags": ""}],
+        files_by_hash={"orel1": [{"id": 0, "name": "OnlyRel/OnlyRel.mkv", "size": 4096, "priority": 1}]},
+        online=True,
+    )
+    qb_off = FakeDownloaderClient(
+        torrents=[{"hash": "orel_xs", "name": "OnlyRel.XS", "size": 4096, "save_path": str(tmp_path / "downloads" / "off"), "content_path": str(dl_off_dir), "completion_on": int(clock.now - 10 * 86400), "amount_left": 0, "state": "uploading", "tags": ""}],
+        files_by_hash={"orel_xs": [{"id": 0, "name": "OnlyRel_XS/OnlyRel.XS.mkv", "size": 4096, "priority": 1}]},
+        online=False,
+    )
+    helper = FakeDownloaderHelper({
+        "QB_On": ("qbittorrent", qb_on, True),
+        "QB_Off": ("qbittorrent", qb_off, True),
+    })
+
+    def _remove(*, hashs: str, delete_file: bool, downloader: str) -> bool:
+        cli = qb_on if downloader == "QB_On" else qb_off
+        return cli.delete_torrents(delete_file=delete_file, ids=hashs)
+
+    def _ms_helper():
+        sec = SimpleNamespace(key="1", title="Movies", type="movie", locations=[str(tmp_path / "media"), "/strm"])
+        inst = SimpleNamespace(_plex=SimpleNamespace(machineIdentifier="mid-rel"), _libraries=[sec])
+        conf = MediaServerConf(name="MainPlex", type="plex", enabled=True, config={"host": "http://plex:32400", "token": "ADMIN"})
+        svc = ServiceInfo(name="MainPlex", type="plex", instance=inst, config=conf)
+        return SimpleNamespace(get_configs=lambda: {"MainPlex": conf}, get_services=lambda type_filter=None: {"MainPlex": svc})
+
+    dl = DownloaderClient(helper_factory=lambda: helper, remove_torrents_fn=_remove)
+    plugin, _, _, sched = make_plugin(
+        handler, clock=clock, downloader_client=dl,
+        ms_helper_factory=_ms_helper, ms_oper_factory=lambda: SimpleNamespace(exists=lambda **kw: None),
+    )
+    plugin.init_plugin({
+        "enabled": True, "plugin_key": "k" * 48,
+        "linked_cleanup_enabled": False,
+        "release_local_enabled": True,
+        "release_local_min_days": 7,
+    })
+    plugin._store.record_downloader_roots("QB_Off", [str(tmp_path / "downloads" / "off")])
+    asyncio.run(plugin.api_release_confirm(ReleaseConfirmRequest(min_seeding_days=7)))
+
+    # 1. 403 unclaimed -> 挂 manual_check 提示
+    plugin._release.run_cycle(trigger="manual")
+    assert any(a.item_id == "release_unclaimed" and a.category == "manual_check" and a.retryable for a in plugin.get_status().linked_cleanup.attention_items)
+
+    # 2. 403 secure_required -> 挂 manual_check 提示
+    check_mode[0] = "secure_required"
+    plugin._release.run_cycle(trigger="manual")
+    assert any(a.item_id == "release_secure_required" and a.category == "manual_check" and a.retryable for a in plugin.get_status().linked_cleanup.attention_items)
+
+    # 3. 恢复 200 并通过 api_retry_task 触发 -> 清除 403 提示并进入 Phase 1/2
+    check_mode[0] = "ok"
+    sched.clear()
+    assert plugin.api_retry_task(CleanupTaskActionRequest(task_id="release_secure_required")).success is True
+    retry_fns = [fn for jid, fn, _, _ in sched if jid == JOB_ID_RELEASE_MANUAL]
+    assert len(retry_fns) == 1
+    retry_fns[0]()
+    assert not dest.exists()
+    atts_after = {a.item_id for a in plugin.get_status().linked_cleanup.attention_items}
+    assert "release_unclaimed" not in atts_after and "release_secure_required" not in atts_after
+
+    # 4. 推进 Phase 2：QB_On 清理，为无关离线的 QB_Off 登记 source='release_local' 的 deferred_cross_seed
+    p2_job = plugin._store.list_jobs(kinds=frozenset({"release_phase2"}))[0]
+    detached[0] = True
+    clock.advance(20.0)
+    assert plugin._release.process_phase2_job(p2_job.job_id) is True
+    assert not src_on.exists() and qb_on.removed_hashes == [("orel1", False)]
+    xseed_jobs = plugin._store.list_jobs(kinds=frozenset({"deferred_cross_seed"}))
+    assert len(xseed_jobs) == 1 and xseed_jobs[0].payload.get("source") == "release_local"
+
+    # 5. QB_Off 恢复上线，尽管 linked_cleanup_enabled=False，周期清理仍自动补清 QB_Off 辅种与异目录硬链接！
+    assert plugin._cleanup.enabled is False and plugin._release.enabled is True
+    qb_off.online = True
+    clock.advance(601.0)
+    plugin._cleanup.process_due_jobs()
+    assert qb_off.removed_hashes == [("orel_xs", False)]
+    assert not src_off.exists()
+    assert plugin._store.list_jobs(kinds=frozenset({"deferred_cross_seed"})) == []
+    plugin.stop_service()

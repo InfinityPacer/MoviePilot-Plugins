@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import os
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -16,7 +17,14 @@ from app.plugins.cirvel.library import (
     classify_plexmatch_content,
     parse_transfer_complete,
 )
-from app.plugins.cirvel.notify import Notifier, build_plugin_notification_types, safe_whitelisted_image_url
+from app.plugins.cirvel.notify import (
+    NOTICE_TYPE_DELETE,
+    NOTICE_TYPE_PLAY,
+    Notifier,
+    build_plugin_notification_types,
+    card_to_notification,
+    safe_whitelisted_image_url,
+)
 from app.plugins.cirvel.plex_api import PlexServerEndpoint
 from app.plugins.cirvel.schemas import PlexLibraryInfo, PlexServerStatus
 from app.plugins.cirvel.store import StateStore
@@ -24,19 +32,68 @@ from app.schemas.types import MediaSource, MediaType
 from tests.v3.cirvel._helpers import FakeClock, insert_transfer_row, make_test_plex_api
 
 
-def test_three_tier_image_fallback_and_forbidden_urls(tmp_path: Path) -> None:
-    """白名单公网 URL -> obtain_specific_image -> TEMP_PATH 临时文件用完即删；拒绝 Base64 或带 Token URL。"""
+def test_three_tier_image_fallback_deferred_cleanup_and_non_duplicate_labels(tmp_path: Path) -> None:
+    """
+    1. 白名单 URL -> obtain_specific_image -> TEMP_PATH 临时图不立即 unlink（兼容免打扰队列），
+       改为写新图或生命周期钩子按 >24h / 最近 32 张上限清理；
+    2. card.subtitle 落入首段 NotificationBlock(title=None, text=subtitle)，与「播放」/「删除」rows 零重名。
+    """
     assert safe_whitelisted_image_url("data:image/jpeg;base64,AAAA") is None
     assert safe_whitelisted_image_url("https://plex.tv/art.jpg?X-Plex-Token=SECRET") is None
     assert safe_whitelisted_image_url("https://image.tmdb.org/t/p/w1280/ok.jpg") is not None
 
-    types = {t.type for t in build_plugin_notification_types()}
-    assert {"ingest_library", "ingest_summary", "media_play", "media_deleted", "server_alert"} <= types
+    ntypes = build_plugin_notification_types()
+    assert {"ingest_library", "ingest_summary", "media_play", "media_deleted", "server_alert"} <= {t.type for t in ntypes}
+    # 全部样本通知字段均无重名标签，且含 subtitle 的样本其首段块承载副标题
+    for nt in ntypes:
+        assert nt.sample is not None and nt.sample.content is not None
+        labels = [f.label for f in nt.sample.content.fields]
+        assert len(labels) == len(set(labels)), f"{nt.type} 出现重复字段标签：{labels}"
+
+    play_prep = card_to_notification(
+        {
+            "kind": "play",
+            "title": "小明正在看《星际穿越》",
+            "subtitle": "从第 15 分钟接着看",
+            "rows": [
+                {"label": "设备", "value": "Apple TV · Infuse"},
+                {"label": "位置", "value": "上海"},
+                {"label": "播放", "value": "直接播放 · 4K"},
+            ],
+            "quotes": [],
+        },
+        notice_type=NOTICE_TYPE_PLAY,
+    )
+    assert play_prep is not None
+    assert [f.label for f in play_prep.content.fields] == ["设备", "位置", "播放"]
+    assert play_prep.content.blocks[0].title is None and play_prep.content.blocks[0].text == "从第 15 分钟接着看"
+
+    del_prep = card_to_notification(
+        {
+            "kind": "deleted",
+            "title": "影片已删除",
+            "subtitle": "已删除《星际穿越》",
+            "rows": [
+                {"label": "删除", "value": "本地版本"},
+                {"label": "保留", "value": "STRM 版本"},
+            ],
+            "quotes": [],
+        },
+        notice_type=NOTICE_TYPE_DELETE,
+    )
+    assert del_prep is not None
+    assert [f.label for f in del_prep.content.fields] == ["删除", "保留"]
+    assert del_prep.content.blocks[0].title is None and del_prep.content.blocks[0].text == "已删除《星际穿越》"
 
     sent: list[dict[str, Any]] = []
     api, _ = make_test_plex_api(lambda *a: (200, b"\xff\xd8\xffARTBYTES"), include_headers=True)
 
-    notifier = Notifier(post_message_fn=lambda **kw: sent.append(kw), obtain_specific_image_fn=lambda **kw: "https://image.tmdb.org/t/p/w1280/fallback.jpg", plex_api=api, temp_dir_provider=lambda: tmp_path)
+    notifier = Notifier(
+        post_message_fn=lambda **kw: sent.append(kw),
+        obtain_specific_image_fn=lambda **kw: "https://image.tmdb.org/t/p/w1280/fallback.jpg",
+        plex_api=api,
+        temp_dir_provider=lambda: tmp_path,
+    )
     notifier.configure(ingest=True, play=True, delete=True, alert=True)
     notifier.deliver_card("library.new", {"Extra": {"card": {"kind": "movie", "title": "A", "image_url": "https://image.tmdb.org/t/p/w1280/a.jpg", "rows": [], "quotes": []}}})
     assert sent[-1]["image"] == "https://image.tmdb.org/t/p/w1280/a.jpg" and sent[-1]["native_image"] is False
@@ -45,20 +102,46 @@ def test_three_tier_image_fallback_and_forbidden_urls(tmp_path: Path) -> None:
     assert sent[-1]["image"] == "https://image.tmdb.org/t/p/w1280/fallback.jpg" and sent[-1]["native_image"] is False
 
     ep = PlexServerEndpoint("MainPlex", "http://plex:32400", "SECRET_TOK")
-    seen_exists = []
-
-    def _capture_and_check(**kw: Any) -> None:
-        img = kw.get("image")
-        seen_exists.append(bool(img and Path(img).exists()))
-        assert "SECRET_TOK" not in str(img) and not str(img).startswith("data:")
-        sent.append(kw)
-
-    notifier3 = Notifier(post_message_fn=_capture_and_check, obtain_specific_image_fn=lambda **kw: None, plex_api=api, temp_dir_provider=lambda: tmp_path)
+    notifier3 = Notifier(
+        post_message_fn=lambda **kw: sent.append(kw),
+        obtain_specific_image_fn=lambda **kw: None,
+        plex_api=api,
+        temp_dir_provider=lambda: tmp_path,
+    )
     notifier3.configure(ingest=True, play=True, delete=True, alert=True)
-    notifier3.deliver_card("media.deleted", {"Extra": {"art_path": "/library/metadata/1/art/99", "card": {"kind": "deleted", "title": "Home Video", "rows": [], "quotes": []}}}, endpoint=ep)
-    assert seen_exists == [True]
+    notifier3.deliver_card(
+        "media.deleted",
+        {"Extra": {"art_path": "/library/metadata/1/art/99", "card": {"kind": "deleted", "title": "Home Video", "rows": [], "quotes": []}}},
+        endpoint=ep,
+    )
     assert sent[-1]["native_image"] is True
-    assert list(tmp_path.glob("cirvel-notify-*.jpg")) == []
+    queued_img = Path(str(sent[-1]["image"]))
+    assert "SECRET_TOK" not in str(queued_img) and not str(queued_img).startswith("data:")
+    # 关键：deliver_card 返回后临时图仍保留在磁盘，供免打扰时段异步发送队列读取
+    assert queued_img.exists()
+
+    # 清理规则 1：超过 24 小时的旧临时图在下次写入或生命周期清理时被删，新图保留
+    stale_file = tmp_path / "cirvel-notify-old24h.jpg"
+    stale_file.write_bytes(b"\xff\xd8\xffOLD")
+    old_ts = time.time() - 25 * 3600.0
+    os.utime(stale_file, (old_ts, old_ts))
+    assert notifier3.cleanup_temp_images() == 1
+    assert not stale_file.exists() and queued_img.exists()
+
+    # 清理规则 2：超出最近 32 张上限时按最旧 mtime 淘汰，始终保留最近 32 张（含刚写的新图）
+    now_ts = time.time()
+    for i in range(35):
+        f = tmp_path / f"cirvel-notify-cap{i:02d}.jpg"
+        f.write_bytes(b"\xff\xd8\xffX")
+        os.utime(f, (now_ts - 1000 + i, now_ts - 1000 + i))
+    notifier3.deliver_card(
+        "media.deleted",
+        {"Extra": {"art_path": "/library/metadata/1/art/100", "card": {"kind": "deleted", "title": "Home Video 2", "rows": [], "quotes": []}}},
+        endpoint=ep,
+    )
+    remaining = list(tmp_path.glob("cirvel-notify-*.jpg"))
+    assert len(remaining) == 32
+    assert Path(str(sent[-1]["image"])).exists()
 
 
 def test_transfer_refresh_point_verify_no_full_scan(tmp_path: Path) -> None:

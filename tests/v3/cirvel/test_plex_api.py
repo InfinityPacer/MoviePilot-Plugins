@@ -166,47 +166,85 @@ def test_sample_strm_single_page_only_and_delete_skip_hook_header() -> None:
 
 
 def test_v1_strm_check_contract_fixture() -> None:
-    """对照同源契约样例 tests/v3/cirvel/fixtures/v1-strm-check.json 逐项校验 check_strm。"""
+    """对照 W2-A 同源契约样例 tests/v3/cirvel/fixtures/v1-strm-check.json 逐项校验 check_strm。"""
     fixture = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
-    assert fixture["route"]["path"] == "/cirvel/api/v1/strm/check"
-    assert fixture["route"]["auth_header"] == "X-Plex-Token"
+    ep_spec = fixture["endpoint"]
+    assert ep_spec["method"] == "POST"
+    assert ep_spec["path"] == "/cirvel/api/v1/strm/check"
+    assert ep_spec["auth"]["header"] == "X-Plex-Token"
+    assert ep_spec["auth"]["non_admin_status"] == 401
+    assert ep_spec["auth"]["non_admin_error"] == "admin_required"
+    assert fixture["triggers"] == ["scheduled", "manual"]
 
     ep = PlexServerEndpoint("MainPlex", "http://cirvel:32400", "ADMIN_TOK")
 
+    # 客户端本地拦截无效 part_id（<=0 或相同）
     bad_api, bad_adapter = make_test_plex_api(lambda *a: (500, {}), include_headers=True)
-    assert bad_api.check_strm(ep, strm_part_id=123, local_part_id=123).status == "error"
-    assert bad_api.check_strm(ep, strm_part_id=456, local_part_id=0).status == "error"
+    for bad_req in fixture["requests"]["invalid"]:
+        spid = int(bad_req.get("strm_part_id") or 0)
+        lpid = int(bad_req.get("local_part_id") or 0)
+        if spid <= 0 or lpid <= 0 or spid == lpid:
+            assert bad_api.check_strm(ep, strm_part_id=spid, local_part_id=lpid).status == "error"
     assert bad_adapter.calls == []
 
-    cases = [
-        ("usable", "usable", 4831838208, None),
-        ("unavailable_missing", "unavailable", None, None),
-        ("unsafe_local_on_remote_mount", "unsafe", None, None),
-        ("unsafe_plex_local_part", "unsafe", None, None),
-        ("unknown_timeout", "unknown", None, None),
-        ("unauthorized_admin_required", "admin_required", None, None),
-        ("rate_limited", "rate_limited", None, 120),
-        ("host_paused", "host_paused", None, 300),
-        ("queue_busy", "queue_busy", None, 15),
-        ("quiet_hours", "quiet_hours", None, 1800),
-        ("upstream_timeout", "error", None, None),
-    ]
-    for case_name, exp_status, exp_size, exp_ra in cases:
-        spec = fixture["responses"][case_name]
+    # 200 四类响应：usable / unavailable / unsafe / unknown
+    resps = fixture["responses"]
+    req_sched = fixture["requests"]["explicit_scheduled"]
 
-        def _handler(method: str, host: str, path: str, headers: dict, query: dict, body: Any, s=spec):
-            assert method == "POST" and path == "/cirvel/api/v1/strm/check"
-            assert headers["X-Plex-Token"] == "ADMIN_TOK"
-            assert body == {"strm_part_id": 456, "local_part_id": 123, "trigger": "scheduled"}
-            return s["status"], s["body"], s.get("headers", {})
+    def _call_with(status_code: int, resp_body: dict[str, Any], resp_headers: dict[str, str] | None = None, *, trigger: str = "scheduled"):
+        def _handler(method: str, host: str, path: str, headers: dict, query: dict, body: Any):
+            assert method == ep_spec["method"] and path == ep_spec["path"]
+            assert headers[ep_spec["auth"]["header"]] == "ADMIN_TOK"
+            assert body == {"strm_part_id": req_sched["strm_part_id"], "local_part_id": req_sched["local_part_id"], "trigger": trigger}
+            return status_code, resp_body, (resp_headers or {})
 
         api, _ = make_test_plex_api(_handler, include_headers=True)
-        res = api.check_strm(ep, strm_part_id=456, local_part_id=123, trigger="scheduled")
-        assert res.status == exp_status, f"case {case_name}: got {res}"
-        if exp_size is not None:
-            assert res.size == exp_size
-        if exp_ra is not None:
-            assert res.retry_after == exp_ra
+        return api.check_strm(
+            ep,
+            strm_part_id=req_sched["strm_part_id"],
+            local_part_id=req_sched["local_part_id"],
+            trigger=trigger,  # type: ignore[arg-type]
+        )
+
+    r_usable = _call_with(200, resps["usable"])
+    assert r_usable.status == "usable" and r_usable.size == resps["usable"]["size"]
+
+    for kind in ("unavailable", "unsafe", "unknown"):
+        sample = resps[kind]["sample"]
+        r_sample = _call_with(200, sample)
+        assert r_sample.status == kind and r_sample.reason == sample["reason"]
+        for reason in resps[kind]["reasons"]:
+            r_reason = _call_with(200, {"status": kind, "reason": reason})
+            assert r_reason.status == kind and r_reason.reason == reason
+
+    # 401 admin_required：即使反代返回简短 message，仍固定输出含 MoviePilot 管理员令牌指引的文案
+    assert "admin_required" in fixture["errors"]["401"]
+    r_401 = _call_with(401, {"error": "admin_required", "message": "需要 Plex 服务器管理员权限"})
+    assert r_401.status == "admin_required"
+    assert "MoviePilot" in r_401.message and "管理员令牌" in r_401.message
+
+    # 403 unclaimed / secure_required：返回明确可操作状态
+    for code_403 in fixture["errors"]["403"]:
+        r_403 = _call_with(403, {"error": code_403, "message": code_403})
+        assert r_403.status == code_403 and r_403.http_status == 403 and r_403.message
+
+    # 429 四类限流码与 Retry-After
+    assert fixture["errors"]["429"]["retry_after_header"] is True
+    for idx, code_429 in enumerate(fixture["errors"]["429"]["codes"], start=1):
+        ra_val = 15 * idx
+        r_429 = _call_with(429, {"error": code_429, "message": code_429}, {"Retry-After": str(ra_val)})
+        assert r_429.status == code_429 and r_429.retry_after == ra_val
+
+    # 404 part_not_found vs 旧版 Cirvel vs 原生 Plex
+    assert "part_not_found" in fixture["errors"]["404"]
+    r_pnf = _call_with(404, {"error": "part_not_found"})
+    assert r_pnf.status == "error" and r_pnf.reason == "part_not_found"
+
+    # 503 / 504
+    for code_503 in fixture["errors"]["503"]:
+        assert _call_with(503, {"error": code_503}).status == "error"
+    for code_504 in fixture["errors"]["504"]:
+        assert _call_with(504, {"error": code_504}).status == "error"
 
     def _old_cirvel(method, host, path, headers, query, body):
         if path == "/cirvel/health":

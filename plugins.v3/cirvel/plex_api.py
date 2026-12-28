@@ -100,7 +100,21 @@ class PlexMediaItemInfo:
 
 @dataclass(frozen=True, slots=True)
 class StrmCheckResult:
-    status: Literal["usable", "unavailable", "unsafe", "unknown", "rate_limited", "host_paused", "queue_busy", "quiet_hours", "admin_required", "unsupported_server", "error"]
+    status: Literal[
+        "usable",
+        "unavailable",
+        "unsafe",
+        "unknown",
+        "rate_limited",
+        "host_paused",
+        "queue_busy",
+        "quiet_hours",
+        "admin_required",
+        "unclaimed",
+        "secure_required",
+        "unsupported_server",
+        "error",
+    ]
     size: Optional[int] = None
     reason: str = ""
     message: str = ""
@@ -594,8 +608,24 @@ class PlexApi:
             )
         if resp.status_code == 401 and err == "admin_required":
             return StrmCheckResult(
-                "admin_required", reason="admin_required",
-                message=msg or "MoviePilot 里的 Plex 令牌不是服务器管理员令牌，无法校验网盘 STRM", http_status=401,
+                "admin_required",
+                reason="admin_required",
+                message="MoviePilot 里的 Plex 令牌不是服务器管理员令牌，请在 MoviePilot 系统设置更换 Plex 管理员令牌后再试",
+                http_status=401,
+            )
+        if resp.status_code == 403 and err == "unclaimed":
+            return StrmCheckResult(
+                "unclaimed",
+                reason="unclaimed",
+                message="Plex 服务器尚未完成认领，请在 Plex 完成服务器认领后再使用释放本地",
+                http_status=403,
+            )
+        if resp.status_code == 403 and err == "secure_required":
+            return StrmCheckResult(
+                "secure_required",
+                reason="secure_required",
+                message="Plex 服务器要求安全连接（HTTPS），请在 MoviePilot 系统设置将 Plex 地址改为 HTTPS 后再试",
+                http_status=403,
             )
         if resp.status_code == 404 and err != "part_not_found":
             is_cirvel = False
