@@ -898,13 +898,17 @@ class Cirvel(_PluginBase):
             )
             return host_schemas.Response(success=True, message="已刷新 Plex 配置并安排重新核验", data=self.get_status())
         if (job := self._store.retry_job_now(tid)) is not None:
-            is_rel = job.kind.startswith("release_")
-            self._schedule_once(
-                job.job_id if is_rel else _JOB_ID_CLEANUP_NOW,
-                self._release.process_due_jobs if is_rel else self._run_pending_cleanup_now,
-                "重试待办",
-                0.0,
-            )
+            if job.kind == "release_cleanup":
+                self._schedule_once(
+                    job.job_id,
+                    lambda jid=job.job_id: self._release.process_cleanup_job(jid, allow_resume_plex_delete=True),
+                    "重试释放本地任务",
+                    0.0,
+                )
+            elif job.kind.startswith("release_"):
+                self._schedule_once(job.job_id, self._release.process_due_jobs, "重试待办", 0.0)
+            else:
+                self._schedule_once(_JOB_ID_CLEANUP_NOW, self._run_pending_cleanup_now, "重试待办", 0.0)
             return host_schemas.Response(success=True, message="已安排立即重试", data=self.get_status())
         ok = self._transfer_refresh.retry_attention(tid)
         return host_schemas.Response(
