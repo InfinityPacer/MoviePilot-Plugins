@@ -108,14 +108,20 @@ def parse_transfer_complete(event_data: Any, *, directory_media_types: Sequence[
         ts = str(rt.value if hasattr(rt, "value") else (rt or "")).strip().lower()
         if ts in {"音乐", "music", "音频", "audio", "未知"}:
             return None
-        mk = "movie" if ts in {"电影", "movie"} else ("show" if ts in {"电视剧", "show", "tv", "episode"} else infer_media_kind({}, mp_dir=mp_dir, target_path=target_path, directory_media_types=directory_media_types))
+        if ts in {"电影", "movie"}:
+            mk = "movie"
+        elif ts in {"电视剧", "show", "tv", "episode"}:
+            mk = "show"
+        else:
+            mk = infer_media_kind({}, mp_dir=mp_dir, target_path=target_path, directory_media_types=directory_media_types)
     tmdb_id = parse_positive_int(_field_of(mi, "tmdb_id"))
     if tmdb_id is None and (_field_of(mi, "media_source") == MediaSource.TMDB or str(_field_of(mi, "media_source") or "").strip().lower() == "themoviedb"):
         tmdb_id = parse_positive_int(_field_of(mi, "media_id"))
     year = parse_positive_int(_field_of(mi, "year"))
     raw_title = str(_field_of(mi, "title") or _field_of(mi, "title_year") or "").strip()
     title, year = split_title_year(raw_title or (path_parts(mp_dir)[-1] if path_parts(mp_dir) else mp_dir), year)
-    return ParsedTransferTarget(mp_dir, target_path, is_dir, (target_path,) if not is_dir else (), mk, tmdb_id, title, year, str(_field_of(mi, "category") or "").strip() or None)
+    cat = str(_field_of(mi, "category") or "").strip() or None
+    return ParsedTransferTarget(mp_dir, target_path, is_dir, (target_path,) if not is_dir else (), mk, tmdb_id, title, year, cat)
 
 
 @dataclass(slots=True)
@@ -249,7 +255,14 @@ class TransferRefresh:
             if not targets:
                 if not self._store.is_root_ignored(t_root):
                     self._unmatched_dir[t_root] = entry.mp_dir
-                    self._store.add_attention(AttentionItem(item_id=f"refresh_unmatched:{t_root}", title=PurePosixPath(t_root).name or t_root, reason=f"目标目录「{t_root}」未对应任何 Plex 媒体库，未触发整库扫描，若非 Plex 使用可直接忽略", location=t_root, retryable=True, created_at=now))
+                    self._store.add_attention(AttentionItem(
+                        item_id=f"refresh_unmatched:{t_root}",
+                        title=PurePosixPath(t_root).name or t_root,
+                        reason=f"目标目录「{t_root}」未对应任何 Plex 媒体库，未触发整库扫描，若非 Plex 使用可直接忽略",
+                        location=t_root,
+                        retryable=True,
+                        created_at=now,
+                    ))
                 continue
             self._store.clear_ignored_root(t_root)
             self._store.clear_attention(f"refresh_unmatched:{t_root}")
@@ -258,14 +271,25 @@ class TransferRefresh:
                 try:
                     self._plex_api.refresh_section_path(endpoints[srv.name], lib.id, pdir)
                 except PlexClientError as exc:
-                    self._store.add_attention(AttentionItem(item_id=att_id, title=entry.title, year=entry.year, reason=f"通知 Plex「{srv.name}」局部扫描失败（{exc}）", location=entry.mp_dir, retryable=True, created_at=now))
+                    self._store.add_attention(AttentionItem(
+                        item_id=att_id, title=entry.title, year=entry.year,
+                        reason=f"通知 Plex「{srv.name}」局部扫描失败（{exc}）",
+                        location=entry.mp_dir, retryable=True, created_at=now,
+                    ))
                     continue
                 self._store.clear_attention(att_id)
-                pairs = {f: normalize_posix_path(f"{pdir}/{PurePosixPath(f).relative_to(PurePosixPath(entry.mp_dir)).as_posix()}") for f in sorted(entry.mp_files) if is_relative_to(f, entry.mp_dir, strict=True)}
+                pairs = {
+                    f: normalize_posix_path(f"{pdir}/{PurePosixPath(f).relative_to(PurePosixPath(entry.mp_dir)).as_posix()}")
+                    for f in sorted(entry.mp_files)
+                    if is_relative_to(f, entry.mp_dir, strict=True)
+                }
                 vkey = (srv.name, lib.id, pdir)
                 with self._lock:
                     if (ev := self._verifies.get(vkey)) is None:
-                        self._verifies[vkey] = _PendingVerify(srv.name, lib.id, lib.type, entry.mp_dir, pdir, entry.title, pairs, now + self._verify_delay, entry.year, entry.tmdb_id)
+                        self._verifies[vkey] = _PendingVerify(
+                            srv.name, lib.id, lib.type, entry.mp_dir, pdir, entry.title,
+                            pairs, now + self._verify_delay, entry.year, entry.tmdb_id,
+                        )
                     else:
                         ev.file_pairs.update(pairs)
                         ev.check_at = now + self._verify_delay
@@ -299,7 +323,11 @@ class TransferRefresh:
             try:
                 recent, _ = self._plex_api.fetch_section_recent_parts(ep, item.section_id, item.section_type, limit=RECENT_PAGE_LIMIT)
             except PlexClientError as exc:
-                self._store.add_attention(AttentionItem(item_id=f"refresh_missing:{item.server_name}:{item.mp_dir}", title=item.title, year=item.year, reason=f"无法向 Plex「{item.server_name}」核对入库结果（{exc}）", location=item.mp_dir, retryable=True, created_at=now))
+                self._store.add_attention(AttentionItem(
+                    item_id=f"refresh_missing:{item.server_name}:{item.mp_dir}", title=item.title, year=item.year,
+                    reason=f"无法向 Plex「{item.server_name}」核对入库结果（{exc}）",
+                    location=item.mp_dir, retryable=True, created_at=now,
+                ))
                 continue
             if self._is_verified(item, recent):
                 self._store.clear_attention(f"refresh_missing:{item.server_name}:{item.mp_dir}")
@@ -315,14 +343,24 @@ class TransferRefresh:
                 pass
             point_parts: list[PlexPartInfo] = []
             try:
-                found = self._plex_api.find_work_items(ep, srv, media_type="show" if item.section_type == "show" else "movie", title=item.title, year=item.year, media_source=MediaSource.TMDB.value if item.tmdb_id else None, media_id=str(item.tmdb_id) if item.tmdb_id else None, section_ids=[item.section_id])
+                found = self._plex_api.find_work_items(
+                    ep, srv, media_type="show" if item.section_type == "show" else "movie",
+                    title=item.title, year=item.year,
+                    media_source=MediaSource.TMDB.value if item.tmdb_id else None,
+                    media_id=str(item.tmdb_id) if item.tmdb_id else None,
+                    section_ids=[item.section_id],
+                )
                 point_parts = [pt for it in found for pt in it.parts]
             except PlexClientError:
                 pass
             if self._is_verified(item, point_parts):
                 self._store.clear_attention(f"refresh_missing:{item.server_name}:{item.mp_dir}")
             else:
-                self._store.add_attention(AttentionItem(item_id=f"refresh_missing:{item.server_name}:{item.mp_dir}", title=item.title, year=item.year, reason=f"已通知 Plex「{item.server_name}」局部扫描，但未在媒体库看到新片入库，请核对「{item.mp_dir}」", location=item.mp_dir, retryable=True, created_at=now))
+                self._store.add_attention(AttentionItem(
+                    item_id=f"refresh_missing:{item.server_name}:{item.mp_dir}", title=item.title, year=item.year,
+                    reason=f"已通知 Plex「{item.server_name}」局部扫描，但未在媒体库看到新片入库，请核对「{item.mp_dir}」",
+                    location=item.mp_dir, retryable=True, created_at=now,
+                ))
         if deferred or nxt is not None:
             self._schedule_once(JOB_ID_VERIFY_DUE, self.process_due_verifies, "核对 Plex 入库结果", self._verify_delay if deferred else (nxt or self._verify_delay))
 
@@ -337,8 +375,16 @@ class TransferRefresh:
 class SubscribeBackfill:
     """将 Plex 已有剧集补进 MoviePilot 订阅（点查，无全库翻页）。"""
 
-    def __init__(self, *, plex_api: PlexApi, store: StateStore, servers_provider: Callable[[], tuple[list[PlexServerStatus], dict[str, PlexServerEndpoint]]], subscribe_chain_factory: Callable[[], Any] = SubscribeChain, clock: Callable[[], float] = time.time) -> None:
-        self._plex_api, self._store, self._servers_provider, self._chain_factory, self._clock = plex_api, store, servers_provider, subscribe_chain_factory, clock
+    def __init__(
+        self, *, plex_api: PlexApi, store: StateStore,
+        servers_provider: Callable[[], tuple[list[PlexServerStatus], dict[str, PlexServerEndpoint]]],
+        subscribe_chain_factory: Callable[[], Any] = SubscribeChain, clock: Callable[[], float] = time.time,
+    ) -> None:
+        self._plex_api = plex_api
+        self._store = store
+        self._servers_provider = servers_provider
+        self._chain_factory = subscribe_chain_factory
+        self._clock = clock
         self.enabled = True
 
     def configure(self, *, enabled: bool) -> None:
@@ -360,7 +406,12 @@ class SubscribeBackfill:
             now = float(self._clock())
             name, year = split_title_year(str(sub.name or "").strip() or f"订阅 #{sub.id}", parse_positive_int(sub.year))
             lbl = format_season_label(sub.season)
-            self._store.add_subscribe_activity(SubscribeBackfillActivity(activity_id=f"sub:{sub.id}:{int(now * 1000)}", subscribe_id=int(sub.id), title=f"{name} · {lbl}" if lbl else name, year=year, poster=str(sub.poster or "").strip() or None, season=sub.season, episodes=acc, summary=format_episode_ranges(acc), completed_at=now))
+            self._store.add_subscribe_activity(SubscribeBackfillActivity(
+                activity_id=f"sub:{sub.id}:{int(now * 1000)}", subscribe_id=int(sub.id),
+                title=f"{name} · {lbl}" if lbl else name, year=year,
+                poster=str(sub.poster or "").strip() or None, season=sub.season,
+                episodes=acc, summary=format_episode_ranges(acc), completed_at=now,
+            ))
         return True
 
     def handle_library_new(self, payload: Mapping[str, Any]) -> bool:
@@ -417,7 +468,12 @@ class SubscribeBackfill:
             found_eps: set[int] = set()
             for srv in synced:
                 try:
-                    items = self._plex_api.find_work_items(endpoints[srv.name], srv, media_type="show", title=str(sub.name or "").strip() or None, year=parse_positive_int(sub.year), media_source=str(sub.media_source.value if hasattr(sub.media_source, "value") else (sub.media_source or "")) or None, media_id=str(sub.media_id or "").strip() or None, season=target_s)
+                    msrc = str(sub.media_source.value if hasattr(sub.media_source, "value") else (sub.media_source or "")) or None
+                    items = self._plex_api.find_work_items(
+                        endpoints[srv.name], srv, media_type="show",
+                        title=str(sub.name or "").strip() or None, year=parse_positive_int(sub.year),
+                        media_source=msrc, media_id=str(sub.media_id or "").strip() or None, season=target_s,
+                    )
                     found_eps.update(it.episode for it in items if it.season == target_s and it.episode and it.episode > 0)
                 except PlexClientError:
                     all_ok = False
@@ -484,7 +540,11 @@ class PlexMatch:
         if key not in self._reported:
             self._reported.add(key)
             name, year = split_title_year(PurePosixPath(root).name)
-            self._store.add_attention(AttentionItem(item_id=key, title=f"{name}（.plexmatch）", year=year, reason="媒体库所在存储为只读，无法写入 .plexmatch" if exc.errno == errno.EROFS else "没有目录写入权限，无法写入 .plexmatch", location=root, retryable=False, created_at=float(self._clock())))
+            self._store.add_attention(AttentionItem(
+                item_id=key, title=f"{name}（.plexmatch）", year=year,
+                reason="媒体库所在存储为只读，无法写入 .plexmatch" if exc.errno == errno.EROFS else "没有目录写入权限，无法写入 .plexmatch",
+                location=root, retryable=False, created_at=float(self._clock()),
+            ))
 
     def ensure_plexmatch(self, show_root: str, tmdb_id: int) -> Literal["written", "updated", "unchanged", "skipped_user_content", "skipped_missing_dir", "failed"]:
         norm = normalize_posix_path(show_root)

@@ -40,10 +40,37 @@ _SAMPLE_MOVIE: dict[str, Any] = {
 }
 _SPECS: tuple[tuple[str, str, str, str, dict[str, Any]], ...] = (
     (NOTICE_TYPE_INGEST, "入库", "入库通知", "电影或剧集入库就绪时发送，同一季多集自动合并", _SAMPLE_MOVIE),
-    (NOTICE_TYPE_INGEST_SUMMARY, "入库", "大批入库汇总", "一次入库大量影视时合并发送汇总", {"kind": "summary", "image_url": _SAMPLE_IMG, "title": "新增 126 部影视", "rows": [], "quotes": [{"heading": "电影 84 部", "lines": ["星际穿越 · 千与千寻 等"], "expandable": False}], "footer": "客厅 Plex"}),
-    (NOTICE_TYPE_PLAY, "播放", "播放通知", "成员开始或停止播放时发送", {"kind": "play", "image_url": _SAMPLE_IMG, "title": "星际穿越 (2014)", "subtitle": "小明开始播放", "rows": [{"label": "方式", "value": "直接播放 · 4K"}, {"label": "位置", "value": "上海"}], "quotes": [], "footer": "客厅 Plex"}),
-    (NOTICE_TYPE_DELETE, "删除", "删除通知", "Plex 删片或释放本地完成后发送汇总通知", {"kind": "deleted", "image_url": _SAMPLE_IMG, "title": "星际穿越 (2014)", "subtitle": "已从媒体库删除", "rows": [{"label": "删除", "value": "1 部电影 · 62.4 GB"}, {"label": "保留", "value": "STRM 版本"}], "quotes": [], "footer": "客厅 Plex"}),
-    (NOTICE_TYPE_ALERT, "故障", "故障提醒", "网盘限流暂停或媒体库目录不可用时发送", {"kind": "cloud_pause", "title": "网盘触发限流", "subtitle": "已暂停播放，预计 18:30 恢复", "rows": [{"label": "建议", "value": "稍等自动恢复"}], "quotes": [], "footer": "客厅 Plex"}),
+    (
+        NOTICE_TYPE_INGEST_SUMMARY, "入库", "大批入库汇总", "一次入库大量影视时合并发送汇总",
+        {
+            "kind": "summary", "image_url": _SAMPLE_IMG, "title": "新增 126 部影视", "rows": [],
+            "quotes": [{"heading": "电影 84 部", "lines": ["星际穿越 · 千与千寻 等"], "expandable": False}],
+            "footer": "客厅 Plex",
+        },
+    ),
+    (
+        NOTICE_TYPE_PLAY, "播放", "播放通知", "成员开始或停止播放时发送",
+        {
+            "kind": "play", "image_url": _SAMPLE_IMG, "title": "星际穿越 (2014)", "subtitle": "小明开始播放",
+            "rows": [{"label": "方式", "value": "直接播放 · 4K"}, {"label": "位置", "value": "上海"}],
+            "quotes": [], "footer": "客厅 Plex",
+        },
+    ),
+    (
+        NOTICE_TYPE_DELETE, "删除", "删除通知", "Plex 删片或释放本地完成后发送汇总通知",
+        {
+            "kind": "deleted", "image_url": _SAMPLE_IMG, "title": "星际穿越 (2014)", "subtitle": "已从媒体库删除",
+            "rows": [{"label": "删除", "value": "1 部电影 · 62.4 GB"}, {"label": "保留", "value": "STRM 版本"}],
+            "quotes": [], "footer": "客厅 Plex",
+        },
+    ),
+    (
+        NOTICE_TYPE_ALERT, "故障", "故障提醒", "网盘限流暂停或媒体库目录不可用时发送",
+        {
+            "kind": "cloud_pause", "title": "网盘触发限流", "subtitle": "已暂停播放，预计 18:30 恢复",
+            "rows": [{"label": "建议", "value": "稍等自动恢复"}], "quotes": [], "footer": "客厅 Plex",
+        },
+    ),
 )
 
 
@@ -93,7 +120,9 @@ def card_to_notification(card: Mapping[str, Any], *, notice_type: str, subtitle_
     if not isinstance(card, Mapping) or not (title := str(card.get("title") or "").strip()):
         return None
     fields = [NotificationField(label=subtitle_label, value=s, full_width=True)] if (s := str(card.get("subtitle") or "").strip()) else []
-    fields.extend(NotificationField(label=lbl, value=val, full_width=True) for r in (card.get("rows") if isinstance(card.get("rows"), list) else ()) if isinstance(r, Mapping) and (lbl := str(r.get("label") or "").strip()) and (val := str(r.get("value") or "").strip()))
+    for r in (card.get("rows") if isinstance(card.get("rows"), list) else ()):
+        if isinstance(r, Mapping) and (lbl := str(r.get("label") or "").strip()) and (val := str(r.get("value") or "").strip()):
+            fields.append(NotificationField(label=lbl, value=val, full_width=True))
     blocks = []
     for q in card.get("quotes") if isinstance(card.get("quotes"), list) else ():
         if not isinstance(q, Mapping):
@@ -123,7 +152,11 @@ def extract_library_new_stat_key(payload: Mapping[str, Any]) -> Optional[str]:
     return None
 
 
-def build_card_activity(card: Mapping[str, Any], *, event_id: str, completed_at: float, kind: Literal["library_new", "server_alert"] = "library_new", extra: Optional[Mapping[str, Any]] = None, year: Optional[int] = None) -> RecentCleanupActivity:
+def build_card_activity(
+    card: Mapping[str, Any], *, event_id: str, completed_at: float,
+    kind: Literal["library_new", "server_alert"] = "library_new",
+    extra: Optional[Mapping[str, Any]] = None, year: Optional[int] = None,
+) -> RecentCleanupActivity:
     is_alert = kind == "server_alert"
     clean_title, act_year = split_title_year(str(card.get("title") or "").strip() or ("服务故障" if is_alert else "新入库"), year)
     kind_raw = str(card.get("kind") or "").strip().lower()
@@ -132,12 +165,32 @@ def build_card_activity(card: Mapping[str, Any], *, event_id: str, completed_at:
     rows = card.get("rows") if isinstance(card.get("rows"), list) else ()
     if is_alert:
         vals = [v for r in rows if isinstance(r, Mapping) and (v := str(r.get("value") or "").strip())]
-        return RecentCleanupActivity(activity_id=f"alert:{event_id}", kind="server_alert", title=clean_title, year=act_year, summary=sub or ("，".join(vals[:2]) if vals else "收到故障提醒"), completed_at=completed_at)
-    qual = next((str(r.get("value") or "").strip() for r in rows if isinstance(r, Mapping) and str(r.get("label") or "").strip() == "画质"), "")
-    base = sub or ("，".join(h for q in (card.get("quotes") if isinstance(card.get("quotes"), list) else ()) if isinstance(q, Mapping) and (h := str(q.get("heading") or "").strip())) or "已入库")
-    mtype: Optional[Literal["movie", "tv"]] = None if is_sum else ("movie" if kind_raw == "movie" else ("tv" if kind_raw in {"episode", "season"} else None))
-    cnt = max(1, (parse_optional_int(extra.get("movie_count")) or 0) + (parse_optional_int(extra.get("show_count")) or 0)) if (is_sum and isinstance(extra, Mapping)) else 1
-    return RecentCleanupActivity(activity_id=f"ingest:{event_id}", kind="library_new", title=clean_title, year=None if is_sum else act_year, media_type=mtype, backdrop=None if is_sum else safe_whitelisted_image_url(card.get("image_url")), item_count=cnt, summary=f"{base}（{qual}）" if qual else base, completed_at=completed_at)
+        return RecentCleanupActivity(
+            activity_id=f"alert:{event_id}", kind="server_alert", title=clean_title, year=act_year,
+            summary=sub or ("，".join(vals[:2]) if vals else "收到故障提醒"), completed_at=completed_at,
+        )
+    qual = next(
+        (str(r.get("value") or "").strip() for r in rows if isinstance(r, Mapping) and str(r.get("label") or "").strip() == "画质"),
+        "",
+    )
+    headings = [
+        h for q in (card.get("quotes") if isinstance(card.get("quotes"), list) else ())
+        if isinstance(q, Mapping) and (h := str(q.get("heading") or "").strip())
+    ]
+    base = sub or ("，".join(headings) or "已入库")
+    mtype: Optional[Literal["movie", "tv"]] = (
+        None if is_sum else ("movie" if kind_raw == "movie" else ("tv" if kind_raw in {"episode", "season"} else None))
+    )
+    if is_sum and isinstance(extra, Mapping):
+        cnt = max(1, (parse_optional_int(extra.get("movie_count")) or 0) + (parse_optional_int(extra.get("show_count")) or 0))
+    else:
+        cnt = 1
+    return RecentCleanupActivity(
+        activity_id=f"ingest:{event_id}", kind="library_new", title=clean_title,
+        year=None if is_sum else act_year, media_type=mtype,
+        backdrop=None if is_sum else safe_whitelisted_image_url(card.get("image_url")),
+        item_count=cnt, summary=f"{base}（{qual}）" if qual else base, completed_at=completed_at,
+    )
 
 
 def build_plugin_notification_types() -> list[PluginNotificationType]:
@@ -145,22 +198,45 @@ def build_plugin_notification_types() -> list[PluginNotificationType]:
     for ntype, sub_lbl, name, desc, sample in _SPECS:
         prep = card_to_notification(sample, notice_type=ntype, subtitle_label=sub_lbl)
         assert prep is not None
-        out.append(PluginNotificationType(type=ntype, name=name, description=desc, sample=PluginNotificationSample(title=prep.title, text=prep.content.plain_text(), image=prep.image, content=prep.content)))
+        out.append(PluginNotificationType(
+            type=ntype, name=name, description=desc,
+            sample=PluginNotificationSample(title=prep.title, text=prep.content.plain_text(), image=prep.image, content=prep.content),
+        ))
     return out
 
 
 class Notifier:
     """四类通知发送器与三级图片闭环。"""
 
-    def __init__(self, *, post_message_fn: Callable[..., Any], obtain_specific_image_fn: Optional[Callable[..., Optional[str]]] = None, plex_api: Optional[PlexApi] = None, temp_dir_provider: Callable[[], Path] = lambda: Path(host_settings.TEMP_PATH)) -> None:
-        self._post_message_fn, self._obtain_img, self._plex_api, self._temp_dir = post_message_fn, obtain_specific_image_fn, plex_api, temp_dir_provider
-        self.ingest_enabled = self.play_enabled = self.delete_enabled = self.alert_enabled = False
+    def __init__(
+        self, *, post_message_fn: Callable[..., Any],
+        obtain_specific_image_fn: Optional[Callable[..., Optional[str]]] = None,
+        plex_api: Optional[PlexApi] = None,
+        temp_dir_provider: Callable[[], Path] = lambda: Path(host_settings.TEMP_PATH),
+    ) -> None:
+        self._post_message_fn = post_message_fn
+        self._obtain_img = obtain_specific_image_fn
+        self._plex_api = plex_api
+        self._temp_dir = temp_dir_provider
+        self.ingest_enabled = False
+        self.play_enabled = False
+        self.delete_enabled = False
+        self.alert_enabled = False
 
     def configure(self, *, ingest: bool, play: bool, delete: bool, alert: bool) -> None:
-        self.ingest_enabled, self.play_enabled, self.delete_enabled, self.alert_enabled = bool(ingest), bool(play), bool(delete), bool(alert)
+        self.ingest_enabled = bool(ingest)
+        self.play_enabled = bool(play)
+        self.delete_enabled = bool(delete)
+        self.alert_enabled = bool(alert)
 
     def is_event_enabled(self, event_type: str) -> bool:
-        return {"library.new": self.ingest_enabled, "media.play": self.play_enabled, "media.stop": self.play_enabled, "media.deleted": self.delete_enabled, "server.alert": self.alert_enabled}.get(event_type, False)
+        return {
+            "library.new": self.ingest_enabled,
+            "media.play": self.play_enabled,
+            "media.stop": self.play_enabled,
+            "media.deleted": self.delete_enabled,
+            "server.alert": self.alert_enabled,
+        }.get(event_type, False)
 
     def _obtain_from_guids(self, payload: Mapping[str, Any], card: Mapping[str, Any]) -> Optional[str]:
         if self._obtain_img is None:
@@ -179,7 +255,10 @@ class Notifier:
                 logger.debug(f"Cirvel 补图失败：{exc}")
         return None
 
-    def deliver_card(self, event_type: str, payload: Mapping[str, Any], *, fallback_server: Optional[str] = None, thumb_bytes: Optional[bytes] = None, endpoint: Optional[PlexServerEndpoint] = None) -> bool:
+    def deliver_card(
+        self, event_type: str, payload: Mapping[str, Any], *, fallback_server: Optional[str] = None,
+        thumb_bytes: Optional[bytes] = None, endpoint: Optional[PlexServerEndpoint] = None,
+    ) -> bool:
         if not self.is_event_enabled(event_type) or (card := extract_card(payload)) is None or (route := _notice_route(event_type, card)) is None:
             return False
         if (prep := card_to_notification(card, notice_type=route[0], subtitle_label=route[1], fallback_footer=fallback_server)) is None:

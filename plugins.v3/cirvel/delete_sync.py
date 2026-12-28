@@ -159,11 +159,13 @@ def cleanup_media_library_folder(media_file_path: str, *, media_kind: Optional[M
         return _unlink_companions(folder, video_exts=video_exts, only_stem=PurePosixPath(media_file_path).stem)
     removed, freed = _unlink_companions(folder, video_exts=video_exts)
     dirs = [folder]
-    if media_kind == "show" and (show_dir := parent_dir(folder)) and show_dir != stop_root and is_relative_to(show_dir, stop_root, strict=True) and os.path.isdir(show_dir) and not dir_tree_has_media(show_dir, video_exts):
-        sf, inc = _unlink_companions(show_dir, video_exts=video_exts)
-        removed.extend(sf)
-        freed += inc
-        dirs.append(show_dir)
+    show_dir = parent_dir(folder) if media_kind == "show" else ""
+    if show_dir and show_dir != stop_root and is_relative_to(show_dir, stop_root, strict=True):
+        if os.path.isdir(show_dir) and not dir_tree_has_media(show_dir, video_exts):
+            sf, inc = _unlink_companions(show_dir, video_exts=video_exts)
+            removed.extend(sf)
+            freed += inc
+            dirs.append(show_dir)
     if delete_sync is not None:
         delete_sync.register_empty_dirs_for_cleanup(folder, dirs, mp_root=stop_root, media_kind=media_kind)
     return removed, freed
@@ -227,7 +229,17 @@ class DeleteSync:
             return self._fs_executor
 
     def get_status(self) -> DeleteSyncStatus:
-        items = [PendingCleanupStatus(mp_dir=e["mp_dir"], created_dirs=list(e.get("created_dirs") or ()), recreated_at=float(e.get("recreated_at") or 0.0), last_error=e.get("last_error")) for e in sorted(self._store.list_keep_strm_dirs(), key=lambda x: float(x.get("recreated_at") or 0.0)) if e.get("created_dirs")]
+        entries = sorted(self._store.list_keep_strm_dirs(), key=lambda x: float(x.get("recreated_at") or 0.0))
+        items = [
+            PendingCleanupStatus(
+                mp_dir=e["mp_dir"],
+                created_dirs=list(e.get("created_dirs") or ()),
+                recreated_at=float(e.get("recreated_at") or 0.0),
+                last_error=e.get("last_error"),
+            )
+            for e in entries
+            if e.get("created_dirs")
+        ]
         with self._lock:
             return DeleteSyncStatus(active=self._active, pending_cleanups=items)
 
@@ -346,7 +358,11 @@ class DeleteSync:
             if not dirs:
                 for k in kinds:
                     try:
-                        items = self._plex_api.find_work_items(ep, srv, media_type=k, title=title, year=entry.get("year"), media_source=entry.get("media_source"), media_id=entry.get("media_id"), season=entry.get("season"), filename_stem=stem)
+                        items = self._plex_api.find_work_items(
+                            ep, srv, media_type=k, title=title, year=entry.get("year"),
+                            media_source=entry.get("media_source"), media_id=entry.get("media_id"),
+                            season=entry.get("season"), filename_stem=stem,
+                        )
                     except PlexClientError:
                         all_ok = False
                         continue

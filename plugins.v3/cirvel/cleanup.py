@@ -4,7 +4,8 @@
 清理顺序：先持锁移除整包（ChainBase.remove_torrents）或单集取消勾选（downloader_task_locks.hold），
 再 os.unlink 源文件与空目录，最后走内部删表路径删除本地整理记录（不触发 HistoryDeleted，不碰网盘记录）；
 rTorrent 整季包删单集在整包删完前保留源文件避免停种；
-辅种下载器离线时先清理在线项并登记 deferred_cross_seed，上线后按 (dev, ino) 与锚点补清。
+辅种下载器离线时，源路径不在离线下载器根目录内则先清在线项并登记 deferred_cross_seed，
+落在离线下载器根目录内或该离线下载器从未记录根目录时暂缓删源以保护离线 H&R 辅种。
 """
 
 from __future__ import annotations
@@ -21,7 +22,15 @@ from pathlib import PurePosixPath
 from typing import Any, Optional
 
 from .delete_sync import DeleteSync, cleanup_media_library_folder
-from .history import TransferRow, dedup_latest_by_dest, delete_local_transfer_record, fetch_transfers_by_dest, fetch_transfers_by_guids, fetch_transfers_by_src
+from .history import (
+    TransferRow,
+    dedup_latest_by_dest,
+    delete_local_transfer_record,
+    fetch_transfers_by_dest,
+    fetch_transfers_by_guids,
+    fetch_transfers_by_hash,
+    fetch_transfers_by_src,
+)
 from .schemas import (
     AttentionCategory,
     AttentionItem,
@@ -62,18 +71,42 @@ from .store import (
     split_title_year,
     strip_strm_suffix,
 )
-from .torrents import DownloaderClient, DownloaderQueryError, TorrentFileEntry, TorrentIndex, TorrentSnapshot, supports_unwanted_files, torrent_rmdir_stop_dir
+from .torrents import (
+    DownloaderClient,
+    DownloaderQueryError,
+    TorrentFileEntry,
+    TorrentIndex,
+    TorrentSnapshot,
+    supports_unwanted_files,
+    torrent_rmdir_stop_dir,
+)
 
 RETRY_INTERVAL_SECONDS = 600.0
 _BACKOFF: tuple[float, ...] = (15.0, 30.0, 60.0, 120.0, 300.0, 600.0)
-_EXTRA_DIRS = frozenset({"sample", "samples", "extra", "extras", "bonus", "bonuses", "bonus features", "featurette", "featurettes", "trailer", "trailers", "behind the scenes", "deleted scenes", "interviews", "making of", "menu", "menus", "pv", "cm", "ncop", "nced", "sps", "花絮", "特典", "预告", "预告片", "样片"})
-_EXTRA_RE = re.compile(r"(?:^|[\s._\-\[\(])(?:sample|trailer|ncop|nced|preview|promo|teaser|making[\s._\-]?of|behind[\s._\-]?the[\s._\-]?scenes)(?:$|[\s._\-\]\)\d])", re.IGNORECASE)
+_EXTRA_DIRS = frozenset({
+    "sample", "samples", "extra", "extras", "bonus", "bonuses", "bonus features",
+    "featurette", "featurettes", "trailer", "trailers", "behind the scenes", "deleted scenes",
+    "interviews", "making of", "menu", "menus", "pv", "cm", "ncop", "nced", "sps",
+    "花絮", "特典", "预告", "预告片", "样片",
+})
+_EXTRA_RE = re.compile(
+    r"(?:^|[\s._\-\[\(])(?:sample|trailer|ncop|nced|preview|promo|teaser|"
+    r"making[\s._\-]?of|behind[\s._\-]?the[\s._\-]?scenes)(?:$|[\s._\-\]\)\d])",
+    re.IGNORECASE,
+)
 
 
 class CleanupError(RuntimeError):
-    def __init__(self, message: str, *, category: AttentionCategory = "manual_check", retryable: bool = True, retry_delay: Optional[float] = None, location: Optional[str] = None, size: Optional[int] = None) -> None:
+    def __init__(
+        self, message: str, *, category: AttentionCategory = "manual_check", retryable: bool = True,
+        retry_delay: Optional[float] = None, location: Optional[str] = None, size: Optional[int] = None,
+    ) -> None:
         super().__init__(message)
-        self.category, self.retryable, self.retry_delay, self.location, self.size = category, retryable, retry_delay, location, size
+        self.category = category
+        self.retryable = retryable
+        self.retry_delay = retry_delay
+        self.location = location
+        self.size = size
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,8 +134,14 @@ def _is_extra(entry: TorrentFileEntry, *, torrent_name: str, exclude_words: Sequ
                 if w.casefold() in tgt.casefold():
                     return True
     segs = tuple(s for s in PurePosixPath(entry.canonical_rel_path.replace("\\", "/").lstrip("/")).parts if s and s != "/")
-    dirs = segs[1:-1] if len(segs) >= 3 else (segs[:1] if (len(segs) == 2 and segs[0].casefold() != torrent_name.strip().casefold()) else ())
-    return any(s.strip().casefold() in _EXTRA_DIRS for s in dirs) or bool((stem := PurePosixPath(entry.raw_name).stem) and _EXTRA_RE.search(stem))
+    if len(segs) >= 3:
+        dirs = segs[1:-1]
+    elif len(segs) == 2 and segs[0].casefold() != torrent_name.strip().casefold():
+        dirs = segs[:1]
+    else:
+        dirs = ()
+    stem = PurePosixPath(entry.raw_name).stem
+    return any(s.strip().casefold() in _EXTRA_DIRS for s in dirs) or bool(stem and _EXTRA_RE.search(stem))
 
 
 def is_non_main_feature(entry: TorrentFileEntry, *, torrent_name: str, ref_size: int, exclude_words: Sequence[str]) -> bool:
@@ -112,17 +151,26 @@ def is_non_main_feature(entry: TorrentFileEntry, *, torrent_name: str, ref_size:
 
 
 def _ends_with_rel(full_path: str, rel_path: str) -> bool:
-    fp, rp = path_parts(full_path), tuple(s for s in PurePosixPath(rel_path.replace("\\", "/").lstrip("/")).parts if s and s != "/")
+    fp = path_parts(full_path)
+    rp = tuple(s for s in PurePosixPath(rel_path.replace("\\", "/").lstrip("/")).parts if s and s != "/")
     return bool(fp and rp and len(fp) >= len(rp) and fp[-len(rp) :] == rp)
 
 
-def check_torrent_guard(t: TorrentSnapshot, *, protected_tags_folded: frozenset[str], retry_interval: float = RETRY_INTERVAL_SECONDS) -> None:
+def check_torrent_guard(
+    t: TorrentSnapshot, *, protected_tags_folded: frozenset[str], retry_interval: float = RETRY_INTERVAL_SECONDS,
+) -> None:
     loc = t.mapped_content_path or t.mapped_save_path
     for tag in t.tags:
         if (c := tag.strip()) and c.casefold() in protected_tags_folded:
-            raise CleanupError(f"种子「{t.name}」带有保护标签「{c}」，暂时不删，稍后自动重查", category="protected_tag", retry_delay=retry_interval, location=loc, size=t.total_size)
+            raise CleanupError(
+                f"种子「{t.name}」带有保护标签「{c}」，暂时不删，稍后自动重查",
+                category="protected_tag", retry_delay=retry_interval, location=loc, size=t.total_size,
+            )
     if t.is_never_completed:
-        raise CleanupError(f"种子「{t.name}」还没有下载完成，暂时不删，下完后自动继续", category="torrent_active", retry_delay=retry_interval, location=loc, size=t.total_size)
+        raise CleanupError(
+            f"种子「{t.name}」还没有下载完成，暂时不删，下完后自动继续",
+            category="torrent_active", retry_delay=retry_interval, location=loc, size=t.total_size,
+        )
 
 
 def _event_title(ev: IntegrationEvent, part: IntegrationEventPart) -> str:
@@ -143,7 +191,10 @@ def _derive_rel(snap: _DownloadDeletedSnap, src_path: str) -> Optional[str]:
     if snap.save_path and is_relative_to(ns, snap.save_path):
         rel = PurePosixPath(ns).relative_to(PurePosixPath(snap.save_path)).as_posix()
         if rel and rel != ".":
-            return f"{top}/{rel}" if (snap.content_path and snap.save_path == snap.content_path and top and rel != top and not rel.startswith(f"{top}/")) else rel
+            same_sc = snap.content_path and snap.save_path == snap.content_path
+            if same_sc and top and rel != top and not rel.startswith(f"{top}/"):
+                return f"{top}/{rel}"
+            return rel
     if snap.content_path:
         if ns == snap.content_path:
             return top
@@ -163,10 +214,18 @@ class LocalCleanup:
         schedule_once: Callable[[str, Callable[[], Any], str, float], bool],
         clock: Callable[[], float] = time.time, delete_history_fn: Callable[..., bool] = delete_local_transfer_record,
     ) -> None:
-        self._store, self._downloaders, self._delete_sync = store, downloaders, delete_sync
-        self._servers_provider, self._roots_provider, self._media_roots_provider = servers_provider, roots_provider, media_roots_provider
-        self._exclude_words_provider, self._schedule_once, self._clock, self._delete_history_fn = exclude_words_provider, schedule_once, clock, delete_history_fn
-        self._lock, self._exec_lock = threading.RLock(), threading.Lock()
+        self._store = store
+        self._downloaders = downloaders
+        self._delete_sync = delete_sync
+        self._servers_provider = servers_provider
+        self._roots_provider = roots_provider
+        self._media_roots_provider = media_roots_provider
+        self._exclude_words_provider = exclude_words_provider
+        self._schedule_once = schedule_once
+        self._clock = clock
+        self._delete_history_fn = delete_history_fn
+        self._lock = threading.RLock()
+        self._exec_lock = threading.Lock()
         self.enabled = False
         self.protected_tags: list[str] = list(DEFAULT_PROTECTED_TAGS)
         self.protected_tags_folded: frozenset[str] = frozenset(t.casefold() for t in DEFAULT_PROTECTED_TAGS)
@@ -175,7 +234,9 @@ class LocalCleanup:
     def configure(self, *, enabled: bool, protected_tags: Sequence[str]) -> None:
         cleaned = parse_protected_tags(list(protected_tags))
         with self._lock:
-            self.enabled, self.protected_tags, self.protected_tags_folded = bool(enabled), cleaned, frozenset(t.casefold() for t in cleaned)
+            self.enabled = bool(enabled)
+            self.protected_tags = cleaned
+            self.protected_tags_folded = frozenset(t.casefold() for t in cleaned)
 
     def record_download_deleted(self, event_data: Any) -> None:
         data = as_mapping(event_data)
@@ -184,40 +245,110 @@ class LocalCleanup:
         raw_h, now = str(data.get("hash") or "").strip().lower(), float(self._clock())
         with self._lock:
             for e in torrents:
-                if isinstance(e, Mapping) and (h := str(e.get("hash") or raw_h).strip().lower()) and (t := str(e.get("title") or "").strip()) and (sz := parse_optional_int(e.get("size")) or 0) > 0:
-                    self._dd_snaps[h] = _DownloadDeletedSnap(h, str(e.get("downloader") or "").strip() or None, t, sz, normalize_posix_path(str(e.get("save_path") or "")) or None, normalize_posix_path(str(e.get("content_path") or e.get("path") or "")) or None, now)
+                if not isinstance(e, Mapping):
+                    continue
+                h = str(e.get("hash") or raw_h).strip().lower()
+                t = str(e.get("title") or "").strip()
+                sz = parse_optional_int(e.get("size")) or 0
+                if h and t and sz > 0:
+                    self._dd_snaps[h] = _DownloadDeletedSnap(
+                        hash=h,
+                        downloader=str(e.get("downloader") or "").strip() or None,
+                        title=t,
+                        total_size=sz,
+                        save_path=normalize_posix_path(str(e.get("save_path") or "")) or None,
+                        content_path=normalize_posix_path(str(e.get("content_path") or e.get("path") or "")) or None,
+                        recorded_at=now,
+                    )
             if len(self._dd_snaps) > 50:
-                for st in sorted(self._dd_snaps.values(), key=lambda x: x.recorded_at)[: len(self._dd_snaps) - 50]:
+                excess = len(self._dd_snaps) - 50
+                for st in sorted(self._dd_snaps.values(), key=lambda x: x.recorded_at)[:excess]:
                     self._dd_snaps.pop(st.hash, None)
 
     def get_status(self) -> LinkedCleanupStatus:
-        jobs = self._store.list_jobs(kinds=frozenset({"plex_delete", "history_source_cleanup", "deferred_cross_seed", "cloud_delete", "cloud_strm_remove"}))
+        base_kinds = frozenset({"plex_delete", "history_source_cleanup", "deferred_cross_seed", "cloud_delete", "cloud_strm_remove"})
+        jobs = self._store.list_jobs(kinds=base_kinds)
+        stuck_p2 = [j for j in self._store.list_jobs(kinds=frozenset({"release_phase2"})) if j.last_reason]
+        all_tasks = sorted([*jobs, *stuck_p2], key=lambda j: j.created_at)
         merged = {a.item_id: a for a in self._store.list_attention(exclude_prefixes=("refresh_", "plexmatch_"))}
-        for j in jobs:
+        for j in all_tasks:
             if j.last_reason:
-                merged[f"task:{j.job_id}"] = AttentionItem(item_id=f"task:{j.job_id}", title=j.title or j.job_id, year=j.year, category=j.category, reason=j.last_reason, location=j.location, size=j.size, retryable=True, created_at=j.created_at)
-        return LinkedCleanupStatus(enabled=self.enabled, protected_tags=list(self.protected_tags), tasks=jobs, attention_items=sorted(merged.values(), key=lambda a: a.created_at, reverse=True), recent_activities=self._store.list_recent())
+                merged[f"task:{j.job_id}"] = AttentionItem(
+                    item_id=f"task:{j.job_id}",
+                    title=j.title or j.job_id,
+                    year=j.year,
+                    category=j.category,
+                    reason=j.last_reason,
+                    location=j.location,
+                    size=j.size,
+                    retryable=True,
+                    created_at=j.created_at,
+                )
+        return LinkedCleanupStatus(
+            enabled=self.enabled,
+            protected_tags=list(self.protected_tags),
+            tasks=all_tasks,
+            attention_items=sorted(merged.values(), key=lambda a: a.created_at, reverse=True),
+            recent_activities=self._store.list_recent(),
+        )
 
     def build_plex_delete_jobs(self, server_key: str, event: IntegrationEvent) -> list[PendingJob]:
         if not self.enabled or event.type != "media.deleted":
             return []
         video_exts, now = host_video_extensions(), float(self._clock())
-        locals_ = [p for p in event.deleted_parts if str(p.kind or "").strip().lower() == "local" and p.path and not p.path.lower().endswith(".strm")]
-        strms = [p for p in event.deleted_parts if p.path and (str(p.kind or "").strip().lower() == "strm" or p.path.lower().endswith(".strm"))]
-        has_local_rem = any(str(p.kind or "").strip().lower() == "local" and p.path and not p.path.lower().endswith(".strm") for p in event.remaining_parts)
+        locals_ = [
+            p for p in event.deleted_parts
+            if str(p.kind or "").strip().lower() == "local" and p.path and not p.path.lower().endswith(".strm")
+        ]
+        strms = [
+            p for p in event.deleted_parts
+            if p.path and (str(p.kind or "").strip().lower() == "strm" or p.path.lower().endswith(".strm"))
+        ]
+        has_local_rem = any(
+            str(p.kind or "").strip().lower() == "local" and p.path and not p.path.lower().endswith(".strm")
+            for p in event.remaining_parts
+        )
         chosen: list[tuple[IntegrationEventPart, str]] = [(p, "local") for p in locals_]
         if not has_local_rem and strms:
-            lstems = {(fold_name(s[-2]), fold_name(media_stem(s[-1], video_exts))) for lp in locals_ if len(s := path_parts(lp.path)) >= 2}
-            chosen.extend((sp, "strm") for sp in strms if not (len(s := path_parts(sp.path)) >= 2 and (fold_name(s[-2]), fold_name(media_stem(s[-1], video_exts))) in lstems))
+            lstems = {
+                (fold_name(s[-2]), fold_name(media_stem(s[-1], video_exts)))
+                for lp in locals_
+                if len(s := path_parts(lp.path)) >= 2
+            }
+            for sp in strms:
+                s = path_parts(sp.path)
+                if not (len(s) >= 2 and (fold_name(s[-2]), fold_name(media_stem(s[-1], video_exts))) in lstems):
+                    chosen.append((sp, "strm"))
         it = event.item
         mtype: Optional[MediaTypeKind] = "tv" if (it and it.type == "episode") else ("movie" if (it and it.type == "movie") else None)
-        mtitle, myear = split_title_year(((it.show_title or it.title) if it and it.type == "episode" else (it.title if it else "")) or "", it.year if it else None)
+        raw_t = ((it.show_title or it.title) if it and it.type == "episode" else (it.title if it else "")) or ""
+        mtitle, myear = split_title_year(raw_t, it.year if it else None)
         ek = f"{server_key}:{event.event_id}"
+        gkey = f"req:{server_key}:{event.request_id}" if event.request_id else f"ev:{ek}"
+        ev_time = float(event.time) if (event.time and event.time > 0) else now
         return [
             PendingJob(
-                job_id=f"plex:{ek}:{idx}", kind="plex_delete", title=_event_title(event, p), year=myear, media_type=mtype,
-                created_at=now, location=p.path, size=p.size, group_key=f"req:{server_key}:{event.request_id}" if event.request_id else f"ev:{ek}",
-                payload={"server_key": server_key, "event_key": ek, "request_id": event.request_id, "part_path": p.path, "part_kind": pk, "part_size": p.size, "event_time": float(event.time) if (event.time and event.time > 0) else now, "media_title": mtitle or None, "item_type": it.type if it else None, "guids": list(it.guids) if it else []},
+                job_id=f"plex:{ek}:{idx}",
+                kind="plex_delete",
+                title=_event_title(event, p),
+                year=myear,
+                media_type=mtype,
+                created_at=now,
+                location=p.path,
+                size=p.size,
+                group_key=gkey,
+                payload={
+                    "server_key": server_key,
+                    "event_key": ek,
+                    "request_id": event.request_id,
+                    "part_path": p.path,
+                    "part_kind": pk,
+                    "part_size": p.size,
+                    "event_time": ev_time,
+                    "media_title": mtitle or None,
+                    "item_type": it.type if it else None,
+                    "guids": list(it.guids) if it else [],
+                },
             )
             for idx, (p, pk) in enumerate(chosen)
         ]
@@ -231,18 +362,37 @@ class LocalCleanup:
         src = normalize_posix_path(str(data.get("src") or ""))
         if not src or not is_local_storage(str(data.get("src_storage") or "").strip() or None):
             return None
-        now, hid = float(self._clock()), parse_optional_int(data.get("history_id"))
+        now = float(self._clock())
+        hid = parse_optional_int(data.get("history_id"))
         src_sz, src_dev, src_ino = extract_fileitem_meta(data.get("src_fileitem"))
         raw_h = str(data.get("download_hash") or "").strip().lower() or None
         mtype = record_media_type(data.get("type"))
         mtitle, myear = split_title_year(str(data.get("title") or "").strip(), parse_optional_int(data.get("year")))
-        if mtitle and mtype == "tv" and data.get("seasons") is not None and (sec := parse_optional_int(str(data["seasons"]).strip().lstrip("Ss"))) is not None and (lbl := format_season_label(sec)):
-            mtitle = f"{mtitle} · {lbl}"
+        if mtitle and mtype == "tv" and data.get("seasons") is not None:
+            sec = parse_optional_int(str(data["seasons"]).strip().lstrip("Ss"))
+            if sec is not None and (lbl := format_season_label(sec)):
+                mtitle = f"{mtitle} · {lbl}"
         job = PendingJob(
-            job_id=f"hist:{hid or 0}:{int(now * 1000)}:{hashlib.sha1(src.encode()).hexdigest()[:8]}", kind="history_source_cleanup",
-            title=mtitle or PurePosixPath(src).name or src, year=myear, media_type=mtype, created_at=now, location=src, size=src_sz,
+            job_id=f"hist:{hid or 0}:{int(now * 1000)}:{hashlib.sha1(src.encode()).hexdigest()[:8]}",
+            kind="history_source_cleanup",
+            title=mtitle or PurePosixPath(src).name or src,
+            year=myear,
+            media_type=mtype,
+            created_at=now,
+            location=src,
+            size=src_sz,
             group_key=f"hash:{raw_h}" if raw_h else None,
-            payload={"history_id": hid, "history_src": src, "src_dev": src_dev, "src_ino": src_ino, "src_size": src_sz, "download_hash": raw_h, "downloader": str(data.get("downloader") or "").strip() or None, "poster": str(data.get("image") or "").strip() or None, "media_title": mtitle or None},
+            payload={
+                "history_id": hid,
+                "history_src": src,
+                "src_dev": src_dev,
+                "src_ino": src_ino,
+                "src_size": src_sz,
+                "download_hash": raw_h,
+                "downloader": str(data.get("downloader") or "").strip() or None,
+                "poster": str(data.get("image") or "").strip() or None,
+                "media_title": mtitle or None,
+            },
         )
         self._store.put_job(job)
         return job
@@ -250,9 +400,20 @@ class LocalCleanup:
     def resolve_source_and_torrents(
         self, inventory: TorrentIndex, *, src_path: str, rec_dl: Optional[str], rec_hash: Optional[str],
         src_exp_sz: Optional[int], src_dev: Optional[int] = None, src_ino: Optional[int] = None,
-        roots: Sequence[str] = (), downloaders_filter: Optional[frozenset[str]] = None, saved_anchor: Optional[tuple[str, int, str]] = None,
-    ) -> tuple[dict[tuple[str, str], TorrentSnapshot], dict[tuple[str, str], set[int]], dict[tuple[str, str], int], dict[str, int], Optional[tuple[int, int, int]], Optional[tuple[str, int, str]], dict[tuple[str, str], set[str]]]:
-        rec_dl_on = bool(rec_dl and rec_dl in inventory.enabled_configs and (downloaders_filter is None or rec_dl in downloaders_filter))
+        roots: Sequence[str] = (), downloaders_filter: Optional[frozenset[str]] = None,
+        saved_anchor: Optional[tuple[str, int, str]] = None,
+    ) -> tuple[
+        dict[tuple[str, str], TorrentSnapshot],
+        dict[tuple[str, str], set[int]],
+        dict[tuple[str, str], int],
+        dict[str, int],
+        Optional[tuple[int, int, int]],
+        Optional[tuple[str, int, str]],
+        dict[tuple[str, str], set[str]],
+    ]:
+        rec_dl_on = bool(
+            rec_dl and rec_dl in inventory.enabled_configs and (downloaders_filter is None or rec_dl in downloaders_filter)
+        )
         p_path, p_stat, vfiles = None, None, {}
         matched: dict[tuple[str, str], TorrentSnapshot] = {}
         mfile: dict[tuple[str, str], TorrentFileEntry] = {}
@@ -279,11 +440,17 @@ class LocalCleanup:
                 raise CleanupError("暂时读不到源文件，恢复后自动继续", category="disk_offline", location=src_path) from exc
             if st is not None:
                 if not stat.S_ISREG(st.st_mode) or (has_valid_size(src_exp_sz) and st.st_size != src_exp_sz):
-                    raise CleanupError("源文件类型或大小与整理记录不一致，未自动清理", retryable=False, location=src_path, size=st.st_size)
+                    raise CleanupError(
+                        "源文件类型或大小与整理记录不一致，未自动清理",
+                        retryable=False, location=src_path, size=st.st_size,
+                    )
                 p_path, p_stat, vfiles[src_path] = src_path, st, st.st_size
             elif downloaders_filter is None:
                 if rec_dl_on and rec_hash and (cand := inventory.find_torrent(rec_dl, rec_hash)) is not None:
-                    r3 = [f for f in inventory.get_files(cand) if sizes_match(f.size, src_exp_sz) and _ends_with_rel(src_path, f.canonical_rel_path)]
+                    r3 = [
+                        f for f in inventory.get_files(cand)
+                        if sizes_match(f.size, src_exp_sz) and _ends_with_rel(src_path, f.canonical_rel_path)
+                    ]
                     if len(r3) == 1:
                         hit(cand, r3[0])
                         if cand.mapped_save_path and r3[0].mapped_path:
@@ -306,7 +473,9 @@ class LocalCleanup:
         h_ino = p_stat.st_ino if p_stat is not None else src_ino
         h_sz = p_stat.st_size if p_stat is not None else src_exp_sz
         if h_dev is not None and h_ino is not None and has_valid_size(h_sz) and (p_stat is None or p_stat.st_nlink >= 2):
-            for t, f in inventory.find_hardlink_matches(file_size=int(h_sz), file_dev=int(h_dev), file_ino=int(h_ino), downloaders=downloaders_filter):
+            for t, f in inventory.find_hardlink_matches(
+                file_size=int(h_sz), file_dev=int(h_dev), file_ino=int(h_ino), downloaders=downloaders_filter,
+            ):
                 if (t.downloader, t.hash) not in matched:
                     hit(t, f)
                 elif f.mapped_path:
@@ -316,7 +485,10 @@ class LocalCleanup:
 
         anchor = saved_anchor
         if anchor is None and rec_hash:
-            anchor = next(((t.name, t.total_size, mfile[k].canonical_rel_path) for k, t in matched.items() if t.hash == rec_hash), None)
+            anchor = next(
+                ((t.name, t.total_size, mfile[k].canonical_rel_path) for k, t in matched.items() if t.hash == rec_hash),
+                None,
+            )
             if anchor is None:
                 with self._lock:
                     snap = self._dd_snaps.get(rec_hash)
@@ -334,7 +506,9 @@ class LocalCleanup:
                 if (t.downloader, t.hash) in matched or t.name != an:
                     continue
                 tfs = inventory.get_files(t)
-                r4 = [f for f in tfs if f.canonical_rel_path == arel and sizes_match(f.size, h_sz)] or ([f for f in tfs if f.size == h_sz] if has_valid_size(h_sz) else [])
+                r4 = [f for f in tfs if f.canonical_rel_path == arel and sizes_match(f.size, h_sz)]
+                if not r4 and has_valid_size(h_sz):
+                    r4 = [f for f in tfs if f.size == h_sz]
                 if len(r4) == 1:
                     hit(t, r4[0])
                     if t.mapped_save_path and (rp := r4[0].mapped_path):
@@ -347,7 +521,6 @@ class LocalCleanup:
                                     r4_discovered.append((rp, cst))
                         except OSError:
                             pass
-            # 对 Rule 4 新命中的磁盘路径补做同路径与硬链接传递认种，确保同文件或硬链接上的保护标签种子全部纳入守卫
             if r4_discovered:
                 new_paths = [rp for rp, _ in r4_discovered]
                 new_path_set = set(new_paths)
@@ -357,7 +530,9 @@ class LocalCleanup:
                             hit(t, f)
                 for _rp, nst in r4_discovered:
                     if nst.st_nlink >= 2:
-                        for t, f in inventory.find_hardlink_matches(file_size=nst.st_size, file_dev=nst.st_dev, file_ino=nst.st_ino, downloaders=downloaders_filter):
+                        for t, f in inventory.find_hardlink_matches(
+                            file_size=nst.st_size, file_dev=nst.st_dev, file_ino=nst.st_ino, downloaders=downloaders_filter,
+                        ):
                             hit(t, f)
                             if f.mapped_path:
                                 vfiles[f.mapped_path] = nst.st_size
@@ -365,38 +540,57 @@ class LocalCleanup:
         stat_info = (int(h_dev), int(h_ino), int(h_sz)) if (h_dev is not None and h_ino is not None and has_valid_size(h_sz)) else None
         return matched, fids, dsizes, vfiles, stat_info, anchor, mpaths
 
-    def _has_peer_in_folder(self, t: TorrentSnapshot, all_files: Sequence[TorrentFileEntry], *, inventory: TorrentIndex, removing_keys: set[tuple[str, str]], staying: Sequence[TorrentSnapshot]) -> bool:
+    def _has_peer_in_folder(
+        self, t: TorrentSnapshot, all_files: Sequence[TorrentFileEntry], *,
+        inventory: TorrentIndex, removing_keys: set[tuple[str, str]], staying: Sequence[TorrentSnapshot],
+    ) -> bool:
         if not (dirs := {PurePosixPath(f.mapped_path).parent.as_posix() for f in all_files if f.mapped_path}):
             return False
         scope = set(dirs)
-        if t.mapped_content_path and t.mapped_content_path != torrent_rmdir_stop_dir(t) and any(is_relative_to(d, t.mapped_content_path) for d in dirs):
+        stop_dir = torrent_rmdir_stop_dir(t)
+        if t.mapped_content_path and t.mapped_content_path != stop_dir and any(is_relative_to(d, t.mapped_content_path) for d in dirs):
             scope.add(t.mapped_content_path)
         seen: set[tuple[str, str]] = set()
         for ot in [*staying, *inventory.candidates_for_paths(list(scope))]:
-            if (ok := (ot.downloader, ot.hash)) in removing_keys or ok in seen:
+            ok = (ot.downloader, ot.hash)
+            if ok in removing_keys or ok in seen:
                 continue
             seen.add(ok)
-            if any(of.wanted and of.mapped_path and any(is_relative_to(PurePosixPath(of.mapped_path).parent.as_posix(), d) for d in scope) for of in inventory.get_files(ot)):
-                return True
+            for of in inventory.get_files(ot):
+                if of.wanted and of.mapped_path:
+                    op = PurePosixPath(of.mapped_path).parent.as_posix()
+                    if any(is_relative_to(op, d) for d in scope):
+                        return True
         return False
 
     def execute_local_cleanup_step(
         self, *, inventory: TorrentIndex, matched: dict[tuple[str, str], TorrentSnapshot],
         file_ids: dict[tuple[str, str], set[int]], del_sizes: dict[tuple[str, str], int],
         video_files: Mapping[str, int], histories_to_delete: Sequence[int],
-        staying: Sequence[TorrentSnapshot] = (), blocked_paths: frozenset[str] = frozenset(), src_stop_dir: Optional[str] = None,
+        staying: Sequence[TorrentSnapshot] = (), blocked_paths: frozenset[str] = frozenset(),
+        src_stop_dir: Optional[str] = None,
     ) -> tuple[list[CleanupFileRecord], list[CleanupTorrentRecord], list[CleanupTorrentRecord], list[str], list[int]]:
         """先持锁删/改种，再 os.unlink 源文件与附属文件，再 rmdir，最后内部删表清本地记录。"""
         vexts, ex_words = host_video_extensions(), tuple(self._exclude_words_provider())
         removing: dict[tuple[str, str], tuple[TorrentSnapshot, list[TorrentFileEntry]]] = {}
-        rem_rec, kept_rec, retained_paths = [], [], set(blocked_paths)
+        rem_rec: list[CleanupTorrentRecord] = []
+        kept_rec: list[CleanupTorrentRecord] = []
+        retained_paths: set[str] = set(blocked_paths)
 
         for key in sorted(matched):
-            t, dids, rsz = matched[key], file_ids.get(key, set()), del_sizes.get(key, 0)
+            t = matched[key]
+            dids = file_ids.get(key, set())
+            rsz = del_sizes.get(key, 0)
             all_files = inventory.get_files(t)
             has_vid = any(is_video_path(f.raw_name, vexts) for f in all_files)
-            rem = [f for f in all_files if f.wanted and is_video_path(f.raw_name, vexts) and f.file_id not in dids and not is_non_main_feature(f, torrent_name=t.name, ref_size=rsz, exclude_words=ex_words)]
             ref_h = t.raw_hash or t.hash
+            rem = [
+                f for f in all_files
+                if f.wanted
+                and is_video_path(f.raw_name, vexts)
+                and f.file_id not in dids
+                and not is_non_main_feature(f, torrent_name=t.name, ref_size=rsz, exclude_words=ex_words)
+            ]
             if has_vid and not rem:
                 removing[key] = (t, all_files)
                 if not self._downloaders.remove_torrent_keep_data(t.downloader, ref_h) and self._downloaders.torrent_exists(t.downloader, ref_h) is not False:
@@ -405,31 +599,50 @@ class LocalCleanup:
                 rem_rec.append(CleanupTorrentRecord(name=t.name or t.hash, downloader=t.downloader, hash=t.hash))
             elif not supports_unwanted_files(t.downloader_type):
                 retained_paths.update(f.mapped_path for f in all_files if f.file_id in dids and f.mapped_path)
-                kept_rec.append(CleanupTorrentRecord(name=t.name or t.hash, downloader=t.downloader, hash=t.hash, reason="rTorrent 整包仍有其他集，保留源文件维持做种"))
+                kept_rec.append(CleanupTorrentRecord(
+                    name=t.name or t.hash, downloader=t.downloader, hash=t.hash,
+                    reason="rTorrent 整包仍有其他集，保留源文件维持做种",
+                ))
             else:
                 if dids:
                     if not self._downloaders.set_files_unwanted(t.downloader, ref_h, sorted(dids)) and self._downloaders.torrent_exists(t.downloader, ref_h) is not False:
                         raise CleanupError(f"在下载器「{t.downloader}」取消文件勾选失败", category="downloader_offline")
                     inventory.mark_files_unwanted(t.downloader, t.hash, sorted(dids))
                 names = [PurePosixPath(f.raw_name).name for f in rem]
-                reason = f"还剩 {'、'.join(names[:3])} 等 {len(names)} 个视频" if len(names) > 3 else (f"还剩 {'、'.join(names)}" if names else "仍有未删内容")
+                if len(names) > 3:
+                    reason = f"还剩 {'、'.join(names[:3])} 等 {len(names)} 个视频"
+                elif names:
+                    reason = f"还剩 {'、'.join(names)}"
+                else:
+                    reason = "仍有未删内容"
                 kept_rec.append(CleanupTorrentRecord(name=t.name or t.hash, downloader=t.downloader, hash=t.hash, reason=reason))
 
+        all_vid_paths = set(video_files) - retained_paths
         comp_paths: set[str] = set()
         for key, (t, all_files) in removing.items():
             if not self._has_peer_in_folder(t, all_files, inventory=inventory, removing_keys=set(removing), staying=staying):
                 rsz = del_sizes.get(key, 0)
-                comp_paths.update(f.mapped_path for f in all_files if f.mapped_path and f.mapped_path not in video_files and f.mapped_path not in retained_paths and os.path.exists(f.mapped_path) and not (is_video_path(f.raw_name, vexts) and not is_non_main_feature(f, torrent_name=t.name, ref_size=rsz, exclude_words=ex_words)))
+                for f in all_files:
+                    if not f.mapped_path or f.mapped_path in all_vid_paths or f.mapped_path in retained_paths:
+                        continue
+                    if not os.path.exists(f.mapped_path):
+                        continue
+                    if is_video_path(f.raw_name, vexts) and not is_non_main_feature(f, torrent_name=t.name, ref_size=rsz, exclude_words=ex_words):
+                        continue
+                    comp_paths.add(f.mapped_path)
 
         del_files: list[CleanupFileRecord] = []
-        for path in [p for p in sorted(video_files) if p not in retained_paths] + sorted(comp_paths):
+        for path in sorted(all_vid_paths) + sorted(comp_paths):
             try:
                 st = os.lstat(path)
                 if not stat.S_ISREG(st.st_mode):
                     continue
                 freed = st.st_size if st.st_nlink <= 1 else 0
                 os.unlink(path)
-                del_files.append(CleanupFileRecord(name=PurePosixPath(path).name or path, path=path, storage="local", size=st.st_size, freed_size=freed))
+                del_files.append(CleanupFileRecord(
+                    name=PurePosixPath(path).name or path, path=path,
+                    storage="local", size=st.st_size, freed_size=freed,
+                ))
             except (FileNotFoundError, NotADirectoryError):
                 continue
             except OSError as exc:
@@ -440,15 +653,24 @@ class LocalCleanup:
             if not self._has_peer_in_folder(t, all_files, inventory=inventory, removing_keys=set(removing), staying=staying):
                 removed_dirs.extend(rmdir_empty_dirs([f.mapped_path for f in all_files if f.mapped_path], torrent_rmdir_stop_dir(t)))
         if not removing and not kept_rec and not staying and src_stop_dir:
-            removed_dirs.extend(rmdir_empty_dirs([p for p in video_files if p not in retained_paths], src_stop_dir))
+            removed_dirs.extend(rmdir_empty_dirs(sorted(all_vid_paths), src_stop_dir))
+
+        # 附属字幕等源文件删除后，连带清理对应本地字幕整理记录（目标文件已不在磁盘时）
+        comp_hids: list[int] = []
+        for cp in sorted(comp_paths):
+            for rec in fetch_transfers_by_src(cp):
+                if is_local_storage(rec.dest_storage) and (not rec.dest or not os.path.lexists(str(rec.dest))):
+                    comp_hids.append(rec.id)
 
         unlinked = [f.path for f in del_files]
-        del_hids = [hid for hid in dict.fromkeys(histories_to_delete) if self._delete_history_fn(hid, src_paths=unlinked)]
+        all_hids = list(dict.fromkeys([*histories_to_delete, *comp_hids]))
+        del_hids = [hid for hid in all_hids if self._delete_history_fn(hid, src_paths=unlinked)]
         return del_files, rem_rec, kept_rec, list(dict.fromkeys(removed_dirs)), del_hids
 
     def _find_history_for_plex_delete(self, job: PendingJob) -> Optional[TransferRow]:
         p = job.payload
-        part_path, is_local = normalize_posix_path(str(p.get("part_path") or "")), str(p.get("part_kind") or "local") == "local"
+        part_path = normalize_posix_path(str(p.get("part_path") or ""))
+        is_local = str(p.get("part_kind") or "local") == "local"
         if len(segs := path_parts(part_path)) < 2:
             return None
 
@@ -469,13 +691,18 @@ class LocalCleanup:
                 rl = rs[-1] if is_local else (strip_strm_suffix(rs[-1]) if has_ext else media_stem(rs[-1], vexts))
                 if fold_name(rl) != tgt:
                     continue
-                dsz, ssz = extract_fileitem_meta(rec.dest_fileitem)[0], extract_fileitem_meta(rec.src_fileitem)[0]
+                dsz = extract_fileitem_meta(rec.dest_fileitem)[0]
+                ssz = extract_fileitem_meta(rec.src_fileitem)[0]
                 if sizes_match(dsz if has_valid_size(dsz) else ssz, p.get("part_size")):
                     out.append(rec)
             return dedup_latest_by_dest(out)
 
-        # 优先按 GUID/标题索引查表，仅未命中时才兜底按无索引 dest 查
-        rows = fetch_transfers_by_guids(p.get("guids"), title=str(p.get("media_title") or "").strip() or None, year=str(job.year) if job.year else None, dest_local_only=is_local)
+        rows = fetch_transfers_by_guids(
+            p.get("guids"),
+            title=str(p.get("media_title") or "").strip() or None,
+            year=str(job.year) if job.year else None,
+            dest_local_only=is_local,
+        )
         cands = _filter_rows(rows)
         if not cands and is_local:
             cands = _filter_rows(fetch_transfers_by_dest(part_path))
@@ -485,7 +712,10 @@ class LocalCleanup:
             if not is_local and not is_local_storage(rec.dest_storage):
                 gone.append(rec)
                 continue
-            st = check_path_gone(str(rec.dest or ""), roots=roots, allow_empty_root=is_local, expected_dev=extract_fileitem_meta(rec.dest_fileitem)[1])
+            st = check_path_gone(
+                str(rec.dest or ""), roots=roots, allow_empty_root=is_local,
+                expected_dev=extract_fileitem_meta(rec.dest_fileitem)[1],
+            )
             if st == "unreadable":
                 raise CleanupError("媒体库目录暂时读不到，可能磁盘掉线", category="disk_offline", location=rec.dest)
             if st == "present":
@@ -499,17 +729,42 @@ class LocalCleanup:
             raise CleanupError(f"找到 {len(gone)} 条匹配的整理记录，无法确定删哪一条", retryable=False, location=part_path)
         return None if is_record_newer_than(gone[0].date, p.get("event_time")) else gone[0]
 
-    def enqueue_deferred_cross_seed(self, *, parent: PendingJob, offline_dls: Sequence[str], src_path: str, stat_info: Optional[tuple[int, int, int]], anchor: Optional[tuple[str, int, str]], h_hash: Optional[str]) -> None:
+    def enqueue_deferred_cross_seed(
+        self, *, parent: PendingJob, offline_dls: Sequence[str], src_path: str,
+        stat_info: Optional[tuple[int, int, int]], anchor: Optional[tuple[str, int, str]], h_hash: Optional[str],
+    ) -> None:
         if not offline_dls:
             return
         now = float(self._clock())
         never = [d for d in offline_dls if not self._store.has_seen_downloader(d)]
-        reason = f"下载器（{'、'.join(never)}）从未连接成功，请检查配置后再补清辅种" if never else f"下载器（{'、'.join(offline_dls)}）当前离线，上线后自动补清辅种"
+        reason = (
+            f"下载器（{'、'.join(never)}）从未连接成功，请检查配置后再补清辅种"
+            if never
+            else f"下载器（{'、'.join(offline_dls)}）当前离线，上线后自动补清辅种"
+        )
         self._store.put_job(PendingJob(
-            job_id=f"xseed:{parent.job_id}", kind="deferred_cross_seed", title=parent.title, year=parent.year, media_type=parent.media_type,
-            created_at=now, retry_after=now + RETRY_INTERVAL_SECONDS, category="downloader_offline", last_reason=reason,
-            location=src_path, size=stat_info[2] if stat_info else parent.size, group_key=parent.group_key,
-            payload={"offline_downloaders": list(offline_dls), "src_path": src_path, "src_dev": stat_info[0] if stat_info else None, "src_ino": stat_info[1] if stat_info else None, "src_size": stat_info[2] if stat_info else None, "anchor": list(anchor) if anchor else None, "history_hash": h_hash, "never_seen": never},
+            job_id=f"xseed:{parent.job_id}",
+            kind="deferred_cross_seed",
+            title=parent.title,
+            year=parent.year,
+            media_type=parent.media_type,
+            created_at=now,
+            retry_after=now + RETRY_INTERVAL_SECONDS,
+            category="downloader_offline",
+            last_reason=reason,
+            location=src_path,
+            size=stat_info[2] if stat_info else parent.size,
+            group_key=parent.group_key,
+            payload={
+                "offline_downloaders": list(offline_dls),
+                "src_path": src_path,
+                "src_dev": stat_info[0] if stat_info else None,
+                "src_ino": stat_info[1] if stat_info else None,
+                "src_size": stat_info[2] if stat_info else None,
+                "anchor": list(anchor) if anchor else None,
+                "history_hash": h_hash,
+                "never_seen": never,
+            },
         ))
 
     def process_job(self, job: PendingJob, *, inventory_box: Optional[list[Optional[TorrentIndex]]] = None) -> bool:
@@ -536,12 +791,64 @@ class LocalCleanup:
             cat: AttentionCategory = "downloader_offline" if isinstance(exc, DownloaderQueryError) else exc.category
             if not retryable:
                 self._store.remove_job(job.job_id)
-                self._store.add_attention(AttentionItem(item_id=f"block:{job.job_id}", title=job.title or job.job_id, year=job.year, category=cat, reason=str(exc), location=getattr(exc, "location", None) or job.location, size=getattr(exc, "size", None) or job.size, retryable=False, created_at=float(self._clock())))
+                self._store.add_attention(AttentionItem(
+                    item_id=f"block:{job.job_id}",
+                    title=job.title or job.job_id,
+                    year=job.year,
+                    category=cat,
+                    reason=str(exc),
+                    location=getattr(exc, "location", None) or job.location,
+                    size=getattr(exc, "size", None) or job.size,
+                    retryable=False,
+                    created_at=float(self._clock()),
+                ))
                 return True
             att = job.attempts + 1
             delay = getattr(exc, "retry_delay", None) or _BACKOFF[min(att - 1, len(_BACKOFF) - 1)]
-            self._store.put_job(job.model_copy(update={"attempts": att, "category": cat, "last_reason": str(exc), "location": getattr(exc, "location", None) or job.location, "size": getattr(exc, "size", None) or job.size, "retry_after": float(self._clock()) + float(delay)}))
+            self._store.put_job(job.model_copy(update={
+                "attempts": att,
+                "category": cat,
+                "last_reason": str(exc),
+                "location": getattr(exc, "location", None) or job.location,
+                "size": getattr(exc, "size", None) or job.size,
+                "retry_after": float(self._clock()) + float(delay),
+            }))
             return False
+
+    def offline_root_conflicts(self, paths: Sequence[str], offline_dls: Sequence[str]) -> tuple[list[str], list[str]]:
+        """判断待删源文件是否落在离线下载器已知根目录内，或存在从未记录过目录根的离线下载器。"""
+        overlap: list[str] = []
+        never_seen: list[str] = []
+        norm_paths = [n for p in paths if (n := normalize_posix_path(p))]
+        if not norm_paths or not offline_dls:
+            return overlap, never_seen
+        for dl in offline_dls:
+            if not self._store.has_seen_downloader(dl):
+                never_seen.append(dl)
+            elif any(is_relative_to(p, r) for p in norm_paths for r in self._store.downloader_roots_for(dl)):
+                overlap.append(dl)
+        return overlap, never_seen
+
+    def _delete_companion_histories(self, *, removed_paths: Sequence[str], rec: TransferRow, job: PendingJob) -> list[int]:
+        if not removed_paths:
+            return []
+        target_set = {fold_name(normalize_posix_path(p)) for p in removed_paths}
+        cands: list[TransferRow] = []
+        if rec.download_hash:
+            cands.extend(fetch_transfers_by_hash(rec.download_hash))
+        cands.extend(fetch_transfers_by_guids(
+            job.payload.get("guids"),
+            title=str(job.payload.get("media_title") or "").strip() or None,
+            year=str(job.year) if job.year else None,
+            dest_local_only=True,
+        ))
+        ids = {
+            r.id for r in cands
+            if r.id != rec.id
+            and is_local_storage(r.dest_storage)
+            and fold_name(normalize_posix_path(str(r.dest or ""))) in target_set
+        }
+        return [hid for hid in sorted(ids) if self._delete_history_fn(hid)]
 
     def _run_plex_delete(self, job: PendingJob, get_inv: Callable[[], TorrentIndex]) -> bool:
         rec, now = self._find_history_for_plex_delete(job), float(self._clock())
@@ -553,7 +860,8 @@ class LocalCleanup:
             self._store.remove_job(job.job_id)
             return True
         inv = get_inv()
-        rec_dl, rec_h = str(rec.downloader or "").strip() or None, str(rec.download_hash or "").strip().lower() or None
+        rec_dl = str(rec.downloader or "").strip() or None
+        rec_h = str(rec.download_hash or "").strip().lower() or None
         blk, off_dls = inv.check_record_downloader(rec_dl)
         if blk:
             raise CleanupError(blk, category="downloader_offline")
@@ -561,24 +869,52 @@ class LocalCleanup:
         src = normalize_posix_path(str(rec.src or ""))
         ssz, sdev, sino = extract_fileitem_meta(rec.src_fileitem)
         dsz = extract_fileitem_meta(rec.dest_fileitem)[0]
-        matched, fids, dsizes, vfiles, stat_info, anchor, _mpaths = self.resolve_source_and_torrents(inv, src_path=src, rec_dl=rec_dl, rec_hash=rec_h, src_exp_sz=ssz if has_valid_size(ssz) else (dsz if has_valid_size(dsz) else job.payload.get("part_size")), src_dev=sdev, src_ino=sino, roots=roots)
+        exp_sz = ssz if has_valid_size(ssz) else (dsz if has_valid_size(dsz) else job.payload.get("part_size"))
+        matched, fids, dsizes, vfiles, stat_info, anchor, _mpaths = self.resolve_source_and_torrents(
+            inv, src_path=src, rec_dl=rec_dl, rec_hash=rec_h,
+            src_exp_sz=exp_sz, src_dev=sdev, src_ino=sino, roots=roots,
+        )
         for k in sorted(matched):
             check_torrent_guard(matched[k], protected_tags_folded=self.protected_tags_folded)
-        src_stop = max((r for r in roots if is_relative_to(src, r, strict=True)), key=lambda r: len(path_parts(r)), default=None) if (not matched and src) else None
-        dfiles, rt, kt, rdirs, dhids = self.execute_local_cleanup_step(inventory=inv, matched=matched, file_ids=fids, del_sizes=dsizes, video_files=vfiles, histories_to_delete=[rec.id] if is_local_storage(rec.dest_storage) else [], src_stop_dir=src_stop)
+        # 若待删源路径落在离线下载器根目录内（或离线下载器从未记录根目录），暂缓删源防止误伤离线 H&R 辅种
+        overlap_off, never_off = self.offline_root_conflicts([src, *vfiles], off_dls)
+        if overlap_off or never_off:
+            if never_off:
+                msg = f"下载器（{'、'.join(never_off)}）从未连接成功，无法确认目录归属，请检查配置后再清理"
+            else:
+                msg = f"源文件位于离线下载器（{'、'.join(overlap_off)}）目录内，恢复上线后再清理"
+            raise CleanupError(msg, category="downloader_offline", retry_delay=RETRY_INTERVAL_SECONDS, location=src)
+        src_stop = (
+            max((r for r in roots if is_relative_to(src, r, strict=True)), key=lambda r: len(path_parts(r)), default=None)
+            if (not matched and src)
+            else None
+        )
+        dfiles, rt, kt, rdirs, dhids = self.execute_local_cleanup_step(
+            inventory=inv, matched=matched, file_ids=fids, del_sizes=dsizes, video_files=vfiles,
+            histories_to_delete=[rec.id] if is_local_storage(rec.dest_storage) else [], src_stop_dir=src_stop,
+        )
         if job.payload.get("part_kind") == "local" and is_local_storage(rec.dest_storage) and rec.dest and not os.path.lexists(rec.dest):
             mk = "show" if (job.payload.get("item_type") == "episode" or record_media_type(rec.type) == "tv") else "movie"
-            cleanup_media_library_folder(rec.dest, media_kind=mk, roots=self._media_roots_provider(), delete_sync=self._delete_sync)  # type: ignore[arg-type]
+            removed_comp, _ = cleanup_media_library_folder(
+                rec.dest, media_kind=mk, roots=self._media_roots_provider(), delete_sync=self._delete_sync,  # type: ignore[arg-type]
+            )
+            if removed_comp:
+                dhids = list(dict.fromkeys([*dhids, *self._delete_companion_histories(removed_paths=removed_comp, rec=rec, job=job)]))
         notes = []
         if off_dls:
             self.enqueue_deferred_cross_seed(parent=job, offline_dls=off_dls, src_path=src, stat_info=stat_info, anchor=anchor, h_hash=rec_h)
             notes.append(f"下载器（{'、'.join(off_dls)}）当前离线，恢复后将自动补清辅种")
         self._store.remove_job(job.job_id)
-        self._record_act(job, now=now, kind="plex_delete", poster=str(rec.image or "").strip() or None, deleted_files=dfiles, removed_torrents=rt, kept_torrents=kt, kept_notes=notes, removed_dirs=rdirs, deleted_history_ids=dhids)
+        self._record_act(
+            job, now=now, kind="plex_delete", poster=str(rec.image or "").strip() or None,
+            deleted_files=dfiles, removed_torrents=rt, kept_torrents=kt, kept_notes=notes,
+            removed_dirs=rdirs, deleted_history_ids=dhids,
+        )
         return True
 
     def _run_history_source(self, job: PendingJob, get_inv: Callable[[], TorrentIndex]) -> bool:
-        p, src = job.payload, normalize_posix_path(str(job.payload.get("history_src") or ""))
+        p = job.payload
+        src = normalize_posix_path(str(p.get("history_src") or ""))
         if not src:
             self._store.remove_job(job.job_id)
             return True
@@ -594,7 +930,11 @@ class LocalCleanup:
             raise CleanupError("已启用的下载器当前都连不上，恢复后自动继续", category="downloader_offline")
         off_dls = sorted(inv.unavailable_downloaders)
         sa = tuple(p["anchor"]) if isinstance(p.get("anchor"), list) and len(p["anchor"]) == 3 else None
-        matched, fids, dsizes, cfiles, stat_info, anchor, mpaths = self.resolve_source_and_torrents(inv, src_path=src, rec_dl=p.get("downloader"), rec_hash=p.get("download_hash"), src_exp_sz=p.get("src_size"), src_dev=p.get("src_dev"), src_ino=p.get("src_ino"), roots=roots, saved_anchor=sa)  # type: ignore[arg-type]
+        matched, fids, dsizes, cfiles, stat_info, anchor, mpaths = self.resolve_source_and_torrents(
+            inv, src_path=src, rec_dl=p.get("downloader"), rec_hash=p.get("download_hash"),
+            src_exp_sz=p.get("src_size"), src_dev=p.get("src_dev"), src_ino=p.get("src_ino"),
+            roots=roots, saved_anchor=sa,  # type: ignore[arg-type]
+        )
         if anchor is not None:
             p["anchor"] = list(anchor)
         if not matched:
@@ -613,7 +953,6 @@ class LocalCleanup:
             except CleanupError as exc:
                 staying.append(matched[k])
                 blk_err = blk_err or exc
-        # 与受保护/未下完种子共用磁盘路径的其余种子一并保留，对应文件绝不 unlink
         blocked_paths: set[str] = {mp for t in staying for mp in mpaths.get((t.downloader, t.hash), ())}
         changed = True
         while changed:
@@ -629,12 +968,18 @@ class LocalCleanup:
                 self._store.put_job(job)
             raise blk_err
         safe_vfiles = {fp: sz for fp, sz in cfiles.items() if fp != src and fp not in blocked_paths}
-        dfiles, rt, kt, rdirs, _ = self.execute_local_cleanup_step(inventory=inv, matched=eligible, file_ids=fids, del_sizes=dsizes, video_files=safe_vfiles, histories_to_delete=(), staying=staying, blocked_paths=frozenset(blocked_paths))
+        dfiles, rt, kt, rdirs, _ = self.execute_local_cleanup_step(
+            inventory=inv, matched=eligible, file_ids=fids, del_sizes=dsizes,
+            video_files=safe_vfiles, histories_to_delete=(), staying=staying, blocked_paths=frozenset(blocked_paths),
+        )
         notes = []
         if off_dls:
             self.enqueue_deferred_cross_seed(parent=job, offline_dls=off_dls, src_path=src, stat_info=stat_info, anchor=anchor, h_hash=p.get("download_hash"))
             notes.append(f"下载器（{'、'.join(off_dls)}）当前离线，恢复后将自动补清辅种")
-        self._record_act(job, now=float(self._clock()), kind="history_source_cleanup", poster=p.get("poster"), deleted_files=dfiles, removed_torrents=rt, kept_torrents=kt, kept_notes=notes, removed_dirs=rdirs)
+        self._record_act(
+            job, now=float(self._clock()), kind="history_source_cleanup", poster=p.get("poster"),
+            deleted_files=dfiles, removed_torrents=rt, kept_torrents=kt, kept_notes=notes, removed_dirs=rdirs,
+        )
         if blk_err is not None:
             if anchor is not None:
                 self._store.put_job(job)
@@ -655,29 +1000,64 @@ class LocalCleanup:
             if not still_off:
                 self._store.remove_job(job.job_id)
                 return True
-            raise CleanupError(f"下载器（{'、'.join(still_off)}）仍离线，上线后自动补清辅种", category="downloader_offline", retry_delay=RETRY_INTERVAL_SECONDS)
+            raise CleanupError(
+                f"下载器（{'、'.join(still_off)}）仍离线，上线后自动补清辅种",
+                category="downloader_offline", retry_delay=RETRY_INTERVAL_SECONDS,
+            )
         sa = tuple(p["anchor"]) if isinstance(p.get("anchor"), list) and len(p["anchor"]) == 3 else None
-        matched, fids, dsizes, vfiles, _, _, _mpaths = self.resolve_source_and_torrents(inv, src_path=str(p.get("src_path") or ""), rec_dl=None, rec_hash=p.get("history_hash"), src_exp_sz=p.get("src_size"), src_dev=p.get("src_dev"), src_ino=p.get("src_ino"), downloaders_filter=frozenset(online), saved_anchor=sa)  # type: ignore[arg-type]
+        matched, fids, dsizes, vfiles, _, _, _mpaths = self.resolve_source_and_torrents(
+            inv, src_path=str(p.get("src_path") or ""), rec_dl=None, rec_hash=p.get("history_hash"),
+            src_exp_sz=p.get("src_size"), src_dev=p.get("src_dev"), src_ino=p.get("src_ino"),
+            downloaders_filter=frozenset(online), saved_anchor=sa,  # type: ignore[arg-type]
+        )
         for k in sorted(matched):
             check_torrent_guard(matched[k], protected_tags_folded=self.protected_tags_folded)
         if matched or vfiles:
-            dfiles, rt, kt, rdirs, _ = self.execute_local_cleanup_step(inventory=inv, matched=matched, file_ids=fids, del_sizes=dsizes, video_files=vfiles, histories_to_delete=())
-            self._record_act(job, now=float(self._clock()), kind="plex_delete", deleted_files=dfiles, removed_torrents=rt, kept_torrents=kt, kept_notes=["已补清恢复上线下载器的辅种"], removed_dirs=rdirs)
+            dfiles, rt, kt, rdirs, _ = self.execute_local_cleanup_step(
+                inventory=inv, matched=matched, file_ids=fids, del_sizes=dsizes, video_files=vfiles, histories_to_delete=(),
+            )
+            self._record_act(
+                job, now=float(self._clock()), kind="plex_delete", deleted_files=dfiles,
+                removed_torrents=rt, kept_torrents=kt, kept_notes=["已补清恢复上线下载器的辅种"], removed_dirs=rdirs,
+            )
         if still_off:
-            self._store.put_job(job.model_copy(update={"payload": {**p, "offline_downloaders": still_off}, "last_reason": f"下载器（{'、'.join(still_off)}）仍离线，上线后自动补清辅种", "retry_after": float(self._clock()) + RETRY_INTERVAL_SECONDS}))
+            self._store.put_job(job.model_copy(update={
+                "payload": {**p, "offline_downloaders": still_off},
+                "last_reason": f"下载器（{'、'.join(still_off)}）仍离线，上线后自动补清辅种",
+                "retry_after": float(self._clock()) + RETRY_INTERVAL_SECONDS,
+            }))
             return False
         self._store.remove_job(job.job_id)
         return True
 
-    def _record_act(self, job: PendingJob, *, now: float, kind: str, poster: Optional[str] = None, deleted_files: Sequence[CleanupFileRecord] = (), removed_torrents: Sequence[CleanupTorrentRecord] = (), kept_torrents: Sequence[CleanupTorrentRecord] = (), kept_notes: Sequence[str] = (), removed_dirs: Sequence[str] = (), deleted_history_ids: Sequence[int] = ()) -> None:
+    def _record_act(
+        self, job: PendingJob, *, now: float, kind: str, poster: Optional[str] = None,
+        deleted_files: Sequence[CleanupFileRecord] = (), removed_torrents: Sequence[CleanupTorrentRecord] = (),
+        kept_torrents: Sequence[CleanupTorrentRecord] = (), kept_notes: Sequence[str] = (),
+        removed_dirs: Sequence[str] = (), deleted_history_ids: Sequence[int] = (),
+    ) -> None:
         title, year = split_title_year(str(job.payload.get("media_title") or job.title or job.job_id), job.year)
-        hids, files = list(dict.fromkeys(deleted_history_ids)), list(deleted_files)
+        hids = list(dict.fromkeys(deleted_history_ids))
+        files = list(deleted_files)
         act = RecentCleanupActivity(
-            activity_id=job.group_key or f"done:{job.job_id}:{int(now * 1000)}", kind=kind, title=title, year=year,  # type: ignore[arg-type]
-            media_type=job.media_type, poster=poster, item_count=1, counted_item_keys=[f"job:{job.job_id}"], summary="",
-            deleted_files=files, removed_torrents=list(removed_torrents), kept_torrents=list(kept_torrents),
-            kept_notes=list(dict.fromkeys(n for n in kept_notes if n)), removed_dirs=list(dict.fromkeys(removed_dirs)),
-            deleted_history_count=len(hids), deleted_history_ids=hids, freed_bytes=sum(f.freed_size for f in files), completed_at=now,
+            activity_id=job.group_key or f"done:{job.job_id}:{int(now * 1000)}",
+            kind=kind,  # type: ignore[arg-type]
+            title=title,
+            year=year,
+            media_type=job.media_type,
+            poster=poster,
+            item_count=1,
+            counted_item_keys=[f"job:{job.job_id}"],
+            summary="",
+            deleted_files=files,
+            removed_torrents=list(removed_torrents),
+            kept_torrents=list(kept_torrents),
+            kept_notes=list(dict.fromkeys(n for n in kept_notes if n)),
+            removed_dirs=list(dict.fromkeys(removed_dirs)),
+            deleted_history_count=len(hids),
+            deleted_history_ids=hids,
+            freed_bytes=sum(f.freed_size for f in files),
+            completed_at=now,
         )
         self._store.add_recent(act.model_copy(update={"summary": activity_summary(act)}))
 
@@ -686,7 +1066,10 @@ class LocalCleanup:
             if not self.enabled:
                 return
             now = float(self._clock())
-            due = [j for j in self._store.list_jobs(kinds=frozenset({"plex_delete", "history_source_cleanup", "deferred_cross_seed"})) if not j.manual_retry_only and j.retry_after <= now]
+            due = [
+                j for j in self._store.list_jobs(kinds=frozenset({"plex_delete", "history_source_cleanup", "deferred_cross_seed"}))
+                if not j.manual_retry_only and j.retry_after <= now
+            ]
             inv_box: list[Optional[TorrentIndex]] = [None]
             for job in due:
                 self.process_job(job, inventory_box=inv_box)

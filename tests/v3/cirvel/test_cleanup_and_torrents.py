@@ -468,8 +468,120 @@ def test_protected_tag_defers_and_never_connected_offline_downloader_prompts(tmp
     assert src.exists()
     assert any(a.category == "protected_tag" for a in mgr.get_status().attention_items)
 
+    # 去掉保护标签后，因 NeverDL 从未连上记录目录根 -> 暂缓删源并明确提示「从未连接成功」
     qb.torrents[0]["tags"] = ""
     clock.advance(601.0)
     mgr.process_due_jobs()
-    assert not src.exists()
+    assert src.exists(), "存在从未连接记录根目录的离线下载器时应暂缓删源"
     assert any("从未连接成功" in a.reason for a in mgr.get_status().attention_items)
+
+    # 当 NeverDL 记录了无关根目录（或上线）后 -> 在线侧立刻放行清理并挂延迟辅种待办
+    store.record_downloader_roots("NeverDL", [str(tmp_path / "other_unrelated_disk")])
+    clock.advance(601.0)
+    mgr.process_due_jobs()
+    assert not src.exists()
+
+
+def test_plex_delete_offline_shared_root_defers_subtitle_history_and_301_ep_long_show(tmp_path: Path) -> None:
+    """
+    回归：
+    1. 源文件落在离线下载器已知根目录内时，Plex 删片暂缓删源，防止误伤离线 H&R 辅种；
+    2. 删掉媒体库随同外挂字幕时，一并清理字幕的本地整理记录；
+    3. 301 集长剧删第 1 集（最老主键）不被 200 条上限截断，精准匹配并清理。
+    """
+    shared_root = tmp_path / "downloads" / "shared"
+    dl_movie = shared_root / "SharedFilm"
+    media_movie = tmp_path / "media" / "SharedFilm (2022)"
+    for d in (dl_movie, media_movie):
+        d.mkdir(parents=True)
+    src_movie = dl_movie / "SharedFilm.mkv"
+    src_sub = dl_movie / "SharedFilm.chs.srt"
+    dest_movie = media_movie / "SharedFilm.mkv"
+    dest_sub = media_movie / "SharedFilm.chs.srt"
+    src_movie.write_bytes(b"M" * 4096)
+    src_sub.write_bytes(b"1\n00:00:01,000 --> 00:00:02,000\nhi\n")
+    dest_sub.write_bytes(b"1\n00:00:01,000 --> 00:00:02,000\nhi\n")
+    # 模拟媒体文件已被 Plex 删除，外挂字幕仍留媒体目录等待随同清理
+
+    st = os.lstat(src_movie)
+    hid_vid = insert_transfer_row(
+        src=str(src_movie), dest=str(dest_movie), dest_storage="local", title="SharedFilm", year="2022",
+        media_source="themoviedb", media_id="91001",
+        src_fileitem={"size": st.st_size, "fileid": f"{st.st_dev}:{st.st_ino}"},
+        downloader="QB1", download_hash="sh11",
+    )
+    hid_sub = insert_transfer_row(
+        src=str(src_sub), dest=str(dest_sub), dest_storage="local", title="SharedFilm", year="2022",
+        media_source="themoviedb", media_id="91001",
+        downloader="QB1", download_hash="sh11",
+    )
+
+    qb_on = FakeDownloaderClient(
+        torrents=[{"hash": "sh11", "name": "SharedFilm", "size": 4096, "save_path": str(shared_root), "content_path": str(dl_movie), "completion_on": 1700000000, "amount_left": 0, "state": "uploading", "tags": ""}],
+        files_by_hash={"sh11": [
+            {"id": 0, "name": "SharedFilm/SharedFilm.mkv", "size": 4096, "priority": 1},
+            {"id": 1, "name": "SharedFilm/SharedFilm.chs.srt", "size": 34, "priority": 1},
+        ]},
+        online=True,
+    )
+    qb_off = FakeDownloaderClient(torrents=[], files_by_hash={}, online=False)
+    helper = FakeDownloaderHelper({"QB1": ("qbittorrent", qb_on, True), "QB_Off": ("qbittorrent", qb_off, True)})
+    clock = FakeClock()
+    mgr, store, _ = _make_cleanup(tmp_path, dl_helper=helper, remove_torrents_fn=lambda **kw: qb_on.delete_torrents(delete_file=kw["delete_file"], ids=kw["hashs"]), clock=clock)
+    # QB_Off 曾记录共用同一目录根 shared_root
+    store.record_downloader_roots("QB_Off", [str(shared_root)])
+
+    ev = IntegrationEvent(
+        event_id="ev-shared", type="media.deleted", time=int(clock.now),
+        item=IntegrationEventItem(type="movie", title="SharedFilm", year=2022, guids=["tmdb://91001"]),
+        deleted_parts=[IntegrationEventPart(path=str(dest_movie), kind="local", size=4096)],
+    )
+    for j in mgr.build_plex_delete_jobs("id:s1", ev):
+        store.put_job(j)
+
+    # 1. QB_Off 离线且与 src_movie 共用目录根 -> 暂缓删源不误伤
+    mgr.process_due_jobs()
+    assert src_movie.exists() and qb_on.removed_hashes == []
+    assert fetch_transfer_by_id(hid_vid) is not None and fetch_transfer_by_id(hid_sub) is not None
+
+    # 2. QB_Off 上线后 -> 正常删视频、随同字幕文件，并同时删掉视频与外挂字幕两条整理记录！
+    qb_off.online = True
+    clock.advance(601.0)
+    mgr.process_due_jobs()
+    assert not src_movie.exists() and not dest_sub.exists()
+    assert fetch_transfer_by_id(hid_vid) is None
+    assert fetch_transfer_by_id(hid_sub) is None
+
+    # 3. 301 集长剧删第 1 集（id 最小），不被 200 条截断
+    long_dl = tmp_path / "downloads" / "LongShow"
+    long_media = tmp_path / "media" / "LongShow" / "Season 01"
+    long_dl.mkdir(parents=True)
+    long_media.mkdir(parents=True)
+    (long_media / "keep.strm").write_text("x", encoding="utf-8")
+    ep1_src = long_dl / "LongShow.S01E01.mkv"
+    ep1_src.write_bytes(b"L" * 2048)
+    ep1_dest = long_media / "LongShow.S01E01.mkv"
+    st1 = os.lstat(ep1_src)
+    hid_ep1 = insert_transfer_row(
+        src=str(ep1_src), dest=str(ep1_dest), dest_storage="local", type="电视剧",
+        title="LongShow", year="2015", media_source="themoviedb", media_id="30100",
+        seasons="S01", episodes="E01",
+        src_fileitem={"size": st1.st_size, "fileid": f"{st1.st_dev}:{st1.st_ino}"},
+    )
+    for ep_no in range(2, 302):
+        insert_transfer_row(
+            src=str(long_dl / f"LongShow.S01E{ep_no:03d}.mkv"),
+            dest=str(long_media / f"LongShow.S01E{ep_no:03d}.mkv"),
+            dest_storage="local", type="电视剧", title="LongShow", year="2015",
+            media_source="themoviedb", media_id="30100", seasons="S01", episodes=f"E{ep_no:03d}",
+        )
+    ev_ep1 = IntegrationEvent(
+        event_id="ev-ep1-301", type="media.deleted", time=int(clock.now),
+        item=IntegrationEventItem(type="episode", show_title="LongShow", year=2015, season=1, episode=1, guids=["tmdb://30100"]),
+        deleted_parts=[IntegrationEventPart(path=str(ep1_dest), kind="local", size=2048)],
+    )
+    for j in mgr.build_plex_delete_jobs("id:s1", ev_ep1):
+        store.put_job(j)
+    mgr.process_due_jobs()
+    assert not ep1_src.exists()
+    assert fetch_transfer_by_id(hid_ep1) is None
