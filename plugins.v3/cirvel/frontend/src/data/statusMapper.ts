@@ -35,7 +35,6 @@ const DETAIL_HEADINGS: Record<string, string | undefined> = {
   release_local: '已释放本地',
   server_alert: '故障说明',
 }
-const ADMIN_FALLBACK = 'MoviePilot 里的 Plex 令牌不是服务器管理员令牌，请更换管理员令牌后再试。'
 
 function normalizeTitle(rawTitle: string, existingYear?: number | null): { title: string; year?: number } {
   let clean =
@@ -104,10 +103,6 @@ function mapAttentionItem(item: AttentionItem, source: PendingSource, nowMs: num
   if (parts.length) meta = parts.join(' · ')
 
   const { title, year } = normalizeTitle(item.title, item.year)
-  const rawReason =
-    category === 'admin_required' && (!item.reason.trim() || item.reason.trim().toLowerCase() === 'admin_required')
-      ? ADMIN_FALLBACK
-      : item.reason
 
   return {
     id: item.item_id,
@@ -116,7 +111,7 @@ function mapAttentionItem(item: AttentionItem, source: PendingSource, nowMs: num
     group,
     title,
     subtitle: year ? String(year) : undefined,
-    reason: ensureSentencePeriod(normalizeBytePrecision(rawReason)),
+    reason: ensureSentencePeriod(normalizeBytePrecision(item.reason)),
     meta,
     metaIsPath,
     timeLabel: item.created_at > 0 ? formatRelativeTime(item.created_at, nowMs) : '',
@@ -252,23 +247,13 @@ function buildServerNotices(status: CirvelStatusData): PlexServerNotice[] {
   const notices: PlexServerNotice[] = []
   for (const srv of servers) {
     if (srv.error) {
-      notices.push(
-        srv.error.trim().toLowerCase() === 'admin_required'
-          ? {
-              id: `plex-admin:${srv.name}`,
-              tone: 'error',
-              title: `「${srv.name}」不是管理员令牌`,
-              message: 'MoviePilot 里的 Plex 令牌不是服务器管理员令牌，请在系统设置更换管理员令牌后再试。',
-              canRetry: true,
-            }
-          : {
-              id: `plex-err:${srv.name}`,
-              tone: 'error',
-              title: `无法连接「${srv.name}」`,
-              message: `${ensureSentencePeriod(srv.error)}请在 MoviePilot 系统设置检查 Plex 地址与令牌。`,
-              canRetry: true,
-            },
-      )
+      notices.push({
+        id: `plex-err:${srv.name}`,
+        tone: 'error',
+        title: `无法连接「${srv.name}」`,
+        message: `${ensureSentencePeriod(srv.error)}请在 MoviePilot 系统设置检查 Plex 地址与令牌。`,
+        canRetry: true,
+      })
     } else if (srv.libraries_error) {
       notices.push({
         id: `plex-lib:${srv.name}`,
