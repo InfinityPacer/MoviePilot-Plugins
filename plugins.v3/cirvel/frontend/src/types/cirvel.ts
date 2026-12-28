@@ -119,7 +119,7 @@ export interface CloudMappingPreviewData {
 
 export interface ReleasePreviewGroup {
   group_id: string
-  unit_key?: string
+  unit_keys: string[]
   title: string
   year: number | null
   media_type: MediaTypeKind | null

@@ -74,8 +74,6 @@ export function canKeepConfirmedOnSave(p: {
   return p.confirmedIncludeUnseeded || !p.nextIncludeUnseeded
 }
 
-export const resolveReleaseUnitKey = (item: ReleasePreviewGroup): string => item.unit_key || item.group_id
-
 /** 仅依据结构化 HTTP 状态码与错误码识别非管理员令牌错误。 */
 export const isAdminRequiredError = (r: { status?: number; code?: string }): boolean =>
   r.code === 'admin_required' || (r.status === 401 && !r.code)
@@ -88,12 +86,7 @@ export function applyReadyPreview(
 ): ReleasePreviewSnapshot {
   const incoming = data.groups ?? []
   const groups = append
-    ? [
-        ...current.groups,
-        ...incoming.filter(
-          item => !current.groups.some(prev => resolveReleaseUnitKey(prev) === resolveReleaseUnitKey(item)),
-        ),
-      ]
+    ? [...current.groups, ...incoming.filter(item => !current.groups.some(prev => prev.group_id === item.group_id))]
     : [...incoming]
   const resolvedIncludeUnseeded =
     data.include_unseeded ??
