@@ -1,0 +1,83 @@
+{
+  "1": {
+    "MediaContainer": {
+      "size": 1,
+      "totalSize": 9,
+      "offset": 0,
+      "Metadata": [
+        {
+          "ratingKey": "11",
+          "type": "movie",
+          "librarySectionID": 5,
+          "year": 2026,
+          "title": "Demo",
+          "Media": [
+            {
+              "id": 7,
+              "Part": [
+                {
+                  "id": 7,
+                  "size": 2441566,
+                  "file": "/library/local/Demo/Demo.mp4"
+                }
+              ]
+            },
+            {
+              "id": 16,
+              "Part": [
+                {
+                  "id": 16,
+                  "size": 84,
+                  "file": "/library/cloud/Demo/Demo.strm"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "4": {
+    "MediaContainer": {
+      "size": 1,
+      "totalSize": 9,
+      "offset": 0,
+      "Metadata": [
+        {
+          "ratingKey": "31",
+          "parentRatingKey": "30",
+          "grandparentRatingKey": "29",
+          "type": "episode",
+          "librarySectionID": 6,
+          "index": 1,
+          "parentIndex": 1,
+          "year": 2026,
+          "title": "Demo",
+          "grandparentTitle": "Series",
+          "Media": [
+            {
+              "id": 25,
+              "Part": [
+                {
+                  "id": 25,
+                  "size": 678552,
+                  "file": "/library/local/Demo/Demo.mp4"
+                }
+              ]
+            },
+            {
+              "id": 35,
+              "Part": [
+                {
+                  "id": 35,
+                  "size": 118,
+                  "file": "/library/cloud/Demo/Demo.strm"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

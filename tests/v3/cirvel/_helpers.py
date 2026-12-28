@@ -260,3 +260,21 @@ def insert_transfer_row(**kwargs: Any) -> int:
         th = table("transferhistory", column("id", Integer), column("date", String))
         run_sync_transaction(lambda s: s.execute(update(th).where(th.c.id == rec.id).values(date=custom_date)))
     return int(rec.id)
+
+
+def insert_mediaserver_row(**kwargs: Any) -> None:
+    """向隔离测试 SQLite 的 mediaserveritem 表写入一条同步记录。"""
+    from app.db.oper.mediaserver import MediaServerOper
+
+    defaults: dict[str, Any] = {
+        "server": "MainPlex",
+        "library": "1",
+        "item_type": "电影",
+        "title": "Demo",
+        "year": "2026",
+        "media_source": "themoviedb",
+        "media_id": "1001",
+        "seasoninfo": {},
+    }
+    defaults.update(kwargs)
+    assert MediaServerOper().upsert(**defaults) in {True, False}
