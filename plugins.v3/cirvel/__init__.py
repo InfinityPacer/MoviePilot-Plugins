@@ -755,19 +755,17 @@ class Cirvel(_PluginBase):
                         extra=extra,
                         year=parse_optional_int(meta.get("year")),
                     )
-                    should_deliver = bool(
-                        await asyncio.to_thread(self._store.add_recent, act) and self._notifier.ingest_enabled
-                    )
+                    await asyncio.to_thread(self._store.add_recent, act)
+                    should_deliver = self._notifier.ingest_enabled
             elif event_type == "server.alert":
                 # 故障事件先写入状态页动态，再按 alert_notify_enabled 决定是否推送消息
                 if card is not None:
                     act = build_card_activity(card, event_id=eid, completed_at=ev_time, kind="server_alert")
-                    should_deliver = bool(
-                        await asyncio.to_thread(self._store.add_recent, act) and self._notifier.alert_enabled
-                    )
+                    await asyncio.to_thread(self._store.add_recent, act)
+                    should_deliver = self._notifier.alert_enabled
             else:
                 should_deliver = card is not None and self._notifier.is_event_enabled(event_type)
-            # 完成持久业务后原子落盘去重并应答 200，再由 Starlette 响应后台任务补图与推送，避免慢补图触发重投重复发通知
+            # 状态页动态可能在上次请求时已写入。只有事件标记决定哪次请求在应答后发信。
             try:
                 claimed = await asyncio.to_thread(self._store.mark_hook_seen, suid, eid)
             except Exception:  # noqa: BLE001

@@ -563,6 +563,11 @@ def test_hook_card_background_delivery_dedups_slow_retry_concurrency_and_failure
     assert len(sent_msgs) == 1
 
     # 3. 去重落盘失败：返回 503、不补图也不投递、不记去重；恢复后重投恰好投递一次
+    def fail_runtime_save(k, v, plugin_id=None):
+        if k == DATA_KEY_RUNTIME_STATE:
+            raise RuntimeError("storage down")
+        orig_save(k, v, plugin_id)
+
     for sample_key, ev_id in (("media_play", "fail-play-1"), ("media_deleted_card", "fail-del-1")):
         sent_msgs.clear()
         obtain_calls.clear()
@@ -570,11 +575,7 @@ def test_hook_card_background_delivery_dedups_slow_retry_concurrency_and_failure
         fail_ev["Extra"]["event_id"] = ev_id
         fail_ev["Extra"]["card"].pop("image_url", None)
 
-        plugin.save_data = (
-            lambda k, v, plugin_id=None: (_ for _ in ()).throw(RuntimeError("storage down"))
-            if k == DATA_KEY_RUNTIME_STATE
-            else orig_save(k, v, plugin_id)
-        )
+        plugin.save_data = fail_runtime_save
         r_fail = asyncio.run(_asgi_post_hook(app, fail_ev, key=key))
         assert r_fail.status_code == 503
         assert json.loads(r_fail.body) == {"error": "storage_unavailable"}
@@ -624,9 +625,18 @@ def test_hook_card_background_delivery_dedups_slow_retry_concurrency_and_failure
     assert plugin._store.get_stats().week_added_titles == 0
 
     fail_backfill[0] = False
+    # 动态已写入、事件标记落盘失败时，重投仍须发信，状态页仅显示一条。
+    plugin.save_data = fail_runtime_save
+    try:
+        assert asyncio.run(_asgi_post_hook(app, ln_ev, key=key)).status_code == 503
+    finally:
+        plugin.save_data = orig_save
+    assert sent_msgs == []
+    assert not plugin._store.is_hook_seen(server_uuid, "ln-flaky-1")
     r_ln_ok = asyncio.run(_asgi_post_hook(app, ln_ev, key=key))
+    assert len([a for a in plugin._store.list_recent() if "ln-flaky-1" in a.activity_id]) == 1
     assert r_ln_ok.status_code == 200
-    assert backfill_calls[0] == 2
+    assert backfill_calls[0] == 3
     assert plugin._store.is_hook_seen(server_uuid, "ln-flaky-1") is True
     assert plugin._store.get_stats().week_added_titles == 1
     assert len(sent_msgs) == 1 and sent_msgs[0]["notice_type"] == "ingest_library"
