@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 
 import {
   applyReadyPreview,
+  buildReleasePreviewSelection,
   canKeepConfirmedOnSave,
   createEmptyPreviewSnapshot,
   executeReleaseConfirmFlow,
@@ -185,7 +186,8 @@ describe('releaseLocalState', () => {
     expect(snap1.protectedTagsSig).toBe('H&R,保种')
     expect(snap1.includeUnseeded).toBe(true)
     expect(snap1.groups).toHaveLength(1)
-    expect(snap1.seedingCount).toBe(1)
+    expect(snap1.seedingGroups).toHaveLength(1)
+    expect(snap1.seedingGroups[0].unit_keys).toEqual(['s1'])
     expect(snap1.nextCursor).toBe('cur-2')
 
     const page2: ReleasePreviewReadyResponse = {
@@ -209,7 +211,94 @@ describe('releaseLocalState', () => {
 
     const snap2 = applyReadyPreview(snap1, page2, true)
     expect(snap2.groups.flatMap(g => g.unit_keys)).toEqual(['u1', 'u2'])
+    expect(snap2.seedingGroups.map(g => g.group_id)).toEqual(['s1'])
     expect(snap2.nextCursor).toBeNull()
+
+    // 下一页省略 seeding_groups 时保留上一页的仍在做种列表
+    const page3WithoutSeeding: ReleasePreviewReadyResponse = {
+      ...page2,
+      seeding_groups: undefined,
+    }
+    const snap3 = applyReadyPreview(snap2, page3WithoutSeeding, true)
+    expect(snap3.seedingGroups.map(g => g.group_id)).toEqual(['s1'])
+  })
+
+  it('combines ready and seeding rows while excluding seeding groups from ready count and bytes', () => {
+    const snap = applyReadyPreview(
+      createEmptyPreviewSnapshot(),
+      {
+        state: 'ready',
+        min_seeding_days: 7,
+        include_unseeded: false,
+        total_groups: 5,
+        total_estimated_freed_bytes: 100_000,
+        groups: [
+          {
+            group_id: 'r1',
+            unit_keys: ['u1'],
+            title: '可执行一',
+            year: 2024,
+            media_type: 'movie',
+            item_count: 1,
+            estimated_freed_bytes: 20_000,
+            seeding_days: 10,
+            torrent_names: ['t1'],
+          },
+          {
+            group_id: 'r2',
+            unit_keys: ['u2-1', 'u2-2'],
+            title: '可执行二',
+            year: 2024,
+            media_type: 'tv',
+            item_count: 2,
+            estimated_freed_bytes: 30_000,
+            seeding_days: 9,
+            torrent_names: ['t2'],
+          },
+        ],
+        seeding_groups: [
+          {
+            group_id: 's1',
+            unit_keys: ['s1-1', 's1-2', 's1-3'],
+            title: '做种中剧集',
+            year: 2025,
+            media_type: 'tv',
+            item_count: 3,
+            estimated_freed_bytes: 80_000,
+            seeding_days: 2,
+            torrent_names: ['ts1'],
+          },
+        ],
+        next_cursor: '2',
+      },
+      false,
+    )
+
+    const initial = buildReleasePreviewSelection(snap, [])
+    expect(initial.rows.map(r => [r.group.group_id, r.seeding])).toEqual([
+      ['r1', false],
+      ['r2', false],
+      ['s1', true],
+    ])
+    expect(initial.effectiveReadyCount).toBe(5)
+    expect(initial.effectiveReadyBytes).toBe(100_000)
+    expect(initial.activeSeedingCount).toBe(1)
+    expect(initial.excludedCount).toBe(0)
+
+    // 提前保留仍在做种的整季包，不影响当前可执行计数与预计容量
+    const keepSeeding = buildReleasePreviewSelection(snap, ['s1-1', 's1-2', 's1-3'])
+    expect(keepSeeding.rows.map(r => r.group.group_id)).toEqual(['r1', 'r2'])
+    expect(keepSeeding.effectiveReadyCount).toBe(5)
+    expect(keepSeeding.effectiveReadyBytes).toBe(100_000)
+    expect(keepSeeding.activeSeedingCount).toBe(0)
+    expect(keepSeeding.excludedCount).toBe(1)
+
+    // 全部已加载项与做种项都保留后，仍准确扣减可执行计数与容量，并计入未在当前快照中的保留键
+    const keepAllLoaded = buildReleasePreviewSelection(snap, ['u1', 'u2-1', 'u2-2', 's1-1', 's1-2', 's1-3', 'other'])
+    expect(keepAllLoaded.rows).toHaveLength(0)
+    expect(keepAllLoaded.effectiveReadyCount).toBe(3)
+    expect(keepAllLoaded.effectiveReadyBytes).toBe(50_000)
+    expect(keepAllLoaded.excludedCount).toBe(4)
   })
 
   it('saves before confirming and always passes min_seeding_days and include_unseeded', async () => {
