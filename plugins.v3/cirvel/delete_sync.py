@@ -338,7 +338,6 @@ class DeleteSync:
             for e in self._store.list_keep_strm_dirs()
             if e["mp_dir"] != mp_dir and e.get("created_dirs")
         )
-        fields = history_deleted_fields()
         title, year = split_title_year(str(data.get("title") or "").strip(), parse_positive_int(data.get("year")))
         season = (
             parse_optional_int(str(data.get("seasons") or "").strip().lstrip("Ss")) if data.get("seasons") else None
@@ -353,10 +352,8 @@ class DeleteSync:
             infer_media_kind(data, mp_dir=mp_dir, target_path=target_path, directory_media_types=dir_types),
             title or None,
             year,
-            str(data.get("media_source") or "").strip() or None
-            if ("media_source" in fields or "media_source" in data)
-            else None,
-            str(data.get("media_id") or "").strip() or None if ("media_id" in fields or "media_id" in data) else None,
+            str(data.get("media_source") or "").strip() or None,
+            str(data.get("media_id") or "").strip() or None,
             season,
             siblings,
         )
