@@ -262,7 +262,7 @@ class Cirvel(_PluginBase):
         try:
             return bool(
                 add_plugin_once_job(
-                    pid=self.__class__.__name__,
+                    plugin_id=self.__class__.__name__,
                     job_id=job_id,
                     func=func,
                     name=name,

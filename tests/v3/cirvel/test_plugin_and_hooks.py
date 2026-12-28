@@ -11,6 +11,7 @@ import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 from fastapi import FastAPI
@@ -174,6 +175,14 @@ def test_lifecycle_two_plugindata_keys_single_cleanup_service_and_cold_start_gua
     assert len(services) == 1
     assert services[0]["name"] == "清理"
     assert services[0]["kwargs"] == {"seconds": 600}
+
+    # 一次性任务须按宿主公开 SDK 签名注册。普通假调度器会绕过这层调用。
+    with patch("app.plugins.cirvel.add_plugin_once_job", autospec=True, return_value=True) as schedule:
+        plugin._schedule_once_override = None
+        assert plugin._schedule_once("test-cleanup", plugin.run_periodic_cleanup, "清理")
+        schedule.assert_called_once_with(
+            plugin_id="Cirvel", job_id="test-cleanup", func=plugin.run_periodic_cleanup, name="清理", delay_seconds=0.0
+        )
 
     _, form_defaults = plugin.get_form()
     expected_keys = {
