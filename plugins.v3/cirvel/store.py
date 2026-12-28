@@ -238,7 +238,7 @@ def extract_fileitem_meta(fileitem: Any) -> tuple[Optional[int], Optional[int], 
 
 def host_video_extensions() -> frozenset[str]:
     exts = []
-    for x in (host_settings.RMT_MEDIAEXT or ()):
+    for x in host_settings.RMT_MEDIAEXT or ():
         if t := str(x or "").strip().lower():
             exts.append(t if t.startswith(".") else f".{t}")
     return frozenset(exts)
@@ -310,7 +310,11 @@ def _probe_dir(path: str) -> tuple[Literal["nonempty", "empty", "missing", "unre
 
 
 def check_path_gone(
-    path: str, *, roots: Sequence[str] = (), allow_empty_root: bool = False, expected_dev: Optional[int] = None,
+    path: str,
+    *,
+    roots: Sequence[str] = (),
+    allow_empty_root: bool = False,
+    expected_dev: Optional[int] = None,
 ) -> Literal["present", "gone", "unreadable"]:
     if not (norm := normalize_posix_path(path)):
         return "unreadable"
@@ -321,7 +325,9 @@ def check_path_gone(
         pass
     except OSError:
         return "unreadable"
-    matched = [r for raw in roots if (r := normalize_posix_path(raw)) and r != "/" and is_relative_to(norm, r, strict=True)]
+    matched = [
+        r for raw in roots if (r := normalize_posix_path(raw)) and r != "/" and is_relative_to(norm, r, strict=True)
+    ]
     if matched:
         state, dev = _probe_dir(max(matched, key=lambda r: len(path_parts(r))))
         if state == "nonempty":
@@ -341,7 +347,9 @@ def check_path_gone(
         if cur.parent == cur:
             break
         cur = cur.parent
-    return "gone" if (first_dev is not None and expected_dev is not None and first_dev == expected_dev) else "unreadable"
+    return (
+        "gone" if (first_dev is not None and expected_dev is not None and first_dev == expected_dev) else "unreadable"
+    )
 
 
 def rmdir_empty_dirs(file_paths: Sequence[str], stop_dir: str) -> list[str]:
@@ -392,7 +400,8 @@ def activity_summary(act: RecentCleanupActivity) -> str:
         else ("清理整理记录" if act.deleted_history_count == 1 else "")
     )
     parts = [
-        p for p in (
+        p
+        for p in (
             f"删除 {lc} 个本地文件" if lc else "",
             f"删除 {cc} 个网盘文件" if cc else "",
             f"移除 {len(act.removed_torrents)} 个种子" if act.removed_torrents else "",
@@ -409,7 +418,11 @@ def activity_summary(act: RecentCleanupActivity) -> str:
 def _merge_activities(a: RecentCleanupActivity, b: RecentCleanupActivity) -> RecentCleanupActivity:
     files = {(f.storage, f.path): f for f in [*a.deleted_files, *b.deleted_files]}
     rem = {(t.downloader, t.hash or t.name): t for t in [*a.removed_torrents, *b.removed_torrents]}
-    kept = {(t.downloader, t.hash or t.name): t for t in [*a.kept_torrents, *b.kept_torrents] if (t.downloader, t.hash or t.name) not in rem}
+    kept = {
+        (t.downloader, t.hash or t.name): t
+        for t in [*a.kept_torrents, *b.kept_torrents]
+        if (t.downloader, t.hash or t.name) not in rem
+    }
     hids = list(dict.fromkeys([*a.deleted_history_ids, *b.deleted_history_ids]))
     dirs = list(dict.fromkeys([*a.removed_dirs, *b.removed_dirs]))
     unmatched, notes = 0, []
@@ -461,7 +474,13 @@ def _default_release_state() -> dict[str, Any]:
 class StateStore:
     """统一管理 PluginData 的两个键：runtime_state 与 activity_log。"""
 
-    def __init__(self, *, get_data: Callable[[str], Any], save_data: Callable[[str, Any], None], clock: Callable[[], float] = time.time) -> None:
+    def __init__(
+        self,
+        *,
+        get_data: Callable[[str], Any],
+        save_data: Callable[[str, Any], None],
+        clock: Callable[[], float] = time.time,
+    ) -> None:
         self._get_data = get_data
         self._save_data = save_data
         self._clock = clock
@@ -536,7 +555,8 @@ class StateStore:
         self._release = self._parse_release_state(rt.get("release_local"))
         self._sub_done = bool(rt.get("subscribe_backfill_done", False))
         self._ignored_roots = {
-            n for r in (rt.get("ignored_unmatched_roots") or ())
+            n
+            for r in (rt.get("ignored_unmatched_roots") or ())
             if isinstance(r, str) and (n := normalize_posix_path(r))
         }
 
@@ -548,17 +568,26 @@ class StateStore:
         rl["confirmed"] = bool(src.get("confirmed", False))
         cmd = src.get("confirmed_min_days")
         rl["confirmed_min_days"] = int(cmd) if isinstance(cmd, int) and not isinstance(cmd, bool) and cmd >= 0 else None
-        rl["kept_unit_keys"] = list(dict.fromkeys(str(k) for k in (src.get("kept_unit_keys") or ()) if isinstance(k, str) and k))
+        rl["kept_unit_keys"] = list(
+            dict.fromkeys(str(k) for k in (src.get("kept_unit_keys") or ()) if isinstance(k, str) and k)
+        )
         if isinstance(src.get("small_confirms"), dict):
             rl["small_confirms"] = {str(k): v for k, v in src["small_confirms"].items() if isinstance(v, dict)}
         return rl
 
     def _load_activity_locked(self, al: dict[str, Any], now: float) -> None:
-        self._recent = deque(self._valid(RecentCleanupActivity, al.get("recent_activities"))[-MAX_LOG_ITEMS:], maxlen=MAX_LOG_ITEMS)
-        self._sub_acts = deque(self._valid(SubscribeBackfillActivity, al.get("subscribe_activities"))[-MAX_LOG_ITEMS:], maxlen=MAX_LOG_ITEMS)
+        self._recent = deque(
+            self._valid(RecentCleanupActivity, al.get("recent_activities"))[-MAX_LOG_ITEMS:], maxlen=MAX_LOG_ITEMS
+        )
+        self._sub_acts = deque(
+            self._valid(SubscribeBackfillActivity, al.get("subscribe_activities"))[-MAX_LOG_ITEMS:],
+            maxlen=MAX_LOG_ITEMS,
+        )
         rs = al.get("stats") if isinstance(al.get("stats"), dict) else {}
         since = rs.get("since")
-        self._stats_since = float(since) if isinstance(since, (int, float)) and not isinstance(since, bool) and since > 0 else now
+        self._stats_since = (
+            float(since) if isinstance(since, (int, float)) and not isinstance(since, bool) and since > 0 else now
+        )
         self._stats_freed = max(0, int(rs.get("total_freed_bytes") or 0))
         self._stats_cleaned = max(0, int(rs.get("total_cleaned_count") or 0))
         keep = _recent_days(now, STATS_RETENTION_DAYS)
@@ -568,7 +597,9 @@ class StateStore:
                 d: {
                     "freed_bytes": max(0, int(e.get("freed_bytes") or 0)),
                     "cleaned_count": max(0, int(e.get("cleaned_count") or 0)),
-                    "added_keys": list(dict.fromkeys(str(k) for k in (e.get("added_keys") or ()) if isinstance(k, str) and k)),
+                    "added_keys": list(
+                        dict.fromkeys(str(k) for k in (e.get("added_keys") or ()) if isinstance(k, str) and k)
+                    ),
                 }
                 for d, e in raw_daily.items()
                 if isinstance(d, str) and d in keep and isinstance(e, dict)
@@ -628,7 +659,9 @@ class StateStore:
                 plugin_key=plugin_key,
             )
 
-    def record_contact(self, server_uuid: Optional[str], server_name: Optional[str], *, force_persist: bool = False) -> None:
+    def record_contact(
+        self, server_uuid: Optional[str], server_name: Optional[str], *, force_persist: bool = False
+    ) -> None:
         now = float(self._clock())
         with self._lock:
             changed = (
@@ -669,6 +702,7 @@ class StateStore:
             self._seen_hooks[(suid, eid)] = None
             while len(self._seen_hooks) > MAX_SEEN_HOOKS:
                 self._seen_hooks.pop(next(iter(self._seen_hooks)))
+
         self._save_rt_after(_mut)
 
     def record_downloader_roots(self, dl: str, roots: Sequence[str]) -> None:
@@ -750,7 +784,9 @@ class StateStore:
             if (target := self._jobs.get(tid)) is None:
                 return None
             for jid, j in list(self._jobs.items()):
-                same_group = bool(target.group_key and j.group_key == target.group_key and j.last_reason == target.last_reason)
+                same_group = bool(
+                    target.group_key and j.group_key == target.group_key and j.last_reason == target.last_reason
+                )
                 if jid == tid or same_group:
                     self._jobs[jid] = j.model_copy(update={"retry_after": 0.0, "manual_retry_only": False})
             updated = self._jobs[tid].model_copy(deep=True)
@@ -773,9 +809,7 @@ class StateStore:
                     and (
                         k == tid
                         or (
-                            target.group_key
-                            and v.group_key == target.group_key
-                            and v.last_reason == target.last_reason
+                            target.group_key and v.group_key == target.group_key and v.last_reason == target.last_reason
                         )
                     )
                 ]
@@ -783,7 +817,9 @@ class StateStore:
                     self._jobs.pop(jid, None)
                     changed = True
             changed = (self._att.pop(raw, None) is not None) or changed
-            if raw.startswith("refresh_unmatched:") and (root := normalize_posix_path(raw.removeprefix("refresh_unmatched:"))):
+            if raw.startswith("refresh_unmatched:") and (
+                root := normalize_posix_path(raw.removeprefix("refresh_unmatched:"))
+            ):
                 self._ignored_roots.add(root)
                 changed = True
         if changed:
@@ -796,6 +832,7 @@ class StateStore:
             excess = max(0, len(self._att) - MAX_ATTENTION_ITEMS)
             for stale in sorted(self._att.values(), key=lambda x: x.created_at)[:excess]:
                 self._att.pop(stale.item_id, None)
+
         self._save_rt_after(_mut)
 
     def clear_attention(self, *item_ids: str) -> bool:
@@ -810,7 +847,9 @@ class StateStore:
             it = self._att.get(item_id.strip())
             return it.model_copy(deep=True) if it is not None else None
 
-    def list_attention(self, *, prefix: Optional[str] = None, exclude_prefixes: Sequence[str] = ()) -> list[AttentionItem]:
+    def list_attention(
+        self, *, prefix: Optional[str] = None, exclude_prefixes: Sequence[str] = ()
+    ) -> list[AttentionItem]:
         with self._lock:
             items = [
                 a.model_copy(deep=True)
@@ -878,8 +917,12 @@ class StateStore:
 
                 def _eff(a: RecentCleanupActivity) -> bool:
                     return bool(
-                        a.deleted_files or a.removed_torrents or a.kept_torrents or a.removed_dirs
-                        or a.deleted_history_count or any("已从 Plex 移除 STRM 版本" in n for n in a.kept_notes)
+                        a.deleted_files
+                        or a.removed_torrents
+                        or a.kept_torrents
+                        or a.removed_dirs
+                        or a.deleted_history_count
+                        or any("已从 Plex 移除 STRM 版本" in n for n in a.kept_notes)
                     )
 
                 cd = int(_eff(final) and not (existing and _eff(existing)))

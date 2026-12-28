@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from app.plugins.cirvel.plex_api import PlexApi, PlexServerEndpoint
+from app.plugins.cirvel.plex_api import PlexServerEndpoint
 from app.plugins.cirvel.schemas import PlexLibraryInfo, PlexServerStatus
 from app.schemas.system import MediaServerConf, ServiceInfo
 from tests.v3.cirvel._helpers import make_test_plex_api

@@ -57,9 +57,7 @@ _SAMPLE_MOVIE: dict[str, Any] = {
     ],
     "quotes": [
         {
-            "lines": [
-                "近未来的地球已不适合耕种。前宇航员库珀告别女儿，穿过土星旁的虫洞，为人类寻找新的家园。"
-            ],
+            "lines": ["近未来的地球已不适合耕种。前宇航员库珀告别女儿，穿过土星旁的虫洞，为人类寻找新的家园。"],
             "expandable": False,
         }
     ],
@@ -145,7 +143,9 @@ def _check_url(raw: Any, *, whitelist_only: bool) -> Optional[str]:
     if not host or p.username is not None or p.password is not None:
         return None
     if whitelist_only:
-        return url if (p.scheme.lower() == "https" and (host in _WHITELIST_HOSTS or host.endswith(".plex.tv"))) else None
+        return (
+            url if (p.scheme.lower() == "https" and (host in _WHITELIST_HOSTS or host.endswith(".plex.tv"))) else None
+        )
     return url if p.scheme.lower() in {"http", "https"} else None
 
 
@@ -161,7 +161,11 @@ def extract_card(payload: Mapping[str, Any]) -> Optional[Mapping[str, Any]]:
 
 def _notice_route(event_type: str, card: Mapping[str, Any]) -> Optional[str]:
     if event_type == "library.new":
-        return NOTICE_TYPE_INGEST_SUMMARY if str(card.get("kind") or "").strip().lower() == "summary" else NOTICE_TYPE_INGEST
+        return (
+            NOTICE_TYPE_INGEST_SUMMARY
+            if str(card.get("kind") or "").strip().lower() == "summary"
+            else NOTICE_TYPE_INGEST
+        )
     return {
         "media.play": NOTICE_TYPE_PLAY,
         "media.stop": NOTICE_TYPE_PLAY,
@@ -187,7 +191,7 @@ def card_to_notification(
     if not isinstance(card, Mapping) or not (title := str(card.get("title") or "").strip()):
         return None
     fields: list[NotificationField] = []
-    for r in (card.get("rows") if isinstance(card.get("rows"), list) else ()):
+    for r in card.get("rows") if isinstance(card.get("rows"), list) else ():
         if (
             isinstance(r, Mapping)
             and (lbl := str(r.get("label") or "").strip())
@@ -198,17 +202,17 @@ def card_to_notification(
     blocks: list[NotificationBlock] = []
     if subtitle := str(card.get("subtitle") or "").strip():
         blocks.append(NotificationBlock(title=None, text=subtitle))
-    for q in (card.get("quotes") if isinstance(card.get("quotes"), list) else ()):
+    for q in card.get("quotes") if isinstance(card.get("quotes"), list) else ():
         if not isinstance(q, Mapping):
             continue
         heading = str(q.get("heading") or "").strip() or None
         lines = [
-            ln
-            for x in (q.get("lines") if isinstance(q.get("lines"), list) else ())
-            if (ln := str(x or "").strip())
+            ln for x in (q.get("lines") if isinstance(q.get("lines"), list) else ()) if (ln := str(x or "").strip())
         ]
         if lines:
-            blocks.append(NotificationBlock(title=heading, text="\n".join(lines), collapsed=bool(q.get("expandable", False))))
+            blocks.append(
+                NotificationBlock(title=heading, text="\n".join(lines), collapsed=bool(q.get("expandable", False)))
+            )
         elif heading:
             blocks.append(NotificationBlock(title=None, text=heading))
     footer = str(card.get("footer") or "").strip() or (str(fallback_footer or "").strip() or None)
@@ -263,7 +267,11 @@ def build_card_activity(
             completed_at=completed_at,
         )
     qual = next(
-        (str(r.get("value") or "").strip() for r in rows if isinstance(r, Mapping) and str(r.get("label") or "").strip() == "画质"),
+        (
+            str(r.get("value") or "").strip()
+            for r in rows
+            if isinstance(r, Mapping) and str(r.get("label") or "").strip() == "画质"
+        ),
         "",
     )
     headings = [
@@ -276,7 +284,9 @@ def build_card_activity(
         None if is_sum else ("movie" if kind_raw == "movie" else ("tv" if kind_raw in {"episode", "season"} else None))
     )
     if is_sum and isinstance(extra, Mapping):
-        cnt = max(1, (parse_optional_int(extra.get("movie_count")) or 0) + (parse_optional_int(extra.get("show_count")) or 0))
+        cnt = max(
+            1, (parse_optional_int(extra.get("movie_count")) or 0) + (parse_optional_int(extra.get("show_count")) or 0)
+        )
     else:
         cnt = 1
     return RecentCleanupActivity(
@@ -406,7 +416,9 @@ class Notifier:
         mtype = MediaType.TV if raw_kind in {"episode", "season", "show"} else MediaType.MOVIE
         for itype in (MediaImageType.Backdrop, MediaImageType.Poster):
             try:
-                if url := _check_url(self._obtain_img(mediaid=tmdb_id, mtype=mtype, image_type=itype), whitelist_only=False):
+                if url := _check_url(
+                    self._obtain_img(mediaid=tmdb_id, mtype=mtype, image_type=itype), whitelist_only=False
+                ):
                     return url
             except Exception as exc:  # noqa: BLE001
                 logger.debug(f"Cirvel 补图失败：{exc}")
@@ -436,7 +448,9 @@ class Notifier:
                 extra = payload.get("Extra")
                 art_path = str(extra.get("art_path") or "").strip() if isinstance(extra, Mapping) else ""
                 raw_bytes = thumb_bytes or (
-                    self._plex_api.fetch_art_bytes(endpoint, art_path) if (art_path and endpoint and self._plex_api) else None
+                    self._plex_api.fetch_art_bytes(endpoint, art_path)
+                    if (art_path and endpoint and self._plex_api)
+                    else None
                 )
                 if raw_bytes:
                     td = self._temp_dir()

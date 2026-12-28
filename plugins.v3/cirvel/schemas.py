@@ -7,22 +7,37 @@ from typing import Any, Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field
 
 AttentionCategory = Literal[
-    "downloader_offline", "disk_offline", "torrent_active", "protected_tag",
-    "cloud_ambiguous", "cloud_rate_limit", "release_confirm", "release_unconfirmed",
-    "admin_required", "unsafe", "manual_check",
+    "downloader_offline",
+    "disk_offline",
+    "torrent_active",
+    "protected_tag",
+    "cloud_ambiguous",
+    "cloud_rate_limit",
+    "release_confirm",
+    "release_unconfirmed",
+    "admin_required",
+    "unsafe",
+    "manual_check",
 ]
 MediaTypeKind = Literal["movie", "tv"]
 PendingJobKind = Literal[
-    "plex_delete", "history_source_cleanup", "deferred_cross_seed",
-    "cloud_delete", "cloud_strm_remove", "keep_strm_finish",
-    "release_run", "release_phase2",
+    "plex_delete",
+    "history_source_cleanup",
+    "deferred_cross_seed",
+    "cloud_delete",
+    "cloud_strm_remove",
+    "keep_strm_finish",
+    "release_run",
+    "release_phase2",
 ]
+
 
 class IntegrationEventPart(BaseModel):
     model_config = ConfigDict(extra="ignore")
     path: str
     kind: str
     size: Optional[int] = None
+
 
 class IntegrationEventItem(BaseModel):
     model_config = ConfigDict(extra="ignore")
@@ -35,6 +50,7 @@ class IntegrationEventItem(BaseModel):
     guids: list[str] = Field(default_factory=list)
     library_id: Optional[str] = None
 
+
 class IntegrationEvent(BaseModel):
     model_config = ConfigDict(extra="ignore")
     event_id: str
@@ -45,12 +61,14 @@ class IntegrationEvent(BaseModel):
     deleted_parts: list[IntegrationEventPart] = Field(default_factory=list)
     remaining_parts: list[IntegrationEventPart] = Field(default_factory=list)
 
+
 class PlexLibraryInfo(BaseModel):
     id: str
     title: str
     type: str
     locations: list[str] = Field(default_factory=list)
     is_multi_root: bool = False
+
 
 class PlexServerStatus(BaseModel):
     name: str
@@ -61,10 +79,12 @@ class PlexServerStatus(BaseModel):
     libraries_synced_at: Optional[float] = None
     libraries_error: Optional[str] = None
 
+
 class DownloaderStatusItem(BaseModel):
     name: str
     type: str = ""
     online: bool = False
+
 
 class CirvelConnectionStatus(BaseModel):
     connected: bool = False
@@ -73,15 +93,18 @@ class CirvelConnectionStatus(BaseModel):
     last_server_name: Optional[str] = None
     plugin_key: str = ""
 
+
 class PendingCleanupStatus(BaseModel):
     mp_dir: str
     created_dirs: list[str] = Field(default_factory=list)
     recreated_at: float
     last_error: Optional[str] = None
 
+
 class DeleteSyncStatus(BaseModel):
     active: bool = False
     pending_cleanups: list[PendingCleanupStatus] = Field(default_factory=list)
+
 
 class PendingJob(BaseModel):
     """统一轻量幂等任务队列条目。"""
@@ -103,6 +126,7 @@ class PendingJob(BaseModel):
     group_key: Optional[str] = None
     payload: dict[str, Any] = Field(default_factory=dict)
 
+
 class AttentionItem(BaseModel):
     item_id: str
     title: str
@@ -114,6 +138,7 @@ class AttentionItem(BaseModel):
     retryable: bool = False
     created_at: float
 
+
 class CleanupFileRecord(BaseModel):
     name: str
     path: str
@@ -121,15 +146,19 @@ class CleanupFileRecord(BaseModel):
     size: Optional[int] = Field(default=None, ge=0)
     freed_size: int = Field(default=0, ge=0)
 
+
 class CleanupTorrentRecord(BaseModel):
     name: str
     downloader: str
     hash: str = ""
     reason: Optional[str] = None
 
+
 class RecentCleanupActivity(BaseModel):
     activity_id: str
-    kind: Literal["plex_delete", "history_source_cleanup", "cloud_delete", "release_local", "library_new", "server_alert"]
+    kind: Literal[
+        "plex_delete", "history_source_cleanup", "cloud_delete", "release_local", "library_new", "server_alert"
+    ]
     title: str
     year: Optional[int] = None
     media_type: Optional[MediaTypeKind] = None
@@ -148,8 +177,10 @@ class RecentCleanupActivity(BaseModel):
     freed_bytes: int = Field(default=0, ge=0)
     completed_at: float
 
+
 class CleanupTaskActionRequest(BaseModel):
     task_id: str
+
 
 class LinkedCleanupStatus(BaseModel):
     enabled: bool = False
@@ -157,6 +188,7 @@ class LinkedCleanupStatus(BaseModel):
     tasks: list[PendingJob] = Field(default_factory=list)
     attention_items: list[AttentionItem] = Field(default_factory=list)
     recent_activities: list[RecentCleanupActivity] = Field(default_factory=list)
+
 
 class CloudPathMapping(BaseModel):
     model_config = ConfigDict(extra="ignore")
@@ -167,10 +199,12 @@ class CloudPathMapping(BaseModel):
     cloud_prefix: str
     server_id: Optional[str] = None
 
+
 class CloudMappingsData(BaseModel):
     enabled: bool = False
     strm_remove_enabled: bool = False
     mappings: list[CloudPathMapping] = Field(default_factory=list)
+
 
 class PlexDirectoryCandidate(BaseModel):
     server_name: str
@@ -180,14 +214,17 @@ class PlexDirectoryCandidate(BaseModel):
     library_type: str
     path: str
 
+
 class CloudStorageInfo(BaseModel):
     id: str
     name: str
     type: str
 
+
 class CloudDirectoryCandidate(BaseModel):
     name: str
     path: str
+
 
 class CloudMappingCandidatesData(BaseModel):
     plex_roots: list[PlexDirectoryCandidate] = Field(default_factory=list)
@@ -197,12 +234,14 @@ class CloudMappingCandidatesData(BaseModel):
     cloud_dirs: list[CloudDirectoryCandidate] = Field(default_factory=list)
     cloud_error: Optional[str] = None
 
+
 class CloudMappingPreviewRequest(BaseModel):
     plex_prefix: str
     storage: str
     cloud_prefix: str
     server_id: Optional[str] = None
     sample_limit: int = Field(default=5, ge=1, le=20)
+
 
 class CloudMappingPreviewItem(BaseModel):
     plex_path: str
@@ -211,6 +250,7 @@ class CloudMappingPreviewItem(BaseModel):
     matched_path: Optional[str] = None
     matched_size: Optional[int] = None
     message: str
+
 
 class CloudMappingPreviewData(BaseModel):
     plex_prefix: str
@@ -221,6 +261,7 @@ class CloudMappingPreviewData(BaseModel):
     matched_count: int = Field(default=0, ge=0)
     items: list[CloudMappingPreviewItem] = Field(default_factory=list)
     plex_error: Optional[str] = None
+
 
 class ReleaseSmallConfirmItem(BaseModel):
     model_config = ConfigDict(extra="ignore")
@@ -242,6 +283,7 @@ class ReleaseSmallConfirmItem(BaseModel):
     reason: str
     created_at: float
 
+
 class ReleasePreviewGroup(BaseModel):
     group_id: str
     unit_key: str = ""
@@ -254,6 +296,7 @@ class ReleasePreviewGroup(BaseModel):
     seeding_days: Optional[float] = None
     torrent_names: list[str] = Field(default_factory=list)
     files: list[str] = Field(default_factory=list)
+
 
 class ReleasePreviewData(BaseModel):
     state: Literal["building", "ready"] = "ready"
@@ -269,17 +312,21 @@ class ReleasePreviewData(BaseModel):
     next_cursor: Optional[str] = None
     skipped_notes: list[str] = Field(default_factory=list)
 
+
 class ReleaseConfirmRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
     min_seeding_days: int = Field(ge=0, le=365)
     keep_local_unit_keys: list[str] = Field(default_factory=list)
 
+
 class ReleaseSmallDecisionRequest(BaseModel):
     group_id: str
     action: Literal["force_release", "keep_local"]
 
+
 class ReleaseRestoreKeptRequest(BaseModel):
     unit_keys: Optional[list[str]] = None
+
 
 class ReleaseLocalStatus(BaseModel):
     enabled: bool = False
@@ -290,14 +337,17 @@ class ReleaseLocalStatus(BaseModel):
     active_jobs: list[PendingJob] = Field(default_factory=list)
     small_confirm_items: list[ReleaseSmallConfirmItem] = Field(default_factory=list)
 
+
 class HostCompatStatus(BaseModel):
     history_deleted_supported: bool
     message: Optional[str] = None
+
 
 class TransferRefreshStatus(BaseModel):
     enabled: bool = True
     pending_count: int = Field(default=0, ge=0)
     attention_items: list[AttentionItem] = Field(default_factory=list)
+
 
 class SubscribeBackfillActivity(BaseModel):
     activity_id: str
@@ -311,9 +361,11 @@ class SubscribeBackfillActivity(BaseModel):
     summary: str
     completed_at: float
 
+
 class SubscribeBackfillStatus(BaseModel):
     enabled: bool = True
     recent_activities: list[SubscribeBackfillActivity] = Field(default_factory=list)
+
 
 class PlexMatchBackfillSummary(BaseModel):
     scanned_records: int = Field(default=0, ge=0)
@@ -325,15 +377,18 @@ class PlexMatchBackfillSummary(BaseModel):
     skipped_missing_dir: int = Field(default=0, ge=0)
     failed: int = Field(default=0, ge=0)
 
+
 class PlexMatchStatus(BaseModel):
     enabled: bool = False
     attention_items: list[AttentionItem] = Field(default_factory=list)
+
 
 class IngestNotifyStatus(BaseModel):
     enabled: bool = False
     play_enabled: bool = False
     delete_enabled: bool = False
     alert_enabled: bool = False
+
 
 class CirvelStatsStatus(BaseModel):
     week_added_titles: int = Field(default=0, ge=0)
@@ -342,6 +397,7 @@ class CirvelStatsStatus(BaseModel):
     total_freed_bytes: int = Field(default=0, ge=0)
     total_cleaned_count: int = Field(default=0, ge=0)
     since: float = Field(default=0.0, ge=0.0)
+
 
 class CirvelStatusData(BaseModel):
     plugin_version: str
