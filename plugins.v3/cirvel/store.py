@@ -858,7 +858,7 @@ class StateStore:
         merge_req = activity.activity_id.startswith("req:")
         merge_win = activity.activity_id.startswith(("hash:", "win:"))
         with self._lock:
-            if activity.activity_id.startswith(("ingest:", "alert:", "delcard:")) and any(
+            if activity.activity_id.startswith(("ingest:", "alert:")) and any(
                 i.activity_id == activity.activity_id for i in self._recent
             ):
                 return False

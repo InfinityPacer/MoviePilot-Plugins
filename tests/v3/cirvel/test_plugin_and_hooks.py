@@ -180,7 +180,10 @@ def test_server_alert_records_activity_even_when_notify_disabled() -> None:
 
 
 def test_deleted_card_notification_and_thumb_attachment(tmp_path) -> None:
-    """media.deleted 合并删除通知卡经 delete_notify_enabled 推送，支持 thumb 临时文件用完即删。"""
+    """media.deleted 合并删除通知卡经 delete_notify_enabled 推送，临时图保留供免打扰队列，过期图在 init/stop 清理。"""
+    import os
+    import time
+
     plugin, _, store, _ = make_plugin(lambda *a: (200, {}), ms_helper_factory=_ms_helper)
     plugin._notifier._temp_dir = lambda: tmp_path
     captured: list[dict[str, Any]] = []
@@ -191,7 +194,13 @@ def test_deleted_card_notification_and_thumb_attachment(tmp_path) -> None:
 
     plugin.post_message = _capture_msg
     key = "d" * 48
+    stale = tmp_path / "cirvel-notify-stale.jpg"
+    stale.write_bytes(b"\xff\xd8\xffOLD")
+    old_ts = time.time() - 25 * 3600.0
+    os.utime(stale, (old_ts, old_ts))
+
     plugin.init_plugin({"enabled": True, "plugin_key": key, "delete_notify_enabled": True})
+    assert not stale.exists(), "init_plugin 应清理超过 24h 的旧通知临时图"
 
     del_card = {
         "event": "media.deleted",
@@ -216,9 +225,17 @@ def test_deleted_card_notification_and_thumb_attachment(tmp_path) -> None:
     assert captured[0]["notice_type"] == "media_deleted"
     assert captured[0]["native_image"] is True
     assert captured[0]["file_exists_during_send"] is True
+    # 临时图不立即 unlink，兼容宿主免打扰异步队列；且字段标签无重名
+    saved_imgs = list(tmp_path.glob("cirvel-notify-*.jpg"))
+    assert len(saved_imgs) == 1
+    field_labels = [f.label for f in captured[0]["rich_content"].fields]
+    assert field_labels == ["删除"]
+    assert captured[0]["rich_content"].blocks[0].text == "张三删除了 1 部电影"
+    # 模拟超过 24h 后 stop_service 清理过期临时图
+    os.utime(saved_imgs[0], (old_ts, old_ts))
+    plugin.stop_service()
     assert list(tmp_path.glob("cirvel-notify-*.jpg")) == []
     assert set(store.keys()) <= {DATA_KEY_RUNTIME_STATE, DATA_KEY_ACTIVITY_LOG}
-    plugin.stop_service()
 
 
 def test_hook_dedup_storage_failure_503_and_history_deleted_independent_switches() -> None:

@@ -155,6 +155,7 @@ class Cirvel(_PluginBase):
             media_roots_provider=lambda: self._get_directory_roots()[0],
             exclude_words_provider=self._get_exclude_words,
             schedule_once=self._schedule_once,
+            release_enabled_provider=lambda: self._release.enabled,
             clock=self._clock,
         )
         self._cloud = CloudCleaner(
@@ -291,6 +292,7 @@ class Cirvel(_PluginBase):
 
         src = dict(config) if isinstance(config, dict) else {}
         self._store.load()
+        self._notifier.cleanup_temp_images()
         enabled = bool(src.get("enabled", True))
         try:
             min_days = max(0, min(365, int(src.get("release_local_min_days", DEFAULT_RELEASE_MIN_DAYS))))
@@ -382,6 +384,7 @@ class Cirvel(_PluginBase):
 
     def stop_service(self) -> None:
         self._delete_sync.stop()
+        self._notifier.cleanup_temp_images()
 
     def get_api(self) -> List[Dict[str, Any]]:
         admin = [Depends(require_admin)]
@@ -608,10 +611,25 @@ class Cirvel(_PluginBase):
         if not self.get_state():
             return host_schemas.Response(success=False, message="插件未启用，无法重试", data=self.get_status())
         tid = request.task_id.strip()
-        if tid in {"release_admin_required", "release_unsupported_server"}:
+        if tid in {
+            "release_admin_required",
+            "release_unsupported_server",
+            "release_unclaimed",
+            "release_secure_required",
+        }:
             self._get_servers(force_refresh=True)
-            self._store.clear_attention("release_admin_required", "release_unsupported_server")
-            self._schedule_once(JOB_ID_RELEASE_MANUAL, lambda: self._release.run_cycle(trigger="manual"), "重新核验并执行释放本地", 0.0)
+            self._store.clear_attention(
+                "release_admin_required",
+                "release_unsupported_server",
+                "release_unclaimed",
+                "release_secure_required",
+            )
+            self._schedule_once(
+                JOB_ID_RELEASE_MANUAL,
+                lambda: self._release.run_cycle(trigger="manual"),
+                "重新核验并执行释放本地",
+                0.0,
+            )
             return host_schemas.Response(success=True, message="已刷新 Plex 配置并安排重新核验", data=self.get_status())
         if (job := self._store.retry_job_now(tid)) is not None:
             is_rel = job.kind.startswith("release_")

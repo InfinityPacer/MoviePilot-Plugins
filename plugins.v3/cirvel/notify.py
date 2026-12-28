@@ -1,7 +1,8 @@
 """
 四类通知转发（入库、播放、删除、故障）与三级图片闭环。
 
-公网白名单 URL -> ChainBase.obtain_specific_image -> TEMP_PATH 短期临时文件（native_image=True 用完即删），
+公网白名单 URL -> ChainBase.obtain_specific_image -> TEMP_PATH 临时文件（native_image=True，
+按 24 小时 TTL 与最近 32 张上限延迟清理以兼容宿主免打扰异步队列），
 严禁 Base64 或带 X-Plex-Token 的 URL。
 """
 
@@ -9,6 +10,7 @@ from __future__ import annotations
 
 import os
 import secrets
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,7 +20,13 @@ from urllib.parse import urlsplit
 from app.schemas.types import MediaImageType, MediaType, MessageType
 from app.sdk.config import settings as host_settings
 from app.sdk.logging import logger
-from app.sdk.notification import NotificationBlock, NotificationContent, NotificationField, PluginNotificationSample, PluginNotificationType
+from app.sdk.notification import (
+    NotificationBlock,
+    NotificationContent,
+    NotificationField,
+    PluginNotificationSample,
+    PluginNotificationType,
+)
 
 from .plex_api import PlexApi, PlexServerEndpoint
 from .schemas import RecentCleanupActivity
@@ -30,45 +38,94 @@ NOTICE_TYPE_PLAY = "media_play"
 NOTICE_TYPE_DELETE = "media_deleted"
 NOTICE_TYPE_ALERT = "server_alert"
 
+_TEMP_IMAGE_PREFIX = "cirvel-notify-"
+_TEMP_IMAGE_SUFFIX = ".jpg"
+_TEMP_IMAGE_TTL_SECONDS = 24 * 3600.0
+_TEMP_IMAGE_MAX_COUNT = 32
 _WHITELIST_HOSTS = frozenset({"image.tmdb.org", "assets.fanart.tv", "plex.tv"})
 _SAMPLE_IMG = "https://image.tmdb.org/t/p/w1280/xJHokMbljvjADYdit5fK5VQsXEG.jpg"
 _SAMPLE_MOVIE: dict[str, Any] = {
-    "kind": "movie", "image_url": _SAMPLE_IMG, "title": "星际穿越 (2014)", "subtitle": "新增科幻电影 · 评分 8.5 · 2 小时 49 分",
-    "rows": [{"label": "画质", "value": "4K · 杜比视界 · HEVC"}, {"label": "音轨", "value": "国语 · 英语 Atmos"}, {"label": "字幕", "value": "简体中文"}, {"label": "文件", "value": "62.4 GB · 本地 + STRM"}],
-    "quotes": [{"lines": ["近未来的地球已不适合耕种。前宇航员库珀告别女儿，穿过土星旁的虫洞，为人类寻找新的家园。"], "expandable": False}],
+    "kind": "movie",
+    "image_url": _SAMPLE_IMG,
+    "title": "星际穿越 (2014)",
+    "subtitle": "新增科幻电影 · 评分 8.5 · 2 小时 49 分",
+    "rows": [
+        {"label": "画质", "value": "4K · 杜比视界 · HEVC"},
+        {"label": "音轨", "value": "国语 · 英语 Atmos"},
+        {"label": "字幕", "value": "简体中文"},
+        {"label": "文件", "value": "62.4 GB · 本地 + STRM"},
+    ],
+    "quotes": [
+        {
+            "lines": [
+                "近未来的地球已不适合耕种。前宇航员库珀告别女儿，穿过土星旁的虫洞，为人类寻找新的家园。"
+            ],
+            "expandable": False,
+        }
+    ],
     "footer": "客厅 Plex",
 }
-_SPECS: tuple[tuple[str, str, str, str, dict[str, Any]], ...] = (
-    (NOTICE_TYPE_INGEST, "入库", "入库通知", "电影或剧集入库就绪时发送，同一季多集自动合并", _SAMPLE_MOVIE),
+_SPECS: tuple[tuple[str, str, str, dict[str, Any]], ...] = (
+    (NOTICE_TYPE_INGEST, "入库通知", "电影或剧集入库就绪时发送，同一季多集自动合并", _SAMPLE_MOVIE),
     (
-        NOTICE_TYPE_INGEST_SUMMARY, "入库", "大批入库汇总", "一次入库大量影视时合并发送汇总",
+        NOTICE_TYPE_INGEST_SUMMARY,
+        "大批入库汇总",
+        "一次入库大量影视时合并发送汇总",
         {
-            "kind": "summary", "image_url": _SAMPLE_IMG, "title": "新增 126 部影视", "rows": [],
+            "kind": "summary",
+            "image_url": _SAMPLE_IMG,
+            "title": "新增 126 部影视",
+            "rows": [],
             "quotes": [{"heading": "电影 84 部", "lines": ["星际穿越 · 千与千寻 等"], "expandable": False}],
             "footer": "客厅 Plex",
         },
     ),
     (
-        NOTICE_TYPE_PLAY, "播放", "播放通知", "成员开始或停止播放时发送",
+        NOTICE_TYPE_PLAY,
+        "播放通知",
+        "成员开始或停止播放时发送",
         {
-            "kind": "play", "image_url": _SAMPLE_IMG, "title": "星际穿越 (2014)", "subtitle": "小明开始播放",
-            "rows": [{"label": "方式", "value": "直接播放 · 4K"}, {"label": "位置", "value": "上海"}],
-            "quotes": [], "footer": "客厅 Plex",
+            "kind": "play",
+            "image_url": _SAMPLE_IMG,
+            "title": "小明正在看《星际穿越》",
+            "subtitle": "从第 15 分钟接着看",
+            "rows": [
+                {"label": "设备", "value": "Apple TV · Infuse"},
+                {"label": "位置", "value": "上海"},
+                {"label": "播放", "value": "直接播放 · 4K"},
+            ],
+            "quotes": [],
+            "footer": "客厅 Plex",
         },
     ),
     (
-        NOTICE_TYPE_DELETE, "删除", "删除通知", "Plex 删片或释放本地完成后发送汇总通知",
+        NOTICE_TYPE_DELETE,
+        "删除通知",
+        "Plex 删片或释放本地完成后发送汇总通知",
         {
-            "kind": "deleted", "image_url": _SAMPLE_IMG, "title": "星际穿越 (2014)", "subtitle": "已从媒体库删除",
-            "rows": [{"label": "删除", "value": "1 部电影 · 62.4 GB"}, {"label": "保留", "value": "STRM 版本"}],
-            "quotes": [], "footer": "客厅 Plex",
+            "kind": "deleted",
+            "image_url": _SAMPLE_IMG,
+            "title": "影片已删除",
+            "subtitle": "已删除《星际穿越》",
+            "rows": [
+                {"label": "删除", "value": "本地版本"},
+                {"label": "保留", "value": "STRM 版本"},
+            ],
+            "quotes": [],
+            "footer": "客厅 Plex",
         },
     ),
     (
-        NOTICE_TYPE_ALERT, "故障", "故障提醒", "网盘限流暂停或媒体库目录不可用时发送",
+        NOTICE_TYPE_ALERT,
+        "故障提醒",
+        "网盘限流暂停或媒体库目录不可用时发送",
         {
-            "kind": "cloud_pause", "title": "网盘触发限流", "subtitle": "已暂停播放，预计 18:30 恢复",
-            "rows": [{"label": "建议", "value": "稍等自动恢复"}], "quotes": [], "footer": "客厅 Plex",
+            "kind": "cloud_pause",
+            "title": "网盘暂时拒绝访问",
+            "subtitle": "后台读取暂停到 18:30，播放不受影响",
+            "rows": [],
+            "quotes": [{"lines": ["短时间内请求太多时会这样，一般会自己恢复。"], "expandable": False}],
+            "footer": "客厅 Plex",
         },
     ),
 )
@@ -102,10 +159,15 @@ def extract_card(payload: Mapping[str, Any]) -> Optional[Mapping[str, Any]]:
     return card if isinstance(card, Mapping) and str(card.get("title") or "").strip() else None
 
 
-def _notice_route(event_type: str, card: Mapping[str, Any]) -> Optional[tuple[str, str]]:
+def _notice_route(event_type: str, card: Mapping[str, Any]) -> Optional[str]:
     if event_type == "library.new":
-        return (NOTICE_TYPE_INGEST_SUMMARY if str(card.get("kind") or "").strip().lower() == "summary" else NOTICE_TYPE_INGEST), "入库"
-    return {"media.play": (NOTICE_TYPE_PLAY, "播放"), "media.stop": (NOTICE_TYPE_PLAY, "播放"), "media.deleted": (NOTICE_TYPE_DELETE, "删除"), "server.alert": (NOTICE_TYPE_ALERT, "故障")}.get(event_type)
+        return NOTICE_TYPE_INGEST_SUMMARY if str(card.get("kind") or "").strip().lower() == "summary" else NOTICE_TYPE_INGEST
+    return {
+        "media.play": NOTICE_TYPE_PLAY,
+        "media.stop": NOTICE_TYPE_PLAY,
+        "media.deleted": NOTICE_TYPE_DELETE,
+        "server.alert": NOTICE_TYPE_ALERT,
+    }.get(event_type)
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,25 +178,46 @@ class PreparedNotification:
     content: NotificationContent
 
 
-def card_to_notification(card: Mapping[str, Any], *, notice_type: str, subtitle_label: str = "入库", fallback_footer: Optional[str] = None) -> Optional[PreparedNotification]:
+def card_to_notification(
+    card: Mapping[str, Any],
+    *,
+    notice_type: str,
+    fallback_footer: Optional[str] = None,
+) -> Optional[PreparedNotification]:
     if not isinstance(card, Mapping) or not (title := str(card.get("title") or "").strip()):
         return None
-    fields = [NotificationField(label=subtitle_label, value=s, full_width=True)] if (s := str(card.get("subtitle") or "").strip()) else []
+    fields: list[NotificationField] = []
     for r in (card.get("rows") if isinstance(card.get("rows"), list) else ()):
-        if isinstance(r, Mapping) and (lbl := str(r.get("label") or "").strip()) and (val := str(r.get("value") or "").strip()):
+        if (
+            isinstance(r, Mapping)
+            and (lbl := str(r.get("label") or "").strip())
+            and (val := str(r.get("value") or "").strip())
+        ):
             fields.append(NotificationField(label=lbl, value=val, full_width=True))
-    blocks = []
-    for q in card.get("quotes") if isinstance(card.get("quotes"), list) else ():
+    # 副标题作为首段正文块呈现，避免与 NotifyCard.rows 中的「播放」「删除」等字段标签重名
+    blocks: list[NotificationBlock] = []
+    if subtitle := str(card.get("subtitle") or "").strip():
+        blocks.append(NotificationBlock(title=None, text=subtitle))
+    for q in (card.get("quotes") if isinstance(card.get("quotes"), list) else ()):
         if not isinstance(q, Mapping):
             continue
         heading = str(q.get("heading") or "").strip() or None
-        lines = [ln for x in (q.get("lines") if isinstance(q.get("lines"), list) else ()) if (ln := str(x or "").strip())]
+        lines = [
+            ln
+            for x in (q.get("lines") if isinstance(q.get("lines"), list) else ())
+            if (ln := str(x or "").strip())
+        ]
         if lines:
             blocks.append(NotificationBlock(title=heading, text="\n".join(lines), collapsed=bool(q.get("expandable", False))))
         elif heading:
             blocks.append(NotificationBlock(title=None, text=heading))
     footer = str(card.get("footer") or "").strip() or (str(fallback_footer or "").strip() or None)
-    return PreparedNotification(notice_type, title, safe_whitelisted_image_url(card.get("image_url")), NotificationContent(title=title, fields=fields, blocks=blocks, footer=footer))
+    return PreparedNotification(
+        notice_type,
+        title,
+        safe_whitelisted_image_url(card.get("image_url")),
+        NotificationContent(title=title, fields=fields, blocks=blocks, footer=footer),
+    )
 
 
 def extract_library_new_stat_key(payload: Mapping[str, Any]) -> Optional[str]:
@@ -146,19 +229,25 @@ def extract_library_new_stat_key(payload: Mapping[str, Any]) -> Optional[str]:
         t, y = split_title_year(str(meta.get("title") or card.get("title") or ""), parse_optional_int(meta.get("year")))
         return f"movie:{t.casefold()}:{y or ''}" if t else None
     if kind in {"episode", "season", "show"}:
-        t, y = split_title_year(str(meta.get("grandparentTitle") or meta.get("title") or card.get("title") or ""), parse_optional_int(meta.get("year")))
+        raw_t = str(meta.get("grandparentTitle") or meta.get("title") or card.get("title") or "")
+        t, y = split_title_year(raw_t, parse_optional_int(meta.get("year")))
         s = parse_optional_int(extra.get("season") if extra.get("season") is not None else meta.get("parentIndex"))
         return f"show:{t.casefold()}:{y or ''}:{'' if s is None else s}" if t else None
     return None
 
 
 def build_card_activity(
-    card: Mapping[str, Any], *, event_id: str, completed_at: float,
+    card: Mapping[str, Any],
+    *,
+    event_id: str,
+    completed_at: float,
     kind: Literal["library_new", "server_alert"] = "library_new",
-    extra: Optional[Mapping[str, Any]] = None, year: Optional[int] = None,
+    extra: Optional[Mapping[str, Any]] = None,
+    year: Optional[int] = None,
 ) -> RecentCleanupActivity:
     is_alert = kind == "server_alert"
-    clean_title, act_year = split_title_year(str(card.get("title") or "").strip() or ("服务故障" if is_alert else "新入库"), year)
+    raw_title = str(card.get("title") or "").strip() or ("服务故障" if is_alert else "新入库")
+    clean_title, act_year = split_title_year(raw_title, year)
     kind_raw = str(card.get("kind") or "").strip().lower()
     is_sum = (not is_alert) and kind_raw == "summary"
     sub = str(card.get("subtitle") or "").strip()
@@ -166,15 +255,20 @@ def build_card_activity(
     if is_alert:
         vals = [v for r in rows if isinstance(r, Mapping) and (v := str(r.get("value") or "").strip())]
         return RecentCleanupActivity(
-            activity_id=f"alert:{event_id}", kind="server_alert", title=clean_title, year=act_year,
-            summary=sub or ("，".join(vals[:2]) if vals else "收到故障提醒"), completed_at=completed_at,
+            activity_id=f"alert:{event_id}",
+            kind="server_alert",
+            title=clean_title,
+            year=act_year,
+            summary=sub or ("，".join(vals[:2]) if vals else "收到故障提醒"),
+            completed_at=completed_at,
         )
     qual = next(
         (str(r.get("value") or "").strip() for r in rows if isinstance(r, Mapping) and str(r.get("label") or "").strip() == "画质"),
         "",
     )
     headings = [
-        h for q in (card.get("quotes") if isinstance(card.get("quotes"), list) else ())
+        h
+        for q in (card.get("quotes") if isinstance(card.get("quotes"), list) else ())
         if isinstance(q, Mapping) and (h := str(q.get("heading") or "").strip())
     ]
     base = sub or ("，".join(headings) or "已入库")
@@ -186,22 +280,36 @@ def build_card_activity(
     else:
         cnt = 1
     return RecentCleanupActivity(
-        activity_id=f"ingest:{event_id}", kind="library_new", title=clean_title,
-        year=None if is_sum else act_year, media_type=mtype,
+        activity_id=f"ingest:{event_id}",
+        kind="library_new",
+        title=clean_title,
+        year=None if is_sum else act_year,
+        media_type=mtype,
         backdrop=None if is_sum else safe_whitelisted_image_url(card.get("image_url")),
-        item_count=cnt, summary=f"{base}（{qual}）" if qual else base, completed_at=completed_at,
+        item_count=cnt,
+        summary=f"{base}（{qual}）" if qual else base,
+        completed_at=completed_at,
     )
 
 
 def build_plugin_notification_types() -> list[PluginNotificationType]:
     out = []
-    for ntype, sub_lbl, name, desc, sample in _SPECS:
-        prep = card_to_notification(sample, notice_type=ntype, subtitle_label=sub_lbl)
+    for ntype, name, desc, sample in _SPECS:
+        prep = card_to_notification(sample, notice_type=ntype)
         assert prep is not None
-        out.append(PluginNotificationType(
-            type=ntype, name=name, description=desc,
-            sample=PluginNotificationSample(title=prep.title, text=prep.content.plain_text(), image=prep.image, content=prep.content),
-        ))
+        out.append(
+            PluginNotificationType(
+                type=ntype,
+                name=name,
+                description=desc,
+                sample=PluginNotificationSample(
+                    title=prep.title,
+                    text=prep.content.plain_text(),
+                    image=prep.image,
+                    content=prep.content,
+                ),
+            )
+        )
     return out
 
 
@@ -209,7 +317,9 @@ class Notifier:
     """四类通知发送器与三级图片闭环。"""
 
     def __init__(
-        self, *, post_message_fn: Callable[..., Any],
+        self,
+        *,
+        post_message_fn: Callable[..., Any],
         obtain_specific_image_fn: Optional[Callable[..., Optional[str]]] = None,
         plex_api: Optional[PlexApi] = None,
         temp_dir_provider: Callable[[], Path] = lambda: Path(host_settings.TEMP_PATH),
@@ -238,6 +348,52 @@ class Notifier:
             "server.alert": self.alert_enabled,
         }.get(event_type, False)
 
+    def cleanup_temp_images(self, *, keep_path: Optional[Path] = None) -> int:
+        """按 24 小时 TTL 与最近 32 张上限清理 TEMP_PATH 下的通知临时图，兼容免打扰异步队列。"""
+        td = self._temp_dir()
+        if not td.is_dir():
+            return 0
+        now = time.time()
+        keep_name = keep_path.name if keep_path is not None else None
+        entries: list[tuple[float, Path]] = []
+        removed = 0
+        try:
+            candidates = list(td.glob(f"{_TEMP_IMAGE_PREFIX}*{_TEMP_IMAGE_SUFFIX}"))
+        except OSError:
+            return 0
+        for path in candidates:
+            try:
+                st = path.stat()
+            except OSError:
+                continue
+            if keep_name and path.name == keep_name:
+                entries.append((st.st_mtime, path))
+                continue
+            if (now - st.st_mtime) > _TEMP_IMAGE_TTL_SECONDS:
+                try:
+                    os.unlink(path)
+                    removed += 1
+                except OSError:
+                    pass
+            else:
+                entries.append((st.st_mtime, path))
+        if len(entries) > _TEMP_IMAGE_MAX_COUNT:
+            entries.sort(key=lambda item: (item[0], item[1].name))
+            excess = len(entries) - _TEMP_IMAGE_MAX_COUNT
+            pruned = 0
+            for _mtime, path in entries:
+                if pruned >= excess:
+                    break
+                if keep_name and path.name == keep_name:
+                    continue
+                try:
+                    os.unlink(path)
+                    removed += 1
+                    pruned += 1
+                except OSError:
+                    pass
+        return removed
+
     def _obtain_from_guids(self, payload: Mapping[str, Any], card: Mapping[str, Any]) -> Optional[str]:
         if self._obtain_img is None:
             return None
@@ -246,7 +402,8 @@ class Notifier:
         tmdb_id = parse_plex_guids(extra.get("guids"))[0] or parse_plex_guids(meta.get("Guid"))[0]
         if tmdb_id is None:
             return None
-        mtype = MediaType.TV if str(card.get("kind") or extra.get("kind") or meta.get("type") or "").strip().lower() in {"episode", "season", "show"} else MediaType.MOVIE
+        raw_kind = str(card.get("kind") or extra.get("kind") or meta.get("type") or "").strip().lower()
+        mtype = MediaType.TV if raw_kind in {"episode", "season", "show"} else MediaType.MOVIE
         for itype in (MediaImageType.Backdrop, MediaImageType.Poster):
             try:
                 if url := _check_url(self._obtain_img(mediaid=tmdb_id, mtype=mtype, image_type=itype), whitelist_only=False):
@@ -256,51 +413,90 @@ class Notifier:
         return None
 
     def deliver_card(
-        self, event_type: str, payload: Mapping[str, Any], *, fallback_server: Optional[str] = None,
-        thumb_bytes: Optional[bytes] = None, endpoint: Optional[PlexServerEndpoint] = None,
+        self,
+        event_type: str,
+        payload: Mapping[str, Any],
+        *,
+        fallback_server: Optional[str] = None,
+        thumb_bytes: Optional[bytes] = None,
+        endpoint: Optional[PlexServerEndpoint] = None,
     ) -> bool:
-        if not self.is_event_enabled(event_type) or (card := extract_card(payload)) is None or (route := _notice_route(event_type, card)) is None:
+        if (
+            not self.is_event_enabled(event_type)
+            or (card := extract_card(payload)) is None
+            or (notice_type := _notice_route(event_type, card)) is None
+        ):
             return False
-        if (prep := card_to_notification(card, notice_type=route[0], subtitle_label=route[1], fallback_footer=fallback_server)) is None:
+        if (prep := card_to_notification(card, notice_type=notice_type, fallback_footer=fallback_server)) is None:
             return False
         img_url = prep.image or (self._obtain_from_guids(payload, card) if event_type != "server.alert" else None)
-        temp_file, native_image, send_img = None, False, img_url
+        native_image, send_img = False, img_url
         try:
             if not send_img and event_type != "server.alert":
-                art_path = str((payload.get("Extra") or {}).get("art_path") or "").strip() if isinstance(payload.get("Extra"), Mapping) else ""
-                raw_bytes = thumb_bytes or (self._plex_api.fetch_art_bytes(endpoint, art_path) if (art_path and endpoint and self._plex_api) else None)
+                extra = payload.get("Extra")
+                art_path = str(extra.get("art_path") or "").strip() if isinstance(extra, Mapping) else ""
+                raw_bytes = thumb_bytes or (
+                    self._plex_api.fetch_art_bytes(endpoint, art_path) if (art_path and endpoint and self._plex_api) else None
+                )
                 if raw_bytes:
                     td = self._temp_dir()
                     td.mkdir(parents=True, exist_ok=True)
-                    temp_file = td / f"cirvel-notify-{secrets.token_hex(8)}.jpg"
+                    temp_file = td / f"{_TEMP_IMAGE_PREFIX}{secrets.token_hex(8)}{_TEMP_IMAGE_SUFFIX}"
                     temp_file.write_bytes(raw_bytes)
+                    self.cleanup_temp_images(keep_path=temp_file)
                     send_img, native_image = str(temp_file), True
-            self._post_message_fn(mtype=MessageType.MediaServer, title=prep.title, image=send_img, native_image=native_image, rich_content=prep.content, notice_type=prep.notice_type)
+            self._post_message_fn(
+                mtype=MessageType.MediaServer,
+                title=prep.title,
+                image=send_img,
+                native_image=native_image,
+                rich_content=prep.content,
+                notice_type=prep.notice_type,
+            )
             return True
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"Cirvel 发送通知「{prep.title}」失败：{exc}")
             return False
-        finally:
-            if temp_file is not None:
-                try:
-                    os.unlink(temp_file)
-                except OSError:
-                    pass
 
-    def send_release_summary(self, *, titles: list[str], file_count: int, freed_bytes: int, server_name: Optional[str] = None, poster: Optional[str] = None) -> bool:
+    def send_release_summary(
+        self,
+        *,
+        titles: list[str],
+        file_count: int,
+        freed_bytes: int,
+        server_name: Optional[str] = None,
+        poster: Optional[str] = None,
+    ) -> bool:
         if not self.delete_enabled or file_count <= 0:
             return False
         card = {
-            "kind": "deleted", "image_url": poster, "title": titles[0] if len(titles) == 1 else f"已释放 {len(titles)} 部本地影视",
+            "kind": "deleted",
+            "image_url": poster,
+            "title": titles[0] if len(titles) == 1 else f"已释放 {len(titles)} 部本地影视",
             "subtitle": f"释放 {file_count} 个本地文件，腾出 {format_size(freed_bytes)}",
-            "rows": [{"label": "释放", "value": f"{file_count} 个本地文件 · {format_size(freed_bytes)}"}, {"label": "保留", "value": "网盘 STRM 版本"}],
-            "quotes": [{"lines": [" · ".join(titles[:5]) + (" 等" if len(titles) > 5 else "")], "expandable": False}] if len(titles) > 1 else [],
+            "rows": [
+                {"label": "释放", "value": f"{file_count} 个本地文件 · {format_size(freed_bytes)}"},
+                {"label": "保留", "value": "网盘 STRM 版本"},
+            ],
+            "quotes": (
+                [{"lines": [" · ".join(titles[:5]) + (" 等" if len(titles) > 5 else "")], "expandable": False}]
+                if len(titles) > 1
+                else []
+            ),
             "footer": server_name or "Cirvel",
         }
         return self.deliver_card("media.deleted", {"Extra": {"card": card}}, fallback_server=server_name)
 
     def send_test(self, *, server_name: Optional[str] = None) -> str:
-        prep = card_to_notification({**_SAMPLE_MOVIE, "footer": (server_name or "").strip() or _SAMPLE_MOVIE["footer"]}, notice_type=NOTICE_TYPE_INGEST)
+        sample = {**_SAMPLE_MOVIE, "footer": (server_name or "").strip() or _SAMPLE_MOVIE["footer"]}
+        prep = card_to_notification(sample, notice_type=NOTICE_TYPE_INGEST)
         assert prep is not None
-        self._post_message_fn(mtype=MessageType.MediaServer, title=prep.title, image=prep.image, native_image=False, rich_content=prep.content, notice_type=prep.notice_type)
+        self._post_message_fn(
+            mtype=MessageType.MediaServer,
+            title=prep.title,
+            image=prep.image,
+            native_image=False,
+            rich_content=prep.content,
+            notice_type=prep.notice_type,
+        )
         return prep.title
