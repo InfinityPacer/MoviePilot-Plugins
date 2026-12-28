@@ -43,7 +43,6 @@ DEFAULT_RELEASE_MIN_DAYS = 7
 MAX_SEEN_HOOKS = 512
 MAX_LOG_ITEMS = 100
 MAX_ATTENTION_ITEMS = 100
-MAX_RETRY_UNITS = 2000
 STATS_WINDOW_DAYS = 7
 STATS_RETENTION_DAYS = 30
 _HIST_MERGE_WIN = 300.0
@@ -456,9 +455,6 @@ def _default_release_state() -> dict[str, Any]:
         "confirmed_min_days": None,
         "kept_unit_keys": [],
         "small_confirms": {},
-        "scan_cursor": None,
-        "retry_units": {},
-        "last_full_reset_at": 0.0,
     }
 
 
@@ -555,25 +551,6 @@ class StateStore:
         rl["kept_unit_keys"] = list(dict.fromkeys(str(k) for k in (src.get("kept_unit_keys") or ()) if isinstance(k, str) and k))
         if isinstance(src.get("small_confirms"), dict):
             rl["small_confirms"] = {str(k): v for k, v in src["small_confirms"].items() if isinstance(v, dict)}
-        cur = src.get("scan_cursor")
-        if isinstance(cur, dict) and isinstance(cur.get("date"), str) and isinstance(cur.get("id"), int):
-            rl["scan_cursor"] = {"date": cur["date"], "id": int(cur["id"])}
-        lfr = src.get("last_full_reset_at")
-        if isinstance(lfr, (int, float)) and not isinstance(lfr, bool) and lfr >= 0:
-            rl["last_full_reset_at"] = float(lfr)
-        if isinstance(src.get("retry_units"), dict):
-            ru: dict[str, dict[str, str]] = {}
-            for k, v in src["retry_units"].items():
-                if len(ru) >= MAX_RETRY_UNITS:
-                    break
-                if isinstance(v, dict) and isinstance(v.get("retry_at"), str):
-                    entry = {"retry_at": v["retry_at"], "reason": str(v.get("reason") or "")}
-                    if v.get("media_id"):
-                        entry["media_id"] = str(v["media_id"])
-                    if v.get("title"):
-                        entry["title"] = str(v["title"])
-                    ru[str(k)] = entry
-            rl["retry_units"] = ru
         return rl
 
     def _load_activity_locked(self, al: dict[str, Any], now: float) -> None:
@@ -605,8 +582,6 @@ class StateStore:
             **self._release,
             "kept_unit_keys": list(self._release["kept_unit_keys"]),
             "small_confirms": dict(self._release["small_confirms"]),
-            "scan_cursor": dict(self._release["scan_cursor"]) if self._release["scan_cursor"] else None,
-            "retry_units": {k: dict(v) for k, v in self._release["retry_units"].items()},
         }
 
     def save_runtime_state(self) -> None:
@@ -783,12 +758,26 @@ class StateStore:
         return updated
 
     def ignore_job_or_attention(self, task_id: str) -> bool:
-        raw, tid, changed = task_id.strip(), task_id.strip().removeprefix("task:"), False
+        raw = task_id.strip()
+        tid = raw.removeprefix("task:")
+        changed = False
         with self._lock:
             if (target := self._jobs.get(tid)) is not None:
+                # 已进入 release_phase2 的收尾任务不允许直接忽略，避免孤立源文件与下载器种子
+                if target.kind == "release_phase2":
+                    return False
                 matching = [
-                    k for k, v in self._jobs.items()
-                    if k == tid or (target.group_key and v.group_key == target.group_key and v.last_reason == target.last_reason)
+                    k
+                    for k, v in self._jobs.items()
+                    if v.kind != "release_phase2"
+                    and (
+                        k == tid
+                        or (
+                            target.group_key
+                            and v.group_key == target.group_key
+                            and v.last_reason == target.last_reason
+                        )
+                    )
                 ]
                 for jid in matching:
                     self._jobs.pop(jid, None)
@@ -837,16 +826,6 @@ class StateStore:
 
     def update_release_state(self, mutator: Callable[[dict[str, Any]], Any]) -> Any:
         return self._save_rt_after(lambda: mutator(self._release))
-
-    def pop_release_retry_unit(self, key: str) -> bool:
-        """仅当 retry_units 中实际存在该键时才移除并写盘，避免空删写放大。"""
-        with self._lock:
-            ru = self._release.get("retry_units")
-            if not isinstance(ru, dict) or key not in ru:
-                return False
-            ru.pop(key, None)
-        self.save_runtime_state()
-        return True
 
     def is_root_ignored(self, root: str) -> bool:
         with self._lock:

@@ -400,7 +400,7 @@ class PlexApi:
         season: Optional[int] = None, episode: Optional[int] = None, filename_stem: Optional[str] = None,
         section_ids: Optional[Sequence[str]] = None,
     ) -> list[PlexMediaItemInfo]:
-        """多版本作品点查：MediaServerItem 索引快路 -> title= -> guid=。"""
+        """多版本作品点查：MediaServerItem 索引快路 -> 单库优先 guid=，未命中或无 guid 再回退 title=/filename_stem=。"""
         wanted = list(dict.fromkeys([
             *(g.strip().lower() for g in guids if isinstance(g, str) and g.strip()),
             *([g] if (g := _source_to_guid(media_source, media_id)) else []),
@@ -437,33 +437,72 @@ class PlexApi:
                     _add_show(lib.id, str(cached.item_id), tuple(wanted))
 
         ptype = 1 if media_type == "movie" else 2
-        terms = list(dict.fromkeys(t.strip() for t in (title, original_title, filename_stem) if isinstance(t, str) and t.strip()))
+        terms = list(
+            dict.fromkeys(
+                t.strip()
+                for t in (title, original_title, filename_stem)
+                if isinstance(t, str) and t.strip()
+            )
+        )
+
+        def _consume_raw(lib: PlexLibraryInfo, raw_meta: Sequence[dict[str, Any]]) -> bool:
+            matched_any = False
+            for raw in raw_meta:
+                if raw.get("deletedAt") or not (rk := str(raw.get("ratingKey") or "").strip()):
+                    continue
+                ig = _canonical_guids(raw.get("Guid"))
+                if not guids_compatible(ig, wanted):
+                    continue
+                if not wanted and year and _is_int(raw.get("year")) and int(raw["year"]) != year:
+                    continue
+                if media_type == "movie":
+                    extracted = self._extract_items([raw], section_id=lib.id, section_type="movie")
+                    for info in extracted:
+                        found[(lib.id, info.rating_key)] = info
+                    if extracted:
+                        matched_any = True
+                else:
+                    _add_show(lib.id, rk, ig)
+                    matched_any = True
+            return matched_any
+
         with self._http_scope(use_session=True) as http:
             for lib in cand_libs:
-                qs: list[dict[str, Any]] = []
-                for t in terms:
-                    q: dict[str, Any] = {"type": ptype, "title": t, "includeGuids": 1, "X-Plex-Container-Start": 0, "X-Plex-Container-Size": 50}
+                lib_hit = False
+                if wanted:
+                    for g in wanted:
+                        q_guid: dict[str, Any] = {
+                            "type": ptype,
+                            "guid": g,
+                            "includeGuids": 1,
+                            "X-Plex-Container-Start": 0,
+                            "X-Plex-Container-Size": 50,
+                        }
+                        try:
+                            _, raw_meta = self._query_section_once(ep, lib.id, q_guid, "作品点查", http)
+                        except PlexClientError:
+                            continue
+                        if _consume_raw(lib, raw_meta):
+                            lib_hit = True
+                            break
+                if lib_hit:
+                    continue
+                for term in terms:
+                    q_term: dict[str, Any] = {
+                        "type": ptype,
+                        "title": term,
+                        "includeGuids": 1,
+                        "X-Plex-Container-Start": 0,
+                        "X-Plex-Container-Size": 50,
+                    }
                     if year and not wanted:
-                        q["year"] = year
-                    qs.append(q)
-                for g in wanted:
-                    qs.append({"type": ptype, "guid": g, "includeGuids": 1, "X-Plex-Container-Start": 0, "X-Plex-Container-Size": 50})
-                for q in qs:
+                        q_term["year"] = year
                     try:
-                        _, raw_meta = self._query_section_once(ep, lib.id, q, "作品点查", http)
+                        _, raw_meta = self._query_section_once(ep, lib.id, q_term, "作品点查", http)
                     except PlexClientError:
                         continue
-                    for raw in raw_meta:
-                        if raw.get("deletedAt") or not (rk := str(raw.get("ratingKey") or "").strip()):
-                            continue
-                        ig = _canonical_guids(raw.get("Guid"))
-                        if not guids_compatible(ig, wanted) or (not wanted and year and _is_int(raw.get("year")) and int(raw["year"]) != year):
-                            continue
-                        if media_type == "movie":
-                            for info in self._extract_items([raw], section_id=lib.id, section_type="movie"):
-                                found[(lib.id, info.rating_key)] = info
-                        else:
-                            _add_show(lib.id, rk, ig)
+                    if _consume_raw(lib, raw_meta):
+                        break
         return list(found.values())
 
     def fetch_section_recent_parts(self, ep: PlexServerEndpoint, section_id: str, section_type: str, *, limit: int = 100) -> tuple[list[PlexPartInfo], bool]:

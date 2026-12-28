@@ -12,7 +12,7 @@ from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any, Optional
 
-from sqlalchemy import Boolean, Integer, JSON, String, column, func, or_, select, table, tuple_
+from sqlalchemy import Boolean, Integer, JSON, String, and_, column, or_, select, table, tuple_
 
 from app.db.oper.downloadhistory import DownloadHistoryOper
 from app.db.oper.transferhistory import TransferHistoryOper
@@ -95,30 +95,78 @@ def dedup_latest_by_dest(rows: Sequence[TransferRow]) -> list[TransferRow]:
     return list(latest.values())
 
 
-def build_local_transfer_page_stmt(
-    *, cursor: Optional[tuple[str, int]] = None, cutoff_date: Optional[str] = None, limit: int = 200,
-) -> Any:
-    conds: list[Any] = [_TH.c.status.is_(True), _local_dest_cond(), _TH.c.date.is_not(None)]
-    if cutoff_date is not None:
-        conds.append(_TH.c.date <= cutoff_date)
-    if cursor is not None:
-        conds.append(tuple_(_TH.c.date, _TH.c.id) > (cursor[0], int(cursor[1])))
-    return select(*_COLS).where(*conds).order_by(_TH.c.date.asc(), _TH.c.id.asc()).limit(max(1, int(limit)))
+def build_transfers_by_hashes_stmt(download_hashes: Sequence[str]) -> Any:
+    """按 download_hash 批量走 ix_transferhistory_download_hash，不在 SQL 叠加 status 条件。"""
+    variants: list[str] = []
+    seen: set[str] = set()
+    for raw in download_hashes:
+        if not (h := (raw or "").strip()):
+            continue
+        for cand in (h, h.lower(), h.upper()):
+            if cand not in seen:
+                seen.add(cand)
+                variants.append(cand)
+    if not variants:
+        raise ValueError("empty download_hashes")
+    return select(*_COLS).where(_TH.c.download_hash.in_(tuple(variants))).order_by(_TH.c.id.desc())
 
 
-def fetch_local_transfer_page(
-    *, cursor: Optional[tuple[str, int]] = None, cutoff_date: Optional[str] = None, limit: int = 200,
+def fetch_transfers_by_hashes(
+    download_hashes: Sequence[str],
+    *,
+    batch_size: int = 500,
+    dest_local_only: bool = False,
 ) -> list[TransferRow]:
-    """按 (date, id) 复合游标升序分页读取本地成功整理记录。"""
-    stmt = build_local_transfer_page_stmt(cursor=cursor, cutoff_date=cutoff_date, limit=limit)
-    return run_sync_transaction(lambda s: [_to_row(r) for r in s.execute(stmt).all()])
+    """批量按 download_hash 查成功整理记录（每批默认 500），避免单条循环查库。"""
+    unique = list(dict.fromkeys(h for raw in download_hashes if (h := (raw or "").strip().lower())))
+    if not unique:
+        return []
+    step = max(1, int(batch_size))
+    out: list[TransferRow] = []
+    seen_ids: set[int] = set()
+    for i in range(0, len(unique), step):
+        stmt = build_transfers_by_hashes_stmt(unique[i : i + step])
+        rows = run_sync_transaction(lambda s: [_to_row(r) for r in s.execute(stmt).all()])
+        for row in rows:
+            if row.status is not True or row.id in seen_ids:
+                continue
+            if dest_local_only and not is_local_storage(row.dest_storage):
+                continue
+            seen_ids.add(row.id)
+            out.append(row)
+    return out
 
 
-def count_local_transfers(*, cutoff_date: Optional[str] = None) -> int:
-    conds: list[Any] = [_TH.c.status.is_(True), _local_dest_cond(), _TH.c.date.is_not(None)]
-    if cutoff_date is not None:
-        conds.append(_TH.c.date <= cutoff_date)
-    return int(run_sync_transaction(lambda s: s.execute(select(func.count(_TH.c.id)).where(*conds)).scalar() or 0))
+def build_transfers_by_src_prefix_stmt(src_prefix: str) -> Any:
+    """按 ux_transferhistory_src_storage 走 B-tree 前缀范围查询，匹配单文件或目录下全部本地源记录。"""
+    norm = normalize_posix_path(src_prefix)
+    if not norm or norm == "/":
+        raise ValueError("invalid src_prefix")
+    return (
+        select(*_COLS)
+        .where(
+            _TH.c.src_storage == "local",
+            or_(
+                _TH.c.src == norm,
+                and_(_TH.c.src >= f"{norm}/", _TH.c.src < f"{norm}0"),
+            ),
+        )
+        .order_by(_TH.c.id.desc())
+    )
+
+
+def fetch_transfers_by_src_prefix(src_prefix: str, *, dest_local_only: bool = False) -> list[TransferRow]:
+    """按本地源路径精确或目录前缀反查成功整理记录（零 LIKE 退化）。"""
+    norm = normalize_posix_path(src_prefix)
+    if not norm or norm == "/":
+        return []
+    stmt = build_transfers_by_src_prefix_stmt(norm)
+    rows = run_sync_transaction(lambda s: [_to_row(r) for r in s.execute(stmt).all()])
+    return [
+        r
+        for r in rows
+        if r.status is True and (not dest_local_only or is_local_storage(r.dest_storage))
+    ]
 
 
 def fetch_transfer_by_id(history_id: int) -> Optional[TransferRow]:

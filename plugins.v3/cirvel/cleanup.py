@@ -398,10 +398,19 @@ class LocalCleanup:
         return job
 
     def resolve_source_and_torrents(
-        self, inventory: TorrentIndex, *, src_path: str, rec_dl: Optional[str], rec_hash: Optional[str],
-        src_exp_sz: Optional[int], src_dev: Optional[int] = None, src_ino: Optional[int] = None,
-        roots: Sequence[str] = (), downloaders_filter: Optional[frozenset[str]] = None,
+        self,
+        inventory: TorrentIndex,
+        *,
+        src_path: str,
+        rec_dl: Optional[str],
+        rec_hash: Optional[str],
+        src_exp_sz: Optional[int],
+        src_dev: Optional[int] = None,
+        src_ino: Optional[int] = None,
+        roots: Sequence[str] = (),
+        downloaders_filter: Optional[frozenset[str]] = None,
         saved_anchor: Optional[tuple[str, int, str]] = None,
+        dest_inode: Optional[tuple[int, int]] = None,
     ) -> tuple[
         dict[tuple[str, str], TorrentSnapshot],
         dict[tuple[str, str], set[int]],
@@ -472,7 +481,14 @@ class LocalCleanup:
         h_dev = p_stat.st_dev if p_stat is not None else src_dev
         h_ino = p_stat.st_ino if p_stat is not None else src_ino
         h_sz = p_stat.st_size if p_stat is not None else src_exp_sz
-        if h_dev is not None and h_ino is not None and has_valid_size(h_sz) and (p_stat is None or p_stat.st_nlink >= 2):
+        # 普通本地硬链接（src 与仍在盘的 dest 共享 inode）st_nlink 恒为 2，扣除 dest 本身避免误触发全下载器 get_files
+        dest_same_inode = (
+            p_stat is not None
+            and dest_inode is not None
+            and (p_stat.st_dev, p_stat.st_ino) == dest_inode
+        )
+        need_hardlink_scan = p_stat is None or p_stat.st_nlink > 1 + int(dest_same_inode)
+        if h_dev is not None and h_ino is not None and has_valid_size(h_sz) and need_hardlink_scan:
             for t, f in inventory.find_hardlink_matches(
                 file_size=int(h_sz), file_dev=int(h_dev), file_ino=int(h_ino), downloaders=downloaders_filter,
             ):
@@ -529,7 +545,8 @@ class LocalCleanup:
                         if f.mapped_path in new_path_set and (f.wanted or t.hash == rec_hash):
                             hit(t, f)
                 for _rp, nst in r4_discovered:
-                    if nst.st_nlink >= 2:
+                    r4_same_dest = dest_inode is not None and (nst.st_dev, nst.st_ino) == dest_inode
+                    if nst.st_nlink > 1 + int(r4_same_dest):
                         for t, f in inventory.find_hardlink_matches(
                             file_size=nst.st_size, file_dev=nst.st_dev, file_ino=nst.st_ino, downloaders=downloaders_filter,
                         ):
