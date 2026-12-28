@@ -447,8 +447,10 @@ def test_plex_delete_strm_mixed_keeps_local_and_separates_record_vs_source_permi
     )
     jobs_mix = mgr.build_plex_delete_jobs("id:s1", ev_mix)
     assert len(jobs_mix) == 1
-    assert jobs_mix[0].payload["allow_cloud_record"] is True
-    assert jobs_mix[0].payload["allow_source_cleanup"] is False
+    assert jobs_mix[0].payload["has_remaining_local"] is True
+    assert jobs_mix[0].payload["paired_deleted_local"] is False
+    for removed_key in ("allow_cloud_record", "cloud_record_only", "allow_source_cleanup", "silent_unmatched"):
+        assert removed_key not in jobs_mix[0].payload
     store.put_jobs(jobs_mix)
     with (
         patch("app.plugins.cirvel.history.DownloadHistoryOper.delete_file_by_fullpath") as spy_dl_del,
@@ -488,11 +490,41 @@ def test_plex_delete_strm_mixed_keeps_local_and_separates_record_vs_source_permi
     )
     jobs_both = mgr.build_plex_delete_jobs("id:s1", ev_both)
     assert len(jobs_both) == 2
+    assert jobs_both[0].payload["part_kind"] == "local" and jobs_both[0].payload["paired_deleted_local"] is False
+    assert jobs_both[1].payload["part_kind"] == "strm" and jobs_both[1].payload["has_remaining_local"] is False
+    assert jobs_both[1].payload["paired_deleted_local"] is True
     store.put_jobs(jobs_both)
     mgr.process_due_jobs()
     assert fetch_transfer_by_id(hid_both_loc) is None
     assert fetch_transfer_by_id(hid_both_cld) is None
     assert not both_loc_src.exists() and not both_cld_src.exists()
+
+    # 混合同时删本地和外部 STRM（无对应网盘记录）时，STRM 任务静默结束，不写入误报未匹配说明
+    ext_dir = media_root / "ExtStrm (2021)"
+    ext_dir.mkdir(parents=True)
+    (ext_dir / "keep.txt").write_text("alive", encoding="utf-8")
+    ext_src = dl_root / "ExtStrm.mkv"
+    ext_src.write_bytes(b"E" * 2048)
+    hid_ext_loc = insert_transfer_row(
+        src=str(ext_src), dest=str(ext_dir / "ExtStrm.mkv"), dest_storage="local",
+        title="ExtStrm", year="2021", media_source="themoviedb", media_id="62004", dest_fileitem={"size": 2048},
+    )
+    ev_ext_both = IntegrationEvent(
+        event_id="ev-ext-both", request_id="req-ext-both", type="media.deleted", time=int(clock.now),
+        item=IntegrationEventItem(type="movie", title="ExtStrm", year=2021, guids=["tmdb://62004"]),
+        deleted_parts=[
+            IntegrationEventPart(path=str(ext_dir / "ExtStrm.mkv"), kind="local", size=2048),
+            IntegrationEventPart(path="/media/strm/ExtStrm (2021)/ExtStrm.strm", kind="strm", size=2048),
+        ],
+        remaining_parts=[],
+    )
+    store.put_jobs(mgr.build_plex_delete_jobs("id:s1", ev_ext_both))
+    mgr.process_due_jobs()
+    assert fetch_transfer_by_id(hid_ext_loc) is None
+    assert not ext_src.exists()
+    ext_acts = [a for a in store.list_recent() if a.title == "ExtStrm"]
+    assert len(ext_acts) == 1
+    assert not any("没有找到对应的整理记录" in n for n in ext_acts[0].kept_notes)
 
 
 def test_plex_delete_strm_non_unique_match_and_remaining_strm_conflict_do_not_delete(tmp_path: Path) -> None:
