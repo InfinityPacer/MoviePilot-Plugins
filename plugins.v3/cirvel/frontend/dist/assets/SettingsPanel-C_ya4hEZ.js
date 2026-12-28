@@ -1600,7 +1600,7 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
               _createElementVNode$1("div", _hoisted_7$1, [
                 _createElementVNode$1("div", _hoisted_8$1, [
                   _createElementVNode$1("div", _hoisted_9$1, _toDisplayString$1(requiresConfirm.value ? "待确认释放清单" : "待释放清单"), 1),
-                  _createElementVNode$1("div", _hoisted_10$1, _toDisplayString$1(requiresConfirm.value ? "首次打开、重开、调低天数或扩大释放范围需先核对清单，不想释放的点「保留本地」。" : "接下来会自动释放的影片，不想释放的点「保留本地」。"), 1)
+                  _createElementVNode$1("div", _hoisted_10$1, _toDisplayString$1(requiresConfirm.value ? "请先核对清单。不想释放的影片，点「保留本地」。本地和 STRM 分放在两个库时，MoviePilot 需同步这两个库。释放后只保留 STRM 库的海报。" : "接下来会自动释放的影片，不想释放的点「保留本地」。"), 1)
                 ]),
                 preview.value.phase === "ready" ? (_openBlock$1(), _createBlock(_component_VChip, {
                   key: 0,
@@ -1817,7 +1817,7 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
   }
 });
 
-const ReleaseLocalSection = /* @__PURE__ */ _export_sfc(_sfc_main$1, [["__scopeId", "data-v-f560d6cd"]]);
+const ReleaseLocalSection = /* @__PURE__ */ _export_sfc(_sfc_main$1, [["__scopeId", "data-v-adc3c015"]]);
 
 const {defineComponent:_defineComponent} = await importShared('vue');
 

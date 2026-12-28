@@ -383,7 +383,7 @@ async function handleRestoreKept() {
             <div class="cv-desc mt-1">
               {{
                 requiresConfirm
-                  ? '首次打开、重开、调低天数或扩大释放范围需先核对清单，不想释放的点「保留本地」。'
+                  ? '请先核对清单。不想释放的影片，点「保留本地」。本地和 STRM 分放在两个库时，MoviePilot 需同步这两个库。释放后只保留 STRM 库的海报。'
                   : '接下来会自动释放的影片，不想释放的点「保留本地」。'
               }}
             </div>
