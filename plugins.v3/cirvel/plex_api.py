@@ -1,5 +1,5 @@
 """
-薄 Plex 网关与 Cirvel 对外接口客户端（零整库分页）。
+薄 Plex 接口客户端与 Cirvel 对外校验客户端（零整库分页）。
 
 复用宿主 MediaServerHelper 读取配置、令牌、身份与媒体库清单，单点 _request 合并 X-Plex-Token，
 仅提供作品点查、局部刷新、/activities、/status/sessions、带 X-Cirvel-Skip-Hook: 1 的 DELETE、
@@ -25,22 +25,26 @@ from app.sdk.network import RequestUtils
 from app.sdk.services import MediaServerHelper
 
 from .schemas import PlexLibraryInfo, PlexServerStatus
-from .state_store import is_relative_to, is_vlib_path, normalize_host, normalize_posix_path, path_parts
+from .store import is_relative_to, is_vlib_path, normalize_host, normalize_posix_path, path_parts
 
 SUPPORTED_SECTION_TYPES: dict[str, int] = {"movie": 1, "show": 4}
 _EX_EL = "Genre,Country,Rating,Collection,Director,Writer,Role,Producer,Similar,Style,Mood,Format,Image,OriginalImage"
 _EX_FD = "summary,tagline,art,thumb,parentArt,parentThumb,grandparentArt,grandparentThumb,banner,viewOffset,viewCount,lastViewedAt"
 
+
 def _is_int(v: Any) -> bool:
     return isinstance(v, int) and not isinstance(v, bool)
 
+
 def _pos_int(raw: Any) -> Optional[int]:
     return int(raw) if (_is_int(raw) and raw > 0) or (isinstance(raw, str) and raw.isdigit() and int(raw) > 0) else None
+
 
 def _canonical_guids(raw: Any) -> tuple[str, ...]:
     if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
         return ()
     return tuple(dict.fromkeys(c for e in raw if isinstance(s := (e.get("id") if isinstance(e, Mapping) else e), str) and (c := s.strip().lower()) and not c.startswith("local://")))
+
 
 def _source_to_guid(media_source: Optional[str], media_id: Optional[str]) -> Optional[str]:
     if not media_source or not media_id or not (mid := str(media_id).strip()):
@@ -49,12 +53,14 @@ def _source_to_guid(media_source: Optional[str], media_id: Optional[str]) -> Opt
     p = {"themoviedb": "tmdb", "tmdb": "tmdb", "imdb": "imdb", "thetvdb": "tvdb", "tvdb": "tvdb"}.get(src)
     return f"{p}://{mid.lower()}" if p else None
 
+
 def guids_compatible(left: Sequence[str], right: Sequence[str]) -> bool:
     ls = {g.lower() for g in left if g and not g.lower().startswith("local://")}
     rs = {g.lower() for g in right if g and not g.lower().startswith("local://")}
     if not ls or not rs or (ls & rs):
         return True
     return not ({g.split("://", 1)[0] for g in ls if "://" in g} & {g.split("://", 1)[0] for g in rs if "://" in g})
+
 
 @dataclass(frozen=True, slots=True)
 class PlexServerEndpoint:
@@ -66,6 +72,7 @@ class PlexServerEndpoint:
         object.__setattr__(self, "host", normalize_host(self.host))
         object.__setattr__(self, "token", (self.token or "").strip())
 
+
 @dataclass(frozen=True, slots=True)
 class PlexPartInfo:
     part_id: Optional[int]
@@ -74,6 +81,7 @@ class PlexPartInfo:
     size: Optional[int]
     is_strm: bool
     media_id: Optional[int] = None
+
 
 @dataclass(frozen=True, slots=True)
 class PlexMediaItemInfo:
@@ -89,6 +97,7 @@ class PlexMediaItemInfo:
     show_guids: tuple[str, ...]
     parts: tuple[PlexPartInfo, ...]
 
+
 @dataclass(frozen=True, slots=True)
 class StrmCheckResult:
     status: Literal["usable", "unavailable", "unsafe", "unknown", "rate_limited", "host_paused", "queue_busy", "quiet_hours", "admin_required", "unsupported_server", "error"]
@@ -98,13 +107,15 @@ class StrmCheckResult:
     retry_after: Optional[int] = None
     http_status: int = 200
 
+
 class PlexClientError(RuntimeError):
     def __init__(self, message: str, *, status_code: Optional[int] = None) -> None:
         super().__init__(message)
         self.status_code = status_code
 
-class PlexGateway:
-    """薄 Plex 网关：复用 MediaServerHelper，唯一 _request 合并令牌头，严禁整库分页。"""
+
+class PlexApi:
+    """薄 Plex 客户端：复用 MediaServerHelper，唯一 _request 合并令牌头，无整库分页接口。"""
 
     def __init__(self, *, timeout: float = 10.0, client_identifier: str = "moviepilot-plugin-cirvel", session_factory: Optional[Callable[[], requests.Session]] = None, mediaserver_helper_factory: Callable[[], MediaServerHelper] = MediaServerHelper, mediaserver_oper_factory: Callable[[], MediaServerOper] = MediaServerOper) -> None:
         self._timeout, self._client_id = timeout, client_identifier
@@ -169,6 +180,19 @@ class PlexGateway:
     def _build_library_info(sec_id: str, title: str, sec_type: str, raw_locs: Sequence[str]) -> PlexLibraryInfo:
         locs = list(dict.fromkeys(n for l in raw_locs if (n := normalize_posix_path(l))))
         return PlexLibraryInfo(id=sec_id, title=title or sec_id, type=sec_type.lower(), locations=locs, is_multi_root=len(locs) > 1)
+
+    def read_config_signature(self) -> Optional[tuple[tuple[str, str, str], ...]]:
+        """纯内存读取宿主 Plex (name, host, token) 签名，用于配置或令牌变化时自动失效缓存。"""
+        try:
+            confs = self._ms_helper_factory().get_configs() or {}
+        except Exception:  # noqa: BLE001
+            return None
+        items = []
+        for c in confs.values():
+            if isinstance(c, MediaServerConf) and str(c.type or "").strip().lower() == "plex" and c.name:
+                cfg = c.config if isinstance(c.config, dict) else {}
+                items.append((str(c.name), normalize_host(str(cfg.get("host") or "")), str(cfg.get("token") or "").strip()))
+        return tuple(sorted(items))
 
     def discover_servers(self, *, force_http: bool = False) -> tuple[bool, list[PlexServerStatus], dict[str, PlexServerEndpoint]]:
         try:
@@ -287,7 +311,7 @@ class PlexGateway:
         return self._extract_items([m for m in raw if not m.get("grandparentRatingKey") or str(m.get("grandparentRatingKey")).strip() == rk], section_id=section_id, section_type="show", show_guids=show_guids)
 
     def find_work_items(self, ep: PlexServerEndpoint, server: PlexServerStatus, *, media_type: Literal["movie", "show"], title: Optional[str] = None, original_title: Optional[str] = None, year: Optional[int] = None, media_source: Optional[str] = None, media_id: Optional[str] = None, guids: Sequence[str] = (), season: Optional[int] = None, episode: Optional[int] = None, filename_stem: Optional[str] = None, section_ids: Optional[Sequence[str]] = None) -> list[PlexMediaItemInfo]:
-        """多版本作品点查：MediaServerItem 索引快路 -> title= -> guid=（零整库扫描）。"""
+        """多版本作品点查：MediaServerItem 索引快路 -> title= -> guid=。"""
         wanted = list(dict.fromkeys([*(g.strip().lower() for g in guids if isinstance(g, str) and g.strip()), *([g] if (g := _source_to_guid(media_source, media_id)) else [])]))
         cand_libs = [l for l in server.libraries if l.type == media_type and (not section_ids or l.id in section_ids)]
         if not cand_libs:

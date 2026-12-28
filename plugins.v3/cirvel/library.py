@@ -1,5 +1,5 @@
 """
-入库辅助三项能力：整理后局部刷新 Plex（零整库回退）、已有剧集补进订阅、剧集根目录 .plexmatch。
+入库辅助三项能力：整理后局部刷新 Plex（无整库回退）、已有剧集补进订阅、剧集根目录 .plexmatch。
 """
 
 from __future__ import annotations
@@ -22,12 +22,12 @@ from app.schemas.types import MediaSource, MediaType
 from app.sdk.logging import logger
 
 from .delete_sync import MediaKind, infer_media_kind
-from .history_query import fetch_local_tv_tmdb_page
-from .plex_gateway import SUPPORTED_SECTION_TYPES, PlexClientError, PlexGateway, PlexPartInfo, PlexServerEndpoint
+from .history import fetch_local_tv_tmdb_page
+from .plex_api import SUPPORTED_SECTION_TYPES, PlexApi, PlexClientError, PlexPartInfo, PlexServerEndpoint
 from .schemas import AttentionItem, PlexLibraryInfo, PlexMatchBackfillSummary, PlexMatchStatus, PlexServerStatus, SubscribeBackfillActivity, SubscribeBackfillStatus, TransferRefreshStatus
-from .state_store import (
+from .store import (
     SEASON_DIR_RE,
-    CirvelStateStore,
+    StateStore,
     as_mapping,
     dir_tree_has_media,
     fold_name,
@@ -58,8 +58,10 @@ JOB_ID_SUBSCRIBE_BACKFILL = "subscribe_backfill"
 _TMDB_LINE_RE = re.compile(r"^tmdbid\s*:\s*(\d+)$", re.IGNORECASE)
 _TYPE_DIR_NAMES = frozenset({"电视剧", "剧集", "电影", "tv", "tv shows", "shows", "series", "movie", "movies"})
 
+
 def _field_of(obj: Any, name: str, default: Any = None) -> Any:
     return default if obj is None else (obj.get(name, default) if isinstance(obj, Mapping) else getattr(obj, name, default))
+
 
 @dataclass(frozen=True, slots=True)
 class ParsedTransferTarget:
@@ -72,6 +74,7 @@ class ParsedTransferTarget:
     title: str
     year: Optional[int] = None
     category: Optional[str] = None
+
 
 def parse_transfer_complete(event_data: Any, *, directory_media_types: Sequence[tuple[str, MediaKind]] = ()) -> Optional[ParsedTransferTarget]:
     data = as_mapping(event_data)
@@ -114,6 +117,7 @@ def parse_transfer_complete(event_data: Any, *, directory_media_types: Sequence[
     title, year = split_title_year(raw_title or (path_parts(mp_dir)[-1] if path_parts(mp_dir) else mp_dir), year)
     return ParsedTransferTarget(mp_dir, target_path, is_dir, (target_path,) if not is_dir else (), mk, tmdb_id, title, year, str(_field_of(mi, "category") or "").strip() or None)
 
+
 @dataclass(slots=True)
 class _PendingRefresh:
     mp_dir: str
@@ -124,6 +128,7 @@ class _PendingRefresh:
     ready_at: float
     year: Optional[int] = None
     tmdb_id: Optional[int] = None
+
 
 @dataclass(slots=True)
 class _PendingVerify:
@@ -138,18 +143,19 @@ class _PendingVerify:
     year: Optional[int] = None
     tmdb_id: Optional[int] = None
 
-class TransferRefreshManager:
-    """整理后防抖局部刷新与零整库核对（仅最近变动单页 + find_work_items 点查）。"""
+
+class TransferRefresh:
+    """整理后防抖局部刷新与零整库核对（最近变动单页 + find_work_items 点查）。"""
 
     def __init__(
-        self, *, gateway: PlexGateway, store: CirvelStateStore,
+        self, *, plex_api: PlexApi, store: StateStore,
         servers_provider: Callable[[], tuple[list[PlexServerStatus], dict[str, PlexServerEndpoint]]],
         roots_provider: Callable[[], tuple[str, ...]],
         schedule_once: Callable[[str, Callable[[], Any], str, float], bool],
         clock: Callable[[], float] = time.time, debounce_seconds: float = DEFAULT_DEBOUNCE_SECONDS,
         max_debounce_seconds: float = DEFAULT_MAX_DEBOUNCE_SECONDS, verify_delay_seconds: float = DEFAULT_VERIFY_DELAY_SECONDS,
     ) -> None:
-        self._gateway, self._store, self._servers_provider, self._roots_provider = gateway, store, servers_provider, roots_provider
+        self._plex_api, self._store, self._servers_provider, self._roots_provider = plex_api, store, servers_provider, roots_provider
         self._schedule_once, self._clock = schedule_once, clock
         self._debounce, self._max_debounce, self._verify_delay = max(0.0, float(debounce_seconds)), max(float(debounce_seconds), float(max_debounce_seconds)), max(0.0, float(verify_delay_seconds))
         self._lock, self._enabled = threading.RLock(), True
@@ -208,7 +214,7 @@ class TransferRefreshManager:
         scored = []
         for lib in cands:
             try:
-                recent, _ = self._gateway.fetch_section_recent_parts(ep, lib.id, lib.type, limit=RECENT_PAGE_LIMIT)
+                recent, _ = self._plex_api.fetch_section_recent_parts(ep, lib.id, lib.type, limit=RECENT_PAGE_LIMIT)
             except PlexClientError:
                 recent = []
             for loc in lib.locations:
@@ -250,7 +256,7 @@ class TransferRefreshManager:
             for srv, lib, pdir in targets:
                 att_id = f"refresh_scan_failed:{srv.name}:{entry.mp_dir}"
                 try:
-                    self._gateway.refresh_section_path(endpoints[srv.name], lib.id, pdir)
+                    self._plex_api.refresh_section_path(endpoints[srv.name], lib.id, pdir)
                 except PlexClientError as exc:
                     self._store.add_attention(AttentionItem(item_id=att_id, title=entry.title, year=entry.year, reason=f"通知 Plex「{srv.name}」局部扫描失败（{exc}）", location=entry.mp_dir, retryable=True, created_at=now))
                     continue
@@ -291,7 +297,7 @@ class TransferRefreshManager:
             if ep is None or srv is None:
                 continue
             try:
-                recent, _ = self._gateway.fetch_section_recent_parts(ep, item.section_id, item.section_type, limit=RECENT_PAGE_LIMIT)
+                recent, _ = self._plex_api.fetch_section_recent_parts(ep, item.section_id, item.section_type, limit=RECENT_PAGE_LIMIT)
             except PlexClientError as exc:
                 self._store.add_attention(AttentionItem(item_id=f"refresh_missing:{item.server_name}:{item.mp_dir}", title=item.title, year=item.year, reason=f"无法向 Plex「{item.server_name}」核对入库结果（{exc}）", location=item.mp_dir, retryable=True, created_at=now))
                 continue
@@ -299,7 +305,7 @@ class TransferRefreshManager:
                 self._store.clear_attention(f"refresh_missing:{item.server_name}:{item.mp_dir}")
                 continue
             try:
-                if self._gateway.is_server_scanning(ep):
+                if self._plex_api.is_server_scanning(ep):
                     item.check_at = now + self._verify_delay
                     with self._lock:
                         self._verifies[(item.server_name, item.section_id, item.plex_dir)] = item
@@ -309,7 +315,7 @@ class TransferRefreshManager:
                 pass
             point_parts: list[PlexPartInfo] = []
             try:
-                found = self._gateway.find_work_items(ep, srv, media_type="show" if item.section_type == "show" else "movie", title=item.title, year=item.year, media_source=MediaSource.TMDB.value if item.tmdb_id else None, media_id=str(item.tmdb_id) if item.tmdb_id else None, section_ids=[item.section_id])
+                found = self._plex_api.find_work_items(ep, srv, media_type="show" if item.section_type == "show" else "movie", title=item.title, year=item.year, media_source=MediaSource.TMDB.value if item.tmdb_id else None, media_id=str(item.tmdb_id) if item.tmdb_id else None, section_ids=[item.section_id])
                 point_parts = [pt for it in found for pt in it.parts]
             except PlexClientError:
                 pass
@@ -327,11 +333,12 @@ class TransferRefreshManager:
             return all(fold_parts(path_parts(pf)) in seen for pf in item.file_pairs.values())
         return any(is_relative_to(p.part_file, item.plex_dir) for p in parts)
 
-class SubscribeBackfillManager:
-    """将 Plex 已有剧集补进 MoviePilot 订阅（点查，零全库翻页）。"""
 
-    def __init__(self, *, gateway: PlexGateway, store: CirvelStateStore, servers_provider: Callable[[], tuple[list[PlexServerStatus], dict[str, PlexServerEndpoint]]], subscribe_chain_factory: Callable[[], Any] = SubscribeChain, clock: Callable[[], float] = time.time) -> None:
-        self._gateway, self._store, self._servers_provider, self._chain_factory, self._clock = gateway, store, servers_provider, subscribe_chain_factory, clock
+class SubscribeBackfill:
+    """将 Plex 已有剧集补进 MoviePilot 订阅（点查，无全库翻页）。"""
+
+    def __init__(self, *, plex_api: PlexApi, store: StateStore, servers_provider: Callable[[], tuple[list[PlexServerStatus], dict[str, PlexServerEndpoint]]], subscribe_chain_factory: Callable[[], Any] = SubscribeChain, clock: Callable[[], float] = time.time) -> None:
+        self._plex_api, self._store, self._servers_provider, self._chain_factory, self._clock = plex_api, store, servers_provider, subscribe_chain_factory, clock
         self.enabled = True
 
     def configure(self, *, enabled: bool) -> None:
@@ -410,7 +417,7 @@ class SubscribeBackfillManager:
             found_eps: set[int] = set()
             for srv in synced:
                 try:
-                    items = self._gateway.find_work_items(endpoints[srv.name], srv, media_type="show", title=str(sub.name or "").strip() or None, year=parse_positive_int(sub.year), media_source=str(sub.media_source.value if hasattr(sub.media_source, "value") else (sub.media_source or "")) or None, media_id=str(sub.media_id or "").strip() or None, season=target_s)
+                    items = self._plex_api.find_work_items(endpoints[srv.name], srv, media_type="show", title=str(sub.name or "").strip() or None, year=parse_positive_int(sub.year), media_source=str(sub.media_source.value if hasattr(sub.media_source, "value") else (sub.media_source or "")) or None, media_id=str(sub.media_id or "").strip() or None, season=target_s)
                     found_eps.update(it.episode for it in items if it.season == target_s and it.episode and it.episode > 0)
                 except PlexClientError:
                     all_ok = False
@@ -420,8 +427,10 @@ class SubscribeBackfillManager:
             self._store.set_subscribe_backfill_done(True)
         return all_ok
 
+
 def render_plexmatch(tmdb_id: int) -> str:
     return f"{PLEXMATCH_MARKER}\ntmdbid: {int(tmdb_id)}\n"
+
 
 def classify_plexmatch_content(content: str) -> tuple[Literal["managed", "single_tmdb", "user_content"], Optional[int]]:
     lines = [ln.strip() for ln in content.splitlines() if ln.strip()]
@@ -433,6 +442,7 @@ def classify_plexmatch_content(content: str) -> tuple[Literal["managed", "single
         if (m := _TMDB_LINE_RE.match(other)) and int(m.group(1)) > 0:
             return "managed", int(m.group(1))
     return "user_content", None
+
 
 def resolve_show_root(target_path: str, *, is_dir_target: bool = False, configured_local_roots: Sequence[str] = (), category: Optional[str] = None) -> Optional[str]:
     norm = normalize_posix_path(target_path)
@@ -456,10 +466,11 @@ def resolve_show_root(target_path: str, *, is_dir_target: bool = False, configur
         return None
     return cand
 
-class PlexMatchManager:
+
+class PlexMatch:
     """剧集根目录 .plexmatch 维护与窄列主键游标补全。"""
 
-    def __init__(self, *, store: CirvelStateStore, clock: Callable[[], float] = time.time) -> None:
+    def __init__(self, *, store: StateStore, clock: Callable[[], float] = time.time) -> None:
         self._store, self._clock, self.enabled, self._reported = store, clock, False, set()
 
     def configure(self, *, enabled: bool) -> None:

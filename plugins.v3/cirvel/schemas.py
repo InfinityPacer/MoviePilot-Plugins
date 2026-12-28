@@ -8,7 +8,8 @@ from pydantic import BaseModel, ConfigDict, Field
 
 AttentionCategory = Literal[
     "downloader_offline", "disk_offline", "torrent_active", "protected_tag",
-    "cloud_ambiguous", "cloud_rate_limit", "release_confirm", "manual_check",
+    "cloud_ambiguous", "cloud_rate_limit", "release_confirm", "release_unconfirmed",
+    "admin_required", "unsafe", "manual_check",
 ]
 MediaTypeKind = Literal["movie", "tv"]
 PendingJobKind = Literal[

@@ -3,7 +3,7 @@
 
 - cloud_delete_enabled：Plex 删 STRM 时严格单文件删网盘视频（仅调 StorageChain.delete_file，严禁 delete_media_file）；
 - cloud_strm_remove_enabled：整理历史删网盘视频后按 HistoryDeleted 的 media_source/media_id/episodes
-  经 plex_gateway.find_work_items 点查移除 Plex STRM 版本（旧宿主降级 title+year+seasons+dest）。
+  经 plex_api.find_work_items 点查移除 Plex STRM 版本（旧宿主降级 title+year+seasons+dest）。
 """
 
 from __future__ import annotations
@@ -21,8 +21,8 @@ from app.schemas.file import FileItem
 from app.sdk.services import StorageHelper
 
 from .delete_sync import history_deleted_fields
-from .history_query import TransferRow, fetch_transfers_by_dest, fetch_transfers_by_guids
-from .plex_gateway import SUPPORTED_SECTION_TYPES, PlexClientError, PlexGateway, PlexMediaItemInfo, PlexPartInfo, PlexServerEndpoint
+from .history import TransferRow, dedup_latest_by_dest, fetch_transfers_after_date, fetch_transfers_by_guids
+from .plex_api import SUPPORTED_SECTION_TYPES, PlexApi, PlexClientError, PlexMediaItemInfo, PlexPartInfo, PlexServerEndpoint
 from .schemas import (
     AttentionCategory,
     AttentionItem,
@@ -41,10 +41,11 @@ from .schemas import (
     PlexServerStatus,
     RecentCleanupActivity,
 )
-from .state_store import (
-    CirvelStateStore,
+from .store import (
+    StateStore,
     activity_summary,
     as_mapping,
+    file_folder_tail,
     fold_name,
     fold_parts,
     has_valid_size,
@@ -53,9 +54,10 @@ from .state_store import (
     is_record_newer_than,
     is_relative_to,
     is_vlib_path,
+    media_stem,
     normalize_posix_path,
+    parent_dir,
     parse_optional_int,
-    parse_plex_guids,
     parse_positive_int,
     path_parts,
     record_media_type,
@@ -66,24 +68,29 @@ from .state_store import (
 _BACKOFF: tuple[float, ...] = (30.0, 60.0, 180.0, 600.0)
 _EP_NUM_RE = re.compile(r"\d+")
 
+
 class CloudSyncError(RuntimeError):
     def __init__(self, message: str, *, category: AttentionCategory = "manual_check", retryable: bool = True, manual_retry_only: bool = False, location: Optional[str] = None) -> None:
         super().__init__(message)
         self.category, self.retryable, self.manual_retry_only, self.location = category, retryable, manual_retry_only, location
 
+
 def _mapping_id(server_id: Optional[str], plex_prefix: str, storage: str, cloud_prefix: str) -> str:
     return hashlib.sha1(f"{server_id or ''}|{plex_prefix}|{storage}|{cloud_prefix}".encode()).hexdigest()[:12]
+
 
 def _video_stem(filename: str, video_exts: frozenset[str]) -> Optional[str]:
     p = PurePosixPath(filename)
     return p.stem if p.suffix.lower() in video_exts else None
 
+
 def _join_posix(prefix: str, rel: str) -> str:
     base, tail = normalize_posix_path(prefix), rel.strip("/")
     return (base or "/") if tail in {"", "."} else (f"/{tail}" if base == "/" else f"{base}/{tail}")
 
-class CloudStorageAdapter:
-    """对宿主 StorageChain / StorageHelper 的安全薄封装（严禁调用 delete_media_file）。"""
+
+class CloudStorage:
+    """对宿主 StorageChain / StorageHelper 的安全薄封装（仅单文件删除）。"""
 
     def __init__(self, *, chain_factory: Callable[[], Any] = StorageChain, helper_factory: Callable[[], Any] = StorageHelper) -> None:
         self._chain_factory, self._helper_factory = chain_factory, helper_factory
@@ -127,13 +134,14 @@ class CloudStorageAdapter:
             raise CloudSyncError("目标不是普通文件，拒绝删除网盘文件夹", retryable=False, location=item.path)
         return bool(self._chain_factory().delete_file(item))
 
-class CloudSyncManager:
-    """网盘正向删视频、反向移 STRM 与只读目录对应试算管理器。"""
 
-    def __init__(self, *, store: CirvelStateStore, gateway: PlexGateway, servers_provider: Callable[[], tuple[list[PlexServerStatus], dict[str, PlexServerEndpoint]]], storage_adapter: Optional[CloudStorageAdapter] = None, clock: Callable[[], float] = time.time) -> None:
-        self._store, self._gateway, self._servers_provider = store, gateway, servers_provider
-        self._storage, self._clock = storage_adapter or CloudStorageAdapter(), clock
-        self._lock = threading.RLock()
+class CloudCleaner:
+    """网盘正向删视频、反向移 STRM 与只读目录对应试算。"""
+
+    def __init__(self, *, store: StateStore, plex_api: PlexApi, servers_provider: Callable[[], tuple[list[PlexServerStatus], dict[str, PlexServerEndpoint]]], storage: Optional[CloudStorage] = None, clock: Callable[[], float] = time.time) -> None:
+        self._store, self._plex_api, self._servers_provider = store, plex_api, servers_provider
+        self._storage, self._clock = storage or CloudStorage(), clock
+        self._lock, self._exec_lock = threading.RLock(), threading.Lock()
         self.delete_enabled = self.strm_remove_enabled = False
         self._mappings: list[CloudPathMapping] = []
 
@@ -223,7 +231,7 @@ class CloudSyncManager:
                 plex_error = "未找到对应的 Plex 服务器连接配置"
             elif (lib := next((l for l in srv.libraries if l.id == plex_section_id), None)) and lib.type in SUPPORTED_SECTION_TYPES:
                 try:
-                    plex_subdirs = self._gateway.sample_section_strm_subdirs(ep, lib.id, lib.type, parent=np)
+                    plex_subdirs = self._plex_api.sample_section_strm_subdirs(ep, lib.id, lib.type, parent=np)
                 except PlexClientError as exc:
                     plex_error = f"读取 Plex 目录失败：{exc}"
         storages, cloud_dirs, cloud_error = self._storage.list_cloud_storages(), [], None
@@ -296,7 +304,7 @@ class CloudSyncManager:
             for l in s.libraries:
                 if l.type in SUPPORTED_SECTION_TYPES and len(samples) < req.sample_limit and any((nl := normalize_posix_path(loc)) and not is_vlib_path(nl) and (is_relative_to(pp, nl) or is_relative_to(nl, pp)) for loc in l.locations):
                     try:
-                        for p in self._gateway.sample_section_strm_paths(ep, l.id, l.type, prefix=pp, limit=req.sample_limit - len(samples)):
+                        for p in self._plex_api.sample_section_strm_paths(ep, l.id, l.type, prefix=pp, limit=req.sample_limit - len(samples)):
                             if p not in samples:
                                 samples.append(p)
                     except PlexClientError as exc:
@@ -373,13 +381,37 @@ class CloudSyncManager:
             return []
         rows = fetch_transfers_by_guids(p.get("guids"), title=str(p.get("media_title") or "").strip() or None, year=str(job.year) if job.year else None, dest_cloud_only=True)
         leaf = strip_strm_suffix(segs[-1])
-        has_ext, ftail, tf = _video_stem(leaf, video_exts) is not None, fold_parts(segs[-2:-1]), fold_name(leaf)
-        return [
+        has_ext, ftail, tf = _video_stem(leaf, video_exts) is not None, file_folder_tail(segs), fold_name(leaf)
+        matched = [
             r for r in rows
             if (dn := normalize_posix_path(str(r.dest or ""))) and not dn.lower().endswith(".strm")
-            and len(rs := path_parts(dn)) >= 2 and fold_parts(rs[-2:-1]) == ftail
+            and len(rs := path_parts(dn)) >= 2 and file_folder_tail(rs) == ftail
             and fold_name(rs[-1] if has_ext else (_video_stem(rs[-1], video_exts) or "")) == tf
         ]
+        return dedup_latest_by_dest(matched)
+
+    @staticmethod
+    def _same_cloud_stem(a_path: str, b_path: str, video_exts: frozenset[str]) -> bool:
+        pa, pb = PurePosixPath(a_path), PurePosixPath(b_path)
+        if fold_name(normalize_posix_path(pa.parent.as_posix())) != fold_name(normalize_posix_path(pb.parent.as_posix())):
+            return False
+        sa = _video_stem(pa.name, video_exts) or pa.name
+        sb = _video_stem(pb.name, video_exts) or pb.name
+        return fold_name(sa) == fold_name(sb)
+
+    def _remaining_strm_conflicts_target(self, target_cloud_path: str, remaining_strms: Sequence[Any], *, video_exts: frozenset[str]) -> bool:
+        ts = path_parts(target_cloud_path)
+        if len(ts) < 2:
+            return False
+        t_tail = file_folder_tail(ts)
+        t_stem = fold_name(_video_stem(ts[-1], video_exts) or PurePosixPath(ts[-1]).stem)
+        for rem in remaining_strms:
+            if not isinstance(rem, dict) or not rem.get("path"):
+                continue
+            rs = path_parts(normalize_posix_path(str(rem["path"])))
+            if len(rs) >= 2 and file_folder_tail(rs) == t_tail and fold_name(media_stem(rs[-1], video_exts)) == t_stem:
+                return True
+        return False
 
     def _run_forward(self, job: PendingJob) -> bool:
         p, sp = job.payload, normalize_posix_path(str(job.payload.get("part_path") or ""))
@@ -388,14 +420,23 @@ class CloudSyncManager:
             return True
         sk = str(p.get("server_key") or "")
         sid, vexts = (sk[3:] if sk.startswith("id:") else None), host_video_extensions() - {".strm"}
+        rems = p.get("remaining_strms") or ()
         mapping = self.match_mapping(sp, server_id=sid)
         if mapping is not None:
             mapped_full = self.mapped_cloud_path(mapping, sp)
-            for rem in (p.get("remaining_strms") or ()):
-                if isinstance(rem, dict) and rem.get("path") and (rm := self.match_mapping(rem["path"], server_id=sid)) and rm.storage == mapping.storage and fold_name(self.mapped_cloud_path(rm, rem["path"])) == fold_name(mapped_full):
-                    self._store.remove_job(job.job_id)
-                    self._record_act(job, kept_notes=["另一个版本还在用这份网盘文件"])
-                    return True
+            for rem in rems:
+                if not isinstance(rem, dict) or not rem.get("path"):
+                    continue
+                try:
+                    rm = self.match_mapping(str(rem["path"]), server_id=sid)
+                except CloudSyncError:
+                    continue
+                if rm is not None and rm.storage == mapping.storage:
+                    rem_mapped = self.mapped_cloud_path(rm, str(rem["path"]))
+                    if fold_name(rem_mapped) == fold_name(mapped_full) or self._same_cloud_stem(mapped_full, rem_mapped, vexts):
+                        self._store.remove_job(job.job_id)
+                        self._record_act(job, kept_notes=["另一个版本还在用这份网盘文件"])
+                        return True
             t_storage, t_item, note = mapping.storage, self._resolve_by_mapping(mapping, sp, video_exts=vexts), "按目录对应清理网盘文件"
         else:
             cands = self._find_cloud_history(job, video_exts=vexts)
@@ -418,6 +459,10 @@ class CloudSyncManager:
             if len(existing) > 1:
                 raise CloudSyncError("网盘上找到多个匹配文件，未删除，请配置目录对应", category="cloud_ambiguous", retryable=False, location=sp)
             t_storage, t_item, note = existing[0][0], existing[0][1], "按整理记录清理网盘文件"
+            if self._remaining_strm_conflicts_target(normalize_posix_path(t_item.path or ""), rems, video_exts=vexts):
+                self._store.remove_job(job.job_id)
+                self._record_act(job, kept_notes=["另一个版本还在用这份网盘文件"])
+                return True
         if t_item is None:
             self._store.remove_job(job.job_id)
             self._record_act(job, kept_notes=["网盘文件已不存在"])
@@ -425,7 +470,16 @@ class CloudSyncManager:
         nt, asz = normalize_posix_path(t_item.path or ""), parse_optional_int(t_item.size)
         if has_valid_size(p.get("part_size")) and has_valid_size(asz) and asz != p.get("part_size"):
             raise CloudSyncError(f"网盘文件「{nt}」大小不一致，未删除", retryable=False, location=nt)
-        if any(not is_local_storage(r.dest_storage) and self.resolve_storage_id(r.dest_storage) == self.resolve_storage_id(t_storage) and is_record_newer_than(r.date, float(p.get("event_time") or job.created_at)) for r in fetch_transfers_by_dest(nt)):
+        ev_ts = float(p.get("event_time") or job.created_at)
+        cutoff_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ev_ts))
+        target_sid = self.resolve_storage_id(t_storage)
+        if any(
+            not is_local_storage(r.dest_storage)
+            and normalize_posix_path(str(r.dest or "")) == nt
+            and self.resolve_storage_id(r.dest_storage) == target_sid
+            and is_record_newer_than(r.date, ev_ts)
+            for r in fetch_transfers_after_date(cutoff_str)
+        ):
             self._store.remove_job(job.job_id)
             self._record_act(job, kept_notes=["已重新整理，未删除"])
             return True
@@ -440,6 +494,25 @@ class CloudSyncManager:
         self._store.remove_job(job.job_id)
         self._record_act(job, deleted_files=[CleanupFileRecord(name=t_item.name or PurePosixPath(nt).name, path=nt, storage=t_storage, size=asz, freed_size=asz or 0)], kept_notes=[note])
         return True
+
+    def _has_same_stem_cloud_video(self, storage: str, cloud_path: str, *, video_exts: frozenset[str]) -> bool:
+        cdir = parent_dir(cloud_path) or "/"
+        cstem = fold_name(_video_stem(PurePosixPath(cloud_path).name, video_exts) or PurePosixPath(cloud_path).stem)
+        try:
+            st, entries = self._storage.list_dir_once(storage, cdir)
+        except Exception as exc:  # noqa: BLE001
+            raise CloudSyncError(f"列举网盘目录「{cdir}」失败，稍后重试", category="disk_offline", location=cdir) from exc
+        if st == "error":
+            raise CloudSyncError(f"列举网盘目录「{cdir}」失败，稍后重试", category="disk_offline", location=cdir)
+        if st != "ok":
+            return False
+        for e in entries:
+            if e.type != "file":
+                continue
+            en = e.name or PurePosixPath(normalize_posix_path(e.path or "")).name
+            if (stem := _video_stem(en, video_exts)) is not None and fold_name(stem) == cstem:
+                return True
+        return False
 
     def _run_reverse(self, job: PendingJob) -> bool:
         p = job.payload
@@ -458,7 +531,7 @@ class CloudSyncManager:
             raise CloudSyncError("暂时读不到 Plex 服务器信息，恢复后自动继续", category="disk_offline")
         vexts, mtype = host_video_extensions() - {".strm"}, p.get("media_type")
         kinds: tuple[Literal["movie", "show"], ...] = ("show",) if mtype == "tv" else (("movie",) if mtype == "movie" else ("movie", "show"))
-        removed_any, note = False, "已从 Plex 移除 STRM 版本"
+        removed_any, note, peer_checked, has_peer_video = False, "已从 Plex 移除 STRM 版本", False, False
         for srv in servers:
             if not (smaps := [m for m in mappings if not m.server_id or m.server_id == srv.server_id]):
                 continue
@@ -468,7 +541,7 @@ class CloudSyncManager:
             pairs: list[tuple[PlexMediaItemInfo, PlexPartInfo]] = []
             for k in kinds:
                 try:
-                    items = self._gateway.find_work_items(ep, srv, media_type=k, title=p.get("title"), year=p.get("year"), media_source=p.get("media_source"), media_id=p.get("media_id"), season=p.get("season"), episode=p.get("episode"), filename_stem=PurePosixPath(cp).stem)
+                    items = self._plex_api.find_work_items(ep, srv, media_type=k, title=p.get("title"), year=p.get("year"), media_source=p.get("media_source"), media_id=p.get("media_id"), season=p.get("season"), episode=p.get("episode"), filename_stem=PurePosixPath(cp).stem)
                 except PlexClientError as exc:
                     raise CloudSyncError(f"查询 Plex「{srv.name}」失败：{exc}", category="disk_offline") from exc
                 pairs.extend((it, pt) for it in items for pt in it.parts if pt.is_strm and pt.media_id is not None and fold_parts(path_parts(pt.part_file)) in folded)
@@ -480,8 +553,15 @@ class CloudSyncManager:
                 raise CloudSyncError(f"在 Plex「{srv.name}」找到多个匹配 STRM，未自动移除", category="cloud_ambiguous", retryable=False, location=cp)
             for item, part in pairs:
                 assert part.media_id is not None
+                # 无视频后缀的 .strm（如 Movie.strm）若网盘目录仍有同名视频支撑，不得移除
+                if _video_stem(strip_strm_suffix(PurePosixPath(part.part_file).name), vexts) is None:
+                    if not peer_checked:
+                        peer_checked = True
+                        has_peer_video = self._has_same_stem_cloud_video(storage, cp, video_exts=vexts)
+                    if has_peer_video:
+                        continue
                 try:
-                    out = self._gateway.delete_media_version(ep, item.rating_key, part.media_id)
+                    out = self._plex_api.delete_media_version(ep, item.rating_key, part.media_id)
                 except PlexClientError as exc:
                     raise CloudSyncError(f"从 Plex「{srv.name}」移除 STRM 失败：{exc}", category="disk_offline", location=part.part_file) from exc
                 if out == "forbidden":
@@ -499,6 +579,10 @@ class CloudSyncManager:
         return True
 
     def process_job(self, job: PendingJob) -> bool:
+        with self._exec_lock:
+            return self._process_job_locked(job)
+
+    def _process_job_locked(self, job: PendingJob) -> bool:
         if (job.kind == "cloud_delete" and not self.delete_enabled) or (job.kind == "cloud_strm_remove" and not self.strm_remove_enabled):
             return False
         try:
@@ -513,10 +597,11 @@ class CloudSyncManager:
             return False
 
     def process_due_jobs(self) -> None:
-        now = float(self._clock())
-        for job in self._store.list_jobs(kinds=frozenset({"cloud_delete", "cloud_strm_remove"})):
-            if not job.manual_retry_only and job.retry_after <= now:
-                self.process_job(job)
+        with self._exec_lock:
+            now = float(self._clock())
+            for job in self._store.list_jobs(kinds=frozenset({"cloud_delete", "cloud_strm_remove"})):
+                if not job.manual_retry_only and job.retry_after <= now:
+                    self._process_job_locked(job)
 
     def _record_act(self, job: PendingJob, *, deleted_files: Sequence[CleanupFileRecord] = (), kept_notes: Sequence[str] = ()) -> None:
         now = float(self._clock())
