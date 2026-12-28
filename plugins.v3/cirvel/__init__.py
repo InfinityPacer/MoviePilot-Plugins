@@ -633,10 +633,20 @@ class Cirvel(_PluginBase):
         return await self._admin_call(lambda: self._cloud.preview_mapping(request))
 
     async def api_release_preview(
-        self, min_seeding_days: Optional[int] = Query(default=None, ge=0, le=365),
-        cursor: Optional[str] = Query(default=None), limit: int = Query(default=100, ge=1, le=500),
+        self,
+        min_seeding_days: Optional[int] = Query(default=None, ge=0, le=365),
+        protected_tags: Optional[str] = Query(default=None),
+        cursor: Optional[str] = Query(default=None),
+        limit: int = Query(default=100, ge=1, le=500),
     ) -> host_schemas.Response[ReleasePreviewData]:
-        return await self._admin_call(lambda: self._release.get_preview(min_seeding_days=min_seeding_days, cursor=cursor, limit=limit))
+        return await self._admin_call(
+            lambda: self._release.get_preview(
+                min_seeding_days=min_seeding_days,
+                protected_tags=protected_tags,
+                cursor=cursor,
+                limit=limit,
+            )
+        )
 
     async def api_release_confirm(self, request: ReleaseConfirmRequest = Body(...)) -> host_schemas.Response[ReleaseLocalStatus]:
         if self.is_clone:

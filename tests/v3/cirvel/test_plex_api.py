@@ -106,13 +106,42 @@ def test_find_work_items_filters_deleted_vlib_and_checks_guids() -> None:
         return 200, {"MediaContainer": {"totalSize": 0, "Metadata": []}}
 
     fake_oper = SimpleNamespace(exists=lambda **kw: None)
-    api, _ = make_test_plex_api(handler, include_headers=True, ms_oper_factory=lambda: fake_oper)
+    api, adapter = make_test_plex_api(handler, include_headers=True, ms_oper_factory=lambda: fake_oper)
     ep = PlexServerEndpoint("MainPlex", "http://plex:32400", "TOK")
     srv = PlexServerStatus(name="MainPlex", host="http://plex:32400", server_id="s1", libraries=[PlexLibraryInfo(id="1", title="Movies", type="movie", locations=["/media/movies"])])
-    items = api.find_work_items(ep, srv, media_type="movie", title="Interstellar", year=2014, media_source="themoviedb", media_id="157336")
+    items = api.find_work_items(
+        ep, srv, media_type="movie", title="Interstellar", year=2014,
+        media_source="themoviedb", media_id="157336", filename_stem="Interstellar.2014.4K",
+    )
     assert len(items) == 1
     assert items[0].rating_key == "700"
     assert [p.part_id for p in items[0].parts] == [123, 456]
+    # I/O 优化 ③：单库内 guid= 命中后不再回退发 title= / filename_stem=
+    assert len(adapter.calls) == 1 and adapter.calls[0]["query"].get("guid") == "tmdb://157336"
+
+
+def test_find_work_items_falls_back_to_title_only_when_guid_misses() -> None:
+    """guid= 在单库内未命中时才回退查 title=，命中后不继续查 filename_stem=。"""
+    def handler(method: str, host: str, path: str, headers: dict, query: dict, body: Any):
+        if path == "/library/sections/1/all" and query.get("title") == "FallbackTitle":
+            return 200, {"MediaContainer": {"totalSize": 1, "Metadata": [{
+                "ratingKey": "705", "title": "FallbackTitle", "year": 2020,
+                "Media": [{"id": 15, "Part": [{"id": 795, "file": "/media/movies/FallbackTitle.mkv", "size": 5000}]}],
+            }]}}
+        return 200, {"MediaContainer": {"totalSize": 0, "Metadata": []}}
+
+    api, adapter = make_test_plex_api(handler, include_headers=True, ms_oper_factory=lambda: SimpleNamespace(exists=lambda **kw: None))
+    ep = PlexServerEndpoint("MainPlex", "http://plex:32400", "TOK")
+    srv = PlexServerStatus(name="MainPlex", host="http://plex:32400", server_id="s1", libraries=[PlexLibraryInfo(id="1", title="Movies", type="movie", locations=["/media/movies"])])
+    items = api.find_work_items(
+        ep, srv, media_type="movie", title="FallbackTitle", year=2020,
+        media_source="themoviedb", media_id="55555", filename_stem="Fallback.2020.Remux",
+    )
+    assert [it.rating_key for it in items] == ["705"]
+    assert [c["query"].get("guid") or c["query"].get("title") for c in adapter.calls] == [
+        "tmdb://55555",
+        "FallbackTitle",
+    ]
 
 
 def test_sample_strm_single_page_only_and_delete_skip_hook_header() -> None:
