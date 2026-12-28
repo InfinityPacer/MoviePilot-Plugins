@@ -1,7 +1,7 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
-import { c as createEmptyStatusViewModel, C as CirvelStage } from './useCirvelState-B51BBB7y.js';
+import { c as createEmptyStatusViewModel, C as CirvelStage } from './useCirvelState-DU1-3mzE.js';
 import { D as DialogHeader } from './DialogHeader-DR81n6sV.js';
-import { S as StatusPanel } from './StatusPanel-uaZXVXbD.js';
+import { S as StatusPanel } from './StatusPanel-DaaYEzXc.js';
 import { u as useHostBridge, _ as _export_sfc } from './layout-Cd7WCD32.js';
 
 const {defineComponent:_defineComponent} = await importShared('vue');
