@@ -1,4 +1,13 @@
 /// <reference types="vite/client" />
 
-/** 仅在 --mode mock 样张构建时为 true，正式构建静态裁剪掉全部假数据与样图。 */
-declare const __CIRVEL_MOCK__: boolean
+import type { DefineComponent } from 'vue'
+
+declare module 'vue' {
+  export interface GlobalComponents {
+    /** 宿主主应用与插件壳全局注册的弹窗关闭按钮。 */
+    VDialogCloseBtn: DefineComponent<{
+      innerClass?: string
+      onClick?: () => void
+    }>
+  }
+}

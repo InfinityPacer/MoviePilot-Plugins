@@ -1,0 +1,9 @@
+
+.cv-dashboard-card[data-v-3f3e7a8c] {
+  display: flex;
+  flex-direction: column;
+  block-size: 100%;
+  overflow: hidden;
+  padding: 0;
+  background: #101519 !important;
+}

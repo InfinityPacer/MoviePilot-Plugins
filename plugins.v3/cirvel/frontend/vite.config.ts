@@ -3,8 +3,11 @@ import { fileURLToPath } from 'node:url'
 import federation from '@originjs/vite-plugin-federation'
 import vue from '@vitejs/plugin-vue'
 import { defineConfig, normalizePath, type Plugin } from 'vite'
+import { configDefaults } from 'vitest/config'
 
 const REPOSITORY_ROOT = normalizePath(fileURLToPath(new URL('../../..', import.meta.url)))
+
+const isTestMode = (mode: string): boolean => mode === 'test' || process.env.VITEST === 'true'
 
 function cleanFederationAssets(): Plugin {
   return {
@@ -30,14 +33,9 @@ function cleanFederationAssets(): Plugin {
 }
 
 export default defineConfig(({ mode }) => {
-  const isMockBuild = mode === 'mock'
-
-  return {
-    define: {
-      __CIRVEL_MOCK__: JSON.stringify(isMockBuild),
-    },
-    plugins: [
-      vue(),
+  const plugins: Plugin[] = [vue()]
+  if (!isTestMode(mode)) {
+    plugins.push(
       federation({
         name: 'Cirvel',
         filename: 'remoteEntry.js',
@@ -63,25 +61,22 @@ export default defineConfig(({ mode }) => {
         },
       }),
       cleanFederationAssets(),
-    ],
+    )
+  }
+
+  return {
+    plugins,
     resolve: {
       alias: {
         '@': fileURLToPath(new URL('./src', import.meta.url)),
-        '@cirvel-mock-scenarios': fileURLToPath(
-          new URL(isMockBuild ? './src/data/mockScenarios.ts' : './src/data/emptyScenarios.ts', import.meta.url),
-        ),
       },
-      dedupe: ['vue', 'vuetify'],
+      dedupe: ['vue', 'vuetify', 'vitest', '@vue/test-utils'],
     },
     build: {
       target: 'esnext',
+      // 保留 dynamicLoadingCss 标识符，供官方插件门禁 check_federation_css.py 解析引用样式。
       minify: false,
       cssCodeSplit: true,
-      assetsInlineLimit(filePath) {
-        // 样张构建模式下将模拟海报内联，避免联邦组件在宿主子路径下解析相对图片地址失败。
-        if (isMockBuild && filePath.endsWith('.webp')) return true
-        return undefined
-      },
       outDir: 'dist',
       emptyOutDir: true,
       rollupOptions: {
@@ -91,6 +86,25 @@ export default defineConfig(({ mode }) => {
     server: {
       fs: {
         allow: [REPOSITORY_ROOT],
+      },
+    },
+    test: {
+      clearMocks: true,
+      environment: 'jsdom',
+      environmentOptions: {
+        jsdom: {
+          pretendToBeVisual: true,
+          url: 'http://localhost/',
+        },
+      },
+      exclude: [...configDefaults.exclude, '**/.worktrees/**'],
+      include: ['test/**/*.spec.ts'],
+      restoreMocks: true,
+      setupFiles: ['test/setup.ts'],
+      server: {
+        deps: {
+          inline: ['vuetify'],
+        },
       },
     },
   }

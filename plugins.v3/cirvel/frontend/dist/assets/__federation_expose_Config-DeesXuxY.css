@@ -1,0 +1,15 @@
+
+.cv-dialog-config[data-v-4515eabe] {
+  container-type: inline-size;
+  min-inline-size: 0;
+}
+.cv-dialog-body[data-v-4515eabe] {
+  max-inline-size: 54rem;
+  margin-inline: auto;
+  padding: 1.25rem 1.5rem 1.75rem;
+}
+@container (width <= 600px) {
+.cv-dialog-body[data-v-4515eabe] {
+    padding-inline: 0.75rem;
+}
+}

@@ -1,0 +1,785 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+
+import NewArrivalsStrip from '@/components/NewArrivalsStrip.vue'
+import OnboardingGuide from '@/components/OnboardingGuide.vue'
+import CirvelMark from '@/components/brand/CirvelMark.vue'
+import CirvelWordmark from '@/components/brand/CirvelWordmark.vue'
+import { formatLastMessageText } from '@/data/formatters'
+import { buildStageHeadline, buildStageSubline, resolveConnectionState } from '@/data/stageModel'
+import type { CirvelHeroStats, NewArrivalItem } from '@/types/cirvel'
+
+const props = withDefaults(
+  defineProps<{
+    compact?: boolean
+    enabled?: boolean
+    connected: boolean
+    lastMessageRelative?: string
+    serverName?: string
+    pluginKey?: string
+    stats: CirvelHeroStats
+    newArrivals: NewArrivalItem[]
+    pendingDecisionCount: number
+    showBrand?: boolean
+    showSettingsEntry?: boolean
+    openLabel?: string
+    hidePendingPill?: boolean
+    allowRefresh?: boolean
+    loading?: boolean
+    error?: boolean
+    errorMessage?: string | null
+    refreshing?: boolean
+  }>(),
+  {
+    compact: false,
+    enabled: true,
+    lastMessageRelative: undefined,
+    serverName: undefined,
+    pluginKey: '',
+    showBrand: true,
+    showSettingsEntry: true,
+    openLabel: '进入',
+    hidePendingPill: false,
+    allowRefresh: true,
+    loading: false,
+    error: false,
+    errorMessage: null,
+    refreshing: false,
+  },
+)
+
+const emit = defineEmits<{ open: []; refresh: []; jumpToPending: []; openSettings: []; copyFailed: [] }>()
+
+const activeArrivalId = ref<string | null>(null)
+const failedUrls = ref<Record<string, 'fallback' | 'broken'>>({})
+const entered = ref(props.compact)
+const animProgress = ref(1)
+const displayedSrc = ref<string | undefined>(undefined)
+const displayedKey = ref('none:empty')
+let animRaf: number | undefined
+let hasPlayedIntro = false
+let loadSeq = 0
+
+function runCountUpOnce() {
+  if (props.compact || hasPlayedIntro) {
+    animProgress.value = 1
+    entered.value = true
+    return
+  }
+  hasPlayedIntro = true
+  const reduced = typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+  if (reduced || typeof requestAnimationFrame === 'undefined') {
+    animProgress.value = 1
+    entered.value = true
+    return
+  }
+  entered.value = true
+  animProgress.value = 0
+  const start = performance.now()
+  const step = (now: number) => {
+    const t = Math.min(1, (now - start) / 520)
+    animProgress.value = 1 - (1 - t) ** 3
+    animRaf = t < 1 ? requestAnimationFrame(step) : undefined
+  }
+  animRaf = requestAnimationFrame(step)
+}
+
+onMounted(() => !props.loading && runCountUpOnce())
+onBeforeUnmount(() => animRaf !== undefined && cancelAnimationFrame(animRaf))
+watch(
+  () => props.loading,
+  loading => !loading && runCountUpOnce(),
+)
+
+const visibleArrivals = computed(() => props.newArrivals.slice(0, 12))
+const latestArrival = computed(() => visibleArrivals.value[0] ?? null)
+const showArrivalsStrip = computed(
+  () => !props.compact && props.connected && !props.loading && !props.error && visibleArrivals.value.length > 0,
+)
+const showOnboardingStrip = computed(() => !props.compact && !props.connected && !props.loading && !props.error)
+const activeArrival = computed(() =>
+  !visibleArrivals.value.length
+    ? null
+    : (!props.compact && visibleArrivals.value.find(i => i.id === activeArrivalId.value)) || visibleArrivals.value[0],
+)
+
+const pickSrc = (item: NewArrivalItem | null) =>
+  !item
+    ? { primary: undefined, fallback: undefined }
+    : props.compact
+      ? {
+          primary: item.cardBackdropUrl || item.stageBackdropUrl,
+          fallback: item.cardBackdropFallbackUrl || item.stageBackdropFallbackUrl,
+        }
+      : { primary: item.stageBackdropUrl, fallback: item.stageBackdropFallbackUrl }
+
+const activeStageSrc = computed(() => {
+  const item = activeArrival.value
+  if (!item) return undefined
+  const st = failedUrls.value[item.id]
+  if (st === 'broken') return undefined
+  const { primary, fallback } = pickSrc(item)
+  return st === 'fallback' ? fallback : primary || fallback
+})
+
+function handleImgError(item: NewArrivalItem | null) {
+  if (!item) return
+  const { primary, fallback } = pickSrc(item)
+  const cur = failedUrls.value[item.id]
+  failedUrls.value = {
+    ...failedUrls.value,
+    [item.id]: !cur && fallback && fallback !== primary ? 'fallback' : 'broken',
+  }
+}
+
+watch(
+  [() => props.connected, () => props.error, activeStageSrc],
+  ([connected, error, src]) => {
+    loadSeq += 1
+    const seq = loadSeq
+    if (!connected || error || !src) {
+      displayedSrc.value = undefined
+      displayedKey.value = 'none:empty'
+      return
+    }
+    const key = `${activeArrival.value?.id ?? 'none'}:${src}`
+    if (src === displayedSrc.value || props.compact || typeof Image === 'undefined') {
+      displayedSrc.value = src
+      displayedKey.value = key
+      return
+    }
+    const loader = new Image()
+    const commit = () => {
+      if (seq !== loadSeq) return
+      displayedSrc.value = src
+      displayedKey.value = key
+    }
+    loader.onload = () => (typeof loader.decode === 'function' ? loader.decode().then(commit, commit) : commit())
+    loader.onerror = () => seq === loadSeq && handleImgError(activeArrival.value)
+    loader.src = src
+    if (loader.complete && loader.naturalWidth > 0) commit()
+  },
+  { immediate: true },
+)
+
+const hasStageBackdrop = computed(() => props.connected && !props.error && Boolean(displayedSrc.value))
+const connState = computed(() => resolveConnectionState(props.enabled, props.connected))
+const showConnDetails = computed(() => !props.compact || !props.showBrand)
+const lastMsgText = computed(() => formatLastMessageText(props.lastMessageRelative))
+const headline = computed(() =>
+  buildStageHeadline({
+    connected: props.connected,
+    error: props.error,
+    stats: props.stats,
+    animProgress: props.compact ? 1 : animProgress.value,
+  }),
+)
+const subline = computed(() =>
+  buildStageSubline({
+    connected: props.connected,
+    error: props.error,
+    errorMessage: props.errorMessage,
+    stats: props.stats,
+    serverName: props.serverName,
+    compact: props.compact,
+  }),
+)
+const visibleLines = computed(() => (props.error && props.compact ? [headline.value.lines[0]] : headline.value.lines))
+</script>
+
+<template>
+  <section
+    class="cv-stage-wrap"
+    :class="{ 'cv-stage-wrap--entered': entered, 'cv-stage-wrap--compact': compact }"
+    aria-label="Cirvel 影院舞台"
+  >
+    <div
+      class="cv-stage"
+      :class="{
+        'cv-stage--full': !compact,
+        'cv-stage--compact': compact,
+        'cv-stage--dialog': compact && !showBrand,
+        'cv-stage--has-backdrop': hasStageBackdrop,
+        'cv-stage--with-strip': showArrivalsStrip || showOnboardingStrip,
+      }"
+      :data-layout-size-source="compact ? '' : undefined"
+    >
+      <div class="cv-stage__bg" aria-hidden="true">
+        <Transition name="cv-fade">
+          <img
+            v-if="hasStageBackdrop"
+            :key="`amb:${displayedKey}`"
+            :src="displayedSrc"
+            alt=""
+            class="cv-stage__ambient"
+          />
+        </Transition>
+        <Transition name="cv-fade">
+          <img
+            v-if="hasStageBackdrop"
+            :key="`fg:${displayedKey}`"
+            :src="displayedSrc"
+            alt=""
+            class="cv-stage__backdrop"
+            @error="handleImgError(activeArrival)"
+          />
+        </Transition>
+        <svg v-if="!hasStageBackdrop" viewBox="0 0 64 64" class="cv-stage__emblem" aria-hidden="true">
+          <path
+            d="M44 22a14 14 0 1 0 0 20"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2.5"
+            stroke-linecap="round"
+          />
+          <circle cx="46" cy="32" r="2.2" fill="#7fd6c8" />
+        </svg>
+        <div class="cv-stage__scrim" />
+      </div>
+
+      <header class="d-flex align-center justify-space-between ga-3 cv-min-0">
+        <div v-if="showBrand" class="d-flex align-center ga-2 flex-shrink-0">
+          <CirvelMark :size="compact ? 24 : 30" />
+          <CirvelWordmark :height="compact ? 13 : 16" tone="light" />
+        </div>
+
+        <div
+          class="d-flex align-center ga-2 cv-min-0"
+          :class="showBrand ? 'justify-end' : 'flex-grow-1 justify-space-between'"
+        >
+          <div v-if="!loading && !error" class="cv-stage__conn" :aria-label="connState.ariaLabel">
+            <span class="d-inline-flex align-center ga-2 cv-no-shrink">
+              <span class="cv-dot" :class="`cv-dot--${connState.dotTone}`" aria-hidden="true" />
+              <span class="text-white font-weight-medium">{{ connState.label }}</span>
+            </span>
+            <template v-if="showConnDetails && !enabled && showSettingsEntry">
+              <span class="cv-sep" aria-hidden="true">·</span>
+              <VBtn size="x-small" variant="text" class="cv-conn-btn" @click.stop="emit('openSettings')">去设置</VBtn>
+            </template>
+            <template v-else-if="showConnDetails && enabled && connected && serverName">
+              <span class="cv-sep" aria-hidden="true">·</span>
+              <span class="cv-conn-server text-truncate" :title="serverName">{{ serverName }}</span>
+            </template>
+            <template v-if="showConnDetails && enabled && connected && lastMsgText">
+              <span class="cv-sep cv-hide-sm" aria-hidden="true">·</span>
+              <span class="cv-conn-time cv-no-shrink cv-hide-sm">{{ lastMsgText }}</span>
+            </template>
+          </div>
+
+          <VBtn
+            v-if="compact"
+            size="x-small"
+            variant="outlined"
+            class="cv-open-btn"
+            aria-label="打开 Cirvel 整页"
+            @click="emit('open')"
+          >
+            <span class="cv-open-label">{{ openLabel }}</span>
+            <VIcon icon="mdi-chevron-right" size="15" end />
+          </VBtn>
+        </div>
+      </header>
+
+      <div
+        class="cv-stage__main"
+        :class="{ 'cv-stage__main--clickable': compact && !loading && !error }"
+        :role="compact && !loading && !error ? 'button' : undefined"
+        :tabindex="compact && !loading && !error ? 0 : undefined"
+        @click="compact && !loading && !error && emit('open')"
+        @keydown.enter="compact && !loading && !error && emit('open')"
+      >
+        <div v-if="loading" class="cv-skel" aria-busy="true" aria-label="正在读取插件状态">
+          <VSkeletonLoader theme="dark" type="heading, text" class="bg-transparent" />
+        </div>
+
+        <div v-else class="cv-stage__copy" :role="error ? 'alert' : undefined">
+          <div v-if="!compact && headline.eyebrow" class="cv-eyebrow">{{ headline.eyebrow }}</div>
+
+          <component :is="compact ? 'div' : 'h1'" class="cv-stage__title cv-num">
+            <template v-for="(seg, idx) in visibleLines" :key="idx">
+              <br v-if="idx > 0" />
+              <span :class="idx === 0 ? 'text-white' : 'cv-line-2'">
+                <template v-if="seg.prefix">{{ seg.prefix }}</template><span v-if="seg.accent" class="cv-accent">{{
+                  seg.accent
+                }}</span
+                ><template v-if="seg.suffix">{{ seg.suffix }}</template>
+              </span>
+            </template>
+          </component>
+
+          <p class="cv-stage__subline cv-num">{{ subline }}</p>
+
+          <div v-if="error && allowRefresh" class="d-flex flex-wrap align-center ga-3 cv-meta-row">
+            <VBtn
+              rounded="pill"
+              :size="compact ? 'x-small' : 'small'"
+              variant="outlined"
+              class="cv-pill cv-pill--tide"
+              :loading="refreshing"
+              @click.stop="emit('refresh')"
+            >
+              <VIcon icon="mdi-refresh" size="15" start />{{ compact ? '重试' : '重新加载' }}
+            </VBtn>
+          </div>
+
+          <div
+            v-else-if="!compact && connected && pendingDecisionCount > 0"
+            class="d-flex flex-wrap align-center ga-3 cv-meta-row"
+          >
+            <VBtn rounded="pill" size="small" variant="outlined" class="cv-pill" @click="emit('jumpToPending')">
+              <span class="cv-dot cv-dot--disabled me-2" aria-hidden="true" />
+              <span class="cv-num">{{ pendingDecisionCount }} 件事等你决定</span>
+              <VIcon icon="mdi-arrow-down" size="15" end />
+            </VBtn>
+          </div>
+
+          <div
+            v-else-if="compact && (!hidePendingPill || !connected)"
+            class="d-flex flex-wrap align-center ga-2 cv-meta-row"
+          >
+            <VBtn
+              v-if="!hidePendingPill && connected && pendingDecisionCount > 0"
+              rounded="pill"
+              size="x-small"
+              variant="outlined"
+              class="cv-pill"
+              @click.stop="emit('open')"
+            >
+              <span class="cv-dot cv-dot--disabled me-1" aria-hidden="true" />
+              <span class="cv-num">{{ pendingDecisionCount }} 件事等你决定</span>
+              <VIcon icon="mdi-chevron-right" size="15" end />
+            </VBtn>
+            <VBtn
+              v-else-if="!connected"
+              rounded="pill"
+              size="x-small"
+              variant="outlined"
+              class="cv-pill cv-pill--tide"
+              @click.stop="emit('open')"
+            >
+              查看连接步骤<VIcon icon="mdi-chevron-right" size="15" end />
+            </VBtn>
+            <span v-else-if="latestArrival" class="d-inline-flex align-center ga-1 cv-latest">
+              <VIcon icon="mdi-filmstrip" size="13" />
+              <span class="text-truncate">最新入库 · {{ latestArrival.title }}</span>
+            </span>
+          </div>
+        </div>
+      </div>
+
+      <div v-if="showArrivalsStrip || showOnboardingStrip" class="cv-stage__lower">
+        <NewArrivalsStrip
+          v-if="showArrivalsStrip"
+          :items="visibleArrivals"
+          variant="stage"
+          interactive
+          :active-id="activeArrival?.id ?? null"
+          @select="activeArrivalId = $event"
+        />
+        <OnboardingGuide
+          v-else
+          :plugin-key="pluginKey"
+          variant="stage"
+          :show-settings-entry="showSettingsEntry"
+          @open-settings="emit('openSettings')"
+          @copy-failed="emit('copyFailed')"
+        />
+      </div>
+    </div>
+  </section>
+</template>
+
+<style scoped>
+.cv-stage-wrap {
+  --cv-stage-ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --cv-stage-px: clamp(1.25rem, 3vw, 2.5rem);
+  position: relative;
+  min-inline-size: 0;
+  color-scheme: dark;
+}
+.cv-stage-wrap--compact {
+  container-type: inline-size;
+  block-size: 100%;
+  border-radius: inherit;
+}
+
+.cv-stage {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: #101519;
+  color: #ffffff;
+  isolation: isolate;
+}
+.cv-stage--full {
+  min-block-size: clamp(20rem, 42vh, 26rem);
+  padding: 1.25rem var(--cv-stage-px) 1.5rem;
+  border-radius: 1.375rem;
+  box-shadow:
+    0 18px 44px -26px rgba(0, 0, 0, 0.65),
+    inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+.cv-stage--with-strip {
+  min-block-size: clamp(27rem, 56vh, 34rem);
+}
+.cv-stage--compact {
+  block-size: 100%;
+  min-block-size: 12.25rem;
+  gap: 0.75rem;
+  padding: 1rem 1.125rem;
+  border-radius: inherit;
+}
+.cv-stage--dialog {
+  min-block-size: 10.75rem;
+  border-radius: 1rem;
+}
+
+.cv-stage__bg {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  overflow: hidden;
+  border-radius: inherit;
+  pointer-events: none;
+}
+.cv-stage__ambient {
+  position: absolute;
+  inset: -14%;
+  inline-size: 128%;
+  block-size: 128%;
+  object-fit: cover;
+  transform: scale(1.12);
+  opacity: 0.72;
+  filter: blur(56px) saturate(1.48) brightness(0.7);
+}
+.cv-stage--compact .cv-stage__ambient {
+  filter: blur(42px) saturate(1.45) brightness(0.7);
+}
+.cv-stage__backdrop {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-end: 0;
+  inline-size: 74%;
+  block-size: 100%;
+  object-fit: cover;
+  object-position: center 20%;
+  opacity: 0.98;
+  filter: contrast(1.04) saturate(1.04);
+  mask-image: linear-gradient(90deg, transparent 0%, rgba(0, 0, 0, 0.48) 18%, black 38%);
+}
+.cv-stage--compact .cv-stage__backdrop {
+  inline-size: 72%;
+  opacity: 0.96;
+  mask-image: linear-gradient(90deg, transparent 0%, rgba(0, 0, 0, 0.48) 20%, black 46%);
+}
+.cv-stage__scrim {
+  position: absolute;
+  inset: 0;
+  background:
+    radial-gradient(ellipse 50% 74% at 17% 44%, rgba(8, 12, 15, 0.68), transparent 72%),
+    linear-gradient(
+      90deg,
+      rgba(9, 13, 16, 0.74) 0%,
+      rgba(9, 13, 16, 0.56) 24%,
+      rgba(9, 13, 16, 0.16) 44%,
+      transparent 60%
+    ),
+    linear-gradient(
+      180deg,
+      rgba(9, 13, 16, 0.48) 0%,
+      rgba(9, 13, 16, 0.08) 16%,
+      transparent 46%,
+      rgba(12, 16, 20, 0.74) 66%,
+      rgba(12, 16, 20, 0.96) 100%
+    );
+}
+.cv-stage--compact .cv-stage__scrim {
+  background:
+    radial-gradient(ellipse 62% 84% at 18% 58%, rgba(8, 12, 15, 0.7), transparent 74%),
+    linear-gradient(
+      90deg,
+      rgba(9, 13, 16, 0.78) 0%,
+      rgba(9, 13, 16, 0.56) 28%,
+      rgba(9, 13, 16, 0.14) 52%,
+      transparent 72%
+    ),
+    linear-gradient(180deg, rgba(9, 13, 16, 0.5) 0%, transparent 32%, rgba(9, 13, 16, 0.72) 100%);
+}
+.cv-stage--full:not(.cv-stage--has-backdrop) .cv-stage__scrim {
+  background:
+    radial-gradient(ellipse 64% 72% at 76% 42%, rgba(127, 214, 200, 0.08), transparent 68%),
+    linear-gradient(180deg, transparent 62%, rgba(12, 16, 20, 0.58) 100%);
+}
+.cv-stage__emblem {
+  position: absolute;
+  inset-block-start: 42%;
+  inset-inline-end: clamp(-1.5rem, 4vw, 3.5rem);
+  inline-size: clamp(16rem, 32vw, 27rem);
+  block-size: clamp(16rem, 32vw, 27rem);
+  transform: translateY(-50%);
+  color: rgba(230, 240, 239, 0.14);
+}
+.cv-stage--compact .cv-stage__emblem {
+  inset-block-start: 50%;
+  inset-inline-end: -1.25rem;
+  inline-size: 11.5rem;
+  block-size: 11.5rem;
+}
+
+.cv-stage__conn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.42rem;
+  max-inline-size: 100%;
+  min-inline-size: 0;
+  padding: 0.28rem 0.7rem;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 999px;
+  background: rgba(11, 15, 19, 0.76);
+  font-size: 0.78rem;
+  line-height: 1.35;
+}
+.cv-stage--compact .cv-stage__conn {
+  gap: 0.35rem;
+  padding: 0.18rem 0.55rem;
+  font-size: 0.74rem;
+  white-space: nowrap;
+}
+.cv-dot {
+  inline-size: 0.44rem;
+  block-size: 0.44rem;
+  border-radius: 999px;
+  flex: 0 0 auto;
+}
+.cv-dot--connected {
+  background: #7fd6c8;
+  box-shadow: 0 0 8px rgba(127, 214, 200, 0.65);
+}
+.cv-dot--idle {
+  background: rgba(200, 212, 216, 0.55);
+}
+.cv-dot--disabled {
+  background: #f5b342;
+  box-shadow: 0 0 8px rgba(245, 179, 66, 0.65);
+}
+.cv-sep {
+  color: rgba(255, 255, 255, 0.34);
+}
+.cv-conn-server {
+  max-inline-size: 16rem;
+  color: rgba(242, 247, 247, 0.9);
+}
+.cv-conn-time {
+  color: rgba(235, 242, 242, 0.8);
+}
+.cv-conn-btn {
+  min-inline-size: auto;
+  block-size: auto;
+  padding: 0 0.2rem;
+  color: #7fd6c8;
+  font-weight: 600;
+}
+.cv-open-btn {
+  border-color: rgba(255, 255, 255, 0.16);
+  background: rgba(11, 15, 19, 0.78);
+  color: rgba(242, 247, 247, 0.94);
+}
+
+.cv-stage__main {
+  padding-block: clamp(1.85rem, 4.6vh, 3rem) clamp(1rem, 2.2vh, 1.5rem);
+  max-inline-size: 46rem;
+}
+.cv-stage--compact .cv-stage__main {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  justify-content: flex-end;
+  padding-block: 0;
+  max-inline-size: none;
+}
+.cv-stage__main--clickable {
+  cursor: pointer;
+}
+.cv-stage__main--clickable:focus-visible {
+  outline: 2px solid rgba(127, 214, 200, 0.72);
+  outline-offset: 4px;
+  border-radius: 0.5rem;
+}
+
+.cv-stage__copy,
+.cv-stage__lower {
+  opacity: 0;
+  transform: translateY(10px);
+  transition:
+    opacity 460ms var(--cv-stage-ease),
+    transform 460ms var(--cv-stage-ease);
+}
+.cv-stage__lower {
+  transition-delay: 80ms;
+}
+.cv-stage-wrap--entered .cv-stage__copy,
+.cv-stage-wrap--entered .cv-stage__lower {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+.cv-eyebrow {
+  margin-block-end: 0.65rem;
+  color: #7fd6c8;
+  font-size: 0.8125rem;
+  font-weight: 500;
+  letter-spacing: 0.14em;
+}
+.cv-stage__title {
+  margin: 0;
+  font-size: clamp(2.55rem, 4.5vw, 3.9rem);
+  font-weight: 600;
+  line-height: 1.1;
+  letter-spacing: -0.028em;
+  text-shadow: 0 2px 22px rgba(0, 0, 0, 0.52);
+}
+.cv-stage--compact .cv-stage__title {
+  font-size: clamp(1.375rem, 6.2cqi, 1.95rem);
+  line-height: 1.14;
+  letter-spacing: -0.025em;
+}
+.cv-line-2 {
+  color: rgba(255, 255, 255, 0.92);
+}
+.cv-accent {
+  color: #7fd6c8;
+}
+.cv-stage__subline {
+  margin: 0.875rem 0 0;
+  color: rgba(235, 242, 242, 0.86);
+  font-size: 0.9375rem;
+  line-height: 1.5;
+  text-shadow: 0 1px 12px rgba(0, 0, 0, 0.55);
+}
+.cv-stage--compact .cv-stage__subline {
+  margin-block-start: 0.4rem;
+  font-size: 0.8rem;
+  line-height: 1.4;
+}
+.cv-meta-row {
+  margin-block-start: 1.125rem;
+}
+.cv-stage--compact .cv-meta-row {
+  min-block-size: 1.8rem;
+  margin-block-start: 0.45rem;
+}
+.cv-pill {
+  border-color: rgba(255, 255, 255, 0.18);
+  background: rgba(11, 15, 19, 0.78);
+  color: #ffffff;
+}
+.cv-pill--tide {
+  border-color: rgba(127, 214, 200, 0.48);
+  background: rgba(18, 38, 38, 0.88);
+  color: #7fd6c8;
+}
+.cv-latest {
+  max-inline-size: 100%;
+  color: rgba(235, 242, 242, 0.86);
+  font-size: 0.75rem;
+  text-shadow: 0 1px 8px rgba(0, 0, 0, 0.55);
+}
+.cv-skel {
+  max-inline-size: 22rem;
+}
+
+.cv-fade-enter-active,
+.cv-fade-leave-active {
+  transition: opacity 340ms var(--cv-stage-ease);
+}
+.cv-fade-enter-from,
+.cv-fade-leave-to {
+  opacity: 0;
+}
+
+@container (width <= 460px) {
+  .cv-stage--compact .cv-hide-sm {
+    display: none;
+  }
+}
+@container (width <= 280px) {
+  .cv-open-label {
+    display: none;
+  }
+}
+
+@media (width <= 960px) {
+  .cv-stage--full .cv-hide-sm {
+    display: none;
+  }
+  .cv-stage--full .cv-stage__backdrop {
+    inset-block-end: auto;
+    inline-size: 100%;
+    block-size: 56%;
+    opacity: 0.96;
+    object-position: center 16%;
+    mask-image: linear-gradient(180deg, black 0%, black 58%, transparent 100%);
+  }
+  .cv-stage--full .cv-stage__scrim {
+    background:
+      radial-gradient(ellipse 56% 28% at 14% 7%, rgba(9, 13, 16, 0.72), transparent 76%),
+      linear-gradient(
+        180deg,
+        rgba(9, 13, 16, 0.46) 0%,
+        rgba(9, 13, 16, 0.06) 16%,
+        rgba(12, 16, 20, 0.8) 50%,
+        rgba(12, 16, 20, 0.98) 100%
+      );
+  }
+}
+
+@media (width <= 600px) {
+  .cv-stage-wrap:not(.cv-stage-wrap--compact) {
+    --cv-stage-px: 1rem;
+  }
+  .cv-stage--full {
+    min-block-size: auto;
+    padding: 0.875rem var(--cv-stage-px) 1.05rem;
+    border-radius: 1.125rem;
+  }
+  .cv-stage--full .cv-stage__conn {
+    padding: 0.24rem 0.6rem;
+    font-size: 0.74rem;
+  }
+  .cv-stage--full .cv-conn-server {
+    max-inline-size: 8.5rem;
+  }
+  .cv-stage--full.cv-stage--has-backdrop .cv-stage__main {
+    padding-block: clamp(7.25rem, 38vw, 9.75rem) 0.75rem;
+  }
+  .cv-stage--full:not(.cv-stage--has-backdrop) .cv-stage__main {
+    padding-block: 1.35rem 0.9rem;
+  }
+  .cv-stage--full .cv-stage__title {
+    font-size: clamp(1.95rem, 8.4vw, 2.45rem);
+  }
+  .cv-stage--full .cv-stage__subline {
+    margin-block-start: 0.55rem;
+    font-size: 0.8125rem;
+  }
+  .cv-stage--full .cv-stage__emblem {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cv-stage__copy,
+  .cv-stage__lower {
+    opacity: 1;
+    transform: none;
+    transition: none;
+  }
+  .cv-fade-enter-active,
+  .cv-fade-leave-active {
+    transition: none;
+  }
+}
+</style>

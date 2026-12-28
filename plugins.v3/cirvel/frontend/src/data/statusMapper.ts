@@ -6,13 +6,13 @@ import {
   formatProxiedMediaUrl,
   formatRelativeTime,
 } from '@/data/formatters'
+import { isReleasePhase2Item } from '@/data/pendingMeta'
 import type {
   ActivityDetailEntry,
   ActivityViewItem,
   ActivityVisualKind,
   AttentionCategory,
   AttentionItem,
-  CirvelHeroStats,
   CirvelStatusData,
   CirvelStatusViewModel,
   NewArrivalItem,
@@ -25,132 +25,90 @@ import type {
   SubscribeBackfillActivity,
 } from '@/types/cirvel'
 
-const WAITING_CATEGORIES: ReadonlySet<AttentionCategory> = new Set([
+const WAITING_CATS: ReadonlySet<AttentionCategory> = new Set([
   'downloader_offline',
   'disk_offline',
   'cloud_rate_limit',
   'torrent_active',
 ])
+const RELEASE_PHASE2_DECISION_CATS: ReadonlySet<AttentionCategory> = new Set([
+  'protected_tag',
+  'admin_required',
+  'unsafe',
+])
+const DETAIL_HEADINGS: Record<string, string | undefined> = {
+  library_new: '入库详情',
+  cloud_delete: '已删除网盘文件',
+  release_local: '已释放本地',
+  server_alert: '故障说明',
+}
+const ADMIN_FALLBACK = 'MoviePilot 里的 Plex 令牌不是服务器管理员令牌，请更换管理员令牌后再试。'
 
-function resolvePendingGroup(source: PendingSource, item: AttentionItem): PendingGroup {
-  if (source === 'transfer_refresh' || source === 'plexmatch') return 'decision'
-  if (WAITING_CATEGORIES.has(item.category)) return 'waiting'
-  return 'decision'
+const isAdminSignal = (text: string) =>
+  text.toLowerCase().includes('admin_required') || text.includes('401') || text.includes('管理员令牌')
+
+function resolveCategory(item: AttentionItem): AttentionCategory {
+  if (
+    item.category === 'release_unconfirmed' ||
+    item.item_id.includes('release_unconfirmed') ||
+    item.item_id.includes('confirm_pending') ||
+    item.title.includes('待确认释放清单')
+  ) {
+    return 'release_unconfirmed'
+  }
+  if (item.category === 'admin_required' || item.item_id.includes('admin_required') || isAdminSignal(item.reason)) {
+    return 'admin_required'
+  }
+  return item.category
 }
 
-function stripPlexmatchTitleSuffix(title: string): string {
-  const trimmed = title.trim()
-  const lower = trimmed.toLowerCase()
-  for (const suffix of ['（.plexmatch）', '(.plexmatch)']) {
-    if (lower.endsWith(suffix)) {
-      const stripped = trimmed.slice(0, trimmed.length - suffix.length).trim()
-      if (stripped) return stripped
+function normalizeTitle(rawTitle: string, existingYear?: number | null): { title: string; year?: number } {
+  let clean =
+    rawTitle
+      .trim()
+      .replace(/[（(]\.plexmatch[）)]$/i, '')
+      .trim() || rawTitle.trim()
+  let year: number | undefined = existingYear ?? undefined
+  if (!year && clean.length > 7 && clean.endsWith(')')) {
+    const open = clean.lastIndexOf('(')
+    const candidate = open > 0 ? clean.slice(open + 1, -1).trim() : ''
+    if (/^(19|20)\d{2}$/.test(candidate)) {
+      clean = clean.slice(0, open).trim() || clean
+      year = Number(candidate)
     }
   }
-  return title
-}
-
-/** 统一季号写法：将「剧名 第 1 季」规整为「剧名 · 第 1 季」。 */
-function normalizeSeasonSeparator(title: string): string {
-  const idx = title.lastIndexOf(' 第 ')
-  if (idx <= 0 || !title.endsWith(' 季')) return title
-  const left = title.slice(0, idx).trimEnd()
-  if (!left || left.endsWith('·')) return title
-  return `${left} · ${title.slice(idx + 1)}`
-}
-
-/** 剥离标题末尾常见的 `(2014)` 年份，统一由 year 字段展示。 */
-function splitTrailingYear(rawTitle: string, existingYear?: number | null): { title: string; year?: number } {
-  const trimmed = rawTitle.trim()
-  if (existingYear) return { title: normalizeSeasonSeparator(trimmed), year: existingYear }
-  if (trimmed.length > 7 && trimmed.endsWith(')')) {
-    const openIdx = trimmed.lastIndexOf('(')
-    if (openIdx > 0) {
-      const candidate = trimmed.slice(openIdx + 1, -1).trim()
-      if (/^(19|20)\d{2}$/.test(candidate)) {
-        const cleanTitle = trimmed.slice(0, openIdx).trim()
-        if (cleanTitle) return { title: normalizeSeasonSeparator(cleanTitle), year: Number(candidate) }
-      }
-    }
+  const idx = clean.lastIndexOf(' 第 ')
+  if (idx > 0 && clean.endsWith(' 季')) {
+    const left = clean.slice(0, idx).trimEnd()
+    if (left && !left.endsWith('·')) clean = `${left} · ${clean.slice(idx + 1)}`
   }
-  return { title: normalizeSeasonSeparator(trimmed) }
+  return { title: clean, year }
 }
 
-/** 将后端摘要或说明里的两位尾零容量（如 4.20 GB）对齐为一位小数展示。 */
-function normalizeInlineBytePrecision(text: string): string {
-  return text.replace(/\b(\d{1,6})\.(\d)0 (KB|MB|GB)\b/g, '$1.$2 $3').replace(/\b(\d{1,6})\.00 (KB|MB|GB)\b/g, '$1 $2')
-}
+const normalizeBytePrecision = (text: string) =>
+  text.replace(/\b(\d{1,6})\.(\d)0 (KB|MB|GB)\b/g, '$1.$2 $3').replace(/\b(\d{1,6})\.00 (KB|MB|GB)\b/g, '$1 $2')
 
-/** 从入库动态摘要里提炼简洁的一行规格，例如「4K · 杜比视界 · HEVC」或「第 1 至 3 集 · 1080p」。 */
 function extractArrivalSpec(summary: string, mediaType: 'movie' | 'tv' | null): string {
   const trimmed = summary.trim()
   if (!trimmed) return mediaType === 'tv' ? '已入库剧集' : '已入库'
-
-  const openIdx = trimmed.lastIndexOf('（')
-  const closeIdx = trimmed.lastIndexOf('）')
-  const hasParen = openIdx > 0 && closeIdx > openIdx
-  const mainPart = hasParen ? trimmed.slice(0, openIdx).trim() : trimmed
-  const qualityPart = hasParen ? trimmed.slice(openIdx + 1, closeIdx).trim() : ''
-
-  if (mediaType === 'tv' || mainPart.includes('集')) {
-    const epText = mainPart.replace(/^新增/, '').trim()
-    if (epText && qualityPart) {
-      const shortQuality = qualityPart.split('·')[0]?.trim() || qualityPart
-      return `${epText} · ${shortQuality}`
-    }
-    return epText || qualityPart || trimmed
+  const open = trimmed.lastIndexOf('（')
+  const close = trimmed.lastIndexOf('）')
+  const main = open > 0 && close > open ? trimmed.slice(0, open).trim() : trimmed
+  const quality = open > 0 && close > open ? trimmed.slice(open + 1, close).trim() : ''
+  if (mediaType === 'tv' || main.includes('集')) {
+    const ep = main.replace(/^新增/, '').trim()
+    return ep && quality ? `${ep} · ${quality.split('·')[0]?.trim() || quality}` : ep || quality || trimmed
   }
-
-  if (qualityPart) return qualityPart
-  return mainPart.replace(/^新增/, '').trim() || trimmed
+  return quality || main.replace(/^新增/, '').trim() || trimmed
 }
 
-function reasonAlreadyContainsSize(reason: string, sizeLabel: string): boolean {
+function hasSizeInText(text: string, sizeLabel: string): boolean {
   if (!sizeLabel) return false
-  if (reason.includes(sizeLabel)) return true
-  const match = /^(\d+(?:\.\d+)?)\s*([KMGTP]?B)$/i.exec(sizeLabel)
-  if (!match) return false
-  const num = Number(match[1])
-  const unit = match[2]
-  if (!Number.isFinite(num)) return false
-  const fixed2 = `${num.toFixed(2)} ${unit}`
-  const fixed1 = `${num.toFixed(1)} ${unit}`
-  return reason.includes(fixed2) || reason.includes(fixed1)
-}
-
-function buildPendingMeta(
-  item: AttentionItem,
-  small?: ReleaseSmallConfirmItem,
-): { meta?: string; metaIsPath: boolean } {
-  const reason = item.reason || ''
-  if (small) {
-    const localLabel = formatBytes(small.local_size)
-    const cloudLabel = formatBytes(small.cloud_size)
-    const bothInReason = reasonAlreadyContainsSize(reason, localLabel) && reasonAlreadyContainsSize(reason, cloudLabel)
-    if (bothInReason) {
-      return { meta: undefined, metaIsPath: false }
-    }
-    return {
-      meta: `本地 ${localLabel} · 网盘 ${cloudLabel}`,
-      metaIsPath: false,
-    }
-  }
-  const parts: string[] = []
-  let metaIsPath = false
-  if (item.location && !reason.includes(item.location)) {
-    parts.push(item.location)
-    metaIsPath = item.location.startsWith('/')
-  }
-  if (item.size !== null && item.size !== undefined && item.size > 0) {
-    const sizeLabel = formatBytes(item.size)
-    if (sizeLabel && !reasonAlreadyContainsSize(reason, sizeLabel)) {
-      parts.push(sizeLabel)
-    }
-  }
-  return {
-    meta: parts.length > 0 ? parts.join(' · ') : undefined,
-    metaIsPath,
-  }
+  if (text.includes(sizeLabel)) return true
+  const m = /^(\d+(?:\.\d+)?)\s*([KMGTP]?B)$/i.exec(sizeLabel)
+  if (!m) return false
+  const n = Number(m[1])
+  return Number.isFinite(n) && (text.includes(`${n.toFixed(2)} ${m[2]}`) || text.includes(`${n.toFixed(1)} ${m[2]}`))
 }
 
 function mapAttentionItem(
@@ -159,34 +117,66 @@ function mapAttentionItem(
   smallMap: Map<string, ReleaseSmallConfirmItem>,
   nowMs: number,
 ): PendingViewItem {
-  let effectiveSource: PendingSource = source
+  let effSource: PendingSource = source
   let releaseGroupId: string | undefined
   let small: ReleaseSmallConfirmItem | undefined
-
-  if (item.item_id.startsWith('release_small:')) {
-    effectiveSource = 'release_local'
+  const releasePhase2 = isReleasePhase2Item(item)
+  if (releasePhase2) {
+    effSource = 'release_local'
+  } else if (item.item_id.startsWith('release_small:')) {
+    effSource = 'release_local'
     releaseGroupId = item.item_id.slice('release_small:'.length)
     small = smallMap.get(releaseGroupId)
-  } else if (item.item_id.startsWith('release_')) {
-    effectiveSource = 'release_local'
+  } else if (item.item_id.startsWith('release_')) effSource = 'release_local'
+  else if (item.item_id.startsWith('refresh_')) effSource = 'transfer_refresh'
+  else if (item.item_id.startsWith('plexmatch')) effSource = 'plexmatch'
+
+  const category = resolveCategory(item)
+  const group: PendingGroup = releasePhase2
+    ? RELEASE_PHASE2_DECISION_CATS.has(category)
+      ? 'decision'
+      : 'waiting'
+    : effSource === 'transfer_refresh' || effSource === 'plexmatch' || !WAITING_CATS.has(category)
+      ? 'decision'
+      : 'waiting'
+  let meta: string | undefined
+  let metaIsPath = false
+  if (small) {
+    const l = formatBytes(small.local_size)
+    const c = formatBytes(small.cloud_size)
+    if (!hasSizeInText(item.reason, l) || !hasSizeInText(item.reason, c)) meta = `本地 ${l} · 网盘 ${c}`
+  } else {
+    const parts: string[] = []
+    if (item.location && !item.reason.includes(item.location)) {
+      parts.push(item.location)
+      metaIsPath = item.location.startsWith('/')
+    }
+    if (item.size && item.size > 0) {
+      const sz = formatBytes(item.size)
+      if (sz && !hasSizeInText(item.reason, sz)) parts.push(sz)
+    }
+    if (parts.length) meta = parts.join(' · ')
   }
 
-  const { meta, metaIsPath } = buildPendingMeta(item, small)
-  const stripped = stripPlexmatchTitleSuffix(item.title)
-  const { title, year } = splitTrailingYear(stripped, item.year ?? small?.year ?? null)
+  const { title, year } = normalizeTitle(item.title, item.year ?? small?.year)
+  const rawReason =
+    category === 'admin_required' && item.reason.trim().toLowerCase() === 'admin_required'
+      ? ADMIN_FALLBACK
+      : item.reason
 
   return {
     id: item.item_id,
-    source: effectiveSource,
-    category: item.category,
-    group: resolvePendingGroup(effectiveSource, item),
+    source: effSource,
+    category,
+    group,
     title,
     subtitle: year ? String(year) : undefined,
-    reason: ensureSentencePeriod(normalizeInlineBytePrecision(item.reason)),
+    reason: ensureSentencePeriod(normalizeBytePrecision(rawReason)),
     meta,
     metaIsPath,
-    timeLabel: formatRelativeTime(item.created_at, nowMs),
+    timeLabel: item.created_at > 0 ? formatRelativeTime(item.created_at, nowMs) : '',
     retryable: item.retryable,
+    preventIgnore: releasePhase2 || undefined,
     createdAt: item.created_at,
     releaseGroupId,
     localSizeLabel: small ? formatBytes(small.local_size) : undefined,
@@ -194,92 +184,69 @@ function mapAttentionItem(
   }
 }
 
-function resolveActivityVisualKind(act: RecentCleanupActivity): ActivityVisualKind {
-  if (act.kind === 'server_alert') return 'alert'
-  if (act.poster) return 'poster'
-  if (act.item_count > 1) return 'batch'
-  if (act.kind === 'release_local') return 'release'
-  return 'missing'
-}
+function mapCleanupActivity(act: RecentCleanupActivity, nowMs: number, useCache: boolean): ActivityViewItem {
+  const removed: ActivityDetailEntry[] = [
+    ...act.deleted_files.map(file => {
+      const sz = formatBytes(file.size ?? (file.freed_size > 0 ? file.freed_size : null)) || undefined
+      const isCloud = Boolean(file.storage && file.storage !== 'local')
+      return {
+        kind: (isCloud ? 'cloud' : 'file') as ActivityDetailEntry['kind'],
+        label: file.path || file.name,
+        meta: isCloud ? [file.storage, sz].filter(Boolean).join(' · ') : sz,
+      }
+    }),
+    ...act.removed_torrents.map(t => ({
+      kind: 'torrent' as const,
+      label: t.name || t.hash,
+      meta: t.downloader || undefined,
+    })),
+    ...(act.deleted_history_count > 0
+      ? [{ kind: 'history' as const, label: `${act.deleted_history_count} 条整理记录` }]
+      : []),
+    ...(act.removed_dirs.length
+      ? [
+          {
+            kind: 'dir' as const,
+            label:
+              act.removed_dirs.length === 1
+                ? `已移走空文件夹 ${act.removed_dirs[0]}`
+                : `已移走 ${act.removed_dirs.length} 个空文件夹`,
+          },
+        ]
+      : []),
+  ]
 
-/** 判断保留说明是否仅仅复述了动态摘要（如释放本地默认的「保持原样」提示），避免展开区重复堆砌。 */
-function isRedundantKeptNote(note: string, summary: string, act: RecentCleanupActivity): boolean {
-  if (act.kept_torrents.length > 0) return false
-  if (summary.includes(note)) return true
-  if (act.kind === 'release_local' && note.includes('保持原样') && summary.includes('播放记录')) {
-    return true
-  }
-  return false
-}
+  const summary = normalizeBytePrecision(act.summary)
+  const kept: ActivityDetailEntry[] = [
+    ...act.kept_torrents.map(t => ({
+      kind: 'kept' as const,
+      label: t.downloader ? `${t.name}（${t.downloader}）` : t.name,
+      reason: t.reason ?? undefined,
+    })),
+    ...act.kept_notes
+      .map(n => n.trim())
+      .filter(
+        n =>
+          n &&
+          (act.kept_torrents.length > 0 ||
+            (!summary.includes(n) &&
+              !(act.kind === 'release_local' && n.includes('保持原样') && summary.includes('播放记录')))),
+      )
+      .map(label => ({ kind: 'kept' as const, label })),
+  ]
 
-function mapCleanupActivity(act: RecentCleanupActivity, nowMs: number, useGlobalImageCache: boolean): ActivityViewItem {
-  const removed: ActivityDetailEntry[] = []
-
-  for (const file of act.deleted_files) {
-    const sizeBytes = file.size ?? (file.freed_size > 0 ? file.freed_size : null)
-    const sizeLabel = sizeBytes ? formatBytes(sizeBytes) : undefined
-    const meta =
-      file.storage && file.storage !== 'local' ? [file.storage, sizeLabel].filter(Boolean).join(' · ') : sizeLabel
-    removed.push({
-      kind: file.storage && file.storage !== 'local' ? 'cloud' : 'file',
-      label: file.path || file.name,
-      meta,
-    })
-  }
-
-  for (const torrent of act.removed_torrents) {
-    removed.push({
-      kind: 'torrent',
-      label: torrent.name || torrent.hash,
-      meta: torrent.downloader || undefined,
-    })
-  }
-
-  if (act.deleted_history_count > 0) {
-    removed.push({
-      kind: 'history',
-      label: `${act.deleted_history_count} 条整理记录`,
-    })
-  }
-
-  if (act.removed_dirs.length > 0) {
-    removed.push({
-      kind: 'dir',
-      label:
-        act.removed_dirs.length === 1
-          ? `已移走空文件夹 ${act.removed_dirs[0]}`
-          : `已移走 ${act.removed_dirs.length} 个空文件夹`,
-    })
-  }
-
-  const summary = normalizeInlineBytePrecision(act.summary)
-  const kept: ActivityDetailEntry[] = []
-  for (const torrent of act.kept_torrents) {
-    kept.push({
-      kind: 'kept',
-      label: torrent.downloader ? `${torrent.name}（${torrent.downloader}）` : torrent.name,
-      reason: torrent.reason ?? undefined,
-    })
-  }
-  for (const note of act.kept_notes) {
-    const cleanNote = note.trim()
-    if (cleanNote && !isRedundantKeptNote(cleanNote, summary, act)) {
-      kept.push({
-        kind: 'kept',
-        label: cleanNote,
-      })
-    }
-  }
-
-  let detailHeading: string | undefined
-  if (act.kind === 'library_new') detailHeading = '入库详情'
-  else if (act.kind === 'cloud_delete') detailHeading = '已删除网盘文件'
-  else if (act.kind === 'release_local') detailHeading = '已释放本地'
-  else if (act.kind === 'server_alert') detailHeading = '故障说明'
-
-  const { title, year } = splitTrailingYear(act.title, act.year)
-  const showBatchCount = act.item_count > 1 && (act.kind === 'library_new' || act.media_type === 'tv' || !act.poster)
-  const posterMedia = formatProxiedMediaUrl(act.poster, 'poster', useGlobalImageCache)
+  const { title, year } = normalizeTitle(act.title, act.year)
+  const poster = formatProxiedMediaUrl(act.poster, 'poster', useCache)
+  const visualKind: ActivityVisualKind =
+    act.kind === 'server_alert'
+      ? 'alert'
+      : act.poster
+        ? 'poster'
+        : act.item_count > 1
+          ? 'batch'
+          : act.kind === 'release_local'
+            ? 'release'
+            : 'missing'
 
   return {
     id: act.activity_id,
@@ -290,36 +257,24 @@ function mapCleanupActivity(act: RecentCleanupActivity, nowMs: number, useGlobal
     title,
     year,
     mediaType: act.media_type ?? undefined,
-    visualKind: resolveActivityVisualKind(act),
-    posterUrl: posterMedia.primary,
-    posterFallbackUrl: posterMedia.fallback,
-    backdropUrl: act.backdrop ?? undefined,
-    batchCount: showBatchCount ? act.item_count : undefined,
+    visualKind,
+    posterUrl: poster.primary,
+    posterFallbackUrl: poster.fallback,
+    batchCount:
+      act.item_count > 1 && (act.kind === 'library_new' || act.media_type === 'tv' || !act.poster)
+        ? act.item_count
+        : undefined,
     freedLabel: act.freed_bytes > 0 ? formatBytes(act.freed_bytes) : undefined,
     summary,
     removed,
     kept,
-    detailHeading,
+    detailHeading: DETAIL_HEADINGS[act.kind],
   }
 }
 
-function mapSubscribeActivity(
-  act: SubscribeBackfillActivity,
-  nowMs: number,
-  useGlobalImageCache: boolean,
-): ActivityViewItem {
-  const removed: ActivityDetailEntry[] = []
-  if (act.episodes.length > 0) {
-    removed.push({
-      kind: 'subscribe',
-      label: `本次补进第 ${act.episodes.join('、')} 集`,
-      meta: `共 ${act.episodes.length} 集`,
-    })
-  }
-
-  const { title, year } = splitTrailingYear(act.title, act.year ?? null)
-  const posterMedia = formatProxiedMediaUrl(act.poster, 'poster', useGlobalImageCache)
-
+function mapSubscribeActivity(act: SubscribeBackfillActivity, nowMs: number, useCache: boolean): ActivityViewItem {
+  const { title, year } = normalizeTitle(act.title, act.year)
+  const poster = formatProxiedMediaUrl(act.poster, 'poster', useCache)
   return {
     id: act.activity_id,
     kind: 'subscribe_backfill',
@@ -329,74 +284,21 @@ function mapSubscribeActivity(
     title,
     year,
     mediaType: 'tv',
-    visualKind: posterMedia.primary ? 'poster' : 'missing',
-    posterUrl: posterMedia.primary,
-    posterFallbackUrl: posterMedia.fallback,
+    visualKind: poster.primary ? 'poster' : 'missing',
+    posterUrl: poster.primary,
+    posterFallbackUrl: poster.fallback,
     summary: act.summary,
-    removed,
+    removed: act.episodes.length
+      ? [{ kind: 'subscribe', label: `本次补进第 ${act.episodes.join('、')} 集`, meta: `共 ${act.episodes.length} 集` }]
+      : [],
     kept: [],
     detailHeading: '订阅集数补齐',
   }
 }
 
-function mapNewArrivals(
-  activities: RecentCleanupActivity[],
-  nowMs: number,
-  useGlobalImageCache: boolean,
-): NewArrivalItem[] {
-  const items: NewArrivalItem[] = []
-  for (const act of activities) {
-    if (act.kind !== 'library_new') continue
-    const { title, year } = splitTrailingYear(act.title, act.year)
-    const rawBackdrop = act.backdrop ?? undefined
-    const stageMedia = formatProxiedMediaUrl(rawBackdrop, 'stage', useGlobalImageCache)
-    const cardMedia = formatProxiedMediaUrl(rawBackdrop, 'card', useGlobalImageCache)
-    items.push({
-      id: act.activity_id,
-      title,
-      year,
-      mediaType: act.media_type ?? undefined,
-      specLabel: extractArrivalSpec(act.summary, act.media_type),
-      summary: act.summary,
-      timeLabel: formatRelativeTime(act.completed_at, nowMs),
-      completedAt: act.completed_at,
-      stageBackdropUrl: stageMedia.primary,
-      stageBackdropFallbackUrl: stageMedia.fallback,
-      cardBackdropUrl: cardMedia.primary,
-      cardBackdropFallbackUrl: cardMedia.fallback,
-      itemCount: act.item_count > 1 ? act.item_count : undefined,
-    })
-  }
-  items.sort((a, b) => b.completedAt - a.completedAt)
-  return items
-}
-
-/** 直接消费后端按天累加的真实 status.stats，不再由前端从有限列表自行求和。 */
-function resolveHeroStats(status: CirvelStatusData): CirvelHeroStats {
-  const raw = status.stats
-  if (!raw) {
-    return {
-      weekAddedTitles: 0,
-      weekFreedBytes: 0,
-      weekCleanedCount: 0,
-      totalFreedBytes: 0,
-      totalCleanedCount: 0,
-      since: null,
-    }
-  }
-  return {
-    weekAddedTitles: Math.max(0, raw.week_added_titles),
-    weekFreedBytes: Math.max(0, raw.week_freed_bytes),
-    weekCleanedCount: Math.max(0, raw.week_cleaned_count),
-    totalFreedBytes: Math.max(0, raw.total_freed_bytes),
-    totalCleanedCount: Math.max(0, raw.total_cleaned_count),
-    since: raw.since && raw.since > 0 ? raw.since : null,
-  }
-}
-
-/** 将后端返回的 Plex 服务器配置与连接诊断转为面向用户的清晰提醒。 */
 function buildServerNotices(status: CirvelStatusData): PlexServerNotice[] {
-  if (!status.servers || status.servers.length === 0) {
+  const servers = status.servers ?? []
+  if (!servers.length) {
     return [
       {
         id: 'plex-not-configured',
@@ -407,15 +309,25 @@ function buildServerNotices(status: CirvelStatusData): PlexServerNotice[] {
     ]
   }
   const notices: PlexServerNotice[] = []
-  for (const srv of status.servers) {
+  for (const srv of servers) {
     if (srv.error) {
-      notices.push({
-        id: `plex-err:${srv.name}`,
-        tone: 'error',
-        title: `无法连接「${srv.name}」`,
-        message: `${ensureSentencePeriod(srv.error)}请在 MoviePilot 系统设置检查 Plex 地址与令牌。`,
-        canRetry: true,
-      })
+      notices.push(
+        isAdminSignal(srv.error)
+          ? {
+              id: `plex-admin:${srv.name}`,
+              tone: 'error',
+              title: `「${srv.name}」不是管理员令牌`,
+              message: 'MoviePilot 里的 Plex 令牌不是服务器管理员令牌，请在系统设置更换管理员令牌后再试。',
+              canRetry: true,
+            }
+          : {
+              id: `plex-err:${srv.name}`,
+              tone: 'error',
+              title: `无法连接「${srv.name}」`,
+              message: `${ensureSentencePeriod(srv.error)}请在 MoviePilot 系统设置检查 Plex 地址与令牌。`,
+              canRetry: true,
+            },
+      )
     } else if (srv.libraries_error) {
       notices.push({
         id: `plex-lib:${srv.name}`,
@@ -429,87 +341,130 @@ function buildServerNotices(status: CirvelStatusData): PlexServerNotice[] {
   return notices
 }
 
-/** 将后端 GET /status 返回的 CirvelStatusData 映射为前端统一展示快照。 */
+/** 将 GET /status 返回数据映射为前端展示快照（兼容顶层与分组载荷）。 */
 export function mapCirvelStatusToViewModel(
   status: CirvelStatusData,
   nowMs = Date.now(),
-  useGlobalImageCache = false,
+  useCache = false,
 ): CirvelStatusViewModel {
   const smallMap = new Map<string, ReleaseSmallConfirmItem>()
-  for (const small of status.release_local.small_confirm_items) {
-    smallMap.set(small.group_id, small)
-  }
+  for (const s of [...(status.small_confirm_items ?? []), ...(status.release_local?.small_confirm_items ?? [])])
+    smallMap.set(s.group_id, s)
 
-  const seenIds = new Set<string>()
-  const mergedPending: PendingViewItem[] = []
+  const seenPending = new Set<string>()
+  const pendingItems: PendingViewItem[] = []
   const sources: Array<[PendingSource, AttentionItem[]]> = [
-    ['linked_cleanup', status.linked_cleanup.attention_items],
-    ['transfer_refresh', status.transfer_refresh.attention_items],
-    ['plexmatch', status.plexmatch.attention_items],
+    ['system', status.attention_items ?? []],
+    ['linked_cleanup', status.linked_cleanup?.attention_items ?? []],
+    ['transfer_refresh', status.transfer_refresh?.attention_items ?? []],
+    ['plexmatch', status.plexmatch?.attention_items ?? []],
   ]
-
-  for (const [source, list] of sources) {
+  for (const [src, list] of sources) {
     for (const item of list) {
-      if (seenIds.has(item.item_id)) continue
-      seenIds.add(item.item_id)
-      mergedPending.push(mapAttentionItem(item, source, smallMap, nowMs))
+      if (seenPending.has(item.item_id)) continue
+      seenPending.add(item.item_id)
+      pendingItems.push(mapAttentionItem(item, src, smallMap, nowMs))
     }
   }
-  mergedPending.sort((a, b) => b.createdAt - a.createdAt)
 
-  const mergedActivities: ActivityViewItem[] = [
-    ...status.linked_cleanup.recent_activities.map(act => mapCleanupActivity(act, nowMs, useGlobalImageCache)),
-    ...status.subscribe_backfill.recent_activities.map(act => mapSubscribeActivity(act, nowMs, useGlobalImageCache)),
-  ]
-  mergedActivities.sort((a, b) => b.completedAt - a.completedAt)
+  const rl = status.release_local
+  if (rl?.enabled && !rl.confirmed && !pendingItems.some(i => i.category === 'release_unconfirmed')) {
+    pendingItems.unshift({
+      id: 'release_unconfirmed',
+      source: 'release_local',
+      category: 'release_unconfirmed',
+      group: 'decision',
+      title: '待确认释放清单',
+      reason: '释放本地已打开但尚未确认清单，确认前不会自动删除本地文件。',
+      timeLabel: '',
+      retryable: false,
+      createdAt: Math.floor(nowMs / 1000),
+    })
+  }
+  pendingItems.sort((a, b) => b.createdAt - a.createdAt)
 
-  const serverName = status.connection.last_server_name || status.servers[0]?.name || undefined
-  const lastMessageRelative =
-    status.connection.last_message_at !== null
-      ? formatRelativeTime(status.connection.last_message_at, nowMs)
-      : undefined
+  const seenAct = new Set<string>()
+  const cleanupRaw: RecentCleanupActivity[] = []
+  const subRaw: SubscribeBackfillActivity[] = []
+  for (const entry of [
+    ...(status.recent_activities ?? []),
+    ...(status.linked_cleanup?.recent_activities ?? []),
+    ...(status.subscribe_backfill?.recent_activities ?? []),
+  ]) {
+    if (seenAct.has(entry.activity_id)) continue
+    seenAct.add(entry.activity_id)
+    if (entry.kind === 'subscribe_backfill') subRaw.push(entry)
+    else cleanupRaw.push(entry)
+  }
+
+  const newArrivals: NewArrivalItem[] = cleanupRaw
+    .filter(a => a.kind === 'library_new')
+    .map(a => {
+      const { title, year } = normalizeTitle(a.title, a.year)
+      const stageMedia = formatProxiedMediaUrl(a.backdrop, 'stage', useCache)
+      const cardMedia = formatProxiedMediaUrl(a.backdrop, 'card', useCache)
+      return {
+        id: a.activity_id,
+        title,
+        year,
+        mediaType: a.media_type ?? undefined,
+        specLabel: extractArrivalSpec(a.summary, a.media_type),
+        timeLabel: formatRelativeTime(a.completed_at, nowMs),
+        completedAt: a.completed_at,
+        stageBackdropUrl: stageMedia.primary,
+        stageBackdropFallbackUrl: stageMedia.fallback,
+        cardBackdropUrl: cardMedia.primary,
+        cardBackdropFallbackUrl: cardMedia.fallback,
+        itemCount: a.item_count > 1 ? a.item_count : undefined,
+      }
+    })
+    .sort((a, b) => b.completedAt - a.completedAt)
 
   return {
     enabled: status.enabled,
     hostCompatWarning:
-      !status.host_compat.history_deleted_supported && status.host_compat.message
+      status.host_compat && !status.host_compat.history_deleted_supported && status.host_compat.message
         ? ensureSentencePeriod(status.host_compat.message)
         : undefined,
     serverNotices: buildServerNotices(status),
     connection: {
       connected: status.connection.connected,
-      lastMessageRelative,
-      serverName,
+      lastMessageRelative:
+        status.connection.last_message_at !== null
+          ? formatRelativeTime(status.connection.last_message_at, nowMs)
+          : undefined,
+      serverName: status.connection.last_server_name || status.servers?.[0]?.name || undefined,
       pluginKey: status.connection.plugin_key,
     },
-    stats: resolveHeroStats(status),
-    keptLocalCount: Math.max(0, status.release_local.kept_local_count ?? 0),
-    newArrivals: mapNewArrivals(status.linked_cleanup.recent_activities, nowMs, useGlobalImageCache),
-    pendingItems: mergedPending,
-    activities: mergedActivities,
+    stats: {
+      weekAddedTitles: Math.max(0, status.stats?.week_added_titles ?? 0),
+      weekFreedBytes: Math.max(0, status.stats?.week_freed_bytes ?? 0),
+      totalFreedBytes: Math.max(0, status.stats?.total_freed_bytes ?? 0),
+    },
+    keptLocalCount: Math.max(0, status.kept_local_count ?? rl?.kept_local_count ?? 0),
+    releaseLocal: {
+      enabled: Boolean(rl?.enabled),
+      confirmed: Boolean(rl?.confirmed),
+      confirmedMinDays: rl?.confirmed_min_days ?? null,
+      minSeedingDays: rl?.min_seeding_days ?? 7,
+    },
+    newArrivals,
+    pendingItems,
+    activities: [
+      ...cleanupRaw.map(a => mapCleanupActivity(a, nowMs, useCache)),
+      ...subRaw.map(a => mapSubscribeActivity(a, nowMs, useCache)),
+    ].sort((a, b) => b.completedAt - a.completedAt),
   }
 }
 
-/** 尚未加载完成或空数据时的安全基线。 */
-export function createEmptyStatusViewModel(): CirvelStatusViewModel {
-  return {
-    enabled: true,
-    serverNotices: [],
-    connection: {
-      connected: false,
-      pluginKey: '',
-    },
-    stats: {
-      weekAddedTitles: 0,
-      weekFreedBytes: 0,
-      weekCleanedCount: 0,
-      totalFreedBytes: 0,
-      totalCleanedCount: 0,
-      since: null,
-    },
-    keptLocalCount: 0,
-    newArrivals: [],
-    pendingItems: [],
-    activities: [],
-  }
-}
+export const createEmptyStatusViewModel = (): CirvelStatusViewModel => ({
+  enabled: true,
+  serverNotices: [],
+  connection: { connected: false, pluginKey: '' },
+  stats: { weekAddedTitles: 0, weekFreedBytes: 0, totalFreedBytes: 0 },
+  keptLocalCount: 0,
+  releaseLocal: { enabled: false, confirmed: false, confirmedMinDays: null, minSeedingDays: 7 },
+  newArrivals: [],
+  pendingItems: [],
+  activities: [],
+})
