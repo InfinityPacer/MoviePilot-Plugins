@@ -8,11 +8,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Optional
 
-from sqlalchemy import Boolean, Integer, JSON, String, and_, column, or_, select, table, tuple_
+from sqlalchemy import Boolean, Integer, JSON, String, and_, column, or_, select, table
 
 from app.db.oper.downloadhistory import DownloadHistoryOper
 from app.db.oper.transferhistory import TransferHistoryOper
@@ -204,34 +204,28 @@ def fetch_transfers_by_dest(dest: str) -> list[TransferRow]:
     return run_sync_transaction(lambda s: [_to_row(r) for r in s.execute(stmt).all()])
 
 
-def build_transfers_after_date_stmt(
-    cutoff_date: str, *, cursor: Optional[tuple[str, int]] = None, limit: int = 500,
-) -> Any:
-    """按 date > cutoff_date 与 (date, id) 游标走 ix_transferhistory_date_id，支持分页取全。"""
-    conds: list[Any] = [_TH.c.date > cutoff_date]
-    if cursor is not None:
-        conds.append(tuple_(_TH.c.date, _TH.c.id) > (cursor[0], int(cursor[1])))
-    return select(*_COLS).where(*conds).order_by(_TH.c.date.asc(), _TH.c.id.asc()).limit(max(1, int(limit)))
+def build_newer_transfers_for_dest_stmt(cutoff_date: str, dest: str) -> Any:
+    """按 date > cutoff_date 在 SQLite 内直接过滤 dest 与 status IS 1，仅取窄列判断重整理。"""
+    norm = normalize_posix_path(dest)
+    if not (cutoff_date or "").strip() or not norm:
+        raise ValueError("invalid cutoff_date or dest")
+    return select(_TH.c.id, _TH.c.dest_storage, _TH.c.date).where(
+        _TH.c.date > cutoff_date,
+        _TH.c.dest == norm,
+        _TH.c.status.is_(True),
+    )
 
 
-def iter_transfers_after_date(cutoff_date: str, *, page_size: int = 500) -> Iterator[TransferRow]:
-    """按 (date, id) 游标分页读取 cutoff_date 之后全部成功整理记录，不设 500 条硬截断。"""
-    if not (cutoff_date or "").strip():
-        return
-    cursor: Optional[tuple[str, int]] = None
-    step = max(1, int(page_size))
-    while True:
-        stmt = build_transfers_after_date_stmt(cutoff_date, cursor=cursor, limit=step)
-        page = run_sync_transaction(lambda s: [_to_row(r) for r in s.execute(stmt).all()])
-        if not page:
-            break
-        for row in page:
-            if row.status is True:
-                yield row
-        last = page[-1]
-        if last.date is None or len(page) < step:
-            break
-        cursor = (str(last.date), int(last.id))
+def fetch_newer_transfers_for_dest(
+    cutoff_date: str,
+    dest: str,
+) -> list[tuple[int, Optional[str], Optional[str]]]:
+    """查询 cutoff_date 之后同目标路径的成功整理窄列记录 (id, dest_storage, date)。"""
+    norm = normalize_posix_path(dest)
+    if not (cutoff_date or "").strip() or not norm:
+        return []
+    stmt = build_newer_transfers_for_dest_stmt(cutoff_date, norm)
+    return run_sync_transaction(lambda s: [(int(r[0]), r[1], r[2]) for r in s.execute(stmt).all()])
 
 
 def build_transfers_by_identity_stmt(
