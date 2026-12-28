@@ -1,6 +1,5 @@
 import { inject, onActivated, onBeforeMount, onDeactivated, onUnmounted, watch, type ComputedRef, type Ref } from 'vue'
 
-/** 对齐宿主 MoviePilot-Frontend `useDynamicHeaderTab.ts` 的页签与附加按钮契约。 */
 export interface HostDynamicHeaderTabItem {
   title: string
   icon?: string
@@ -10,17 +9,13 @@ export interface HostDynamicHeaderTabItem {
 export interface HostDynamicHeaderTabButton {
   title?: string
   icon: string
-  color?: string | ComputedRef<string>
   variant?: 'flat' | 'text' | 'elevated' | 'tonal' | 'outlined' | 'plain'
-  size?: string
-  class?: string
   action?: () => void
   show?: boolean | ComputedRef<boolean>
   loading?: boolean | ComputedRef<boolean>
-  disabled?: boolean | ComputedRef<boolean>
 }
 
-interface HostDynamicHeaderTabConfig {
+interface TabConfig {
   ownerId?: string
   items: HostDynamicHeaderTabItem[]
   modelValue: string
@@ -29,87 +24,63 @@ interface HostDynamicHeaderTabConfig {
   onUpdateModelValue?: (value: string) => void
 }
 
-type RegisterDynamicHeaderTabFn = (config: HostDynamicHeaderTabConfig) => void
-type UnregisterDynamicHeaderTabFn = (routePath?: string, ownerId?: string) => void
+type RegisterFn = (config: TabConfig) => void
+type UnregisterFn = (routePath?: string, ownerId?: string) => void
 
-interface HostDynamicHeaderWindow extends Window {
-  __VUE_INJECT_DYNAMIC_HEADER_TAB__?: RegisterDynamicHeaderTabFn
-  __VUE_UNINJECT_DYNAMIC_HEADER_TAB__?: UnregisterDynamicHeaderTabFn
+interface HostHeaderWindow extends Window {
+  __VUE_INJECT_DYNAMIC_HEADER_TAB__?: RegisterFn
+  __VUE_UNINJECT_DYNAMIC_HEADER_TAB__?: UnregisterFn
 }
 
-function getWindowBridge(): HostDynamicHeaderWindow | null {
-  return typeof window !== 'undefined' ? (window as HostDynamicHeaderWindow) : null
-}
-
-/**
- * 将插件整页的页签与顶栏操作注册到 MoviePilot 宿主顶栏，避免手机与桌面出现双层吸顶顶栏。
- * 优先走 Vue inject，联邦隔离边界下回退至宿主暴露的全局桥接函数，并严格按 ownerId 注销。
- */
+/** 将插件整页页签与顶栏动作注册到宿主顶栏，按 ownerId 精确注销。 */
 export function useHostDynamicHeaderTab(options: {
   items: HostDynamicHeaderTabItem[]
   modelValue: Ref<string>
   appendButtons?: HostDynamicHeaderTabButton[]
   onSelectTab: (next: string) => void | Promise<void>
 }) {
-  const injectedRegister = inject<RegisterDynamicHeaderTabFn | undefined>('registerDynamicHeaderTab', undefined)
-  const injectedUnregister = inject<UnregisterDynamicHeaderTabFn | undefined>('unregisterDynamicHeaderTab', undefined)
+  const injectedReg = inject<RegisterFn | undefined>('registerDynamicHeaderTab', undefined)
+  const injectedUnreg = inject<UnregisterFn | undefined>('unregisterDynamicHeaderTab', undefined)
+  const win = () => (typeof window !== 'undefined' ? (window as HostHeaderWindow) : null)
+  const resolveReg = () => injectedReg ?? win()?.__VUE_INJECT_DYNAMIC_HEADER_TAB__
+  const resolveUnreg = () => injectedUnreg ?? win()?.__VUE_UNINJECT_DYNAMIC_HEADER_TAB__
 
-  const resolveRegister = (): RegisterDynamicHeaderTabFn | undefined =>
-    injectedRegister ?? getWindowBridge()?.__VUE_INJECT_DYNAMIC_HEADER_TAB__
-
-  const resolveUnregister = (): UnregisterDynamicHeaderTabFn | undefined =>
-    injectedUnregister ?? getWindowBridge()?.__VUE_UNINJECT_DYNAMIC_HEADER_TAB__
-
-  const hasHostHeaderTab = Boolean(resolveRegister())
+  const hasHostHeaderTab = Boolean(resolveReg())
   const ownerId = `cirvel-header:${globalThis.crypto?.randomUUID?.() ?? `${Date.now()}:${Math.random().toString(36).slice(2)}`}`
-
   let active = false
   let boundRoutePath: string | undefined
 
   function publish() {
     if (!active) return
-    const register = resolveRegister()
+    const register = resolveReg()
     if (!register) return
-    const config: HostDynamicHeaderTabConfig = {
+    const config: TabConfig = {
       ownerId,
       items: options.items,
       modelValue: options.modelValue.value,
       appendButtons: options.appendButtons,
       routePath: boundRoutePath,
-      onUpdateModelValue: next => {
-        void options.onSelectTab(next)
-      },
+      onUpdateModelValue: next => void options.onSelectTab(next),
     }
     register(config)
-    // 宿主注册后会把当前真实 Vue Router 路径写回 config.routePath，记录下来用于按 owner 精确注销。
-    if (config.routePath) {
-      boundRoutePath = config.routePath
-    }
+    if (config.routePath) boundRoutePath = config.routePath
   }
 
-  function registerNow() {
+  const registerNow = () => {
     active = true
     boundRoutePath = undefined
     publish()
   }
-
-  function unregisterNow() {
+  const unregisterNow = () => {
     active = false
-    const unregister = resolveUnregister()
-    unregister?.(boundRoutePath, ownerId)
+    resolveUnreg()?.(boundRoutePath, ownerId)
   }
 
-  watch(options.modelValue, () => {
-    publish()
-  })
-
+  watch(options.modelValue, publish)
   onBeforeMount(registerNow)
   onActivated(registerNow)
   onDeactivated(unregisterNow)
   onUnmounted(unregisterNow)
 
-  return {
-    hasHostHeaderTab,
-    syncHeaderTab: publish,
-  }
+  return { hasHostHeaderTab, syncHeaderTab: publish }
 }

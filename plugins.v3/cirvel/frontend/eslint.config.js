@@ -6,7 +6,7 @@ import tseslint from 'typescript-eslint'
 import { defineConfig, globalIgnores } from 'eslint/config'
 
 const managedFiles = ['**/*.{js,mjs,cjs,jsx,ts,tsx,mts,cts}', '**/*.vue']
-const browserFiles = ['src/**/*.{js,mjs,cjs,jsx,ts,tsx,mts,cts,vue}']
+const browserFiles = ['src/**/*.{js,mjs,cjs,jsx,ts,tsx,mts,cts,vue}', 'test/**/*.{js,mjs,cjs,jsx,ts,tsx,mts,cts,vue}']
 const nodeFiles = ['*.config.{js,mjs,cjs,ts,mts,cts}']
 
 const browserGlobalNames = new Set(Object.keys(globals.browser))

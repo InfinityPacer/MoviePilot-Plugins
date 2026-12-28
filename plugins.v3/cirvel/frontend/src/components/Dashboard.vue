@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onBeforeUnmount, watch } from 'vue'
 
-import CirvelMiniStage from '@/components/CirvelMiniStage.vue'
+import CirvelStage from '@/components/CirvelStage.vue'
 import { useHostBridge } from '@/data/hostBridge'
 import { useCirvelStatus } from '@/data/useCirvelState'
 import type { HostPluginApi, HostPluginSdk } from '@/types/cirvel'
@@ -30,17 +30,14 @@ const props = withDefaults(
 )
 
 const bridge = useHostBridge(props)
-
 const { snapshot, activeDecisionCount, isLoading, isError, refreshing, refresh, silentPoll } = useCirvelStatus(
   bridge.getApi,
   bridge.getPluginId,
   bridge.getToast,
 )
 
-// 遵循宿主传入的 allowRefresh 与 attrs.refresh 周期。
 let refreshTimer: ReturnType<typeof setInterval> | undefined
-
-function stopRefreshTimer() {
+const stopTimer = () => {
   if (refreshTimer) {
     clearInterval(refreshTimer)
     refreshTimer = undefined
@@ -50,35 +47,33 @@ function stopRefreshTimer() {
 watch(
   [() => props.allowRefresh, () => props.config?.attrs?.refresh],
   ([allowed, seconds]) => {
-    stopRefreshTimer()
-    const intervalSec = typeof seconds === 'number' && Number.isFinite(seconds) ? seconds : 0
-    if (!allowed || intervalSec <= 0) return
-    refreshTimer = setInterval(() => {
-      if (!__CIRVEL_MOCK__) void silentPoll()
-    }, intervalSec * 1000)
+    stopTimer()
+    const sec = typeof seconds === 'number' && Number.isFinite(seconds) ? seconds : 0
+    if (allowed && sec > 0) refreshTimer = setInterval(() => void silentPoll(), sec * 1000)
   },
   { immediate: true },
 )
-
-onBeforeUnmount(stopRefreshTimer)
-
-function openFullPage() {
-  void bridge.openAppPage('main')
-}
+onBeforeUnmount(stopTimer)
 </script>
 
 <template>
   <VCard class="cv-dashboard-card dashboard-work-card dashboard-grid-fill">
-    <CirvelMiniStage
-      :snapshot="snapshot"
-      :active-decision-count="activeDecisionCount"
+    <CirvelStage
+      compact
+      show-brand
+      :enabled="snapshot.enabled"
+      :connected="snapshot.connection.connected"
+      :last-message-relative="snapshot.connection.lastMessageRelative"
+      :server-name="snapshot.connection.serverName"
+      :stats="snapshot.stats"
+      :new-arrivals="snapshot.newArrivals"
+      :pending-decision-count="activeDecisionCount"
       :loading="isLoading"
       :error="isError"
       :refreshing="refreshing"
       :allow-refresh="props.allowRefresh"
-      show-brand
       open-label="进入"
-      @open="openFullPage"
+      @open="bridge.openAppPage('main')"
       @refresh="refresh"
     />
   </VCard>

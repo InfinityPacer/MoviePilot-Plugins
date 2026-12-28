@@ -1,4 +1,3 @@
-import { buildMockStatusData } from '@cirvel-mock-scenarios'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 
 import {
@@ -7,29 +6,16 @@ import {
   resolveHostGlobalImageCache,
   subscribeCirvelStatusChanged,
 } from '@/data/cirvelApi'
-import { installMockWindowHelper, readMockScenario, setMockScenario, subscribeMockScenario } from '@/data/mockRuntime'
 import { createEmptyStatusViewModel, mapCirvelStatusToViewModel } from '@/data/statusMapper'
-import type {
-  CirvelScenarioId,
-  CirvelStatusData,
-  CirvelStatusViewModel,
-  HostPluginApi,
-  HostToast,
-  PendingViewItem,
-} from '@/types/cirvel'
+import type { CirvelStatusData, CirvelStatusViewModel, HostPluginApi, HostToast, PendingViewItem } from '@/types/cirvel'
 
-/**
- * 管理状态页、独立全页与首页小组件的真实状态读取与交互。
- * 正式构建全部走真实后端接口；仅在 __CIRVEL_MOCK__ 构建下使用样张数据。
- */
+/** 管理状态页、独立全页与首页小组件的真实状态读取与交互。 */
 export function useCirvelStatus(
   getApi: () => HostPluginApi | null,
   getPluginId: () => string,
   getToast: () => HostToast | null,
 ) {
-  const cirvelApi = createCirvelApi(getApi, getPluginId)
-
-  const activeScenario = ref<CirvelScenarioId>(__CIRVEL_MOCK__ ? readMockScenario() : 'normal')
+  const api = createCirvelApi(getApi, getPluginId)
   const rawStatus = ref<CirvelStatusData | null>(null)
   const snapshot = ref<CirvelStatusViewModel>(createEmptyStatusViewModel())
   const isLoading = ref(true)
@@ -37,63 +23,30 @@ export function useCirvelStatus(
   const refreshing = ref(false)
   const busyIds = ref<string[]>([])
   let useGlobalImageCache = false
+  let unsubscribe: (() => void) | null = null
 
-  let unsubscribeMock: (() => void) | null = null
-  let unsubscribeStatusSync: (() => void) | null = null
-
-  function applyStatusData(data: CirvelStatusData) {
+  function applyStatus(data: CirvelStatusData) {
     rawStatus.value = data
     snapshot.value = mapCirvelStatusToViewModel(data, Date.now(), useGlobalImageCache)
     errorMessage.value = null
   }
 
-  function loadMockScenario(scenario: CirvelScenarioId) {
-    activeScenario.value = scenario
-    busyIds.value = []
-    if (scenario === 'loading') {
-      isLoading.value = true
-      errorMessage.value = null
-      return
-    }
-    if (scenario === 'error') {
-      isLoading.value = false
-      errorMessage.value = '插件服务可能正在重启，或者网络连接暂时中断'
-      return
-    }
-    const mockData = buildMockStatusData(scenario)
-    if (mockData) applyStatusData(mockData)
-    isLoading.value = false
-  }
-
   async function fetchStatus(options?: { silent?: boolean; forceRefresh?: boolean }) {
-    if (__CIRVEL_MOCK__) {
-      if (activeScenario.value === 'error') {
-        setMockScenario('normal')
-      } else {
-        loadMockScenario(activeScenario.value)
-      }
-      if (options?.forceRefresh) getToast()?.success?.('状态已更新')
-      return
-    }
-
-    const silent = Boolean(options?.silent)
-    const forceRefresh = Boolean(options?.forceRefresh)
-
-    if (!silent && !rawStatus.value) isLoading.value = true
-    if (forceRefresh) refreshing.value = true
-
+    const force = Boolean(options?.forceRefresh)
+    if (!options?.silent && !rawStatus.value) isLoading.value = true
+    if (force) refreshing.value = true
     try {
-      const [globalCache, result] = await Promise.all([
+      const [globalCache, res] = await Promise.all([
         resolveHostGlobalImageCache(getApi()),
-        forceRefresh ? cirvelApi.refreshStatus() : cirvelApi.getStatus(),
+        force ? api.refreshStatus() : api.getStatus(),
       ])
       useGlobalImageCache = globalCache
-      if (result.ok && result.data) {
-        applyStatusData(result.data)
-        if (forceRefresh) getToast()?.success?.(result.message || '状态已更新')
+      if (res.ok && res.data) {
+        applyStatus(res.data)
+        if (force) getToast()?.success?.(res.message || '状态已更新')
       } else {
-        errorMessage.value = result.message
-        if (forceRefresh) getToast()?.error?.(result.message)
+        errorMessage.value = res.message
+        if (force) getToast()?.error?.(res.message)
       }
     } finally {
       isLoading.value = false
@@ -101,153 +54,65 @@ export function useCirvelStatus(
     }
   }
 
-  onMounted(() => {
-    if (__CIRVEL_MOCK__) {
-      installMockWindowHelper()
-      unsubscribeMock = subscribeMockScenario(next => {
-        loadMockScenario(next)
-      })
-      loadMockScenario(readMockScenario())
-      return
+  async function runBusy(id: string, fn: () => Promise<void>) {
+    if (busyIds.value.includes(id)) return
+    busyIds.value = [...busyIds.value, id]
+    try {
+      await fn()
+    } finally {
+      busyIds.value = busyIds.value.filter(entry => entry !== id)
     }
+  }
 
-    unsubscribeStatusSync = subscribeCirvelStatusChanged(() => {
-      void fetchStatus({ silent: true })
+  const runTaskAction = (item: PendingViewItem, kind: 'retry' | 'ignore') =>
+    runBusy(item.id, async () => {
+      const res = kind === 'retry' ? await api.retryTask(item.id) : await api.ignoreTask(item.id)
+      if (res.data) applyStatus(res.data)
+      if (res.ok) {
+        getToast()?.success?.(res.message || (kind === 'retry' ? '已安排立即重试' : '已忽略该项'))
+        notifyCirvelStatusChanged()
+      } else {
+        getToast()?.error?.(res.message)
+      }
     })
+
+  onMounted(() => {
+    unsubscribe = subscribeCirvelStatusChanged(() => void fetchStatus({ silent: true }))
     void fetchStatus()
   })
+  onBeforeUnmount(() => unsubscribe?.())
 
-  onBeforeUnmount(() => {
-    unsubscribeMock?.()
-    unsubscribeStatusSync?.()
-  })
-
-  const isError = computed(() => Boolean(errorMessage.value))
-
-  const decisionItems = computed(() => snapshot.value.pendingItems.filter(item => item.group === 'decision'))
-  const waitingItems = computed(() => snapshot.value.pendingItems.filter(item => item.group === 'waiting'))
-  const activeDecisionCount = computed(() => decisionItems.value.length)
-  const activeWaitingCount = computed(() => waitingItems.value.length)
-
-  async function refresh() {
-    if (refreshing.value) return
-    await fetchStatus({ forceRefresh: true })
-  }
-
-  async function silentPoll() {
-    if (refreshing.value || isLoading.value) return
-    await fetchStatus({ silent: true })
-  }
-
-  function markBusy(id: string, busy: boolean) {
-    if (busy) {
-      if (!busyIds.value.includes(id)) busyIds.value = [...busyIds.value, id]
-    } else {
-      busyIds.value = busyIds.value.filter(item => item !== id)
-    }
-  }
-
-  /** 立即重试 / 重新检查（联动清理、整理后刷新、释放本地统一走 POST /tasks/retry）。 */
-  async function retryPendingItem(item: PendingViewItem) {
-    if (busyIds.value.includes(item.id)) return
-    markBusy(item.id, true)
-    try {
-      if (__CIRVEL_MOCK__) {
-        await new Promise(resolve => setTimeout(resolve, 260))
-        if (item.source === 'transfer_refresh') {
-          getToast()?.info?.('已安排重新检查入库状态')
-        } else if (item.category === 'protected_tag') {
-          getToast()?.info?.('已安排重新检查保护标签')
-        } else {
-          snapshot.value.pendingItems = snapshot.value.pendingItems.filter(entry => entry.id !== item.id)
-          getToast()?.success?.('已安排立即重试')
-        }
-        return
-      }
-
-      const result = await cirvelApi.retryTask(item.id)
-      if (result.data) applyStatusData(result.data)
-      if (result.ok) {
-        getToast()?.success?.(result.message || '已安排立即重试')
-        notifyCirvelStatusChanged()
-      } else {
-        getToast()?.error?.(result.message)
-      }
-    } finally {
-      markBusy(item.id, false)
-    }
-  }
-
-  /** 忽略指定待处理项（联动清理、整理后刷新、.plexmatch、释放本地统一走 POST /tasks/ignore）。 */
-  async function ignorePendingItem(item: PendingViewItem) {
-    if (busyIds.value.includes(item.id)) return
-    markBusy(item.id, true)
-    try {
-      if (__CIRVEL_MOCK__) {
-        await new Promise(resolve => setTimeout(resolve, 200))
-        snapshot.value.pendingItems = snapshot.value.pendingItems.filter(entry => entry.id !== item.id)
-        getToast()?.success?.('已忽略，不会再删这些文件')
-        return
-      }
-
-      const result = await cirvelApi.ignoreTask(item.id)
-      if (result.data) applyStatusData(result.data)
-      if (result.ok) {
-        getToast()?.success?.(result.message || '已忽略该项')
-        notifyCirvelStatusChanged()
-      } else {
-        getToast()?.error?.(result.message)
-      }
-    } finally {
-      markBusy(item.id, false)
-    }
-  }
-
-  /** 网盘文件较小时的决定：保留本地或仍然释放，走 POST /release/confirm-small。 */
-  async function decideReleaseSmall(item: PendingViewItem, action: 'keep_local' | 'force_release') {
-    if (busyIds.value.includes(item.id)) return
-    const groupId = item.releaseGroupId || item.id.replace(/^release_small:/, '')
-    markBusy(item.id, true)
-    try {
-      if (__CIRVEL_MOCK__) {
-        await new Promise(resolve => setTimeout(resolve, 240))
-        snapshot.value.pendingItems = snapshot.value.pendingItems.filter(entry => entry.id !== item.id)
-        getToast()?.success?.(action === 'force_release' ? '已开始释放本地文件' : '已保留本地，不再自动释放')
-        return
-      }
-
-      const result = await cirvelApi.decideReleaseSmall(groupId, action)
-      if (result.ok) {
-        getToast()?.success?.(
-          result.message || (action === 'force_release' ? '已开始释放本地文件' : '已保留本地，不再自动释放'),
-        )
-        await fetchStatus({ silent: true })
-        notifyCirvelStatusChanged()
-      } else {
-        getToast()?.error?.(result.message)
-      }
-    } finally {
-      markBusy(item.id, false)
-    }
-  }
+  const decisionItems = computed(() => snapshot.value.pendingItems.filter(i => i.group === 'decision'))
+  const waitingItems = computed(() => snapshot.value.pendingItems.filter(i => i.group === 'waiting'))
 
   return {
-    activeScenario,
     rawStatus,
     snapshot,
     decisionItems,
     waitingItems,
-    activeDecisionCount,
-    activeWaitingCount,
+    activeDecisionCount: computed(() => decisionItems.value.length),
+    activeWaitingCount: computed(() => waitingItems.value.length),
     isLoading,
-    isError,
+    isError: computed(() => Boolean(errorMessage.value)),
     errorMessage,
     refreshing,
     busyIds,
-    refresh,
-    silentPoll,
-    retryPendingItem,
-    ignorePendingItem,
-    decideReleaseSmall,
+    refresh: () => (refreshing.value ? Promise.resolve() : fetchStatus({ forceRefresh: true })),
+    silentPoll: () => (refreshing.value || isLoading.value ? Promise.resolve() : fetchStatus({ silent: true })),
+    retryPendingItem: (item: PendingViewItem) => runTaskAction(item, 'retry'),
+    ignorePendingItem: (item: PendingViewItem) => runTaskAction(item, 'ignore'),
+    decideReleaseSmall: (item: PendingViewItem, action: 'keep_local' | 'force_release') =>
+      runBusy(item.id, async () => {
+        const res = await api.decideReleaseSmall(item.releaseGroupId || item.id.replace(/^release_small:/, ''), action)
+        if (res.ok) {
+          getToast()?.success?.(
+            res.message || (action === 'force_release' ? '已开始释放本地文件' : '已保留本地，不再自动释放'),
+          )
+          await fetchStatus({ silent: true })
+          notifyCirvelStatusChanged()
+        } else {
+          getToast()?.error?.(res.message)
+        }
+      }),
   }
 }
