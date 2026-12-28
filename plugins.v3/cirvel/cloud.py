@@ -21,7 +21,7 @@ from app.schemas.file import FileItem
 from app.sdk.services import StorageHelper
 
 from .delete_sync import history_deleted_fields
-from .history import TransferRow, dedup_latest_by_dest, fetch_transfers_by_guids, iter_transfers_after_date
+from .history import fetch_newer_transfers_for_dest, fetch_transfers_by_guids
 from .plex_api import SUPPORTED_SECTION_TYPES, PlexApi, PlexClientError, PlexMediaItemInfo, PlexPartInfo, PlexServerEndpoint
 from .schemas import (
     AttentionCategory,
@@ -45,7 +45,6 @@ from .store import (
     StateStore,
     activity_summary,
     as_mapping,
-    file_folder_tail,
     fold_name,
     fold_parts,
     has_valid_size,
@@ -54,7 +53,6 @@ from .store import (
     is_record_newer_than,
     is_relative_to,
     is_vlib_path,
-    media_stem,
     normalize_posix_path,
     parent_dir,
     parse_optional_int,
@@ -181,6 +179,22 @@ class CloudCleaner:
             strm_remove_enabled=self.strm_remove_enabled,
             mappings=self.mappings,
         )
+
+    def attention_items(self) -> list[AttentionItem]:
+        with self._lock:
+            missing_mappings = (self.delete_enabled or self.strm_remove_enabled) and not self._mappings
+        if not missing_mappings:
+            return []
+        return [
+            AttentionItem(
+                item_id="cloud_mappings_missing",
+                title="待配置网盘目录对应",
+                category="manual_check",
+                reason="已开启网盘联动但尚未配置网盘目录对应，请前往设置添加并试算目录对应",
+                retryable=False,
+                created_at=float(self._clock()),
+            )
+        ]
 
     def normalize_mappings(self, raw_mappings: Any) -> list[CloudPathMapping]:
         out: list[CloudPathMapping] = []
@@ -540,30 +554,6 @@ class CloudCleaner:
         self._store.put_job(job)
         return job
 
-    def _find_cloud_history(self, job: PendingJob, *, video_exts: frozenset[str]) -> list[TransferRow]:
-        p = job.payload
-        segs = path_parts(normalize_posix_path(str(p.get("part_path") or "")))
-        if len(segs) < 2:
-            return []
-        rows = fetch_transfers_by_guids(
-            p.get("guids"),
-            title=str(p.get("media_title") or "").strip() or None,
-            year=str(job.year) if job.year else None,
-            dest_cloud_only=True,
-        )
-        leaf = strip_strm_suffix(segs[-1])
-        has_ext = _video_stem(leaf, video_exts) is not None
-        ftail, tf = file_folder_tail(segs), fold_name(leaf)
-        matched = [
-            r for r in rows
-            if (dn := normalize_posix_path(str(r.dest or "")))
-            and not dn.lower().endswith(".strm")
-            and len(rs := path_parts(dn)) >= 2
-            and file_folder_tail(rs) == ftail
-            and fold_name(rs[-1] if has_ext else (_video_stem(rs[-1], video_exts) or "")) == tf
-        ]
-        return dedup_latest_by_dest(matched)
-
     @staticmethod
     def _same_cloud_stem(a_path: str, b_path: str, video_exts: frozenset[str]) -> bool:
         pa, pb = PurePosixPath(a_path), PurePosixPath(b_path)
@@ -573,27 +563,17 @@ class CloudCleaner:
         sb = _video_stem(pb.name, video_exts) or pb.name
         return fold_name(sa) == fold_name(sb)
 
-    def _remaining_strm_conflicts_target(
-        self, target_cloud_path: str, remaining_strms: Sequence[Any], *, video_exts: frozenset[str],
-    ) -> bool:
-        ts = path_parts(target_cloud_path)
-        if len(ts) < 2:
-            return False
-        t_tail = file_folder_tail(ts)
-        t_stem = fold_name(_video_stem(ts[-1], video_exts) or PurePosixPath(ts[-1]).stem)
-        for rem in remaining_strms:
-            if not isinstance(rem, dict) or not rem.get("path"):
-                continue
-            rs = path_parts(normalize_posix_path(str(rem["path"])))
-            if len(rs) >= 2 and file_folder_tail(rs) == t_tail and fold_name(media_stem(rs[-1], video_exts)) == t_stem:
-                return True
-        return False
-
     def _has_newer_retransfer(
-        self, *, dest_path: str, target_sid: str, ev_ts: float,
-        guids: Any = None, title: Optional[str] = None, year: Optional[int] = None,
+        self,
+        *,
+        dest_path: str,
+        target_sid: str,
+        ev_ts: float,
+        guids: Any = None,
+        title: Optional[str] = None,
+        year: Optional[int] = None,
     ) -> bool:
-        """优先按作品外部编号/片名索引查网盘新记录（0.5ms），未命中再按 (date, id) 游标翻页查全。"""
+        """优先按作品外部编号/片名索引查网盘新记录，未命中再用单条窄列 SQL 按 date > cutoff 且 dest = :dest 核对。"""
         if guids or title:
             for r in fetch_transfers_by_guids(guids, title=title, year=str(year) if year else None, dest_cloud_only=True):
                 if (
@@ -603,12 +583,11 @@ class CloudCleaner:
                 ):
                     return True
         cutoff_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ev_ts))
-        for r in iter_transfers_after_date(cutoff_str):
+        for _rid, dest_storage, raw_date in fetch_newer_transfers_for_dest(cutoff_str, dest_path):
             if (
-                not is_local_storage(r.dest_storage)
-                and normalize_posix_path(str(r.dest or "")) == dest_path
-                and self.resolve_storage_id(r.dest_storage) == target_sid
-                and is_record_newer_than(r.date, ev_ts)
+                not is_local_storage(dest_storage)
+                and self.resolve_storage_id(dest_storage) == target_sid
+                and is_record_newer_than(raw_date, ev_ts)
             ):
                 return True
         return False
@@ -624,52 +603,27 @@ class CloudCleaner:
         vexts = host_video_extensions() - {".strm"}
         rems = p.get("remaining_strms") or ()
         mapping = self.match_mapping(sp, server_id=sid)
-        if mapping is not None:
-            mapped_full = self.mapped_cloud_path(mapping, sp)
-            for rem in rems:
-                if not isinstance(rem, dict) or not rem.get("path"):
-                    continue
-                try:
-                    rm = self.match_mapping(str(rem["path"]), server_id=sid)
-                except CloudSyncError:
-                    continue
-                if rm is not None and rm.storage == mapping.storage:
-                    rem_mapped = self.mapped_cloud_path(rm, str(rem["path"]))
-                    if fold_name(rem_mapped) == fold_name(mapped_full) or self._same_cloud_stem(mapped_full, rem_mapped, vexts):
-                        self._store.remove_job(job.job_id)
-                        self._record_act(job, kept_notes=["另一个版本还在用这份网盘文件"])
-                        return True
-            t_storage = mapping.storage
-            t_item = self._resolve_by_mapping(mapping, sp, video_exts=vexts)
-            note = "按目录对应清理网盘文件"
-        else:
-            cands = self._find_cloud_history(job, video_exts=vexts)
-            if not cands:
-                self._store.remove_job(job.job_id)
-                self._record_act(job, kept_notes=["未找到网盘整理记录或目录对应，未删除网盘文件"])
-                return True
-            existing = []
-            for r in cands:
-                st_id = self.resolve_storage_id(r.dest_storage)
-                try:
-                    if (it := self._storage.get_file_item_strict(st_id, normalize_posix_path(str(r.dest or "")))) is not None:
-                        existing.append((st_id, it))
-                except Exception as exc:  # noqa: BLE001
-                    raise CloudSyncError("查询网盘文件失败，稍后重试", category="disk_offline", location=r.dest) from exc
-            if not existing:
-                self._store.remove_job(job.job_id)
-                self._record_act(job, kept_notes=["网盘文件已不存在"])
-                return True
-            if len(existing) > 1:
-                raise CloudSyncError(
-                    "网盘上找到多个匹配文件，未删除，请配置目录对应",
-                    category="cloud_ambiguous", retryable=False, location=sp,
-                )
-            t_storage, t_item, note = existing[0][0], existing[0][1], "按整理记录清理网盘文件"
-            if self._remaining_strm_conflicts_target(normalize_posix_path(t_item.path or ""), rems, video_exts=vexts):
-                self._store.remove_job(job.job_id)
-                self._record_act(job, kept_notes=["另一个版本还在用这份网盘文件"])
-                return True
+        if mapping is None:
+            self._store.remove_job(job.job_id)
+            self._record_act(job, kept_notes=["不在已配置的网盘目录对应范围内，未删除网盘文件"])
+            return True
+        mapped_full = self.mapped_cloud_path(mapping, sp)
+        for rem in rems:
+            if not isinstance(rem, dict) or not rem.get("path"):
+                continue
+            try:
+                rm = self.match_mapping(str(rem["path"]), server_id=sid)
+            except CloudSyncError:
+                continue
+            if rm is not None and rm.storage == mapping.storage:
+                rem_mapped = self.mapped_cloud_path(rm, str(rem["path"]))
+                if fold_name(rem_mapped) == fold_name(mapped_full) or self._same_cloud_stem(mapped_full, rem_mapped, vexts):
+                    self._store.remove_job(job.job_id)
+                    self._record_act(job, kept_notes=["另一个版本还在用这份网盘文件"])
+                    return True
+        t_storage = mapping.storage
+        t_item = self._resolve_by_mapping(mapping, sp, video_exts=vexts)
+        note = "按目录对应清理网盘文件"
         if t_item is None:
             self._store.remove_job(job.job_id)
             self._record_act(job, kept_notes=["网盘文件已不存在"])

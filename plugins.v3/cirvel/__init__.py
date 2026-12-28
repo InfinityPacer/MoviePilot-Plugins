@@ -532,8 +532,17 @@ class Cirvel(_PluginBase):
     def get_status(self) -> CirvelStatusData:
         servers, _ = self._get_servers(force_refresh=False)
         lc = self._cleanup.get_status()
-        if rel_att := self._release.attention_items():
-            lc = lc.model_copy(update={"attention_items": sorted([*lc.attention_items, *rel_att], key=lambda a: a.created_at, reverse=True)})
+        extra_att = [*self._release.attention_items(), *self._cloud.attention_items()]
+        if extra_att:
+            lc = lc.model_copy(
+                update={
+                    "attention_items": sorted(
+                        [*lc.attention_items, *extra_att],
+                        key=lambda a: a.created_at,
+                        reverse=True,
+                    )
+                }
+            )
         return CirvelStatusData(
             plugin_version=self.plugin_version,
             enabled=bool(self._cfg["enabled"]),
