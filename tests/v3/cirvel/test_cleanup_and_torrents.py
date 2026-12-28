@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -529,19 +530,57 @@ def test_plex_delete_strm_mixed_keeps_local_and_separates_record_vs_source_permi
 
 def test_plex_delete_strm_non_unique_match_and_remaining_strm_conflict_do_not_delete(tmp_path: Path) -> None:
     """
-    无唯一匹配保护：
-    1. 两个网盘（115 与 alipan）存在同名同目录记录 -> 判歧义，两条记录与源/种均不动并挂不可重试提醒；
-    2. 无后缀 STRM 对应同网盘 .mkv 与 .mp4 两条记录 -> 判歧义，均不动；
-    3. 0 匹配 -> 无关网盘记录不动；
-    4. 删 Conflict.strm 但 remaining_parts 留 Conflict.mkv.strm -> 指向同一网盘记录，不删记录与源/种。
+    删 STRM 候选优先级与防误删守门（含 B2 回归）：
+    1. 唯一网盘记录与历史残留已删本地记录并存 -> 优先清网盘记录及对应下载源/种子，不误报歧义、不删旧本地记录与源；
+    2. 两个网盘（115 与 alipan）并存（即使同有失效本地记录）-> 判歧义，所有记录与源均不动并挂不可重试提醒；
+    3. 无后缀 STRM 对应同网盘 .mkv 与 .mp4 两条记录 -> 判歧义，均不动；
+    4. 0 匹配 -> 无关网盘记录不动；
+    5. 删 Conflict.strm 但 remaining_parts 留 Conflict.mkv.strm（同有失效本地记录）-> 不清网盘记录，也不回退误删失效本地记录；
+    6. 网盘记录已在删片后重新整理（同有失效本地记录）-> 不清网盘记录，也不回退误删失效本地记录；
+    7. 匹配本地记录所在存储不可读（掉盘）且并存唯一网盘记录 -> 暂缓并保留重试任务，不误清网盘记录与源。
     """
     dl_root = tmp_path / "downloads"
-    dl_root.mkdir(parents=True)
+    media_root = tmp_path / "media"
+    for d in (
+        dl_root,
+        dl_root / "mig_cld",
+        media_root / "Migrated (2022)",
+        media_root / "Ambig (2022)",
+        media_root / "Conflict (2022)",
+        media_root / "ReCloud (2022)",
+    ):
+        d.mkdir(parents=True)
+    # 保持 media_root 非空以便 check_path_gone 判定历史已删本地记录为 gone 而非掉盘
+    (media_root / "keep.txt").write_text("alive", encoding="utf-8")
+
+    src_mig_loc = dl_root / "Migrated_old_loc.mkv"
+    src_mig_cld = dl_root / "mig_cld" / "Migrated.mkv"
     src_115 = dl_root / "Ambig_115.mkv"
     src_ali = dl_root / "Ambig_ali.mkv"
+    src_ambig_loc = dl_root / "Ambig_stale_loc.mkv"
     src_conf = dl_root / "Conflict.mkv"
-    for f in (src_115, src_ali, src_conf):
+    src_conf_loc = dl_root / "Conflict_stale_loc.mkv"
+    src_re_cld = dl_root / "ReCloud_cld.mkv"
+    src_re_loc = dl_root / "ReCloud_stale_loc.mkv"
+    src_off_cld = dl_root / "OffDisk_cld.mkv"
+    for f in (
+        src_mig_loc, src_mig_cld, src_115, src_ali, src_ambig_loc,
+        src_conf, src_conf_loc, src_re_cld, src_re_loc, src_off_cld,
+    ):
         f.write_bytes(b"X" * 2048)
+
+    clock = FakeClock()
+    st_mig = os.lstat(src_mig_cld)
+    hid_mig_stale_loc = insert_transfer_row(
+        src=str(src_mig_loc), dest=str(media_root / "Migrated (2022)" / "Migrated.mkv"), dest_storage="local",
+        title="Migrated", year="2022", media_source="themoviedb", media_id="63000", dest_fileitem={"size": 2048},
+    )
+    hid_mig_cld = insert_transfer_row(
+        src=str(src_mig_cld), dest="/cloud/Migrated (2022)/Migrated.mkv", dest_storage="115",
+        title="Migrated", year="2022", media_source="themoviedb", media_id="63000",
+        src_fileitem={"size": st_mig.st_size, "fileid": f"{st_mig.st_dev}:{st_mig.st_ino}"},
+        dest_fileitem={"size": 2048}, downloader="QB1", download_hash="migcld1",
+    )
 
     hid_115 = insert_transfer_row(
         src=str(src_115), dest="/cloud/Ambig (2022)/Ambig.mkv", dest_storage="115",
@@ -549,6 +588,10 @@ def test_plex_delete_strm_non_unique_match_and_remaining_strm_conflict_do_not_de
     )
     hid_ali = insert_transfer_row(
         src=str(src_ali), dest="/cloud/Ambig (2022)/Ambig.mkv", dest_storage="alipan",
+        title="Ambig", year="2022", media_source="themoviedb", media_id="63001", dest_fileitem={"size": 2048},
+    )
+    hid_ambig_stale_loc = insert_transfer_row(
+        src=str(src_ambig_loc), dest=str(media_root / "Ambig (2022)" / "Ambig.mkv"), dest_storage="local",
         title="Ambig", year="2022", media_source="themoviedb", media_id="63001", dest_fileitem={"size": 2048},
     )
     hid_ext_mkv = insert_transfer_row(
@@ -567,11 +610,57 @@ def test_plex_delete_strm_non_unique_match_and_remaining_strm_conflict_do_not_de
         src=str(src_conf), dest="/cloud/Conflict (2022)/Conflict.mkv", dest_storage="115",
         title="Conflict", year="2022", media_source="themoviedb", media_id="63004", dest_fileitem={"size": 2048},
     )
+    hid_conf_stale_loc = insert_transfer_row(
+        src=str(src_conf_loc), dest=str(media_root / "Conflict (2022)" / "Conflict.mkv"), dest_storage="local",
+        title="Conflict", year="2022", media_source="themoviedb", media_id="63004", dest_fileitem={"size": 2048},
+    )
+    hid_re_cld = insert_transfer_row(
+        src=str(src_re_cld), dest="/cloud/ReCloud (2022)/ReCloud.mkv", dest_storage="115",
+        title="ReCloud", year="2022", media_source="themoviedb", media_id="63005", dest_fileitem={"size": 2048},
+        date=time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(clock.now + 120)),
+    )
+    hid_re_stale_loc = insert_transfer_row(
+        src=str(src_re_loc), dest=str(media_root / "ReCloud (2022)" / "ReCloud.mkv"), dest_storage="local",
+        title="ReCloud", year="2022", media_source="themoviedb", media_id="63005", dest_fileitem={"size": 2048},
+        date=time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(clock.now - 120)),
+    )
+    # 离线本地盘目录为空挂载点（不配置内容），使 check_path_gone 判定为 unreadable
+    offline_root = tmp_path / "offline_media"
+    offline_root.mkdir()
+    hid_off_loc = insert_transfer_row(
+        src=str(dl_root / "OffDisk_loc.mkv"), dest=str(offline_root / "OffDisk (2022)" / "OffDisk.mkv"),
+        dest_storage="local", title="OffDisk", year="2022", media_source="themoviedb", media_id="63006",
+        dest_fileitem={"size": 2048},
+    )
+    hid_off_cld = insert_transfer_row(
+        src=str(src_off_cld), dest="/cloud/OffDisk (2022)/OffDisk.mkv", dest_storage="115",
+        title="OffDisk", year="2022", media_source="themoviedb", media_id="63006", dest_fileitem={"size": 2048},
+    )
 
-    clock = FakeClock()
-    mgr, store, _ = _make_cleanup(tmp_path, dl_helper=FakeDownloaderHelper({}), remove_torrents_fn=lambda **kw: True, clock=clock)
+    qb = FakeDownloaderClient(
+        torrents=[
+            {
+                "hash": "migcld1", "name": "Migrated", "size": 2048,
+                "save_path": str(dl_root), "content_path": str(dl_root / "mig_cld"),
+                "completion_on": 1700000000, "amount_left": 0, "state": "uploading", "tags": "",
+            },
+        ],
+        files_by_hash={"migcld1": [{"id": 0, "name": "mig_cld/Migrated.mkv", "size": 2048, "priority": 1}]},
+    )
+    mgr, store, _ = _make_cleanup(
+        tmp_path,
+        dl_helper=FakeDownloaderHelper({"QB1": ("qbittorrent", qb, True)}),
+        remove_torrents_fn=lambda **kw: qb.delete_torrents(delete_file=kw["delete_file"], ids=kw["hashs"]),
+        clock=clock,
+    )
+    mgr._roots_provider = lambda: (str(dl_root), str(media_root), str(offline_root))
 
     for ev in (
+        IntegrationEvent(
+            event_id="ev-b2-migrated", type="media.deleted", time=int(clock.now),
+            item=IntegrationEventItem(type="movie", title="Migrated", year=2022, guids=["tmdb://63000"]),
+            deleted_parts=[IntegrationEventPart(path="/media/strm/Migrated (2022)/Migrated.strm", kind="strm", size=2048)],
+        ),
         IntegrationEvent(
             event_id="ev-ambig-storage", type="media.deleted", time=int(clock.now),
             item=IntegrationEventItem(type="movie", title="Ambig", year=2022, guids=["tmdb://63001"]),
@@ -593,16 +682,41 @@ def test_plex_delete_strm_non_unique_match_and_remaining_strm_conflict_do_not_de
             deleted_parts=[IntegrationEventPart(path="/media/strm/Conflict (2022)/Conflict.strm", kind="strm", size=2048)],
             remaining_parts=[IntegrationEventPart(path="/media/strm/Conflict (2022)/Conflict.mkv.strm", kind="strm", size=2048)],
         ),
+        IntegrationEvent(
+            event_id="ev-retransfer-cloud", type="media.deleted", time=int(clock.now),
+            item=IntegrationEventItem(type="movie", title="ReCloud", year=2022, guids=["tmdb://63005"]),
+            deleted_parts=[IntegrationEventPart(path="/media/strm/ReCloud (2022)/ReCloud.strm", kind="strm", size=2048)],
+        ),
+        IntegrationEvent(
+            event_id="ev-offline-local-disk", type="media.deleted", time=int(clock.now),
+            item=IntegrationEventItem(type="movie", title="OffDisk", year=2022, guids=["tmdb://63006"]),
+            deleted_parts=[IntegrationEventPart(path="/media/strm/OffDisk (2022)/OffDisk.strm", kind="strm", size=2048)],
+        ),
     ):
         store.put_jobs(mgr.build_plex_delete_jobs("id:s1", ev))
 
     mgr.process_due_jobs()
 
-    for hid in (hid_115, hid_ali, hid_ext_mkv, hid_ext_mp4, hid_unmatched_peer, hid_conf):
+    # 1. B2 回归：唯一网盘记录与其下载源/种子正常清理，历史失效本地记录与源不受影响
+    assert fetch_transfer_by_id(hid_mig_cld) is None
+    assert not src_mig_cld.exists()
+    assert ("migcld1", False) in qb.removed_hashes
+    assert fetch_transfer_by_id(hid_mig_stale_loc) is not None
+    assert src_mig_loc.exists()
+
+    # 2-7. 多网盘候选、0 匹配、剩余 STRM 冲突、重新整理、存储不可读均不误清网盘也不回退误删本地记录
+    for hid in (
+        hid_115, hid_ali, hid_ambig_stale_loc, hid_ext_mkv, hid_ext_mp4,
+        hid_unmatched_peer, hid_conf, hid_conf_stale_loc, hid_re_cld, hid_re_stale_loc,
+        hid_off_loc, hid_off_cld,
+    ):
         assert fetch_transfer_by_id(hid) is not None
-    assert src_115.exists() and src_ali.exists() and src_conf.exists()
+    for fp in (src_115, src_ali, src_ambig_loc, src_conf, src_conf_loc, src_re_cld, src_re_loc, src_off_cld):
+        assert fp.exists()
     ambig_atts = [a for a in store.list_attention() if "无法确定" in a.reason and not a.retryable]
     assert len(ambig_atts) == 2
+    off_jobs = [j for j in store.list_jobs() if j.payload.get("part_path") == "/media/strm/OffDisk (2022)/OffDisk.strm"]
+    assert len(off_jobs) == 1 and off_jobs[0].category == "disk_offline"
 
 
 def test_single_episode_unwanted_holds_lock_and_rtorrent_retains_source(tmp_path: Path) -> None:

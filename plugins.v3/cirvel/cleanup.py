@@ -918,16 +918,11 @@ class LocalCleanup:
         if not cands and is_local:
             cands = _filter_rows(fetch_transfers_by_dest(part_path))
 
-        roots, gone, local_present = self._roots_provider(), [], False
-        for rec in cands:
-            if not is_local and not is_local_storage(rec.dest_storage):
-                if any(
-                    _matches_plex_part(rec, part_path=rp, part_size=rsz, is_local=False, video_exts=vexts)
-                    for rp, rsz in rem_strms
-                ):
-                    continue
-                gone.append(rec)
-                continue
+        cloud_cands = [rec for rec in cands if not is_local_storage(rec.dest_storage)] if not is_local else []
+        local_cands = [rec for rec in cands if is_local_storage(rec.dest_storage)]
+
+        roots, local_gone, local_present = self._roots_provider(), [], False
+        for rec in local_cands:
             st = check_path_gone(
                 str(rec.dest or ""),
                 roots=roots,
@@ -943,16 +938,29 @@ class LocalCleanup:
                 raise CleanupError(
                     "媒体库里的这个文件还在磁盘上，暂时不删", retry_delay=RETRY_INTERVAL_SECONDS, location=rec.dest
                 )
-            gone.append(rec)
-        if not gone:
+            local_gone.append(rec)
+
+        # 删 STRM 且已命中网盘整理记录时优先按网盘候选裁决，不因历史残留的已删本地记录误报歧义，也不回退误删其他来源
+        selected = cloud_cands if cloud_cands else local_gone
+        if not selected:
             return None, local_present
-        if len(gone) > 1:
+        if len(selected) > 1:
             raise CleanupError(
-                f"找到 {len(gone)} 条匹配的整理记录，无法确定删哪一条", retryable=False, location=part_path
+                f"找到 {len(selected)} 条匹配的整理记录，无法确定删哪一条", retryable=False, location=part_path
             )
-        if is_record_newer_than(gone[0].date, p.get("event_time")):
+        target = selected[0]
+        if (
+            not is_local
+            and rem_strms
+            and any(
+                _matches_plex_part(target, part_path=rp, part_size=rsz, is_local=False, video_exts=vexts)
+                for rp, rsz in rem_strms
+            )
+        ):
             return None, local_present
-        return gone[0], local_present
+        if is_record_newer_than(target.date, p.get("event_time")):
+            return None, local_present
+        return target, local_present
 
     def enqueue_deferred_cross_seed(
         self,
