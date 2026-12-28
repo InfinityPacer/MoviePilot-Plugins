@@ -5,15 +5,23 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
 from starlette.requests import Request
 
-from app.plugins.cirvel.store import DATA_KEY_ACTIVITY_LOG, DATA_KEY_RUNTIME_STATE
+from app.plugins.cirvel import _MAX_HOOK_THUMB_BYTES
+from app.plugins.cirvel.schemas import PendingJob
+from app.plugins.cirvel.store import DATA_KEY_ACTIVITY_LOG, DATA_KEY_RUNTIME_STATE, MAX_SEEN_HOOKS, StateStore
 from app.schemas.system import MediaServerConf, ServiceInfo
-from tests.v3.cirvel._helpers import make_plugin
+from app.schemas.types import MediaType
+from tests.v3.cirvel._helpers import FakeClock, make_plugin
+
+HOOK_FIXTURE_PATH = Path(__file__).resolve().parent / "fixtures" / "moviepilot-hook-v1.json"
 
 
 def _json_request(body: dict[str, Any], *, key: str = "") -> Request:
@@ -287,4 +295,269 @@ def test_hook_dedup_storage_failure_503_and_history_deleted_independent_switches
     asyncio.run(plugin.on_history_deleted(ev_obj))
     assert len(plugin._store.list_jobs(kinds=frozenset({"cloud_strm_remove"}))) == 1
     assert len(plugin._store.list_jobs(kinds=frozenset({"history_source_cleanup"}))) == 0
+    plugin.stop_service()
+
+
+def test_store_put_jobs_single_save_rollback_and_single_job_reuse() -> None:
+    """
+    StateStore.put_jobs 批提交、失败全量回滚、重投成功，以及 put_job / mark_hook_seen 复用同一原子路径：
+    1. 一次提交多个任务 + seen_hook 仅触发 1 次 runtime_state 保存；
+    2. 保存失败时，新增任务、被覆盖的既有任务与满容量 seen_hooks 淘汰均完全撤销；
+    3. 存储恢复后重投 1 次保存全部落盘；put_job 与 mark_hook_seen 失败同样完整回滚。
+    """
+    persisted: dict[str, Any] = {}
+    rt_saves = [0]
+    fail_rt = [False]
+
+    def _save(key: str, val: Any) -> None:
+        if key == DATA_KEY_RUNTIME_STATE:
+            rt_saves[0] += 1
+            if fail_rt[0]:
+                raise RuntimeError("disk full")
+        persisted[key] = val
+
+    store = StateStore(get_data=persisted.get, save_data=_save, clock=FakeClock())
+    keep_job = PendingJob(job_id="keep-1", kind="plex_delete", title="Keep", created_at=1.0)
+    orig_update = PendingJob(job_id="upd-1", kind="plex_delete", title="Before", created_at=2.0)
+    store.put_jobs([keep_job, orig_update])
+    assert rt_saves[0] == 1
+
+    # 填满 MAX_SEEN_HOOKS，验证回滚时被淘汰的最老 seen_hook 也能完整恢复
+    for i in range(MAX_SEEN_HOOKS):
+        store._seen_hooks[("u-old", f"e-{i}")] = None
+    assert store.is_hook_seen("u-old", "e-0") is True
+
+    batch = [
+        PendingJob(job_id="upd-1", kind="plex_delete", title="After", created_at=3.0),
+        PendingJob(job_id="new-1", kind="plex_delete", title="New1", created_at=4.0),
+        PendingJob(job_id="new-2", kind="cloud_delete", title="New2", created_at=5.0),
+    ]
+    fail_rt[0] = True
+    with pytest.raises(RuntimeError, match="disk full"):
+        store.put_jobs(batch, seen_hook=("u-new", "ev-batch"))
+    assert store.get_job("keep-1") is not None and store.get_job("keep-1").title == "Keep"
+    assert store.get_job("upd-1") is not None and store.get_job("upd-1").title == "Before"
+    assert store.get_job("new-1") is None and store.get_job("new-2") is None
+    assert store.is_hook_seen("u-new", "ev-batch") is False
+    assert store.is_hook_seen("u-old", "e-0") is True
+
+    # mark_hook_seen 与 put_job 复用 put_jobs，失败同样完整回滚
+    with pytest.raises(RuntimeError, match="disk full"):
+        store.mark_hook_seen("u-new", "ev-only-seen")
+    assert store.is_hook_seen("u-new", "ev-only-seen") is False
+    assert store.is_hook_seen("u-old", "e-0") is True
+    with pytest.raises(RuntimeError, match="disk full"):
+        store.put_job(PendingJob(job_id="single-1", kind="plex_delete", title="S1", created_at=6.0), seen_hook=("u-new", "ev-s1"))
+    assert store.get_job("single-1") is None and store.is_hook_seen("u-new", "ev-s1") is False
+
+    # 恢复后重投整批：仅 1 次保存全部提交
+    fail_rt[0] = False
+    before_saves = rt_saves[0]
+    store.put_jobs(batch, seen_hook=("u-new", "ev-batch"))
+    assert rt_saves[0] - before_saves == 1
+    assert store.get_job("upd-1") is not None and store.get_job("upd-1").title == "After"
+    assert store.get_job("new-1") is not None and store.get_job("new-2") is not None
+    assert store.is_hook_seen("u-new", "ev-batch") is True
+    assert store.is_hook_seen("u-old", "e-0") is False
+
+
+def test_hook_multi_job_batch_single_save_rollback_and_redelivery() -> None:
+    """同一次 /hook 派生多任务（2 集 STRM x plex_delete/cloud_delete = 4 任务）整批一次保存，失败全滚，重投成功。"""
+    plugin, _, data_store, sched = make_plugin(lambda *a: (200, {}), ms_helper_factory=_ms_helper)
+    key = "m" * 48
+    plugin.init_plugin({
+        "enabled": True, "plugin_key": key,
+        "linked_cleanup_enabled": True, "cloud_delete_enabled": True,
+        "cloud_mappings": [{"plex_prefix": "/media/strm", "storage": "115", "cloud_prefix": "/cloud"}],
+    })
+    # 先建立联系记录，避免首次 record_contact 的连接保存干扰本轮批量提交计数
+    r_st = asyncio.run(plugin.api_cirvel_status(_json_request({"server_uuid": "uuid-main"}, key=key)))
+    assert r_st.status_code == 200
+
+    multi_payload = {
+        "event": "media.deleted",
+        "Server": {"title": "MainPlex", "uuid": "uuid-main"},
+        "Extra": {
+            "event_id": "multi-ev-1", "request_id": "req-multi-1", "time": 1766700900,
+            "item": {"type": "episode", "show_title": "The Office", "year": 2005, "season": 1, "episode": 1, "guids": ["tmdb://2316"]},
+            "deleted_parts": [
+                {"path": "/media/strm/The Office/Season 01/S01E01.strm", "kind": "strm", "size": 1000},
+                {"path": "/media/strm/The Office/Season 01/S01E02.strm", "kind": "strm", "size": 2000},
+            ],
+            "remaining_parts": [],
+        },
+    }
+
+    rt_saves = [0]
+    fail_rt = [True]
+    orig_save = plugin.save_data
+
+    def _counting_save(k: str, v: Any, plugin_id: Any = None) -> None:
+        if k == DATA_KEY_RUNTIME_STATE:
+            rt_saves[0] += 1
+            if fail_rt[0]:
+                raise RuntimeError("storage down")
+        orig_save(k, v, plugin_id)
+
+    plugin.save_data = _counting_save
+
+    # 1. 保存失败：503、4 个任务全部撤销、seen_hook 未写入、不调度执行
+    r_fail = asyncio.run(plugin.api_cirvel_hook(_multipart_request(multi_payload, key=key)))
+    assert r_fail.status_code == 503
+    assert rt_saves[0] == 1
+    assert plugin._store.list_jobs() == []
+    assert plugin._store.is_hook_seen("uuid-main", "multi-ev-1") is False
+    assert sched == []
+
+    # 2. 存储恢复后重投：精确 1 次保存落盘全部 4 个任务与去重标记，调度一次
+    fail_rt[0] = False
+    rt_saves[0] = 0
+    r_ok = asyncio.run(plugin.api_cirvel_hook(_multipart_request(multi_payload, key=key)))
+    assert r_ok.status_code == 200
+    assert rt_saves[0] == 1
+    assert len(plugin._store.list_jobs(kinds=frozenset({"plex_delete"}))) == 2
+    assert len(plugin._store.list_jobs(kinds=frozenset({"cloud_delete"}))) == 2
+    assert plugin._store.is_hook_seen("uuid-main", "multi-ev-1") is True
+    assert len(data_store[DATA_KEY_RUNTIME_STATE]["pending_jobs"]) == 4
+    assert ["uuid-main", "multi-ev-1"] in data_store[DATA_KEY_RUNTIME_STATE]["seen_hooks"]
+    assert len(sched) == 1
+
+    # 3. 重复重投：幂等返回 200，0 次额外保存、不重复建任务
+    rt_saves[0] = 0
+    r_dup = asyncio.run(plugin.api_cirvel_hook(_multipart_request(multi_payload, key=key)))
+    assert r_dup.status_code == 200
+    assert rt_saves[0] == 0
+    assert len(plugin._store.list_jobs()) == 4
+    plugin.stop_service()
+
+
+def test_moviepilot_hook_v1_fixture_contract(tmp_path: Path) -> None:
+    """对照同步后的 tests/v3/cirvel/fixtures/moviepilot-hook-v1.json 真实调用插件接口并逐字段校验。"""
+    fixture = json.loads(HOOK_FIXTURE_PATH.read_text(encoding="utf-8"))
+    assert fixture["header"] == "X-Cirvel-Key"
+    hook_spec = fixture["hook"]
+    assert "no_image" not in hook_spec
+    assert hook_spec["optional_thumb_field"] == "thumb"
+    assert hook_spec["thumb_filename"] == "thumb.jpg"
+    assert hook_spec["thumb_content_type"] == "image/jpeg"
+    assert hook_spec["thumb_max_bytes"] == _MAX_HOOK_THUMB_BYTES == 524288
+
+    server_uuid = fixture["status"]["request"]["server_uuid"]
+    plugin, _, _, _ = make_plugin(lambda *a: (200, {}), ms_helper_factory=lambda: _ms_helper(server_uuid))
+    plugin._notifier._temp_dir = lambda: tmp_path
+    sent_msgs: list[dict[str, Any]] = []
+    obtain_calls: list[dict[str, Any]] = []
+    plugin.post_message = lambda **kw: sent_msgs.append(kw)
+    plugin._notifier._obtain_img = lambda **kw: (obtain_calls.append(kw), "https://image.tmdb.org/t/p/w1280/tv.jpg")[1]
+
+    key = "x" * 48
+    plugin.init_plugin({
+        "enabled": True, "plugin_key": key,
+        "linked_cleanup_enabled": True, "cloud_delete_enabled": False,
+        "ingest_notify_enabled": True, "play_notify_enabled": True,
+        "delete_notify_enabled": True, "alert_notify_enabled": True,
+    })
+
+    # 1. /status 契约与 8 项开关、auth 与 server_unknown
+    auth = fixture["auth"]
+    assert asyncio.run(plugin.api_cirvel_status(_json_request(fixture["status"]["request"], key=""))).status_code == auth["missing_or_empty_key_status"]
+    assert asyncio.run(plugin.api_cirvel_status(_json_request(fixture["status"]["request"], key="bad"))).status_code == auth["wrong_key_status"]
+
+    r_ok = asyncio.run(plugin.api_cirvel_status(_json_request(fixture["status"]["request"], key=key)))
+    ok_spec = fixture["status"]["responses"]["ok"]
+    assert r_ok.status_code == ok_spec["status"]
+    ok_body = json.loads(r_ok.body)
+    assert ok_body["version"] == ok_spec["body"]["version"]
+    assert ok_body["server_known"] is True
+    assert set(ok_body["features"].keys()) == set(ok_spec["body"]["features"].keys())
+
+    r_unk = asyncio.run(plugin.api_cirvel_status(_json_request({"server_uuid": "0" * 32}, key=key)))
+    assert r_unk.status_code == fixture["status"]["responses"]["server_unknown"]["status"]
+    assert json.loads(r_unk.body)["server_known"] is False
+
+    # 2. hook samples 逐项校验
+    samples = hook_spec["samples"]
+    r_del_movie = asyncio.run(plugin.api_cirvel_hook(_multipart_request(samples["media_deleted_movie"], key=key)))
+    assert r_del_movie.status_code == hook_spec["responses"]["ok"]
+    r_del_ep = asyncio.run(plugin.api_cirvel_hook(_multipart_request(samples["media_deleted_episode"], key=key)))
+    assert r_del_ep.status_code == hook_spec["responses"]["ok"]
+    r_del_strm = asyncio.run(plugin.api_cirvel_hook(_multipart_request(samples["media_deleted_strm_unmatched"], key=key)))
+    assert r_del_strm.status_code == hook_spec["responses"]["ok"]
+
+    jobs = plugin._store.list_jobs(kinds=frozenset({"plex_delete"}))
+    assert len(jobs) == 3
+    by_path = {j.payload["part_path"]: j for j in jobs}
+    jm = by_path["/media/movies/Interstellar (2014)/Interstellar.mkv"]
+    assert jm.payload["part_kind"] == "local" and jm.payload["part_size"] == 9876543210
+    assert jm.payload["media_title"] == "Interstellar" and jm.year == 2014
+    assert jm.payload["guids"] == ["imdb://tt0816692", "tmdb://157336"]
+    je = by_path["/media/shows/The Office/Season 01/S01E01.mkv"]
+    assert je.payload["item_type"] == "episode" and je.payload["media_title"] == "The Office" and je.year == 2005
+    js = by_path["/media/strm/Unmatched Cut/Unmatched Cut.strm"]
+    assert js.payload["part_kind"] == "strm" and js.payload["allow_cloud_record"] is True
+    assert js.payload["guids"] == [] and js.payload["part_size"] is None
+
+    # 3. media_deleted_card 样例：发删除通知不建 plex_delete 任务
+    r_del_card = asyncio.run(plugin.api_cirvel_hook(_multipart_request(samples["media_deleted_card"], key=key)))
+    assert r_del_card.status_code == hook_spec["responses"]["ok"]
+    assert len(plugin._store.list_jobs(kinds=frozenset({"plex_delete"}))) == 3
+    del_msg = sent_msgs[-1]
+    del_card_spec = samples["media_deleted_card"]["Extra"]["card"]
+    assert del_msg["notice_type"] == "media_deleted"
+    assert del_msg["title"] == del_card_spec["title"]
+    assert del_msg["image"] == del_card_spec["image_url"] and del_msg["native_image"] is False
+    assert [(f.label, f.value) for f in del_msg["rich_content"].fields] == [("删除", "本地"), ("保留", "STRM")]
+    assert del_msg["rich_content"].blocks[0].text == del_card_spec["subtitle"]
+    assert del_msg["rich_content"].footer == del_card_spec["footer"]
+
+    # 4. media_play 样例：发播放通知并核对所有字段；去掉 image_url 时按剧集补图
+    r_play = asyncio.run(plugin.api_cirvel_hook(_multipart_request(samples["media_play"], key=key)))
+    assert r_play.status_code == hook_spec["responses"]["ok"]
+    play_msg = sent_msgs[-1]
+    play_card_spec = samples["media_play"]["Extra"]["card"]
+    assert play_msg["notice_type"] == "media_play"
+    assert play_msg["title"] == play_card_spec["title"]
+    assert play_msg["image"] == play_card_spec["image_url"] and play_msg["native_image"] is False
+    assert [(f.label, f.value) for f in play_msg["rich_content"].fields] == [
+        ("设备", "Apple TV · Infuse"),
+        ("位置", "广东深圳 · 联通"),
+        ("播放", "1080p 原画 · 网盘直连"),
+    ]
+    assert play_msg["rich_content"].blocks[0].text == play_card_spec["subtitle"]
+    assert play_msg["rich_content"].footer == play_card_spec["footer"]
+
+    play_no_img = copy.deepcopy(samples["media_play"])
+    play_no_img["Extra"]["event_id"] = "play-fallback-tv-1"
+    play_no_img["Extra"]["card"].pop("image_url", None)
+    assert asyncio.run(plugin.api_cirvel_hook(_multipart_request(play_no_img, key=key))).status_code == 200
+    assert obtain_calls[-1]["mediaid"] == 19885 and obtain_calls[-1]["mtype"] == MediaType.TV
+
+    # 5. thumb 大小边界：超出 thumb_max_bytes (512 KiB) 被忽略，不超过则落临时文件
+    del_thumb_over = copy.deepcopy(samples["media_deleted_card"])
+    del_thumb_over["Extra"]["event_id"] = "thumb-over-1"
+    del_thumb_over["Extra"]["guids"] = []
+    del_thumb_over["Metadata"]["Guid"] = []
+    del_thumb_over["Extra"]["card"].pop("image_url", None)
+    assert asyncio.run(
+        plugin.api_cirvel_hook(_multipart_request(del_thumb_over, key=key, thumb=b"0" * (hook_spec["thumb_max_bytes"] + 1)))
+    ).status_code == 200
+    assert sent_msgs[-1]["image"] is None and sent_msgs[-1]["native_image"] is False
+
+    del_thumb_ok = copy.deepcopy(del_thumb_over)
+    del_thumb_ok["Extra"]["event_id"] = "thumb-ok-1"
+    assert asyncio.run(
+        plugin.api_cirvel_hook(_multipart_request(del_thumb_ok, key=key, thumb=b"\xff\xd8\xffOK"))
+    ).status_code == 200
+    assert sent_msgs[-1]["native_image"] is True and Path(str(sent_msgs[-1]["image"])).exists()
+
+    # 6. library_new 4 份样例 + duplicate_event_id + unknown_event + disabled 404
+    for sname in ("library_new_movie", "library_new_episode", "library_new_season", "library_new_summary"):
+        r_ln = asyncio.run(plugin.api_cirvel_hook(_multipart_request(samples[sname], key=key)))
+        assert r_ln.status_code == hook_spec["responses"]["ok"]
+    assert asyncio.run(plugin.api_cirvel_hook(_multipart_request(samples["media_play"], key=key))).status_code == hook_spec["plugin_behavior"]["duplicate_event_id"]
+    unknown_ev = {"event": "media.scrobble", "Server": {"title": "Home Plex", "uuid": server_uuid}, "Extra": {"event_id": "unk-1"}}
+    assert asyncio.run(plugin.api_cirvel_hook(_multipart_request(unknown_ev, key=key))).status_code == hook_spec["plugin_behavior"]["unknown_event"]
+
+    plugin.init_plugin({"enabled": False, "plugin_key": key})
+    assert asyncio.run(plugin.api_cirvel_hook(_multipart_request(samples["media_play"], key=key))).status_code == hook_spec["plugin_behavior"]["plugin_disabled_or_uninstalled"]
     plugin.stop_service()

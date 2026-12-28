@@ -697,13 +697,13 @@ class StateStore:
         with self._lock:
             return (suid, eid) in self._seen_hooks
 
-    def mark_hook_seen(self, suid: str, eid: str) -> None:
-        def _mut() -> None:
-            self._seen_hooks[(suid, eid)] = None
-            while len(self._seen_hooks) > MAX_SEEN_HOOKS:
-                self._seen_hooks.pop(next(iter(self._seen_hooks)))
+    def _record_seen_hook_locked(self, seen_hook: tuple[str, str]) -> None:
+        self._seen_hooks[seen_hook] = None
+        while len(self._seen_hooks) > MAX_SEEN_HOOKS:
+            self._seen_hooks.pop(next(iter(self._seen_hooks)))
 
-        self._save_rt_after(_mut)
+    def mark_hook_seen(self, suid: str, eid: str) -> None:
+        self.put_jobs((), seen_hook=(suid, eid))
 
     def record_downloader_roots(self, dl: str, roots: Sequence[str]) -> None:
         with self._lock:
@@ -751,25 +751,39 @@ class StateStore:
             j = self._jobs.get(job_id)
             return j.model_copy(deep=True) if j is not None else None
 
-    def put_job(self, job: PendingJob, *, seen_hook: Optional[tuple[str, str]] = None) -> None:
+    def put_jobs(
+        self,
+        jobs: Sequence[PendingJob],
+        *,
+        seen_hook: Optional[tuple[str, str]] = None,
+    ) -> None:
+        """同一次事件派生的全部任务与去重标记在单次落盘内整批提交，保存失败时全部回滚。"""
+        if not jobs and seen_hook is None:
+            return
         with self._lock:
-            prev_job = self._jobs.get(job.job_id)
-            prev_seen = dict(self._seen_hooks) if seen_hook else None
-            self._jobs[job.job_id] = job.model_copy(deep=True)
-            if seen_hook:
-                self._seen_hooks[seen_hook] = None
-                while len(self._seen_hooks) > MAX_SEEN_HOOKS:
-                    self._seen_hooks.pop(next(iter(self._seen_hooks)))
+            prev_jobs: dict[str, Optional[PendingJob]] = {}
+            for job in jobs:
+                if job.job_id not in prev_jobs:
+                    prev_jobs[job.job_id] = self._jobs.get(job.job_id)
+            prev_seen = dict(self._seen_hooks) if seen_hook is not None else None
+            for job in jobs:
+                self._jobs[job.job_id] = job.model_copy(deep=True)
+            if seen_hook is not None:
+                self._record_seen_hook_locked(seen_hook)
             try:
                 self.save_runtime_state()
             except Exception:
-                if prev_job is None:
-                    self._jobs.pop(job.job_id, None)
-                else:
-                    self._jobs[job.job_id] = prev_job
+                for jid, prev in prev_jobs.items():
+                    if prev is None:
+                        self._jobs.pop(jid, None)
+                    else:
+                        self._jobs[jid] = prev
                 if prev_seen is not None:
                     self._seen_hooks = prev_seen
                 raise
+
+    def put_job(self, job: PendingJob, *, seen_hook: Optional[tuple[str, str]] = None) -> None:
+        self.put_jobs((job,), seen_hook=seen_hook)
 
     def remove_job(self, job_id: str) -> Optional[PendingJob]:
         with self._lock:
@@ -778,16 +792,19 @@ class StateStore:
             self.save_runtime_state()
         return job
 
+    @staticmethod
+    def _same_job_group(target: PendingJob, candidate: PendingJob) -> bool:
+        return bool(
+            target.group_key and candidate.group_key == target.group_key and candidate.last_reason == target.last_reason
+        )
+
     def retry_job_now(self, task_id: str) -> Optional[PendingJob]:
         tid = task_id.strip().removeprefix("task:")
         with self._lock:
             if (target := self._jobs.get(tid)) is None:
                 return None
             for jid, j in list(self._jobs.items()):
-                same_group = bool(
-                    target.group_key and j.group_key == target.group_key and j.last_reason == target.last_reason
-                )
-                if jid == tid or same_group:
+                if jid == tid or self._same_job_group(target, j):
                     self._jobs[jid] = j.model_copy(update={"retry_after": 0.0, "manual_retry_only": False})
             updated = self._jobs[tid].model_copy(deep=True)
         self.save_runtime_state()
@@ -805,13 +822,7 @@ class StateStore:
                 matching = [
                     k
                     for k, v in self._jobs.items()
-                    if v.kind != "release_phase2"
-                    and (
-                        k == tid
-                        or (
-                            target.group_key and v.group_key == target.group_key and v.last_reason == target.last_reason
-                        )
-                    )
+                    if v.kind != "release_phase2" and (k == tid or self._same_job_group(target, v))
                 ]
                 for jid in matching:
                     self._jobs.pop(jid, None)

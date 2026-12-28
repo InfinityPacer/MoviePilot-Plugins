@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import copy
+import json
 import os
 import time
 from pathlib import Path
@@ -28,8 +30,10 @@ from app.plugins.cirvel.notify import (
 from app.plugins.cirvel.plex_api import PlexServerEndpoint
 from app.plugins.cirvel.schemas import PlexLibraryInfo, PlexServerStatus
 from app.plugins.cirvel.store import StateStore
-from app.schemas.types import MediaSource, MediaType
+from app.schemas.types import MediaImageType, MediaSource, MediaType
 from tests.v3.cirvel._helpers import FakeClock, insert_transfer_row, make_test_plex_api
+
+HOOK_FIXTURE_PATH = Path(__file__).resolve().parent / "fixtures" / "moviepilot-hook-v1.json"
 
 
 def test_three_tier_image_fallback_deferred_cleanup_and_non_duplicate_labels(tmp_path: Path) -> None:
@@ -142,6 +146,86 @@ def test_three_tier_image_fallback_deferred_cleanup_and_non_duplicate_labels(tmp
     remaining = list(tmp_path.glob("cirvel-notify-*.jpg"))
     assert len(remaining) == 32
     assert Path(str(sent[-1]["image"])).exists()
+
+
+def test_obtain_image_from_guids_uses_media_type_not_card_action(tmp_path: Path) -> None:
+    """剧集播放、停止与删除补图按实际媒体类别传 MediaType.TV，不被卡片动作名 play/stop/deleted 误导成电影。"""
+    fixture = json.loads(HOOK_FIXTURE_PATH.read_text(encoding="utf-8"))
+    samples = fixture["hook"]["samples"]
+
+    calls: list[dict[str, Any]] = []
+    sent: list[dict[str, Any]] = []
+
+    def _obtain(*, mediaid: int, mtype: MediaType, image_type: MediaImageType) -> str:
+        calls.append({"mediaid": mediaid, "mtype": mtype, "image_type": image_type})
+        return f"https://image.tmdb.org/t/p/w1280/{mtype.name.lower()}-{mediaid}.jpg"
+
+    notifier = Notifier(
+        post_message_fn=lambda **kw: sent.append(kw),
+        obtain_specific_image_fn=_obtain,
+        temp_dir_provider=lambda: tmp_path,
+    )
+    notifier.configure(ingest=True, play=True, delete=True, alert=True)
+
+    # 1. 剧集播放（直接取同步样例 media_play，去 image_url）：card.kind="play" 但 Metadata.type="episode" -> TV
+    tv_play = copy.deepcopy(samples["media_play"])
+    tv_play["Extra"]["card"].pop("image_url", None)
+    assert notifier.deliver_card("media.play", tv_play) is True
+    assert calls[-1] == {"mediaid": 19885, "mtype": MediaType.TV, "image_type": MediaImageType.Backdrop}
+    assert sent[-1]["image"] == "https://image.tmdb.org/t/p/w1280/tv-19885.jpg"
+
+    # 2. 剧集停止：card.kind="stop" 但 Metadata.type="episode" -> TV
+    tv_stop = copy.deepcopy(tv_play)
+    tv_stop["event"] = "media.stop"
+    tv_stop["Extra"]["card"]["kind"] = "stop"
+    assert notifier.deliver_card("media.stop", tv_stop) is True
+    assert calls[-1] == {"mediaid": 19885, "mtype": MediaType.TV, "image_type": MediaImageType.Backdrop}
+
+    # 3. 剧集删除卡：Extra.kind="deleted_card", card.kind="deleted", Metadata.type="show" -> TV
+    tv_deleted = {
+        "event": "media.deleted",
+        "Metadata": {"type": "show", "title": "已删除剧集", "Guid": [{"id": "tmdb://19885"}]},
+        "Extra": {
+            "kind": "deleted_card",
+            "guids": ["tmdb://19885"],
+            "movie_count": 0,
+            "show_count": 1,
+            "episode_count": 3,
+            "card": {"kind": "deleted", "title": "已删除 3 集", "rows": [], "quotes": []},
+        },
+    }
+    assert notifier.deliver_card("media.deleted", tv_deleted) is True
+    assert calls[-1] == {"mediaid": 19885, "mtype": MediaType.TV, "image_type": MediaImageType.Backdrop}
+
+    # 4. 剧集删除卡缺 Metadata 时按 show_count / movie_count 仍判 TV
+    tv_deleted_no_meta = {
+        "event": "media.deleted",
+        "Extra": {
+            "kind": "deleted_card",
+            "guids": ["tmdb://19885"],
+            "movie_count": 0,
+            "show_count": 1,
+            "episode_count": 2,
+            "card": {"kind": "deleted", "title": "已删除 2 集", "rows": [], "quotes": []},
+        },
+    }
+    assert notifier.deliver_card("media.deleted", tv_deleted_no_meta) is True
+    assert calls[-1] == {"mediaid": 19885, "mtype": MediaType.TV, "image_type": MediaImageType.Backdrop}
+
+    # 5. 电影删除卡（直接取同步样例 media_deleted_card，去 image_url）-> MOVIE
+    movie_deleted = copy.deepcopy(samples["media_deleted_card"])
+    movie_deleted["Extra"]["card"].pop("image_url", None)
+    assert notifier.deliver_card("media.deleted", movie_deleted) is True
+    assert calls[-1] == {"mediaid": 157336, "mtype": MediaType.MOVIE, "image_type": MediaImageType.Backdrop}
+
+    # 6. 电影播放 -> MOVIE
+    movie_play = {
+        "event": "media.play",
+        "Metadata": {"type": "movie", "title": "星际穿越", "Guid": [{"id": "tmdb://157336"}]},
+        "Extra": {"guids": ["tmdb://157336"], "card": {"kind": "play", "title": "正在看《星际穿越》", "rows": [], "quotes": []}},
+    }
+    assert notifier.deliver_card("media.play", movie_play) is True
+    assert calls[-1] == {"mediaid": 157336, "mtype": MediaType.MOVIE, "image_type": MediaImageType.Backdrop}
 
 
 def test_transfer_refresh_point_verify_no_full_scan(tmp_path: Path) -> None:

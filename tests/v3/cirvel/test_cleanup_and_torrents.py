@@ -5,19 +5,34 @@ H&R 保护标签 blocked_paths / Rule 4 传递认种、洗版去重与 TorrentIn
 
 from __future__ import annotations
 
+import asyncio
+import json
 import os
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
+from starlette.requests import Request
+
 from app.plugins.cirvel.cleanup import LocalCleanup
+from app.plugins.cirvel.cloud import CloudStorage
 from app.plugins.cirvel.delete_sync import DeleteSync
-from app.plugins.cirvel.history import delete_local_transfer_record, fetch_transfer_by_id
+from app.plugins.cirvel.history import delete_local_transfer_record, delete_transfer_record, fetch_transfer_by_id
 from app.plugins.cirvel.schemas import IntegrationEvent, IntegrationEventItem, IntegrationEventPart
 from app.plugins.cirvel.store import StateStore
 from app.plugins.cirvel.torrents import DownloaderClient
-from tests.v3.cirvel._helpers import FakeClock, FakeDownloaderClient, FakeDownloaderHelper, insert_transfer_row, make_test_plex_api
+from app.schemas.file import FileItem
+from app.schemas.system import MediaServerConf, ServiceInfo
+from tests.v3.cirvel._helpers import (
+    FakeClock,
+    FakeDownloaderClient,
+    FakeDownloaderHelper,
+    insert_transfer_row,
+    make_plugin,
+    make_test_plex_api,
+)
 
 
 def _make_cleanup(
@@ -106,7 +121,10 @@ def test_remove_torrent_via_chain_before_unlink_and_local_history_only(tmp_path:
     assert len(jobs) == 1
     store.put_job(jobs[0])
 
-    with patch("os.unlink", side_effect=spy_unlink):
+    with (
+        patch("os.unlink", side_effect=spy_unlink),
+        patch("app.sdk.events.eventmanager.send_event") as spy_send_event,
+    ):
         mgr.process_due_jobs()
 
     assert events_order == ["remove_torrent:QB1:aabb11", "unlink:Interstellar.mkv"]
@@ -115,7 +133,444 @@ def test_remove_torrent_via_chain_before_unlink_and_local_history_only(tmp_path:
     assert fetch_transfer_by_id(local_hid) is None
     assert fetch_transfer_by_id(cloud_hid) is not None
     assert delete_local_transfer_record(cloud_hid) is False
+    assert delete_transfer_record(cloud_hid, allow_cloud=False) is False
     assert fetch_transfer_by_id(cloud_hid) is not None
+    assert spy_send_event.call_count == 0
+
+
+class _FakeCloudChainForCleanup:
+    def __init__(self, files: dict[tuple[str, str], FileItem]) -> None:
+        self.files = dict(files)
+        self.deleted_items: list[FileItem] = []
+
+    def get_file_item_strict(self, storage: str, path: Path) -> FileItem | None:
+        return self.files.get((storage, str(path)))
+
+    def list_files(self, fileitem: FileItem, recursion: bool = False) -> list[FileItem]:
+        prefix = str(fileitem.path).rstrip("/") + "/"
+        return [
+            it
+            for (st, p), it in self.files.items()
+            if st == fileitem.storage and p.startswith(prefix) and "/" not in p[len(prefix) :]
+        ]
+
+    def delete_file(self, item: FileItem) -> bool:
+        self.deleted_items.append(item)
+        self.files.pop((item.storage, str(item.path)), None)
+        return True
+
+    def delete_media_file(self, *a: Any, **kw: Any) -> bool:
+        raise AssertionError("严禁调用 StorageChain.delete_media_file！")
+
+
+class _FakeStorageHelperForCleanup:
+    def get_storagies(self):
+        return [SimpleNamespace(id="115", name="115网盘", type="u115")]
+
+    def get_storage(self, sid: str):
+        return SimpleNamespace(id="115", name="115网盘", type="u115") if sid in {"115", "u115"} else None
+
+
+def _hook_multipart(payload: dict[str, Any], *, key: str) -> Request:
+    boundary = "----CirvelCleanupBoundary"
+    raw = (
+        f'--{boundary}\r\nContent-Disposition: form-data; name="payload"\r\n'
+        f"Content-Type: application/json\r\n\r\n"
+        f"{json.dumps(payload, ensure_ascii=False)}\r\n--{boundary}--\r\n"
+    ).encode("utf-8")
+    headers = [
+        (b"content-type", f"multipart/form-data; boundary={boundary}".encode()),
+        (b"x-cirvel-key", key.encode("utf-8")),
+    ]
+    sent = False
+
+    async def receive():
+        nonlocal sent
+        if sent:
+            return {"type": "http.request", "body": b"", "more_body": False}
+        sent = True
+        return {"type": "http.request", "body": raw, "more_body": False}
+
+    return Request({"type": "http", "method": "POST", "path": "/hook", "headers": headers}, receive)
+
+
+def _plex_helper_for_cleanup(server_id: str = "uuid-cloud"):
+    sec = SimpleNamespace(key="1", title="Movies", type="movie", locations=["/media/movies", "/media/strm"])
+    inst = SimpleNamespace(_plex=SimpleNamespace(machineIdentifier=server_id), _libraries=[sec])
+    conf = MediaServerConf(name="MainPlex", type="plex", enabled=True, config={"host": "http://plex:32400", "token": "TOK"})
+    svc = ServiceInfo(name="MainPlex", type="plex", instance=inst, config=conf)
+    return SimpleNamespace(get_configs=lambda: {"MainPlex": conf}, get_services=lambda type_filter=None: {"MainPlex": svc})
+
+
+def test_plex_delete_strm_cleans_cloud_record_with_both_cloud_delete_switches_and_no_loop(tmp_path: Path) -> None:
+    """
+    仅网盘（STRM 删除）全链路验证：
+    1. cloud_delete_enabled=False 且无目录对应：清对应网盘整理记录、本地下载源与种子，不动网盘原片与其他网盘记录，零 HistoryDeleted；
+    2. 网盘到网盘整理（src_storage="115"）：无本地下载源/种子权限，仍清对应网盘整理记录，不查下载器、不删 DownloadFiles；
+    3. cloud_delete_enabled=True 且配置目录对应：同步清网盘整理记录、本地源/种子与网盘原片，零 HistoryDeleted。
+    """
+    dl_root = tmp_path / "downloads"
+    dir_off = dl_root / "OnlyCloud"
+    dir_on = dl_root / "WithCloudDel"
+    for d in (dir_off, dir_on):
+        d.mkdir(parents=True)
+    (dl_root / "keep.txt").write_text("alive", encoding="utf-8")
+    src_off = dir_off / "OnlyCloud.mkv"
+    src_off.write_bytes(b"A" * 2048)
+    src_on = dir_on / "WithCloudDel.mkv"
+    src_on.write_bytes(b"B" * 3072)
+
+    st_off = os.lstat(src_off)
+    hid_off = insert_transfer_row(
+        src=str(src_off), dest="/cloud/movies/OnlyCloud (2022)/OnlyCloud.mkv",
+        src_storage="local", dest_storage="115", title="OnlyCloud", year="2022",
+        media_source="themoviedb", media_id="61001",
+        src_fileitem={"size": st_off.st_size, "fileid": f"{st_off.st_dev}:{st_off.st_ino}"},
+        dest_fileitem={"size": st_off.st_size}, downloader="QB1", download_hash="cldoff1",
+    )
+    hid_other_cloud = insert_transfer_row(
+        src=str(dl_root / "OnlyCloud.4K.mkv"), dest="/cloud/movies/OnlyCloud (2022)/OnlyCloud.4K.mkv",
+        src_storage="local", dest_storage="115", title="OnlyCloud", year="2022",
+        media_source="themoviedb", media_id="61001", dest_fileitem={"size": 8192},
+    )
+    hid_c2c = insert_transfer_row(
+        src="/cloud_inbox/CloudInbox.mkv", dest="/cloud/movies/CloudInbox (2023)/CloudInbox.mkv",
+        src_storage="115", dest_storage="115", title="CloudInbox", year="2023",
+        media_source="themoviedb", media_id="61002", dest_fileitem={"size": 4096},
+    )
+    st_on = os.lstat(src_on)
+    hid_on = insert_transfer_row(
+        src=str(src_on), dest="/cloud/movies/WithCloudDel (2023)/WithCloudDel.mkv",
+        src_storage="local", dest_storage="115", title="WithCloudDel", year="2023",
+        media_source="themoviedb", media_id="61003",
+        src_fileitem={"size": st_on.st_size, "fileid": f"{st_on.st_dev}:{st_on.st_ino}"},
+        dest_fileitem={"size": st_on.st_size}, downloader="QB1", download_hash="cldon1",
+    )
+
+    qb = FakeDownloaderClient(
+        torrents=[
+            {"hash": "cldoff1", "name": "OnlyCloud", "size": 2048, "save_path": str(dl_root), "content_path": str(dir_off), "completion_on": 1700000000, "amount_left": 0, "state": "uploading", "tags": ""},
+            {"hash": "cldon1", "name": "WithCloudDel", "size": 3072, "save_path": str(dl_root), "content_path": str(dir_on), "completion_on": 1700000000, "amount_left": 0, "state": "uploading", "tags": ""},
+        ],
+        files_by_hash={
+            "cldoff1": [{"id": 0, "name": "OnlyCloud/OnlyCloud.mkv", "size": 2048, "priority": 1}],
+            "cldon1": [{"id": 0, "name": "WithCloudDel/WithCloudDel.mkv", "size": 3072, "priority": 1}],
+        },
+    )
+    dl_client = DownloaderClient(
+        helper_factory=lambda: FakeDownloaderHelper({"QB1": ("qbittorrent", qb, True)}),
+        remove_torrents_fn=lambda **kw: qb.delete_torrents(delete_file=kw["delete_file"], ids=kw["hashs"]),
+    )
+    chain = _FakeCloudChainForCleanup({
+        ("115", "/cloud/movies/OnlyCloud (2022)"): FileItem(storage="115", type="dir", path="/cloud/movies/OnlyCloud (2022)", name="OnlyCloud (2022)"),
+        ("115", "/cloud/movies/OnlyCloud (2022)/OnlyCloud.mkv"): FileItem(storage="115", type="file", path="/cloud/movies/OnlyCloud (2022)/OnlyCloud.mkv", name="OnlyCloud.mkv", size=2048),
+        ("115", "/cloud/movies/WithCloudDel (2023)"): FileItem(storage="115", type="dir", path="/cloud/movies/WithCloudDel (2023)", name="WithCloudDel (2023)"),
+        ("115", "/cloud/movies/WithCloudDel (2023)/WithCloudDel.mkv"): FileItem(storage="115", type="file", path="/cloud/movies/WithCloudDel (2023)/WithCloudDel.mkv", name="WithCloudDel.mkv", size=3072),
+    })
+    storage = CloudStorage(chain_factory=lambda: chain, helper_factory=_FakeStorageHelperForCleanup)
+    clock = FakeClock()
+    key = "f" * 48
+    plugin, _, _, _ = make_plugin(
+        lambda *a: (200, {}), clock=clock, downloader_client=dl_client,
+        cloud_storage=storage, ms_helper_factory=_plex_helper_for_cleanup,
+    )
+    plugin._get_cleanup_roots = lambda: (str(dl_root),)
+
+    # 1. cloud_delete_enabled=False 且不配目录对应 -> 清网盘记录、源文件与种子，不动网盘原片与其他网盘记录
+    plugin.init_plugin({
+        "enabled": True, "plugin_key": key,
+        "linked_cleanup_enabled": True, "cloud_delete_enabled": False, "cloud_mappings": [],
+    })
+    ev_off = {
+        "event": "media.deleted", "Server": {"title": "MainPlex", "uuid": "uuid-cloud"},
+        "Extra": {
+            "event_id": "ev-cld-off", "request_id": "req-cld-off", "time": int(clock.now),
+            "item": {"type": "movie", "title": "OnlyCloud", "year": 2022, "guids": ["tmdb://61001"]},
+            "deleted_parts": [{"path": "/media/strm/OnlyCloud (2022)/OnlyCloud.strm", "kind": "strm", "size": 2048}],
+            "remaining_parts": [],
+        },
+    }
+    with patch("app.sdk.events.eventmanager.send_event") as spy_events:
+        resp = asyncio.run(plugin.api_cirvel_hook(_hook_multipart(ev_off, key=key)))
+        assert resp.status_code == 200
+        plugin._run_pending_cleanup_now()
+    assert fetch_transfer_by_id(hid_off) is None
+    assert fetch_transfer_by_id(hid_other_cloud) is not None
+    assert not src_off.exists() and not dir_off.exists()
+    assert ("cldoff1", False) in qb.removed_hashes
+    assert chain.deleted_items == []
+    assert ("115", "/cloud/movies/OnlyCloud (2022)/OnlyCloud.mkv") in chain.files
+    assert spy_events.call_count == 0
+
+    # 2. 网盘到网盘记录（src_storage="115"）：仅清记录，不查下载器、不删 DownloadFiles
+    ev_c2c = {
+        "event": "media.deleted", "Server": {"title": "MainPlex", "uuid": "uuid-cloud"},
+        "Extra": {
+            "event_id": "ev-c2c", "request_id": "req-c2c", "time": int(clock.now),
+            "item": {"type": "movie", "title": "CloudInbox", "year": 2023, "guids": ["tmdb://61002"]},
+            "deleted_parts": [{"path": "/media/strm/CloudInbox (2023)/CloudInbox.strm", "kind": "strm", "size": 4096}],
+            "remaining_parts": [],
+        },
+    }
+    with (
+        patch.object(dl_client, "inspect_all", side_effect=AssertionError("非本地源不应访问下载器")),
+        patch("app.plugins.cirvel.history.DownloadHistoryOper.delete_file_by_fullpath") as spy_dl_del,
+        patch("app.sdk.events.eventmanager.send_event") as spy_events_c2c,
+    ):
+        resp_c2c = asyncio.run(plugin.api_cirvel_hook(_hook_multipart(ev_c2c, key=key)))
+        assert resp_c2c.status_code == 200
+        plugin._run_pending_cleanup_now()
+    assert fetch_transfer_by_id(hid_c2c) is None
+    assert spy_dl_del.call_count == 0
+    assert spy_events_c2c.call_count == 0
+
+    # 3. cloud_delete_enabled=True 且配置目录对应 -> 同批清网盘记录、本地源/种子与网盘原片
+    plugin.init_plugin({
+        "enabled": True, "plugin_key": key,
+        "linked_cleanup_enabled": True, "cloud_delete_enabled": True,
+        "cloud_mappings": [{"plex_prefix": "/media/strm", "storage": "115", "cloud_prefix": "/cloud/movies"}],
+    })
+    ev_on = {
+        "event": "media.deleted", "Server": {"title": "MainPlex", "uuid": "uuid-cloud"},
+        "Extra": {
+            "event_id": "ev-cld-on", "request_id": "req-cld-on", "time": int(clock.now),
+            "item": {"type": "movie", "title": "WithCloudDel", "year": 2023, "guids": ["tmdb://61003"]},
+            "deleted_parts": [{"path": "/media/strm/WithCloudDel (2023)/WithCloudDel.strm", "kind": "strm", "size": 3072}],
+            "remaining_parts": [],
+        },
+    }
+    with patch("app.sdk.events.eventmanager.send_event") as spy_events_on:
+        resp_on = asyncio.run(plugin.api_cirvel_hook(_hook_multipart(ev_on, key=key)))
+        assert resp_on.status_code == 200
+        plugin._run_pending_cleanup_now()
+    assert fetch_transfer_by_id(hid_on) is None
+    assert not src_on.exists()
+    assert ("cldon1", False) in qb.removed_hashes
+    assert [it.path for it in chain.deleted_items] == ["/cloud/movies/WithCloudDel (2023)/WithCloudDel.mkv"]
+    assert spy_events_on.call_count == 0
+    plugin.stop_service()
+
+
+def test_plex_delete_strm_mixed_keeps_local_and_separates_record_vs_source_permissions(tmp_path: Path) -> None:
+    """
+    混合库权限分离：
+    1. Plex 删 STRM 且 remaining_parts 保留本地版：清对应网盘整理记录，但绝不删本地记录/本地片/下载源/种子/DownloadFiles；
+    2. 分库场景（remaining_parts 为空但同片本地文件仍在磁盘）：同样只清网盘记录，不动本地记录/下载源/种子；
+    3. 混合库同时删本地与 STRM：两条整理记录及各自本地下载源均正常清理，且无云记录时不产生误报动态。
+    """
+    dl_root = tmp_path / "downloads"
+    media_root = tmp_path / "media"
+    for d in (dl_root / "loc", dl_root / "cld", dl_root / "sep", dl_root / "both_loc", dl_root / "both_cld",
+              media_root / "Mixed (2021)", media_root / "SepLib (2021)", media_root / "BothDel (2021)"):
+        d.mkdir(parents=True)
+    (dl_root / "keep.txt").write_text("alive", encoding="utf-8")
+
+    # 1. 混合保留本地（remaining_parts 含本地版）
+    loc_media = media_root / "Mixed (2021)" / "Mixed.mkv"
+    loc_media.write_bytes(b"L" * 2048)
+    loc_src = dl_root / "loc" / "Mixed.mkv"
+    loc_src.write_bytes(b"L" * 2048)
+    cld_src = dl_root / "cld" / "Mixed.mkv"
+    cld_src.write_bytes(b"C" * 2048)
+
+    hid_mix_loc = insert_transfer_row(
+        src=str(loc_src), dest=str(loc_media), dest_storage="local", title="Mixed", year="2021",
+        media_source="themoviedb", media_id="62001", dest_fileitem={"size": 2048},
+        downloader="QB1", download_hash="mixloc1",
+    )
+    hid_mix_cld = insert_transfer_row(
+        src=str(cld_src), dest="/cloud/Mixed (2021)/Mixed.mkv", dest_storage="115", title="Mixed", year="2021",
+        media_source="themoviedb", media_id="62001", dest_fileitem={"size": 2048},
+        downloader="QB1", download_hash="mixcld1",
+    )
+    hid_mix_other = insert_transfer_row(
+        src=str(dl_root / "Mixed.4K.mkv"), dest="/cloud/Mixed (2021)/Mixed.4K.mkv", dest_storage="115",
+        title="Mixed", year="2021", media_source="themoviedb", media_id="62001", dest_fileitem={"size": 4096},
+    )
+
+    # 2. 分库场景（remaining_parts 为空，但磁盘仍有本地文件）
+    sep_media = media_root / "SepLib (2021)" / "SepLib.mkv"
+    sep_media.write_bytes(b"S" * 2048)
+    sep_src = dl_root / "sep" / "SepLib.mkv"
+    sep_src.write_bytes(b"S" * 2048)
+    hid_sep_loc = insert_transfer_row(
+        src=str(dl_root / "sep_loc.mkv"), dest=str(sep_media), dest_storage="local", title="SepLib", year="2021",
+        media_source="themoviedb", media_id="62002", dest_fileitem={"size": 2048},
+    )
+    hid_sep_cld = insert_transfer_row(
+        src=str(sep_src), dest="/cloud/SepLib (2021)/SepLib.mkv", dest_storage="115", title="SepLib", year="2021",
+        media_source="themoviedb", media_id="62002", dest_fileitem={"size": 2048},
+        downloader="QB1", download_hash="sepcld1",
+    )
+
+    # 3. 同次删除本地与 STRM（本地 dest 已删）
+    both_loc_src = dl_root / "both_loc" / "BothDel.mkv"
+    both_loc_src.write_bytes(b"B" * 2048)
+    both_cld_src = dl_root / "both_cld" / "BothDel.mkv"
+    both_cld_src.write_bytes(b"B" * 2048)
+    (media_root / "BothDel (2021)" / "keep.txt").write_text("alive", encoding="utf-8")
+    hid_both_loc = insert_transfer_row(
+        src=str(both_loc_src), dest=str(media_root / "BothDel (2021)" / "BothDel.mkv"), dest_storage="local",
+        title="BothDel", year="2021", media_source="themoviedb", media_id="62003", dest_fileitem={"size": 2048},
+    )
+    hid_both_cld = insert_transfer_row(
+        src=str(both_cld_src), dest="/cloud/BothDel (2021)/BothDel.mkv", dest_storage="115",
+        title="BothDel", year="2021", media_source="themoviedb", media_id="62003", dest_fileitem={"size": 2048},
+    )
+
+    qb = FakeDownloaderClient(
+        torrents=[
+            {"hash": "mixloc1", "name": "Mixed.Loc", "size": 2048, "save_path": str(dl_root / "loc"), "content_path": str(loc_src), "completion_on": 1700000000, "amount_left": 0, "state": "uploading", "tags": ""},
+            {"hash": "mixcld1", "name": "Mixed.Cld", "size": 2048, "save_path": str(dl_root / "cld"), "content_path": str(cld_src), "completion_on": 1700000000, "amount_left": 0, "state": "uploading", "tags": ""},
+            {"hash": "sepcld1", "name": "SepLib.Cld", "size": 2048, "save_path": str(dl_root / "sep"), "content_path": str(sep_src), "completion_on": 1700000000, "amount_left": 0, "state": "uploading", "tags": ""},
+        ],
+        files_by_hash={
+            "mixloc1": [{"id": 0, "name": "Mixed.mkv", "size": 2048, "priority": 1}],
+            "mixcld1": [{"id": 0, "name": "Mixed.mkv", "size": 2048, "priority": 1}],
+            "sepcld1": [{"id": 0, "name": "SepLib.mkv", "size": 2048, "priority": 1}],
+        },
+    )
+    helper = FakeDownloaderHelper({"QB1": ("qbittorrent", qb, True)})
+    clock = FakeClock()
+    mgr, store, _ = _make_cleanup(
+        tmp_path, dl_helper=helper,
+        remove_torrents_fn=lambda **kw: qb.delete_torrents(delete_file=kw["delete_file"], ids=kw["hashs"]),
+        clock=clock,
+    )
+
+    # 执行场景 1：混合保留本地
+    ev_mix = IntegrationEvent(
+        event_id="ev-mix-keep-local", type="media.deleted", time=int(clock.now),
+        item=IntegrationEventItem(type="movie", title="Mixed", year=2021, guids=["tmdb://62001"]),
+        deleted_parts=[IntegrationEventPart(path="/media/strm/Mixed (2021)/Mixed.strm", kind="strm", size=2048)],
+        remaining_parts=[IntegrationEventPart(path=str(loc_media), kind="local", size=2048)],
+    )
+    jobs_mix = mgr.build_plex_delete_jobs("id:s1", ev_mix)
+    assert len(jobs_mix) == 1
+    assert jobs_mix[0].payload["allow_cloud_record"] is True
+    assert jobs_mix[0].payload["allow_source_cleanup"] is False
+    store.put_jobs(jobs_mix)
+    with (
+        patch("app.plugins.cirvel.history.DownloadHistoryOper.delete_file_by_fullpath") as spy_dl_del,
+        patch("app.sdk.events.eventmanager.send_event") as spy_ev,
+    ):
+        mgr.process_due_jobs()
+    assert fetch_transfer_by_id(hid_mix_cld) is None
+    assert fetch_transfer_by_id(hid_mix_loc) is not None
+    assert fetch_transfer_by_id(hid_mix_other) is not None
+    assert loc_media.exists() and loc_src.exists() and cld_src.exists()
+    assert qb.removed_hashes == []
+    assert spy_dl_del.call_count == 0 and spy_ev.call_count == 0
+
+    # 执行场景 2：分库本地仍在磁盘
+    ev_sep = IntegrationEvent(
+        event_id="ev-sep-keep-local", type="media.deleted", time=int(clock.now),
+        item=IntegrationEventItem(type="movie", title="SepLib", year=2021, guids=["tmdb://62002"]),
+        deleted_parts=[IntegrationEventPart(path="/media/strm/SepLib (2021)/SepLib.strm", kind="strm", size=2048)],
+        remaining_parts=[],
+    )
+    store.put_jobs(mgr.build_plex_delete_jobs("id:s1", ev_sep))
+    mgr.process_due_jobs()
+    assert fetch_transfer_by_id(hid_sep_cld) is None
+    assert fetch_transfer_by_id(hid_sep_loc) is not None
+    assert sep_media.exists() and sep_src.exists()
+    assert qb.removed_hashes == []
+
+    # 执行场景 3：混合同时删本地和 STRM
+    ev_both = IntegrationEvent(
+        event_id="ev-both-del", type="media.deleted", time=int(clock.now),
+        item=IntegrationEventItem(type="movie", title="BothDel", year=2021, guids=["tmdb://62003"]),
+        deleted_parts=[
+            IntegrationEventPart(path=str(media_root / "BothDel (2021)" / "BothDel.mkv"), kind="local", size=2048),
+            IntegrationEventPart(path="/media/strm/BothDel (2021)/BothDel.strm", kind="strm", size=2048),
+        ],
+        remaining_parts=[],
+    )
+    jobs_both = mgr.build_plex_delete_jobs("id:s1", ev_both)
+    assert len(jobs_both) == 2
+    store.put_jobs(jobs_both)
+    mgr.process_due_jobs()
+    assert fetch_transfer_by_id(hid_both_loc) is None
+    assert fetch_transfer_by_id(hid_both_cld) is None
+    assert not both_loc_src.exists() and not both_cld_src.exists()
+
+
+def test_plex_delete_strm_non_unique_match_and_remaining_strm_conflict_do_not_delete(tmp_path: Path) -> None:
+    """
+    无唯一匹配保护：
+    1. 两个网盘（115 与 alipan）存在同名同目录记录 -> 判歧义，两条记录与源/种均不动并挂不可重试提醒；
+    2. 无后缀 STRM 对应同网盘 .mkv 与 .mp4 两条记录 -> 判歧义，均不动；
+    3. 0 匹配 -> 无关网盘记录不动；
+    4. 删 Conflict.strm 但 remaining_parts 留 Conflict.mkv.strm -> 指向同一网盘记录，不删记录与源/种。
+    """
+    dl_root = tmp_path / "downloads"
+    dl_root.mkdir(parents=True)
+    src_115 = dl_root / "Ambig_115.mkv"
+    src_ali = dl_root / "Ambig_ali.mkv"
+    src_conf = dl_root / "Conflict.mkv"
+    for f in (src_115, src_ali, src_conf):
+        f.write_bytes(b"X" * 2048)
+
+    hid_115 = insert_transfer_row(
+        src=str(src_115), dest="/cloud/Ambig (2022)/Ambig.mkv", dest_storage="115",
+        title="Ambig", year="2022", media_source="themoviedb", media_id="63001", dest_fileitem={"size": 2048},
+    )
+    hid_ali = insert_transfer_row(
+        src=str(src_ali), dest="/cloud/Ambig (2022)/Ambig.mkv", dest_storage="alipan",
+        title="Ambig", year="2022", media_source="themoviedb", media_id="63001", dest_fileitem={"size": 2048},
+    )
+    hid_ext_mkv = insert_transfer_row(
+        src=str(dl_root / "DualExt.mkv"), dest="/cloud/DualExt (2022)/DualExt.mkv", dest_storage="115",
+        title="DualExt", year="2022", media_source="themoviedb", media_id="63002", dest_fileitem={"size": 2048},
+    )
+    hid_ext_mp4 = insert_transfer_row(
+        src=str(dl_root / "DualExt.mp4"), dest="/cloud/DualExt (2022)/DualExt.mp4", dest_storage="115",
+        title="DualExt", year="2022", media_source="themoviedb", media_id="63002", dest_fileitem={"size": 2048},
+    )
+    hid_unmatched_peer = insert_transfer_row(
+        src=str(dl_root / "OtherVer.4K.mkv"), dest="/cloud/OtherVer (2022)/OtherVer.4K.mkv", dest_storage="115",
+        title="OtherVer", year="2022", media_source="themoviedb", media_id="63003", dest_fileitem={"size": 4096},
+    )
+    hid_conf = insert_transfer_row(
+        src=str(src_conf), dest="/cloud/Conflict (2022)/Conflict.mkv", dest_storage="115",
+        title="Conflict", year="2022", media_source="themoviedb", media_id="63004", dest_fileitem={"size": 2048},
+    )
+
+    clock = FakeClock()
+    mgr, store, _ = _make_cleanup(tmp_path, dl_helper=FakeDownloaderHelper({}), remove_torrents_fn=lambda **kw: True, clock=clock)
+
+    for ev in (
+        IntegrationEvent(
+            event_id="ev-ambig-storage", type="media.deleted", time=int(clock.now),
+            item=IntegrationEventItem(type="movie", title="Ambig", year=2022, guids=["tmdb://63001"]),
+            deleted_parts=[IntegrationEventPart(path="/media/strm/Ambig (2022)/Ambig.strm", kind="strm", size=2048)],
+        ),
+        IntegrationEvent(
+            event_id="ev-ambig-ext", type="media.deleted", time=int(clock.now),
+            item=IntegrationEventItem(type="movie", title="DualExt", year=2022, guids=["tmdb://63002"]),
+            deleted_parts=[IntegrationEventPart(path="/media/strm/DualExt (2022)/DualExt.strm", kind="strm", size=2048)],
+        ),
+        IntegrationEvent(
+            event_id="ev-zero-match", type="media.deleted", time=int(clock.now),
+            item=IntegrationEventItem(type="movie", title="OtherVer", year=2022, guids=["tmdb://63003"]),
+            deleted_parts=[IntegrationEventPart(path="/media/strm/OtherVer (2022)/OtherVer.1080p.strm", kind="strm", size=2048)],
+        ),
+        IntegrationEvent(
+            event_id="ev-rem-strm-conflict", type="media.deleted", time=int(clock.now),
+            item=IntegrationEventItem(type="movie", title="Conflict", year=2022, guids=["tmdb://63004"]),
+            deleted_parts=[IntegrationEventPart(path="/media/strm/Conflict (2022)/Conflict.strm", kind="strm", size=2048)],
+            remaining_parts=[IntegrationEventPart(path="/media/strm/Conflict (2022)/Conflict.mkv.strm", kind="strm", size=2048)],
+        ),
+    ):
+        store.put_jobs(mgr.build_plex_delete_jobs("id:s1", ev))
+
+    mgr.process_due_jobs()
+
+    for hid in (hid_115, hid_ali, hid_ext_mkv, hid_ext_mp4, hid_unmatched_peer, hid_conf):
+        assert fetch_transfer_by_id(hid) is not None
+    assert src_115.exists() and src_ali.exists() and src_conf.exists()
+    ambig_atts = [a for a in store.list_attention() if "无法确定" in a.reason and not a.retryable]
+    assert len(ambig_atts) == 2
 
 
 def test_single_episode_unwanted_holds_lock_and_rtorrent_retains_source(tmp_path: Path) -> None:

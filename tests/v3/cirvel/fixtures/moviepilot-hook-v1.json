@@ -59,18 +59,11 @@
       },
       "unauthorized": {
         "status": 401,
-        "cases": [
-          "empty_key",
-          "missing_header",
-          "wrong_key"
-        ]
+        "cases": ["empty_key", "missing_header", "wrong_key"]
       },
       "plugin_not_installed": {
         "status": 404,
-        "cases": [
-          "not_installed",
-          "disabled"
-        ]
+        "cases": ["not_installed", "disabled"]
       }
     }
   },
@@ -81,7 +74,10 @@
     "form_field": "payload",
     "content_disposition": "form-data; name=\"payload\"",
     "no_filename": true,
-    "no_image": true,
+    "optional_thumb_field": "thumb",
+    "thumb_filename": "thumb.jpg",
+    "thumb_content_type": "image/jpeg",
+    "thumb_max_bytes": 524288,
     "event_id_required": true,
     "max_queue_per_target": 5000,
     "max_backoff_secs": 300,
@@ -99,29 +95,10 @@
       "temporary_unavailable": 503
     },
     "status_handling": {
-      "delivered": [
-        200,
-        204
-      ],
-      "rotate_item_backoff": [
-        500
-      ],
-      "pause_queue_backoff": [
-        301,
-        302,
-        401,
-        403,
-        404,
-        405,
-        429,
-        502,
-        503,
-        504
-      ],
-      "drop_item": [
-        400,
-        422
-      ]
+      "delivered": [200, 204],
+      "rotate_item_backoff": [500],
+      "pause_queue_backoff": [301, 302, 401, 403, 404, 405, 429, 502, 503, 504],
+      "drop_item": [400, 422]
     },
     "samples": {
       "media_deleted_movie": {
@@ -138,12 +115,8 @@
           "title": "Interstellar",
           "year": 2014,
           "Guid": [
-            {
-              "id": "imdb://tt0816692"
-            },
-            {
-              "id": "tmdb://157336"
-            }
+            { "id": "imdb://tt0816692" },
+            { "id": "tmdb://157336" }
           ]
         },
         "Extra": {
@@ -157,10 +130,7 @@
             "year": 2014,
             "season": null,
             "episode": null,
-            "guids": [
-              "imdb://tt0816692",
-              "tmdb://157336"
-            ],
+            "guids": ["imdb://tt0816692", "tmdb://157336"],
             "library_id": "1"
           },
           "deleted_parts": [
@@ -196,12 +166,8 @@
           "index": 1,
           "year": 2005,
           "Guid": [
-            {
-              "id": "tmdb://2316"
-            },
-            {
-              "id": "tvdb://73244"
-            }
+            { "id": "tmdb://2316" },
+            { "id": "tvdb://73244" }
           ]
         },
         "Extra": {
@@ -215,10 +181,7 @@
             "year": 2005,
             "season": 1,
             "episode": 1,
-            "guids": [
-              "tmdb://2316",
-              "tvdb://73244"
-            ],
+            "guids": ["tmdb://2316", "tvdb://73244"],
             "library_id": "2"
           },
           "deleted_parts": [
@@ -268,6 +231,106 @@
           "remaining_parts": []
         }
       },
+      "media_deleted_card": {
+        "event": "media.deleted",
+        "Server": {
+          "title": "Home Plex",
+          "uuid": "a1b2c3d4e5f60708090a0b0c0d0e0f10"
+        },
+        "Account": {
+          "title": "张三"
+        },
+        "Metadata": {
+          "type": "movie",
+          "ratingKey": "700",
+          "key": "/library/metadata/700",
+          "title": "影片已删除",
+          "summary": "张三删除了《星际穿越》",
+          "Guid": [
+            { "id": "imdb://tt0816692" },
+            { "id": "tmdb://157336" }
+          ]
+        },
+        "Extra": {
+          "event_id": "55556666777788889999000011112222",
+          "time": 1766700600,
+          "kind": "deleted_card",
+          "guids": ["imdb://tt0816692", "tmdb://157336"],
+          "movie_count": 1,
+          "show_count": 0,
+          "episode_count": 0,
+          "card": {
+            "kind": "deleted",
+            "image_url": "https://image.tmdb.org/t/p/w1280/xJHokMbljvjADYdit5fK5VQsXEG.jpg",
+            "title": "影片已删除",
+            "subtitle": "张三删除了《星际穿越》",
+            "rows": [
+              { "label": "删除", "value": "本地" },
+              { "label": "保留", "value": "STRM" }
+            ],
+            "quotes": [],
+            "footer": "Home Plex"
+          }
+        }
+      },
+      "media_play": {
+        "event": "media.play",
+        "Server": {
+          "title": "Home Plex",
+          "uuid": "a1b2c3d4e5f60708090a0b0c0d0e0f10"
+        },
+        "Account": {
+          "title": "张三"
+        },
+        "Player": {
+          "local": false,
+          "title": "Apple TV",
+          "uuid": "cli-1"
+        },
+        "Metadata": {
+          "librarySectionID": 2,
+          "type": "episode",
+          "ratingKey": "902",
+          "key": "/library/metadata/902",
+          "title": "盲眼银行家",
+          "grandparentTitle": "神探夏洛克",
+          "parentIndex": 1,
+          "index": 2,
+          "year": 2010,
+          "Guid": [
+            { "id": "tmdb://19885" },
+            { "id": "tvdb://176941" }
+          ]
+        },
+        "Extra": {
+          "event_id": "66667777888899990000111122223333",
+          "time": 1766700700,
+          "guids": ["tmdb://19885", "tvdb://176941"],
+          "user": "张三",
+          "product": "Infuse",
+          "device": "Apple TV",
+          "location": "remote",
+          "region": "广东深圳 · 联通",
+          "delivery": "cdn",
+          "transcoding": false,
+          "quality": "1080p",
+          "offset_ms": 1380000,
+          "duration_ms": 5340000,
+          "card": {
+            "kind": "play",
+            "image_url": "https://image.tmdb.org/t/p/w1280/8rvLEmdI4gLrMO1rLqbNdnNcPFE.jpg",
+            "title": "张三正在看《神探夏洛克》",
+            "subtitle": "第 1 季第 2 集 · 从第 23 分钟接着看",
+            "rows": [
+              { "label": "设备", "value": "Apple TV · Infuse" },
+              { "label": "位置", "value": "广东深圳 · 联通" },
+              { "label": "播放", "value": "1080p 原画 · 网盘直连" }
+            ],
+            "quotes": [],
+            "footer": "Home Plex"
+          }
+        }
+      },
       "library_new_movie": {
         "event": "library.new",
         "Server": {
@@ -283,12 +346,8 @@
           "year": 2014,
           "summary": "近未来的地球已不适合耕种，前宇航员穿越虫洞为人类寻找新家园。",
           "Guid": [
-            {
-              "id": "imdb://tt0816692"
-            },
-            {
-              "id": "tmdb://157336"
-            }
+            { "id": "imdb://tt0816692" },
+            { "id": "tmdb://157336" }
           ]
         },
         "Extra": {
@@ -297,27 +356,16 @@
           "kind": "movie",
           "library_id": "1",
           "library_name": "电影",
-          "guids": [
-            "imdb://tt0816692",
-            "tmdb://157336"
-          ],
+          "guids": ["imdb://tt0816692", "tmdb://157336"],
           "quality": "4K · DV · HEVC",
-          "audio": [
-            "英语 TrueHD Atmos 7.1",
-            "国语 AAC 2.0"
-          ],
-          "subtitles": [
-            "简中"
-          ],
+          "audio": ["英语 TrueHD Atmos 7.1", "国语 AAC 2.0"],
+          "subtitles": ["简中"],
           "size": 67001489817,
           "source": "mixed",
           "summary": "近未来的地球已不适合耕种，前宇航员穿越虫洞为人类寻找新家园。",
           "rating": 8.5,
           "duration_ms": 10140000,
-          "genres": [
-            "科幻",
-            "冒险"
-          ]
+          "genres": ["科幻", "冒险"]
         }
       },
       "library_new_episode": {
@@ -338,12 +386,8 @@
           "year": 2010,
           "summary": "华生退伍归来结识夏洛克。",
           "Guid": [
-            {
-              "id": "tmdb://19885"
-            },
-            {
-              "id": "tvdb://176941"
-            }
+            { "id": "tmdb://19885" },
+            { "id": "tvdb://176941" }
           ]
         },
         "Extra": {
@@ -352,36 +396,21 @@
           "kind": "episode",
           "library_id": "2",
           "library_name": "剧集",
-          "guids": [
-            "tmdb://19885",
-            "tvdb://176941"
-          ],
+          "guids": ["tmdb://19885", "tvdb://176941"],
           "season": 1,
-          "episodes": [
-            1
-          ],
+          "episodes": [1],
           "episode_titles": [
-            {
-              "index": 1,
-              "title": "粉色的研究"
-            }
+            { "index": 1, "title": "粉色的研究" }
           ],
           "quality": "1080P · H264",
-          "audio": [
-            "英语 DTS-HD MA 5.1"
-          ],
-          "subtitles": [
-            "简英双语"
-          ],
+          "audio": ["英语 DTS-HD MA 5.1"],
+          "subtitles": ["简英双语"],
           "size": 4509715660,
           "source": "strm",
           "summary": "华生退伍归来结识夏洛克。",
           "rating": 8.7,
           "duration_ms": 5340000,
-          "genres": [
-            "犯罪",
-            "剧情"
-          ]
+          "genres": ["犯罪", "剧情"]
         }
       },
       "library_new_season": {
@@ -401,12 +430,8 @@
           "year": 2010,
           "summary": "现代伦敦的侦探故事。",
           "Guid": [
-            {
-              "id": "tmdb://19885"
-            },
-            {
-              "id": "tvdb://176941"
-            }
+            { "id": "tmdb://19885" },
+            { "id": "tvdb://176941" }
           ]
         },
         "Extra": {
@@ -415,43 +440,22 @@
           "kind": "season",
           "library_id": "2",
           "library_name": "剧集",
-          "guids": [
-            "tmdb://19885",
-            "tvdb://176941"
-          ],
+          "guids": ["tmdb://19885", "tvdb://176941"],
           "season": 1,
-          "episodes": [
-            1,
-            2,
-            3
-          ],
+          "episodes": [1, 2, 3],
           "episode_titles": [
-            {
-              "index": 1,
-              "title": "粉色的研究"
-            },
-            {
-              "index": 2,
-              "title": "盲眼银行家"
-            },
-            {
-              "index": 3,
-              "title": "致命游戏"
-            }
+            { "index": 1, "title": "粉色的研究" },
+            { "index": 2, "title": "盲眼银行家" },
+            { "index": 3, "title": "致命游戏" }
           ],
           "quality": "1080P · H264",
-          "subtitles": [
-            "简中"
-          ],
+          "subtitles": ["简中"],
           "size": 13529146982,
           "source": "local",
           "summary": "现代伦敦的侦探故事。",
           "rating": 8.7,
           "duration_ms": 5340000,
-          "genres": [
-            "犯罪",
-            "剧情"
-          ]
+          "genres": ["犯罪", "剧情"]
         }
       },
       "library_new_summary": {
@@ -482,10 +486,7 @@
               "year": 2014,
               "library_id": "1",
               "library_name": "电影",
-              "guids": [
-                "imdb://tt0816692",
-                "tmdb://157336"
-              ],
+              "guids": ["imdb://tt0816692", "tmdb://157336"],
               "source": "mixed",
               "size": 67001489817
             },
@@ -495,10 +496,7 @@
               "year": 2001,
               "library_id": "1",
               "library_name": "电影",
-              "guids": [
-                "imdb://tt0245429",
-                "tmdb://129"
-              ],
+              "guids": ["imdb://tt0245429", "tmdb://129"],
               "source": "strm"
             }
           ],
@@ -509,18 +507,11 @@
               "title": "神探夏洛克",
               "year": 2010,
               "season": 1,
-              "episodes": [
-                1,
-                2,
-                3
-              ],
+              "episodes": [1, 2, 3],
               "episode_count": 3,
               "library_id": "2",
               "library_name": "剧集",
-              "guids": [
-                "tmdb://19885",
-                "tvdb://176941"
-              ],
+              "guids": ["tmdb://19885", "tvdb://176941"],
               "source": "local",
               "size": 13529146982
             }
