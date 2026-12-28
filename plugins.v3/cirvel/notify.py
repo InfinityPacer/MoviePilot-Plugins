@@ -43,6 +43,8 @@ _TEMP_IMAGE_SUFFIX = ".jpg"
 _TEMP_IMAGE_TTL_SECONDS = 24 * 3600.0
 _TEMP_IMAGE_MAX_COUNT = 32
 _WHITELIST_HOSTS = frozenset({"image.tmdb.org", "assets.fanart.tv", "plex.tv"})
+_TV_MEDIA_KINDS = frozenset({"episode", "season", "show", "tv"})
+_MOVIE_MEDIA_KINDS = frozenset({"movie"})
 _SAMPLE_IMG = "https://image.tmdb.org/t/p/w1280/xJHokMbljvjADYdit5fK5VQsXEG.jpg"
 _SAMPLE_MOVIE: dict[str, Any] = {
     "kind": "movie",
@@ -404,6 +406,23 @@ class Notifier:
                     pass
         return removed
 
+    @staticmethod
+    def _resolve_media_type(payload: Mapping[str, Any], card: Mapping[str, Any]) -> MediaType:
+        """按媒体类别判定电影或剧集，不把卡片动作名（play/stop/deleted）当成媒体类型。"""
+        meta = payload.get("Metadata") if isinstance(payload.get("Metadata"), Mapping) else {}
+        extra = payload.get("Extra") if isinstance(payload.get("Extra"), Mapping) else {}
+        for raw in (meta.get("type"), extra.get("kind"), card.get("kind")):
+            val = str(raw or "").strip().lower()
+            if val in _TV_MEDIA_KINDS:
+                return MediaType.TV
+            if val in _MOVIE_MEDIA_KINDS:
+                return MediaType.MOVIE
+        if (parse_optional_int(extra.get("show_count")) or 0) > 0 and not (
+            parse_optional_int(extra.get("movie_count")) or 0
+        ):
+            return MediaType.TV
+        return MediaType.MOVIE
+
     def _obtain_from_guids(self, payload: Mapping[str, Any], card: Mapping[str, Any]) -> Optional[str]:
         if self._obtain_img is None:
             return None
@@ -412,8 +431,7 @@ class Notifier:
         tmdb_id = parse_plex_guids(extra.get("guids"))[0] or parse_plex_guids(meta.get("Guid"))[0]
         if tmdb_id is None:
             return None
-        raw_kind = str(card.get("kind") or extra.get("kind") or meta.get("type") or "").strip().lower()
-        mtype = MediaType.TV if raw_kind in {"episode", "season", "show"} else MediaType.MOVIE
+        mtype = self._resolve_media_type(payload, card)
         for itype in (MediaImageType.Backdrop, MediaImageType.Poster):
             try:
                 if url := _check_url(

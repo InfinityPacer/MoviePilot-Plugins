@@ -3,7 +3,7 @@
 
 经 run_sync_transaction 与 SQLAlchemy Core 窄列直查复合索引；
 不调用 list_transfer_history，不导入 app.db.models.* 或 SessionFactory；
-内部删本地记录不触发 HistoryDeleted，也不触碰网盘记录。
+内部删表不触发 HistoryDeleted，默认仅清理本地记录，仅在显式允许时清理网盘整理记录。
 """
 
 from __future__ import annotations
@@ -172,17 +172,11 @@ def fetch_transfer_by_id(history_id: int) -> Optional[TransferRow]:
 
 def build_transfers_by_hash_stmt(download_hash: str) -> Any:
     """只按 download_hash 走 ix_transferhistory_download_hash，不在 SQL 叠加 status 条件。"""
-    h = (download_hash or "").strip()
-    variants = tuple(dict.fromkeys((h, h.lower(), h.upper())))
-    return select(*_COLS).where(_TH.c.download_hash.in_(variants)).order_by(_TH.c.id.desc())
+    return build_transfers_by_hashes_stmt((download_hash,))
 
 
 def fetch_transfers_by_hash(download_hash: str) -> list[TransferRow]:
-    if not (download_hash or "").strip():
-        return []
-    stmt = build_transfers_by_hash_stmt(download_hash)
-    rows = run_sync_transaction(lambda s: [_to_row(r) for r in s.execute(stmt).all()])
-    return [r for r in rows if r.status is True]
+    return fetch_transfers_by_hashes((download_hash,))
 
 
 def fetch_transfers_by_src(src: str) -> list[TransferRow]:
@@ -366,6 +360,33 @@ def fetch_local_tv_tmdb_page(*, after_id: int = 0, limit: int = 500) -> list[Tra
     return run_sync_transaction(lambda s: [_to_row(r) for r in s.execute(stmt).all()])
 
 
+def delete_transfer_record(
+    history_id: int,
+    *,
+    allow_cloud: bool = False,
+    delete_download_files: bool = True,
+    src_paths: Sequence[str] = (),
+    transfer_oper_factory: Any = TransferHistoryOper,
+    download_oper_factory: Any = DownloadHistoryOper,
+) -> bool:
+    """内部删表清理整理记录，不触发 HistoryDeleted；默认仅限本地记录，且可独立控制是否清理下载文件记录。"""
+    current = fetch_transfer_by_id(history_id)
+    if current is None or (not allow_cloud and not is_local_storage(current.dest_storage)):
+        return False
+    transfer_oper_factory().delete(int(history_id))
+    if delete_download_files:
+        raw_paths = [
+            *((current.src,) if is_local_storage(current.src_storage) and current.src else ()),
+            *src_paths,
+        ]
+        local_paths = list(dict.fromkeys(norm for raw in raw_paths if (norm := normalize_posix_path(raw))))
+        if local_paths:
+            d_oper = download_oper_factory()
+            for fp in local_paths:
+                d_oper.delete_file_by_fullpath(FileURI(storage="local", path=fp).uri)
+    return True
+
+
 def delete_local_transfer_record(
     history_id: int,
     *,
@@ -374,11 +395,11 @@ def delete_local_transfer_record(
     download_oper_factory: Any = DownloadHistoryOper,
 ) -> bool:
     """内部删表清理本地整理记录，不触发 HistoryDeleted，不触碰网盘记录。"""
-    current = fetch_transfer_by_id(history_id)
-    if current is None or not is_local_storage(current.dest_storage):
-        return False
-    transfer_oper_factory().delete(int(history_id))
-    d_oper = download_oper_factory()
-    for fp in dict.fromkeys(norm for raw in (current.src or "", *src_paths) if (norm := normalize_posix_path(raw))):
-        d_oper.delete_file_by_fullpath(FileURI(storage="local", path=fp).uri)
-    return True
+    return delete_transfer_record(
+        history_id,
+        allow_cloud=False,
+        delete_download_files=True,
+        src_paths=src_paths,
+        transfer_oper_factory=transfer_oper_factory,
+        download_oper_factory=download_oper_factory,
+    )

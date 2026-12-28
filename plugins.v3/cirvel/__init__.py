@@ -807,13 +807,7 @@ class Cirvel(_PluginBase):
             *self._cloud.build_forward_delete_jobs(f"id:{suid}", parsed_ev),
         ]
         try:
-            if jobs:
-                for i, j in enumerate(jobs):
-                    await asyncio.to_thread(
-                        self._store.put_job, j, seen_hook=(suid, eid) if i == len(jobs) - 1 else None
-                    )
-            else:
-                await asyncio.to_thread(self._store.mark_hook_seen, suid, eid)
+            await asyncio.to_thread(self._store.put_jobs, jobs, seen_hook=(suid, eid))
         except Exception:  # noqa: BLE001
             return JSONResponse(status_code=503, content={"error": "storage_unavailable"})
         if jobs:
