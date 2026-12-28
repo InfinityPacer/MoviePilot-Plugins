@@ -162,11 +162,7 @@ def fetch_transfers_by_src_prefix(src_prefix: str, *, dest_local_only: bool = Fa
         return []
     stmt = build_transfers_by_src_prefix_stmt(norm)
     rows = run_sync_transaction(lambda s: [_to_row(r) for r in s.execute(stmt).all()])
-    return [
-        r
-        for r in rows
-        if r.status is True and (not dest_local_only or is_local_storage(r.dest_storage))
-    ]
+    return [r for r in rows if r.status is True and (not dest_local_only or is_local_storage(r.dest_storage))]
 
 
 def fetch_transfer_by_id(history_id: int) -> Optional[TransferRow]:
@@ -229,8 +225,12 @@ def fetch_newer_transfers_for_dest(
 
 
 def build_transfers_by_identity_stmt(
-    *, media_source: Optional[str] = None, media_id: Optional[str] = None,
-    title: Optional[str] = None, year: Optional[str] = None, limit: Optional[int] = None,
+    *,
+    media_source: Optional[str] = None,
+    media_id: Optional[str] = None,
+    title: Optional[str] = None,
+    year: Optional[str] = None,
+    limit: Optional[int] = None,
 ) -> Any:
     """只按索引列 media_source+media_id 或 title 查询，避免 SQLite 误选 status_date 索引。"""
     if media_source and media_id:
@@ -248,19 +248,29 @@ def build_transfers_by_identity_stmt(
 
 
 def fetch_transfers_by_identity(
-    *, media_source: Optional[str] = None, media_id: Optional[str] = None, title: Optional[str] = None,
-    year: Optional[str] = None, dest_local_only: bool = False, dest_cloud_only: bool = False,
+    *,
+    media_source: Optional[str] = None,
+    media_id: Optional[str] = None,
+    title: Optional[str] = None,
+    year: Optional[str] = None,
+    dest_local_only: bool = False,
+    dest_cloud_only: bool = False,
     limit: Optional[int] = None,
 ) -> list[TransferRow]:
     """按作品身份或片名取全匹配成功记录，不因超过 200 集截断长剧旧集。"""
     if not ((media_source and media_id) or title):
         return []
     stmt = build_transfers_by_identity_stmt(
-        media_source=media_source, media_id=media_id, title=title, year=year, limit=None,
+        media_source=media_source,
+        media_id=media_id,
+        title=title,
+        year=year,
+        limit=None,
     )
     rows = run_sync_transaction(lambda s: [_to_row(r) for r in s.execute(stmt).all()])
     out = [
-        r for r in rows
+        r
+        for r in rows
         if r.status is True
         and (not dest_local_only or is_local_storage(r.dest_storage))
         and (not dest_cloud_only or not is_local_storage(r.dest_storage))
@@ -269,8 +279,12 @@ def fetch_transfers_by_identity(
 
 
 def fetch_transfers_by_guids(
-    guids: Any, *, title: Optional[str] = None, year: Optional[str] = None,
-    dest_local_only: bool = False, dest_cloud_only: bool = False,
+    guids: Any,
+    *,
+    title: Optional[str] = None,
+    year: Optional[str] = None,
+    dest_local_only: bool = False,
+    dest_cloud_only: bool = False,
 ) -> list[TransferRow]:
     """按 Plex GUID 列表或标题索引查询成功整理记录并去重。"""
     rows, seen = [], set()
@@ -284,18 +298,26 @@ def fetch_transfers_by_guids(
         if not mid:
             continue
         for r in fetch_transfers_by_identity(
-            media_source=src, media_id=mid, dest_local_only=dest_local_only, dest_cloud_only=dest_cloud_only,
+            media_source=src,
+            media_id=mid,
+            dest_local_only=dest_local_only,
+            dest_cloud_only=dest_cloud_only,
         ):
             if r.id not in seen:
                 seen.add(r.id)
                 rows.append(r)
     if not rows and title:
         rows = fetch_transfers_by_identity(
-            title=title, year=year, dest_local_only=dest_local_only, dest_cloud_only=dest_cloud_only,
+            title=title,
+            year=year,
+            dest_local_only=dest_local_only,
+            dest_cloud_only=dest_cloud_only,
         )
         if not rows and year:
             rows = fetch_transfers_by_identity(
-                title=title, dest_local_only=dest_local_only, dest_cloud_only=dest_cloud_only,
+                title=title,
+                dest_local_only=dest_local_only,
+                dest_cloud_only=dest_cloud_only,
             )
     return rows
 
@@ -309,21 +331,22 @@ def is_latest_local_for_dest(rec: TransferRow) -> bool:
     peers: list[TransferRow] = []
     if rec.media_source and rec.media_id:
         peers = fetch_transfers_by_identity(
-            media_source=rec.media_source, media_id=rec.media_id, dest_local_only=True,
+            media_source=rec.media_source,
+            media_id=rec.media_id,
+            dest_local_only=True,
         )
     elif rec.title:
         peers = fetch_transfers_by_identity(
-            title=rec.title, year=rec.year, dest_local_only=True,
+            title=rec.title,
+            year=rec.year,
+            dest_local_only=True,
         )
     else:
         peers = [r for r in fetch_transfers_by_dest(dest_norm) if is_local_storage(r.dest_storage)]
     if not any(r.id == rec.id for r in peers):
         # 兜底：若按身份查不到自身（如历史标题曾改名），再按 dest 核对是否已有更新的记录
         peers = [*peers, *(r for r in fetch_transfers_by_dest(dest_norm) if is_local_storage(r.dest_storage))]
-    return not any(
-        r.id > rec.id and fold_name(normalize_posix_path(str(r.dest or ""))) == dest_fold
-        for r in peers
-    )
+    return not any(r.id > rec.id and fold_name(normalize_posix_path(str(r.dest or ""))) == dest_fold for r in peers)
 
 
 def fetch_local_tv_tmdb_page(*, after_id: int = 0, limit: int = 500) -> list[TransferRow]:
@@ -344,8 +367,11 @@ def fetch_local_tv_tmdb_page(*, after_id: int = 0, limit: int = 500) -> list[Tra
 
 
 def delete_local_transfer_record(
-    history_id: int, *, src_paths: Sequence[str] = (),
-    transfer_oper_factory: Any = TransferHistoryOper, download_oper_factory: Any = DownloadHistoryOper,
+    history_id: int,
+    *,
+    src_paths: Sequence[str] = (),
+    transfer_oper_factory: Any = TransferHistoryOper,
+    download_oper_factory: Any = DownloadHistoryOper,
 ) -> bool:
     """内部删表清理本地整理记录，不触发 HistoryDeleted，不触碰网盘记录。"""
     current = fetch_transfer_by_id(history_id)

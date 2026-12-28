@@ -48,13 +48,36 @@ KEEP_STRM_JOB_ID = "keep_strm_finish"
 DEFAULT_SETTLE_SECONDS = 15.0
 SCAN_TRIGGER_DELAY_SECONDS = 1.5
 IDLE_RECHECK_DELAY_SECONDS = 5.0
-_COMPANION_EXTS = frozenset({".nfo", ".jpg", ".jpeg", ".png", ".webp", ".tbn", ".gif", ".bmp", ".srt", ".ass", ".ssa", ".sub", ".idx", ".vtt", ".sup", ".lrc", ".txt", ".xml", ".bif"})
+_COMPANION_EXTS = frozenset(
+    {
+        ".nfo",
+        ".jpg",
+        ".jpeg",
+        ".png",
+        ".webp",
+        ".tbn",
+        ".gif",
+        ".bmp",
+        ".srt",
+        ".ass",
+        ".ssa",
+        ".sub",
+        ".idx",
+        ".vtt",
+        ".sup",
+        ".lrc",
+        ".txt",
+        ".xml",
+        ".bif",
+    }
+)
 _COMPANION_NAMES = frozenset({".plexmatch", ".ds_store", "thumbs.db", "desktop.ini"})
 
 
 def history_deleted_fields() -> frozenset[str]:
     try:
         from app.schemas.event import HistoryDeletedEventData
+
         return frozenset(HistoryDeletedEventData.model_fields.keys())
     except ImportError:
         return frozenset()
@@ -68,7 +91,13 @@ def _sort_inner(paths: Sequence[str]) -> list[str]:
     return sorted({n for x in paths if (n := normalize_posix_path(x))}, key=lambda x: (-len(path_parts(x)), x))
 
 
-def infer_media_kind(data: Mapping[str, Any], *, mp_dir: str, target_path: str, directory_media_types: Sequence[tuple[str, MediaKind]] = ()) -> Optional[MediaKind]:
+def infer_media_kind(
+    data: Mapping[str, Any],
+    *,
+    mp_dir: str,
+    target_path: str,
+    directory_media_types: Sequence[tuple[str, MediaKind]] = (),
+) -> Optional[MediaKind]:
     rt = str(data.get("type") or "").strip().lower()
     if rt in {"电影", "movie"}:
         return "movie"
@@ -120,20 +149,33 @@ def mkdir_recording_created(target_dir: str, stop_at: Optional[str] = None) -> l
     return _sort_inner(created) if os.path.isdir(target) else []
 
 
-def _unlink_companions(target_dir: str, *, video_exts: frozenset[str], only_stem: Optional[str] = None) -> tuple[list[str], int]:
+def _unlink_companions(
+    target_dir: str, *, video_exts: frozenset[str], only_stem: Optional[str] = None
+) -> tuple[list[str], int]:
     removed, freed = [], 0
     stem_f = unicodedata.normalize("NFC", only_stem).casefold() if only_stem else None
     try:
         entries = sorted(os.scandir(target_dir), key=lambda e: e.name)
     except OSError:
         return removed, freed
-    if stem_f and any(e.is_file(follow_symlinks=False) and is_strm_or_video(e.name, video_exts) and unicodedata.normalize("NFC", media_stem(e.name, video_exts)).casefold() == stem_f for e in entries):
+    if stem_f and any(
+        e.is_file(follow_symlinks=False)
+        and is_strm_or_video(e.name, video_exts)
+        and unicodedata.normalize("NFC", media_stem(e.name, video_exts)).casefold() == stem_f
+        for e in entries
+    ):
         return removed, freed
     for e in entries:
         low = e.name.lower()
-        if not e.is_file(follow_symlinks=False) or is_strm_or_video(e.name, video_exts) or not (low in _COMPANION_NAMES or PurePosixPath(low).suffix in _COMPANION_EXTS):
+        if (
+            not e.is_file(follow_symlinks=False)
+            or is_strm_or_video(e.name, video_exts)
+            or not (low in _COMPANION_NAMES or PurePosixPath(low).suffix in _COMPANION_EXTS)
+        ):
             continue
-        if stem_f and not (fn := unicodedata.normalize("NFC", e.name).casefold()).startswith((f"{stem_f}.", f"{stem_f}-")):
+        if stem_f and not unicodedata.normalize("NFC", e.name).casefold().startswith(
+            (f"{stem_f}.", f"{stem_f}-")
+        ):
             continue
         try:
             st = os.lstat(e.path)
@@ -147,11 +189,19 @@ def _unlink_companions(target_dir: str, *, video_exts: frozenset[str], only_stem
     return removed, freed
 
 
-def cleanup_media_library_folder(media_file_path: str, *, media_kind: Optional[MediaKind], roots: Sequence[str], delete_sync: Optional["DeleteSync"] = None) -> tuple[list[str], int]:
+def cleanup_media_library_folder(
+    media_file_path: str,
+    *,
+    media_kind: Optional[MediaKind],
+    roots: Sequence[str],
+    delete_sync: Optional["DeleteSync"] = None,
+) -> tuple[list[str], int]:
     folder = parent_dir(normalize_posix_path(media_file_path))
     if not folder or not os.path.isdir(folder):
         return [], 0
-    matched = [r for raw in roots if (r := normalize_posix_path(raw)) and r != "/" and is_relative_to(folder, r, strict=True)]
+    matched = [
+        r for raw in roots if (r := normalize_posix_path(raw)) and r != "/" and is_relative_to(folder, r, strict=True)
+    ]
     if not matched:
         return [], 0
     stop_root, video_exts = max(matched, key=lambda r: len(path_parts(r))), host_video_extensions()
@@ -198,18 +248,27 @@ class DeleteSync:
     """混合库删本地保 STRM 与空目录安全收尾。"""
 
     def __init__(
-        self, *, plex_api: PlexApi, store: StateStore,
+        self,
+        *,
+        plex_api: PlexApi,
+        store: StateStore,
         servers_provider: Callable[[], tuple[list[PlexServerStatus], dict[str, PlexServerEndpoint]]],
         cached_servers_provider: Optional[Callable[[], list[PlexServerStatus]]] = None,
         roots_provider: Callable[[], tuple[tuple[str, ...], tuple[tuple[str, MediaKind], ...]]],
         schedule_once: Callable[[str, Callable[[], Any], str, float], bool],
-        clock: Callable[[], float] = time.time, settle_seconds: float = DEFAULT_SETTLE_SECONDS,
+        clock: Callable[[], float] = time.time,
+        settle_seconds: float = DEFAULT_SETTLE_SECONDS,
     ) -> None:
         self._plex_api, self._store, self._servers_provider = plex_api, store, servers_provider
         self._cached_servers_provider = cached_servers_provider or (lambda: self._servers_provider()[0])
         self._roots_provider, self._schedule_once, self._clock = roots_provider, schedule_once, clock
         self._settle = max(0.0, float(settle_seconds))
-        self._lock, self._finisher_lock, self._active, self._fs_executor = threading.RLock(), threading.Lock(), False, None
+        self._lock, self._finisher_lock, self._active, self._fs_executor = (
+            threading.RLock(),
+            threading.Lock(),
+            False,
+            None,
+        )
 
     def start(self, *, active: bool) -> None:
         with self._lock:
@@ -258,7 +317,9 @@ class DeleteSync:
         cached_servers = self._cached_servers_provider()
         # 首次事件前内存缓存为空时保守允许补目录，收尾阶段再异步发现服务器核对
         allow_recreate = (not cached_servers) or any(
-            s.libraries_synced_at is None or s.libraries_error is not None or any(l.is_multi_root and l.type in SUPPORTED_SECTION_TYPES for l in s.libraries)
+            s.libraries_synced_at is None
+            or s.libraries_error is not None
+            or any(l.is_multi_root and l.type in SUPPORTED_SECTION_TYPES for l in s.libraries)
             for s in cached_servers
         )
         if dest_status == "failed" and not allow_recreate:
@@ -269,7 +330,9 @@ class DeleteSync:
         if not target_path or not mp_dir or mp_dir == "/":
             return None
         roots, dir_types = self._roots_provider()
-        mp_root = max((r for r in roots if is_relative_to(mp_dir, r, strict=True)), key=lambda r: len(path_parts(r)), default=None)
+        mp_root = max(
+            (r for r in roots if is_relative_to(mp_dir, r, strict=True)), key=lambda r: len(path_parts(r)), default=None
+        )
         siblings = tuple(
             (e["mp_dir"], e.get("mp_root"))
             for e in self._store.list_keep_strm_dirs()
@@ -277,14 +340,25 @@ class DeleteSync:
         )
         fields = history_deleted_fields()
         title, year = split_title_year(str(data.get("title") or "").strip(), parse_positive_int(data.get("year")))
-        season = parse_optional_int(str(data.get("seasons") or "").strip().lstrip("Ss")) if data.get("seasons") else None
+        season = (
+            parse_optional_int(str(data.get("seasons") or "").strip().lstrip("Ss")) if data.get("seasons") else None
+        )
         return RecreationPlan(
-            target_path, is_dir, mp_dir, mp_root, allow_recreate, str(dest_status),
+            target_path,
+            is_dir,
+            mp_dir,
+            mp_root,
+            allow_recreate,
+            str(dest_status),
             infer_media_kind(data, mp_dir=mp_dir, target_path=target_path, directory_media_types=dir_types),
-            title or None, year,
-            str(data.get("media_source") or "").strip() or None if ("media_source" in fields or "media_source" in data) else None,
+            title or None,
+            year,
+            str(data.get("media_source") or "").strip() or None
+            if ("media_source" in fields or "media_source" in data)
+            else None,
             str(data.get("media_id") or "").strip() or None if ("media_id" in fields or "media_id" in data) else None,
-            season, siblings,
+            season,
+            siblings,
         )
 
     @staticmethod
@@ -292,7 +366,9 @@ class DeleteSync:
         """在专职单线程仅执行 <5ms 的 os.mkdir（含顺手补回被宿主连带删掉的兄弟待保目录），零写库、零 HTTP。"""
         missing = not os.path.lexists(plan.target_path)
         gone = missing if plan.is_dir_target else (missing and not os.path.lexists(plan.mp_dir))
-        created = tuple(mkdir_recording_created(plan.mp_dir, stop_at=plan.mp_root)) if (plan.allow_recreate and gone) else ()
+        created = (
+            tuple(mkdir_recording_created(plan.mp_dir, stop_at=plan.mp_root)) if (plan.allow_recreate and gone) else ()
+        )
         restored: list[tuple[str, tuple[str, ...]]] = []
         if plan.allow_recreate and plan.siblings:
             for sib_dir, sib_root in plan.siblings:
@@ -310,39 +386,91 @@ class DeleteSync:
         for sib_dir, sib_created in result.restored_siblings:
             if (se := existing_map.get(sib_dir)) is not None:
                 se_merged = _sort_inner([*(se.get("created_dirs") or ()), *sib_created])
-                self._store.upsert_keep_strm_dir(sib_dir, {**se, "created_dirs": se_merged, "recreated_at": now, "scan_sent": False, "scan_sent_at": None, "idle_checks": 0, "last_error": None})
+                self._store.upsert_keep_strm_dir(
+                    sib_dir,
+                    {
+                        **se,
+                        "created_dirs": se_merged,
+                        "recreated_at": now,
+                        "scan_sent": False,
+                        "scan_sent_at": None,
+                        "idle_checks": 0,
+                        "last_error": None,
+                    },
+                )
         if result.created or plan.destination_status == "deleted":
             ex = existing_map.get(plan.mp_dir) or {}
             merged = _sort_inner([*(ex.get("created_dirs") or ()), *result.created])
-            self._store.upsert_keep_strm_dir(plan.mp_dir, {
-                "mp_dir": plan.mp_dir, "mp_root": plan.mp_root or ex.get("mp_root"), "created_dirs": merged,
-                "recreated_at": now, "last_error": None, "media_kind": plan.media_kind or ex.get("media_kind"),
-                "title": plan.title or ex.get("title"), "year": plan.year if plan.year is not None else ex.get("year"),
-                "media_source": plan.media_source or ex.get("media_source"), "media_id": plan.media_id or ex.get("media_id"),
-                "season": plan.season if plan.season is not None else ex.get("season"), "target_path": plan.target_path,
-                "scan_sent": False, "scan_sent_at": None, "idle_checks": 0,
-            })
+            self._store.upsert_keep_strm_dir(
+                plan.mp_dir,
+                {
+                    "mp_dir": plan.mp_dir,
+                    "mp_root": plan.mp_root or ex.get("mp_root"),
+                    "created_dirs": merged,
+                    "recreated_at": now,
+                    "last_error": None,
+                    "media_kind": plan.media_kind or ex.get("media_kind"),
+                    "title": plan.title or ex.get("title"),
+                    "year": plan.year if plan.year is not None else ex.get("year"),
+                    "media_source": plan.media_source or ex.get("media_source"),
+                    "media_id": plan.media_id or ex.get("media_id"),
+                    "season": plan.season if plan.season is not None else ex.get("season"),
+                    "target_path": plan.target_path,
+                    "scan_sent": False,
+                    "scan_sent_at": None,
+                    "idle_checks": 0,
+                },
+            )
         self._enqueue_finisher(delay_seconds=SCAN_TRIGGER_DELAY_SECONDS)
         return True
 
-    def register_empty_dirs_for_cleanup(self, mp_dir: str, dirs_to_remove: Sequence[str], *, mp_root: Optional[str] = None, media_kind: Optional[MediaKind] = None) -> bool:
+    def register_empty_dirs_for_cleanup(
+        self,
+        mp_dir: str,
+        dirs_to_remove: Sequence[str],
+        *,
+        mp_root: Optional[str] = None,
+        media_kind: Optional[MediaKind] = None,
+    ) -> bool:
         norm, cleaned = normalize_posix_path(mp_dir), _sort_inner(dirs_to_remove)
         if not norm or not cleaned:
             return False
         now = float(self._clock())
-        self._store.upsert_keep_strm_dir(norm, {
-            "mp_dir": norm, "mp_root": normalize_posix_path(mp_root) if mp_root else None, "created_dirs": cleaned,
-            "recreated_at": now, "last_error": None, "media_kind": media_kind, "scan_sent": True, "scan_sent_at": now, "idle_checks": 0,
-        })
+        self._store.upsert_keep_strm_dir(
+            norm,
+            {
+                "mp_dir": norm,
+                "mp_root": normalize_posix_path(mp_root) if mp_root else None,
+                "created_dirs": cleaned,
+                "recreated_at": now,
+                "last_error": None,
+                "media_kind": media_kind,
+                "scan_sent": True,
+                "scan_sent_at": now,
+                "idle_checks": 0,
+            },
+        )
         self._enqueue_finisher(delay_seconds=self._settle)
         return True
 
     def _enqueue_finisher(self, *, delay_seconds: float) -> None:
         now = float(self._clock())
-        self._store.put_job(PendingJob(job_id=KEEP_STRM_JOB_ID, kind="keep_strm_finish", title="空目录脱钩收尾", created_at=now, retry_after=now + max(0.0, delay_seconds)))
-        self._schedule_once(KEEP_STRM_JOB_ID, self.process_pending_finisher, "护 STRM 空目录收尾", max(0.0, delay_seconds))
+        self._store.put_job(
+            PendingJob(
+                job_id=KEEP_STRM_JOB_ID,
+                kind="keep_strm_finish",
+                title="空目录脱钩收尾",
+                created_at=now,
+                retry_after=now + max(0.0, delay_seconds),
+            )
+        )
+        self._schedule_once(
+            KEEP_STRM_JOB_ID, self.process_pending_finisher, "护 STRM 空目录收尾", max(0.0, delay_seconds)
+        )
 
-    def _trigger_scan(self, entry: dict[str, Any], servers: Sequence[PlexServerStatus], endpoints: Mapping[str, PlexServerEndpoint]) -> bool:
+    def _trigger_scan(
+        self, entry: dict[str, Any], servers: Sequence[PlexServerStatus], endpoints: Mapping[str, PlexServerEndpoint]
+    ) -> bool:
         mp_dir, mkind = entry["mp_dir"], entry.get("media_kind")
         kinds: tuple[Literal["movie", "show"], ...] = (mkind,) if mkind in {"movie", "show"} else ("movie", "show")
         title = entry.get("title") or split_title_year(PurePosixPath(mp_dir).name)[0]
@@ -354,21 +482,31 @@ class DeleteSync:
             if (ep := endpoints.get(srv.name)) is None:
                 all_ok = False
                 continue
-            dirs = {(l.id, mp_dir) for l in srv.libraries if l.type in kinds and any(is_relative_to(mp_dir, loc) for loc in l.locations)}
+            dirs = {
+                (l.id, mp_dir)
+                for l in srv.libraries
+                if l.type in kinds and any(is_relative_to(mp_dir, loc) for loc in l.locations)
+            }
             if not dirs:
                 for k in kinds:
                     try:
                         items = self._plex_api.find_work_items(
-                            ep, srv, media_type=k, title=title, year=entry.get("year"),
-                            media_source=entry.get("media_source"), media_id=entry.get("media_id"),
-                            season=entry.get("season"), filename_stem=stem,
+                            ep,
+                            srv,
+                            media_type=k,
+                            title=title,
+                            year=entry.get("year"),
+                            media_source=entry.get("media_source"),
+                            media_id=entry.get("media_id"),
+                            season=entry.get("season"),
+                            filename_stem=stem,
                         )
                     except PlexClientError:
                         all_ok = False
                         continue
                     for it in items:
                         for pt in it.parts:
-                            if not pt.is_strm and tail and fold_parts(path_parts(pt.plex_dir)[-len(tail):]) == tail:
+                            if not pt.is_strm and tail and fold_parts(path_parts(pt.plex_dir)[-len(tail) :]) == tail:
                                 dirs.add((it.section_id, pt.plex_dir))
             for sec_id, pdir in sorted(dirs):
                 try:
@@ -416,18 +554,31 @@ class DeleteSync:
                         if not created_dirs:
                             self._store.remove_keep_strm_dir(mp_dir)
                             continue
-                        entry["scan_sent"], entry["scan_sent_at"], entry["idle_checks"], entry["last_error"] = True, now, 0, None
+                        entry["scan_sent"], entry["scan_sent_at"], entry["idle_checks"], entry["last_error"] = (
+                            True,
+                            now,
+                            0,
+                            None,
+                        )
                         self._store.upsert_keep_strm_dir(mp_dir, entry)
                         wait_s = max(1.0, self._settle)
                         next_delay = wait_s if next_delay is None else min(next_delay, wait_s)
                     else:
                         self._store.upsert_keep_strm_dir(mp_dir, entry)
-                        next_delay = IDLE_RECHECK_DELAY_SECONDS if next_delay is None else min(next_delay, IDLE_RECHECK_DELAY_SECONDS)
+                        next_delay = (
+                            IDLE_RECHECK_DELAY_SECONDS
+                            if next_delay is None
+                            else min(next_delay, IDLE_RECHECK_DELAY_SECONDS)
+                        )
                     continue
                 if not created_dirs:
                     self._store.remove_keep_strm_dir(mp_dir)
                     continue
-                base_ts = float(entry.get("scan_sent_at") if entry.get("scan_sent_at") is not None else (entry.get("recreated_at") or now))
+                base_ts = float(
+                    entry.get("scan_sent_at")
+                    if entry.get("scan_sent_at") is not None
+                    else (entry.get("recreated_at") or now)
+                )
                 elapsed = now - base_ts
                 if elapsed < self._settle:
                     rem = max(1.0, self._settle - elapsed)
@@ -451,13 +602,21 @@ class DeleteSync:
                     if not all_idle:
                         entry["idle_checks"], entry["last_error"] = 0, scan_err
                         self._store.upsert_keep_strm_dir(mp_dir, entry)
-                        next_delay = IDLE_RECHECK_DELAY_SECONDS if next_delay is None else min(next_delay, IDLE_RECHECK_DELAY_SECONDS)
+                        next_delay = (
+                            IDLE_RECHECK_DELAY_SECONDS
+                            if next_delay is None
+                            else min(next_delay, IDLE_RECHECK_DELAY_SECONDS)
+                        )
                         continue
                     entry["idle_checks"] = int(entry.get("idle_checks") or 0) + 1
                     entry["last_error"] = None
                     if entry["idle_checks"] < 2:
                         self._store.upsert_keep_strm_dir(mp_dir, entry)
-                        next_delay = IDLE_RECHECK_DELAY_SECONDS if next_delay is None else min(next_delay, IDLE_RECHECK_DELAY_SECONDS)
+                        next_delay = (
+                            IDLE_RECHECK_DELAY_SECONDS
+                            if next_delay is None
+                            else min(next_delay, IDLE_RECHECK_DELAY_SECONDS)
+                        )
                         continue
                     mp_root = normalize_posix_path(str(entry.get("mp_root") or ""))
                     self._rmdir_entry_and_empty_ancestors(mp_dir, created_dirs, mp_root)

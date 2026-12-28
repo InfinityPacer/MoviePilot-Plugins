@@ -33,8 +33,22 @@ from app.sdk.services import DownloaderHelper
 from .cleanup import LocalCleanup
 from .cloud import CloudCleaner, CloudStorage
 from .delete_sync import DEFAULT_SETTLE_SECONDS, DeleteSync, MediaKind, supports_history_deleted_dest
-from .library import DEFAULT_DEBOUNCE_SECONDS, DEFAULT_VERIFY_DELAY_SECONDS, JOB_ID_SUBSCRIBE_BACKFILL, PlexMatch, SubscribeBackfill, TransferRefresh, parse_transfer_complete
-from .notify import Notifier, build_card_activity, build_plugin_notification_types, extract_card, extract_library_new_stat_key
+from .library import (
+    DEFAULT_DEBOUNCE_SECONDS,
+    DEFAULT_VERIFY_DELAY_SECONDS,
+    JOB_ID_SUBSCRIBE_BACKFILL,
+    PlexMatch,
+    SubscribeBackfill,
+    TransferRefresh,
+    parse_transfer_complete,
+)
+from .notify import (
+    Notifier,
+    build_card_activity,
+    build_plugin_notification_types,
+    extract_card,
+    extract_library_new_stat_key,
+)
 from .plex_api import PlexApi, PlexServerEndpoint
 from .release_local import JOB_ID_RELEASE_MANUAL, ReleaseLocal
 from .schemas import (
@@ -55,7 +69,14 @@ from .schemas import (
     ReleaseRestoreKeptRequest,
     ReleaseSmallDecisionRequest,
 )
-from .store import DEFAULT_PROTECTED_TAGS, DEFAULT_RELEASE_MIN_DAYS, StateStore, normalize_posix_path, parse_optional_int, parse_protected_tags
+from .store import (
+    DEFAULT_PROTECTED_TAGS,
+    DEFAULT_RELEASE_MIN_DAYS,
+    StateStore,
+    normalize_posix_path,
+    parse_optional_int,
+    parse_protected_tags,
+)
 from .torrents import DownloaderClient
 
 _STATUS_REFRESH_TIMEOUT = 6.0
@@ -67,11 +88,22 @@ _NAV_ICON = (
     "M16.79 12a2.28 2.28 0 1 0 4.56 0a2.28 2.28 0 1 0 -4.56 0Z"
 )
 _DEFAULT_CFG: dict[str, Any] = {
-    "enabled": True, "plugin_key": "", "transfer_refresh_enabled": True, "subscribe_backfill_enabled": True,
-    "plexmatch_enabled": False, "linked_cleanup_enabled": False, "cloud_delete_enabled": False,
-    "cloud_strm_remove_enabled": False, "cloud_mappings": [], "release_local_enabled": False,
-    "release_local_min_days": DEFAULT_RELEASE_MIN_DAYS, "protected_tags": "H&R",
-    "ingest_notify_enabled": False, "play_notify_enabled": False, "delete_notify_enabled": False, "alert_notify_enabled": False,
+    "enabled": True,
+    "plugin_key": "",
+    "transfer_refresh_enabled": True,
+    "subscribe_backfill_enabled": True,
+    "plexmatch_enabled": False,
+    "linked_cleanup_enabled": False,
+    "cloud_delete_enabled": False,
+    "cloud_strm_remove_enabled": False,
+    "cloud_mappings": [],
+    "release_local_enabled": False,
+    "release_local_min_days": DEFAULT_RELEASE_MIN_DAYS,
+    "protected_tags": "H&R",
+    "ingest_notify_enabled": False,
+    "play_notify_enabled": False,
+    "delete_notify_enabled": False,
+    "alert_notify_enabled": False,
 }
 
 
@@ -89,16 +121,27 @@ def _parse_hook_payload(payload: dict[str, Any]) -> tuple[str, str, Optional[str
         raise ValueError("missing Server.uuid")
     srv_title = t.strip() or None if isinstance(t := srv.get("title"), str) else None
     extra = payload.get("Extra")
-    if not isinstance(extra, dict) or not isinstance(eid := extra.get("event_id"), str) or not (event_id := eid.strip()):
+    if (
+        not isinstance(extra, dict)
+        or not isinstance(eid := extra.get("event_id"), str)
+        or not (event_id := eid.strip())
+    ):
         raise ValueError("missing Extra.event_id")
     if event_type != "media.deleted" or str(extra.get("kind") or "").strip().lower() == "deleted_card":
         return event_type, server_uuid, srv_title, event_id, None
     req_id = (r.strip() or None) if isinstance(r := extra.get("request_id"), str) else r
     try:
-        ev = IntegrationEvent.model_validate({
-            "event_id": event_id, "type": event_type, "time": extra.get("time"), "request_id": req_id,
-            "item": extra.get("item"), "deleted_parts": extra.get("deleted_parts") or [], "remaining_parts": extra.get("remaining_parts") or [],
-        })
+        ev = IntegrationEvent.model_validate(
+            {
+                "event_id": event_id,
+                "type": event_type,
+                "time": extra.get("time"),
+                "request_id": req_id,
+                "item": extra.get("item"),
+                "deleted_parts": extra.get("deleted_parts") or [],
+                "remaining_parts": extra.get("remaining_parts") or [],
+            }
+        )
     except Exception as exc:  # noqa: BLE001
         raise ValueError("invalid event") from exc
     return event_type, server_uuid, srv_title, event_id, ev
@@ -118,11 +161,17 @@ class Cirvel(_PluginBase):
     auth_level = 1
 
     def __init__(
-        self, *, plex_api: Optional[PlexApi] = None, downloader_client: Optional[DownloaderClient] = None,
-        cloud_storage: Optional[CloudStorage] = None, subscribe_chain_factory: Any = SubscribeChain,
+        self,
+        *,
+        plex_api: Optional[PlexApi] = None,
+        downloader_client: Optional[DownloaderClient] = None,
+        cloud_storage: Optional[CloudStorage] = None,
+        subscribe_chain_factory: Any = SubscribeChain,
         schedule_once_fn: Optional[Callable[[str, Callable[[], Any], str, float], bool]] = None,
-        transfer_debounce_seconds: float = DEFAULT_DEBOUNCE_SECONDS, transfer_verify_delay_seconds: float = DEFAULT_VERIFY_DELAY_SECONDS,
-        delete_sync_settle_seconds: float = DEFAULT_SETTLE_SECONDS, clock: Callable[[], float] = time.time,
+        transfer_debounce_seconds: float = DEFAULT_DEBOUNCE_SECONDS,
+        transfer_verify_delay_seconds: float = DEFAULT_VERIFY_DELAY_SECONDS,
+        delete_sync_settle_seconds: float = DEFAULT_SETTLE_SECONDS,
+        clock: Callable[[], float] = time.time,
     ) -> None:
         super().__init__()
         self._clock, self._plex_api, self._schedule_once_override = clock, plex_api or PlexApi(), schedule_once_fn
@@ -133,9 +182,18 @@ class Cirvel(_PluginBase):
         self._endpoints_cache: dict[str, PlexServerEndpoint] = {}
         self._servers_sig: Optional[tuple[tuple[str, str, str], ...]] = None
 
-        self._store = StateStore(get_data=lambda k: self.get_data(k), save_data=lambda k, v: self.save_data(k, v), clock=self._clock)
-        self._downloaders = downloader_client or DownloaderClient(remove_torrents_fn=lambda **kw: self.chain.remove_torrents(**kw), on_roots_observed=self._store.record_downloader_roots)
-        self._notifier = Notifier(post_message_fn=lambda **kw: self.post_message(**kw), obtain_specific_image_fn=lambda **kw: self.chain.obtain_specific_image(**kw), plex_api=self._plex_api)
+        self._store = StateStore(
+            get_data=lambda k: self.get_data(k), save_data=lambda k, v: self.save_data(k, v), clock=self._clock
+        )
+        self._downloaders = downloader_client or DownloaderClient(
+            remove_torrents_fn=lambda **kw: self.chain.remove_torrents(**kw),
+            on_roots_observed=self._store.record_downloader_roots,
+        )
+        self._notifier = Notifier(
+            post_message_fn=lambda **kw: self.post_message(**kw),
+            obtain_specific_image_fn=lambda **kw: self.chain.obtain_specific_image(**kw),
+            plex_api=self._plex_api,
+        )
         self._delete_sync = DeleteSync(
             plex_api=self._plex_api,
             store=self._store,
@@ -202,7 +260,15 @@ class Cirvel(_PluginBase):
         if self._schedule_once_override is not None:
             return bool(self._schedule_once_override(job_id, func, name, delay_seconds))
         try:
-            return bool(add_plugin_once_job(pid=self.__class__.__name__, job_id=job_id, func=func, name=name, delay_seconds=max(0.0, float(delay_seconds))))
+            return bool(
+                add_plugin_once_job(
+                    pid=self.__class__.__name__,
+                    job_id=job_id,
+                    func=func,
+                    name=name,
+                    delay_seconds=max(0.0, float(delay_seconds)),
+                )
+            )
         except Exception as exc:  # noqa: BLE001
             logger.debug(f"Cirvel 调度一次性任务 {job_id} 暂未就绪：{exc}")
             return False
@@ -211,7 +277,9 @@ class Cirvel(_PluginBase):
         with self._state_lock:
             return [s.model_copy(deep=True) for s in self._servers_cache]
 
-    def _get_servers(self, *, force_refresh: bool = False) -> tuple[list[PlexServerStatus], dict[str, PlexServerEndpoint]]:
+    def _get_servers(
+        self, *, force_refresh: bool = False
+    ) -> tuple[list[PlexServerStatus], dict[str, PlexServerEndpoint]]:
         sig = self._plex_api.read_config_signature()
         sig_changed = False
         with self._state_lock:
@@ -228,9 +296,13 @@ class Cirvel(_PluginBase):
     def _parse_directories(self) -> tuple[tuple[str, ...], tuple[str, ...], tuple[tuple[str, MediaKind], ...]]:
         m_roots, d_roots, dtypes = [], [], []
         try:
-            for item in (self.systemconfig.get(SystemConfigKey.Directories) or ()):
+            for item in self.systemconfig.get(SystemConfigKey.Directories) or ():
                 conf = item if isinstance(item, TransferDirectoryConf) else TransferDirectoryConf(**item)
-                if conf.library_path and (conf.library_storage or "local").strip() == "local" and (n := normalize_posix_path(conf.library_path)):
+                if (
+                    conf.library_path
+                    and (conf.library_storage or "local").strip() == "local"
+                    and (n := normalize_posix_path(conf.library_path))
+                ):
                     if n not in m_roots:
                         m_roots.append(n)
                     mt = str(conf.media_type or "").strip().lower()
@@ -238,7 +310,12 @@ class Cirvel(_PluginBase):
                         dtypes.append((n, "movie"))
                     elif mt in {"电视剧", "show", "tv"} and (n, "show") not in dtypes:
                         dtypes.append((n, "show"))
-                if conf.download_path and (conf.storage or "local").strip() == "local" and (dn := normalize_posix_path(conf.download_path)) and dn not in d_roots:
+                if (
+                    conf.download_path
+                    and (conf.storage or "local").strip() == "local"
+                    and (dn := normalize_posix_path(conf.download_path))
+                    and dn not in d_roots
+                ):
                     d_roots.append(dn)
         except Exception:  # noqa: BLE001
             pass
@@ -253,8 +330,14 @@ class Cirvel(_PluginBase):
         dl_maps: list[str] = []
         try:
             for conf in DownloaderHelper().get_configs().values():
-                for m in (conf.path_mapping or ()):
-                    if isinstance(m, (list, tuple)) and m and isinstance(m[0], str) and m[0].strip().startswith("/") and (nm := normalize_posix_path(m[0])):
+                for m in conf.path_mapping or ():
+                    if (
+                        isinstance(m, (list, tuple))
+                        and m
+                        and isinstance(m[0], str)
+                        and m[0].strip().startswith("/")
+                        and (nm := normalize_posix_path(m[0]))
+                    ):
                         dl_maps.append(nm)
         except Exception:  # noqa: BLE001
             pass
@@ -268,9 +351,19 @@ class Cirvel(_PluginBase):
             return []
 
     def _configure_subsystems(self, enabled: bool, cfg: dict[str, Any], raw_tags: Any) -> None:
-        self._cleanup.configure(enabled=enabled and cfg["linked_cleanup_enabled"], protected_tags=parse_protected_tags(raw_tags))
-        self._cloud.configure(delete_enabled=enabled and cfg["cloud_delete_enabled"], strm_remove_enabled=enabled and cfg["cloud_strm_remove_enabled"], raw_mappings=cfg["cloud_mappings"])
-        self._release.configure(enabled=enabled and cfg["release_local_enabled"], min_seeding_days=cfg["release_local_min_days"], release_flag=cfg["release_local_enabled"])
+        self._cleanup.configure(
+            enabled=enabled and cfg["linked_cleanup_enabled"], protected_tags=parse_protected_tags(raw_tags)
+        )
+        self._cloud.configure(
+            delete_enabled=enabled and cfg["cloud_delete_enabled"],
+            strm_remove_enabled=enabled and cfg["cloud_strm_remove_enabled"],
+            raw_mappings=cfg["cloud_mappings"],
+        )
+        self._release.configure(
+            enabled=enabled and cfg["release_local_enabled"],
+            min_seeding_days=cfg["release_local_min_days"],
+            release_flag=cfg["release_local_enabled"],
+        )
         self._transfer_refresh.configure(enabled=enabled and cfg["transfer_refresh_enabled"])
         self._subscribe_backfill.configure(enabled=enabled and cfg["subscribe_backfill_enabled"])
         self._plexmatch.configure(enabled=enabled and cfg["plexmatch_enabled"])
@@ -302,13 +395,28 @@ class Cirvel(_PluginBase):
         cand_key = secrets.token_hex(24) if (enabled and not raw_key) else raw_key
         mappings = [m.model_dump(mode="json") for m in self._cloud.normalize_mappings(src.get("cloud_mappings") or [])]
         cfg = {
-            **src, "enabled": enabled, "plugin_key": cand_key, "cloud_mappings": mappings,
-            "release_local_min_days": min_days, "protected_tags": src.get("protected_tags", "H&R"),
-            **{k: bool(src.get(k, _DEFAULT_CFG[k])) for k in (
-                "transfer_refresh_enabled", "subscribe_backfill_enabled", "plexmatch_enabled", "linked_cleanup_enabled",
-                "cloud_delete_enabled", "cloud_strm_remove_enabled", "release_local_enabled",
-                "ingest_notify_enabled", "play_notify_enabled", "delete_notify_enabled", "alert_notify_enabled",
-            )},
+            **src,
+            "enabled": enabled,
+            "plugin_key": cand_key,
+            "cloud_mappings": mappings,
+            "release_local_min_days": min_days,
+            "protected_tags": src.get("protected_tags", "H&R"),
+            **{
+                k: bool(src.get(k, _DEFAULT_CFG[k]))
+                for k in (
+                    "transfer_refresh_enabled",
+                    "subscribe_backfill_enabled",
+                    "plexmatch_enabled",
+                    "linked_cleanup_enabled",
+                    "cloud_delete_enabled",
+                    "cloud_strm_remove_enabled",
+                    "release_local_enabled",
+                    "ingest_notify_enabled",
+                    "play_notify_enabled",
+                    "delete_notify_enabled",
+                    "alert_notify_enabled",
+                )
+            },
         }
         if cand_key != raw_key:
             try:
@@ -320,7 +428,12 @@ class Cirvel(_PluginBase):
             self._cfg, self._servers_cache, self._endpoints_cache, self._servers_sig = cfg, [], {}, None
 
         supported = supports_history_deleted_dest()
-        self._host_compat = HostCompatStatus(history_deleted_supported=supported, message=None if supported else "当前 MoviePilot 版本较旧，暂不支持整理历史删除后的 STRM 保护，请升级到最新版本。")
+        self._host_compat = HostCompatStatus(
+            history_deleted_supported=supported,
+            message=None
+            if supported
+            else "当前 MoviePilot 版本较旧，暂不支持整理历史删除后的 STRM 保护，请升级到最新版本。",
+        )
         self._configure_subsystems(enabled, cfg, src["protected_tags"] if "protected_tags" in src else None)
         if not (enabled and cfg["subscribe_backfill_enabled"]) and self._store.is_subscribe_backfill_done():
             self._store.set_subscribe_backfill_done(False)
@@ -335,7 +448,19 @@ class Cirvel(_PluginBase):
         return []
 
     def get_service(self) -> List[Dict[str, Any]]:
-        return [] if not self.get_state() else [{"id": f"{self.__class__.__name__}.cleanup", "name": "清理", "trigger": "interval", "func": self.run_periodic_cleanup, "kwargs": {"seconds": 600}}]
+        return (
+            []
+            if not self.get_state()
+            else [
+                {
+                    "id": f"{self.__class__.__name__}.cleanup",
+                    "name": "清理",
+                    "trigger": "interval",
+                    "func": self.run_periodic_cleanup,
+                    "kwargs": {"seconds": 600},
+                }
+            ]
+        )
 
     def run_periodic_cleanup(self) -> None:
         if not self.get_state():
@@ -371,10 +496,29 @@ class Cirvel(_PluginBase):
         return "vue", "frontend/dist/assets"
 
     def get_sidebar_nav(self) -> List[Dict[str, Any]]:
-        return [] if not self.get_state() else [{"nav_key": "main", "title": "Cirvel", "icon": _NAV_ICON, "section": "start", "permission": "admin", "order": 20}]
+        return (
+            []
+            if not self.get_state()
+            else [
+                {
+                    "nav_key": "main",
+                    "title": "Cirvel",
+                    "icon": _NAV_ICON,
+                    "section": "start",
+                    "permission": "admin",
+                    "order": 20,
+                }
+            ]
+        )
 
-    def get_dashboard(self, key: Optional[str] = None, user_agent: Optional[str] = None) -> Optional[Tuple[Dict[str, Any], Dict[str, Any], List[Dict[str, Any]]]]:
-        return None if not self.get_state() else ({"cols": 12, "sm": 6, "md": 4}, {"title": "Cirvel", "refresh": 60, "rows": 14, "border": False}, [])
+    def get_dashboard(
+        self, key: Optional[str] = None, user_agent: Optional[str] = None
+    ) -> Optional[Tuple[Dict[str, Any], Dict[str, Any], List[Dict[str, Any]]]]:
+        return (
+            None
+            if not self.get_state()
+            else ({"cols": 12, "sm": 6, "md": 4}, {"title": "Cirvel", "refresh": 60, "rows": 14, "border": False}, [])
+        )
 
     def get_form(self) -> Tuple[Optional[List[Dict[str, Any]]], Dict[str, Any]]:
         return None, {**_DEFAULT_CFG, "plugin_key": self._cfg.get("plugin_key", "")}
@@ -394,23 +538,112 @@ class Cirvel(_PluginBase):
         ]
         admin_specs: list[tuple[str, Any, list[str], str, Any]] = [
             ("/status", self.api_get_status, ["GET"], "获取 Cirvel 插件状态", host_schemas.Response[CirvelStatusData]),
-            ("/downloaders", self.api_get_downloaders, ["GET"], "获取已启用下载器在线状态", host_schemas.Response[list[DownloaderStatusItem]]),
-            ("/refresh", self.api_refresh, ["POST"], "刷新 Plex 身份与媒体库信息", host_schemas.Response[CirvelStatusData]),
-            ("/key/regenerate", self.api_regenerate_key, ["POST"], "重新生成 48 位插件密钥", host_schemas.Response[CirvelStatusData]),
-            ("/tasks/retry", self.api_retry_task, ["POST"], "立即重试指定待办任务", host_schemas.Response[CirvelStatusData]),
-            ("/tasks/ignore", self.api_ignore_task, ["POST"], "忽略指定待办任务或提示", host_schemas.Response[CirvelStatusData]),
-            ("/cloud-mappings/candidates", self.api_get_cloud_mapping_candidates, ["GET"], "获取 Plex 与网盘可选目录", host_schemas.Response[CloudMappingCandidatesData]),
-            ("/cloud-mappings/preview", self.api_preview_cloud_mapping, ["POST"], "单页试算网盘目录对应（只读）", host_schemas.Response[CloudMappingPreviewData]),
-            ("/release/preview", self.api_release_preview, ["GET"], "后台单实例异步只读预览", host_schemas.Response[ReleasePreviewData]),
-            ("/release/confirm", self.api_release_confirm, ["POST"], "确认释放清单并立即开跑", host_schemas.Response[ReleaseLocalStatus]),
-            ("/release/confirm-small", self.api_release_confirm_small, ["POST"], "处理网盘较小条目决定", host_schemas.Response[ReleaseLocalStatus]),
-            ("/release/restore-kept", self.api_release_restore_kept, ["POST"], "恢复单条或全部保留本地", host_schemas.Response[ReleaseLocalStatus]),
-            ("/plexmatch/backfill", self.api_backfill_plexmatch, ["POST"], "补写 .plexmatch", host_schemas.Response[PlexMatchBackfillSummary]),
-            ("/notify/test", self.api_send_test_notification, ["POST"], "发送示例测试通知", host_schemas.Response[dict[str, str]]),
+            (
+                "/downloaders",
+                self.api_get_downloaders,
+                ["GET"],
+                "获取已启用下载器在线状态",
+                host_schemas.Response[list[DownloaderStatusItem]],
+            ),
+            (
+                "/refresh",
+                self.api_refresh,
+                ["POST"],
+                "刷新 Plex 身份与媒体库信息",
+                host_schemas.Response[CirvelStatusData],
+            ),
+            (
+                "/key/regenerate",
+                self.api_regenerate_key,
+                ["POST"],
+                "重新生成 48 位插件密钥",
+                host_schemas.Response[CirvelStatusData],
+            ),
+            (
+                "/tasks/retry",
+                self.api_retry_task,
+                ["POST"],
+                "立即重试指定待办任务",
+                host_schemas.Response[CirvelStatusData],
+            ),
+            (
+                "/tasks/ignore",
+                self.api_ignore_task,
+                ["POST"],
+                "忽略指定待办任务或提示",
+                host_schemas.Response[CirvelStatusData],
+            ),
+            (
+                "/cloud-mappings/candidates",
+                self.api_get_cloud_mapping_candidates,
+                ["GET"],
+                "获取 Plex 与网盘可选目录",
+                host_schemas.Response[CloudMappingCandidatesData],
+            ),
+            (
+                "/cloud-mappings/preview",
+                self.api_preview_cloud_mapping,
+                ["POST"],
+                "单页试算网盘目录对应（只读）",
+                host_schemas.Response[CloudMappingPreviewData],
+            ),
+            (
+                "/release/preview",
+                self.api_release_preview,
+                ["GET"],
+                "后台单实例异步只读预览",
+                host_schemas.Response[ReleasePreviewData],
+            ),
+            (
+                "/release/confirm",
+                self.api_release_confirm,
+                ["POST"],
+                "确认释放清单并立即开跑",
+                host_schemas.Response[ReleaseLocalStatus],
+            ),
+            (
+                "/release/confirm-small",
+                self.api_release_confirm_small,
+                ["POST"],
+                "处理网盘较小条目决定",
+                host_schemas.Response[ReleaseLocalStatus],
+            ),
+            (
+                "/release/restore-kept",
+                self.api_release_restore_kept,
+                ["POST"],
+                "恢复单条或全部保留本地",
+                host_schemas.Response[ReleaseLocalStatus],
+            ),
+            (
+                "/plexmatch/backfill",
+                self.api_backfill_plexmatch,
+                ["POST"],
+                "补写 .plexmatch",
+                host_schemas.Response[PlexMatchBackfillSummary],
+            ),
+            (
+                "/notify/test",
+                self.api_send_test_notification,
+                ["POST"],
+                "发送示例测试通知",
+                host_schemas.Response[dict[str, str]],
+            ),
         ]
         return [
             *({"path": p, "endpoint": ep, "methods": m, "allow_anonymous": True, "summary": s} for p, ep, m, s in anon),
-            *({"path": p, "endpoint": ep, "methods": m, "auth": "bear", "dependencies": list(admin), "summary": s, "response_model": rm} for p, ep, m, s, rm in admin_specs),
+            *(
+                {
+                    "path": p,
+                    "endpoint": ep,
+                    "methods": m,
+                    "auth": "bear",
+                    "dependencies": list(admin),
+                    "summary": s,
+                    "response_model": rm,
+                }
+                for p, ep, m, s, rm in admin_specs
+            ),
         ]
 
     def _check_cirvel_auth(self, request: Request) -> Optional[JSONResponse]:
@@ -430,7 +663,9 @@ class Cirvel(_PluginBase):
             payload = json.loads(body.decode("utf-8")) if body else {}
         except Exception:  # noqa: BLE001
             return JSONResponse(status_code=400, content={"error": "invalid_payload"})
-        if not isinstance(payload, dict) or ((raw_u := payload.get("server_uuid")) is not None and not isinstance(raw_u, str)):
+        if not isinstance(payload, dict) or (
+            (raw_u := payload.get("server_uuid")) is not None and not isinstance(raw_u, str)
+        ):
             return JSONResponse(status_code=400, content={"error": "invalid_payload"})
         suid = (raw_u or "").strip()
         servers, _ = await asyncio.to_thread(self._get_servers, force_refresh=False)
@@ -441,16 +676,27 @@ class Cirvel(_PluginBase):
             await asyncio.wait({fut}, timeout=_STATUS_REFRESH_TIMEOUT)
             servers, _ = self._get_servers(force_refresh=False)
             matched = next((s for s in servers if suid and s.server_id == suid), None)
-        await asyncio.to_thread(self._store.record_contact, suid or None, matched.name if matched else None, force_persist=True)
+        await asyncio.to_thread(
+            self._store.record_contact, suid or None, matched.name if matched else None, force_persist=True
+        )
         on = self.get_state()
         features = {
             k: bool(on and self._cfg[f"{k}_enabled"])
             for k in (
-                "linked_cleanup", "cloud_delete", "cloud_strm_remove", "release_local",
-                "ingest_notify", "play_notify", "delete_notify", "alert_notify",
+                "linked_cleanup",
+                "cloud_delete",
+                "cloud_strm_remove",
+                "release_local",
+                "ingest_notify",
+                "play_notify",
+                "delete_notify",
+                "alert_notify",
             )
         }
-        return JSONResponse(status_code=200, content={"version": self.plugin_version, "server_known": matched is not None, "features": features})
+        return JSONResponse(
+            status_code=200,
+            content={"version": self.plugin_version, "server_known": matched is not None, "features": features},
+        )
 
     async def api_cirvel_hook(self, request: Request) -> JSONResponse:
         if err := self._check_cirvel_auth(request):
@@ -477,7 +723,13 @@ class Cirvel(_PluginBase):
         await asyncio.to_thread(self._store.record_contact, suid, srv_lbl)
         extra = payload.get("Extra") if isinstance(payload.get("Extra"), Mapping) else {}
         meta = payload.get("Metadata") if isinstance(payload.get("Metadata"), Mapping) else {}
-        ev_time = float(extra["time"]) if isinstance(extra.get("time"), (int, float)) and not isinstance(extra.get("time"), bool) and extra["time"] > 0 else float(self._clock())
+        ev_time = (
+            float(extra["time"])
+            if isinstance(extra.get("time"), (int, float))
+            and not isinstance(extra.get("time"), bool)
+            and extra["time"] > 0
+            else float(self._clock())
+        )
 
         if event_type in {"library.new", "media.play", "media.stop", "server.alert"}:
             card = extract_card(payload)
@@ -490,11 +742,20 @@ class Cirvel(_PluginBase):
                     await asyncio.to_thread(self._store.record_added_titles, [skey])
                 if card is not None:
                     act = build_card_activity(
-                        card, event_id=eid, completed_at=ev_time, extra=extra, year=parse_optional_int(meta.get("year")),
+                        card,
+                        event_id=eid,
+                        completed_at=ev_time,
+                        extra=extra,
+                        year=parse_optional_int(meta.get("year")),
                     )
                     if await asyncio.to_thread(self._store.add_recent, act) and self._notifier.ingest_enabled:
                         await asyncio.to_thread(
-                            self._notifier.deliver_card, event_type, payload, fallback_server=srv_lbl, thumb_bytes=thumb_bytes, endpoint=ep,
+                            self._notifier.deliver_card,
+                            event_type,
+                            payload,
+                            fallback_server=srv_lbl,
+                            thumb_bytes=thumb_bytes,
+                            endpoint=ep,
                         )
             elif event_type == "server.alert":
                 # 故障事件先写入状态页动态，再按 alert_notify_enabled 决定是否推送消息
@@ -502,16 +763,38 @@ class Cirvel(_PluginBase):
                     act = build_card_activity(card, event_id=eid, completed_at=ev_time, kind="server_alert")
                     if await asyncio.to_thread(self._store.add_recent, act) and self._notifier.alert_enabled:
                         await asyncio.to_thread(
-                            self._notifier.deliver_card, event_type, payload, fallback_server=srv_lbl, endpoint=ep,
+                            self._notifier.deliver_card,
+                            event_type,
+                            payload,
+                            fallback_server=srv_lbl,
+                            endpoint=ep,
                         )
             elif card is not None and self._notifier.play_enabled:
-                await asyncio.to_thread(self._notifier.deliver_card, event_type, payload, fallback_server=srv_lbl, thumb_bytes=thumb_bytes, endpoint=ep)
+                await asyncio.to_thread(
+                    self._notifier.deliver_card,
+                    event_type,
+                    payload,
+                    fallback_server=srv_lbl,
+                    thumb_bytes=thumb_bytes,
+                    endpoint=ep,
+                )
             await asyncio.to_thread(self._store.mark_hook_seen, suid, eid)
             return JSONResponse(status_code=200, content={"status": "accepted"})
 
-        if event_type == "media.deleted" and parsed_ev is None and str(extra.get("kind") or "").strip().lower() == "deleted_card":
+        if (
+            event_type == "media.deleted"
+            and parsed_ev is None
+            and str(extra.get("kind") or "").strip().lower() == "deleted_card"
+        ):
             if extract_card(payload) is not None and self._notifier.delete_enabled:
-                await asyncio.to_thread(self._notifier.deliver_card, "media.deleted", payload, fallback_server=srv_lbl, thumb_bytes=thumb_bytes, endpoint=ep)
+                await asyncio.to_thread(
+                    self._notifier.deliver_card,
+                    "media.deleted",
+                    payload,
+                    fallback_server=srv_lbl,
+                    thumb_bytes=thumb_bytes,
+                    endpoint=ep,
+                )
             await asyncio.to_thread(self._store.mark_hook_seen, suid, eid)
             return JSONResponse(status_code=200, content={"status": "accepted"})
 
@@ -519,11 +802,16 @@ class Cirvel(_PluginBase):
             return JSONResponse(status_code=200, content={"status": "ignored", "reason": "unsupported_event"})
         if not (self._cleanup.enabled or self._cloud.delete_enabled):
             return JSONResponse(status_code=200, content={"status": "ignored", "reason": "linked_cleanup_disabled"})
-        jobs = [*self._cleanup.build_plex_delete_jobs(f"id:{suid}", parsed_ev), *self._cloud.build_forward_delete_jobs(f"id:{suid}", parsed_ev)]
+        jobs = [
+            *self._cleanup.build_plex_delete_jobs(f"id:{suid}", parsed_ev),
+            *self._cloud.build_forward_delete_jobs(f"id:{suid}", parsed_ev),
+        ]
         try:
             if jobs:
                 for i, j in enumerate(jobs):
-                    await asyncio.to_thread(self._store.put_job, j, seen_hook=(suid, eid) if i == len(jobs) - 1 else None)
+                    await asyncio.to_thread(
+                        self._store.put_job, j, seen_hook=(suid, eid) if i == len(jobs) - 1 else None
+                    )
             else:
                 await asyncio.to_thread(self._store.mark_hook_seen, suid, eid)
         except Exception:  # noqa: BLE001
@@ -588,7 +876,9 @@ class Cirvel(_PluginBase):
             rows = await asyncio.to_thread(self._downloaders.list_statuses)
         except Exception:  # noqa: BLE001
             return host_schemas.Response(success=False, message="暂时读不到下载器状态", data=[])
-        return host_schemas.Response(success=True, message="", data=[DownloaderStatusItem(name=n, type=t, online=o) for n, t, o in rows])
+        return host_schemas.Response(
+            success=True, message="", data=[DownloaderStatusItem(name=n, type=t, online=o) for n, t, o in rows]
+        )
 
     def api_refresh(self) -> host_schemas.Response[CirvelStatusData]:
         if not self.is_clone:
@@ -633,10 +923,17 @@ class Cirvel(_PluginBase):
             return host_schemas.Response(success=True, message="已刷新 Plex 配置并安排重新核验", data=self.get_status())
         if (job := self._store.retry_job_now(tid)) is not None:
             is_rel = job.kind.startswith("release_")
-            self._schedule_once(job.job_id if is_rel else _JOB_ID_CLEANUP_NOW, self._release.process_due_jobs if is_rel else self._run_pending_cleanup_now, "重试待办", 0.0)
+            self._schedule_once(
+                job.job_id if is_rel else _JOB_ID_CLEANUP_NOW,
+                self._release.process_due_jobs if is_rel else self._run_pending_cleanup_now,
+                "重试待办",
+                0.0,
+            )
             return host_schemas.Response(success=True, message="已安排立即重试", data=self.get_status())
         ok = self._transfer_refresh.retry_attention(tid)
-        return host_schemas.Response(success=ok, message="已安排立即重试" if ok else "未找到对应的待处理任务", data=self.get_status())
+        return host_schemas.Response(
+            success=ok, message="已安排立即重试" if ok else "未找到对应的待处理任务", data=self.get_status()
+        )
 
     def api_ignore_task(self, request: CleanupTaskActionRequest) -> host_schemas.Response[CirvelStatusData]:
         if self.is_clone:
@@ -645,18 +942,31 @@ class Cirvel(_PluginBase):
             ok, msg, _ = self._release.decide_small_group(raw, "keep_local")
             return host_schemas.Response(success=ok, message=msg, data=self.get_status())
         ok = self._store.ignore_job_or_attention(raw)
-        return host_schemas.Response(success=ok, message="已忽略该项" if ok else "未找到对应的待处理项", data=self.get_status())
+        return host_schemas.Response(
+            success=ok, message="已忽略该项" if ok else "未找到对应的待处理项", data=self.get_status()
+        )
 
     async def api_get_cloud_mapping_candidates(
-        self, plex_server: Optional[str] = None, plex_section_id: Optional[str] = None,
-        plex_parent: Optional[str] = None, storage: Optional[str] = None, cloud_parent: Optional[str] = None,
+        self,
+        plex_server: Optional[str] = None,
+        plex_section_id: Optional[str] = None,
+        plex_parent: Optional[str] = None,
+        storage: Optional[str] = None,
+        cloud_parent: Optional[str] = None,
     ) -> host_schemas.Response[CloudMappingCandidatesData]:
-        return await self._admin_call(lambda: self._cloud.list_candidates(
-            plex_server=plex_server, plex_section_id=plex_section_id, plex_parent=plex_parent,
-            storage=storage, cloud_parent=cloud_parent,
-        ))
+        return await self._admin_call(
+            lambda: self._cloud.list_candidates(
+                plex_server=plex_server,
+                plex_section_id=plex_section_id,
+                plex_parent=plex_parent,
+                storage=storage,
+                cloud_parent=cloud_parent,
+            )
+        )
 
-    async def api_preview_cloud_mapping(self, request: CloudMappingPreviewRequest) -> host_schemas.Response[CloudMappingPreviewData]:
+    async def api_preview_cloud_mapping(
+        self, request: CloudMappingPreviewRequest
+    ) -> host_schemas.Response[CloudMappingPreviewData]:
         return await self._admin_call(lambda: self._cloud.preview_mapping(request))
 
     async def api_release_preview(
@@ -675,7 +985,9 @@ class Cirvel(_PluginBase):
             )
         )
 
-    async def api_release_confirm(self, request: ReleaseConfirmRequest = Body(...)) -> host_schemas.Response[ReleaseLocalStatus]:
+    async def api_release_confirm(
+        self, request: ReleaseConfirmRequest = Body(...)
+    ) -> host_schemas.Response[ReleaseLocalStatus]:
         if self.is_clone:
             return host_schemas.Response(success=False, message="不支持分身操作")
         try:
@@ -688,28 +1000,40 @@ class Cirvel(_PluginBase):
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
-    async def api_release_confirm_small(self, request: ReleaseSmallDecisionRequest) -> host_schemas.Response[ReleaseLocalStatus]:
+    async def api_release_confirm_small(
+        self, request: ReleaseSmallDecisionRequest
+    ) -> host_schemas.Response[ReleaseLocalStatus]:
         if self.is_clone:
             return host_schemas.Response(success=False, message="不支持分身操作")
         ok, msg, st = await asyncio.to_thread(self._release.decide_small_group, request.group_id, request.action)
         return host_schemas.Response(success=ok, message=msg, data=st)
 
-    async def api_release_restore_kept(self, request: Optional[ReleaseRestoreKeptRequest] = Body(default=None)) -> host_schemas.Response[ReleaseLocalStatus]:
+    async def api_release_restore_kept(
+        self, request: Optional[ReleaseRestoreKeptRequest] = Body(default=None)
+    ) -> host_schemas.Response[ReleaseLocalStatus]:
         if self.is_clone:
             return host_schemas.Response(success=False, message="不支持分身操作")
         cnt, st = await asyncio.to_thread(self._release.restore_kept, request.unit_keys if request else None)
-        return host_schemas.Response(success=True, message=f"已恢复 {cnt} 项保留本地记录" if cnt else "当前没有可恢复的保留本地项", data=st)
+        return host_schemas.Response(
+            success=True, message=f"已恢复 {cnt} 项保留本地记录" if cnt else "当前没有可恢复的保留本地项", data=st
+        )
 
     def api_backfill_plexmatch(self) -> host_schemas.Response[PlexMatchBackfillSummary]:
         if not self.get_state():
-            return host_schemas.Response(success=False, message="插件未启用，无法补全 .plexmatch", data=PlexMatchBackfillSummary())
+            return host_schemas.Response(
+                success=False, message="插件未启用，无法补全 .plexmatch", data=PlexMatchBackfillSummary()
+            )
         s = self._plexmatch.backfill_from_transfer_history(configured_local_roots=self._get_directory_roots()[0])
-        return host_schemas.Response(success=True, message=f"已检查 {s.checked_dirs} 个目录，新写入 {s.written} 个、更新 {s.updated} 个", data=s)
+        return host_schemas.Response(
+            success=True, message=f"已检查 {s.checked_dirs} 个目录，新写入 {s.written} 个、更新 {s.updated} 个", data=s
+        )
 
     async def api_send_test_notification(self) -> host_schemas.Response[dict[str, str]]:
         if not self.get_state():
             return host_schemas.Response(success=False, message="插件未启用，无法发送测试通知", data={})
-        sn = self._store.get_connection("").last_server_name or (self._servers_cache[0].name if self._servers_cache else None)
+        sn = self._store.get_connection("").last_server_name or (
+            self._servers_cache[0].name if self._servers_cache else None
+        )
         try:
             title = await asyncio.to_thread(self._notifier.send_test, server_name=sn)
             return host_schemas.Response(success=True, message=f"已发送测试通知：{title}", data={"title": title})
@@ -736,9 +1060,16 @@ class Cirvel(_PluginBase):
         if not self.get_state() or not self._subscribe_backfill.enabled:
             return
         ed = event.event_data
-        sid = parse_optional_int(ed.get("subscribe_id") if isinstance(ed, Mapping) else getattr(ed, "subscribe_id", None))
+        sid = parse_optional_int(
+            ed.get("subscribe_id") if isinstance(ed, Mapping) else getattr(ed, "subscribe_id", None)
+        )
         if sid and sid > 0:
-            self._schedule_once(f"{JOB_ID_SUBSCRIBE_BACKFILL}_{sid}", lambda s=sid: self._subscribe_backfill.backfill_subscriptions([s]), "新订阅补集", 0.0)
+            self._schedule_once(
+                f"{JOB_ID_SUBSCRIBE_BACKFILL}_{sid}",
+                lambda s=sid: self._subscribe_backfill.backfill_subscriptions([s]),
+                "新订阅补集",
+                0.0,
+            )
 
     @eventmanager.register(EventType.DownloadDeleted)
     async def on_download_deleted(self, event: Event) -> None:
@@ -749,16 +1080,24 @@ class Cirvel(_PluginBase):
     async def on_history_deleted(self, event: Event) -> None:
         if not self.get_state():
             return
-        if self._host_compat.history_deleted_supported and (ex := self._delete_sync.fs_executor) is not None and (plan := self._delete_sync.plan_event(event.event_data)) is not None:
+        if (
+            self._host_compat.history_deleted_supported
+            and (ex := self._delete_sync.fs_executor) is not None
+            and (plan := self._delete_sync.plan_event(event.event_data)) is not None
+        ):
             try:
                 mkdir_res = await asyncio.get_running_loop().run_in_executor(ex, self._delete_sync.mkdir_for_plan, plan)
                 await asyncio.to_thread(self._delete_sync.record_mkdir_result, plan, mkdir_res)
             except RuntimeError:
                 pass
         sched = False
-        if self._cleanup.enabled and await asyncio.to_thread(self._cleanup.enqueue_history_source_deleted, event.event_data):
+        if self._cleanup.enabled and await asyncio.to_thread(
+            self._cleanup.enqueue_history_source_deleted, event.event_data
+        ):
             sched = True
-        if self._cloud.strm_remove_enabled and await asyncio.to_thread(self._cloud.enqueue_reverse_strm_remove, event.event_data):
+        if self._cloud.strm_remove_enabled and await asyncio.to_thread(
+            self._cloud.enqueue_reverse_strm_remove, event.event_data
+        ):
             sched = True
         if sched:
             self._schedule_once(_JOB_ID_CLEANUP_NOW, self._run_pending_cleanup_now, "执行联动清理待办", 0.0)

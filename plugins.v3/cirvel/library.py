@@ -24,7 +24,16 @@ from app.sdk.logging import logger
 from .delete_sync import MediaKind, infer_media_kind
 from .history import fetch_local_tv_tmdb_page
 from .plex_api import SUPPORTED_SECTION_TYPES, PlexApi, PlexClientError, PlexPartInfo, PlexServerEndpoint
-from .schemas import AttentionItem, PlexLibraryInfo, PlexMatchBackfillSummary, PlexMatchStatus, PlexServerStatus, SubscribeBackfillActivity, SubscribeBackfillStatus, TransferRefreshStatus
+from .schemas import (
+    AttentionItem,
+    PlexLibraryInfo,
+    PlexMatchBackfillSummary,
+    PlexMatchStatus,
+    PlexServerStatus,
+    SubscribeBackfillActivity,
+    SubscribeBackfillStatus,
+    TransferRefreshStatus,
+)
 from .store import (
     SEASON_DIR_RE,
     StateStore,
@@ -60,7 +69,11 @@ _TYPE_DIR_NAMES = frozenset({"电视剧", "剧集", "电影", "tv", "tv shows", 
 
 
 def _field_of(obj: Any, name: str, default: Any = None) -> Any:
-    return default if obj is None else (obj.get(name, default) if isinstance(obj, Mapping) else getattr(obj, name, default))
+    return (
+        default
+        if obj is None
+        else (obj.get(name, default) if isinstance(obj, Mapping) else getattr(obj, name, default))
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,7 +89,9 @@ class ParsedTransferTarget:
     category: Optional[str] = None
 
 
-def parse_transfer_complete(event_data: Any, *, directory_media_types: Sequence[tuple[str, MediaKind]] = ()) -> Optional[ParsedTransferTarget]:
+def parse_transfer_complete(
+    event_data: Any, *, directory_media_types: Sequence[tuple[str, MediaKind]] = ()
+) -> Optional[ParsedTransferTarget]:
     data = as_mapping(event_data)
     ti = data.get("transferinfo")
     if ti is None or not bool(_field_of(ti, "success", False)):
@@ -113,15 +128,22 @@ def parse_transfer_complete(event_data: Any, *, directory_media_types: Sequence[
         elif ts in {"电视剧", "show", "tv", "episode"}:
             mk = "show"
         else:
-            mk = infer_media_kind({}, mp_dir=mp_dir, target_path=target_path, directory_media_types=directory_media_types)
+            mk = infer_media_kind(
+                {}, mp_dir=mp_dir, target_path=target_path, directory_media_types=directory_media_types
+            )
     tmdb_id = parse_positive_int(_field_of(mi, "tmdb_id"))
-    if tmdb_id is None and (_field_of(mi, "media_source") == MediaSource.TMDB or str(_field_of(mi, "media_source") or "").strip().lower() == "themoviedb"):
+    if tmdb_id is None and (
+        _field_of(mi, "media_source") == MediaSource.TMDB
+        or str(_field_of(mi, "media_source") or "").strip().lower() == "themoviedb"
+    ):
         tmdb_id = parse_positive_int(_field_of(mi, "media_id"))
     year = parse_positive_int(_field_of(mi, "year"))
     raw_title = str(_field_of(mi, "title") or _field_of(mi, "title_year") or "").strip()
     title, year = split_title_year(raw_title or (path_parts(mp_dir)[-1] if path_parts(mp_dir) else mp_dir), year)
     cat = str(_field_of(mi, "category") or "").strip() or None
-    return ParsedTransferTarget(mp_dir, target_path, is_dir, (target_path,) if not is_dir else (), mk, tmdb_id, title, year, cat)
+    return ParsedTransferTarget(
+        mp_dir, target_path, is_dir, (target_path,) if not is_dir else (), mk, tmdb_id, title, year, cat
+    )
 
 
 @dataclass(slots=True)
@@ -154,16 +176,30 @@ class TransferRefresh:
     """整理后防抖局部刷新与零整库核对（最近变动单页 + find_work_items 点查）。"""
 
     def __init__(
-        self, *, plex_api: PlexApi, store: StateStore,
+        self,
+        *,
+        plex_api: PlexApi,
+        store: StateStore,
         servers_provider: Callable[[], tuple[list[PlexServerStatus], dict[str, PlexServerEndpoint]]],
         roots_provider: Callable[[], tuple[str, ...]],
         schedule_once: Callable[[str, Callable[[], Any], str, float], bool],
-        clock: Callable[[], float] = time.time, debounce_seconds: float = DEFAULT_DEBOUNCE_SECONDS,
-        max_debounce_seconds: float = DEFAULT_MAX_DEBOUNCE_SECONDS, verify_delay_seconds: float = DEFAULT_VERIFY_DELAY_SECONDS,
+        clock: Callable[[], float] = time.time,
+        debounce_seconds: float = DEFAULT_DEBOUNCE_SECONDS,
+        max_debounce_seconds: float = DEFAULT_MAX_DEBOUNCE_SECONDS,
+        verify_delay_seconds: float = DEFAULT_VERIFY_DELAY_SECONDS,
     ) -> None:
-        self._plex_api, self._store, self._servers_provider, self._roots_provider = plex_api, store, servers_provider, roots_provider
+        self._plex_api, self._store, self._servers_provider, self._roots_provider = (
+            plex_api,
+            store,
+            servers_provider,
+            roots_provider,
+        )
         self._schedule_once, self._clock = schedule_once, clock
-        self._debounce, self._max_debounce, self._verify_delay = max(0.0, float(debounce_seconds)), max(float(debounce_seconds), float(max_debounce_seconds)), max(0.0, float(verify_delay_seconds))
+        self._debounce, self._max_debounce, self._verify_delay = (
+            max(0.0, float(debounce_seconds)),
+            max(float(debounce_seconds), float(max_debounce_seconds)),
+            max(0.0, float(verify_delay_seconds)),
+        )
         self._lock, self._enabled = threading.RLock(), True
         self._refreshes: dict[str, _PendingRefresh] = {}
         self._verifies: dict[tuple[str, str, str], _PendingVerify] = {}
@@ -184,7 +220,9 @@ class TransferRefresh:
     def get_status(self) -> TransferRefreshStatus:
         with self._lock:
             cnt = len(self._refreshes) + len(self._verifies)
-        return TransferRefreshStatus(enabled=self.enabled, pending_count=cnt, attention_items=self._store.list_attention(prefix="refresh_"))
+        return TransferRefreshStatus(
+            enabled=self.enabled, pending_count=cnt, attention_items=self._store.list_attention(prefix="refresh_")
+        )
 
     def enqueue_target(self, target: Optional[ParsedTransferTarget]) -> bool:
         if not self.enabled or target is None:
@@ -192,7 +230,16 @@ class TransferRefresh:
         now = float(self._clock())
         with self._lock:
             if (ex := self._refreshes.get(target.mp_dir)) is None:
-                self._refreshes[target.mp_dir] = _PendingRefresh(target.mp_dir, target.media_kind, target.title, set(target.mp_files), now, now + self._debounce, target.year, target.tmdb_id)
+                self._refreshes[target.mp_dir] = _PendingRefresh(
+                    target.mp_dir,
+                    target.media_kind,
+                    target.title,
+                    set(target.mp_files),
+                    now,
+                    now + self._debounce,
+                    target.year,
+                    target.tmdb_id,
+                )
             else:
                 ex.mp_files.update(target.mp_files)
                 ex.media_kind, ex.tmdb_id = ex.media_kind or target.media_kind, ex.tmdb_id or target.tmdb_id
@@ -202,7 +249,12 @@ class TransferRefresh:
         return True
 
     def retry_attention(self, item_id: str) -> bool:
-        if not self.enabled or (att := self._store.get_attention(item_id)) is None or not (loc := normalize_posix_path(att.location or "")) or loc == "/":
+        if (
+            not self.enabled
+            or (att := self._store.get_attention(item_id)) is None
+            or not (loc := normalize_posix_path(att.location or ""))
+            or loc == "/"
+        ):
             return False
         now = float(self._clock())
         with self._lock:
@@ -211,11 +263,25 @@ class TransferRefresh:
         self._schedule_once(JOB_ID_REFRESH_DUE, self.process_due_refreshes, "重新刷新 Plex", 0.0)
         return True
 
-    def _resolve_targets(self, entry: _PendingRefresh, srv: PlexServerStatus, ep: PlexServerEndpoint, roots: Sequence[str]) -> list[tuple[PlexLibraryInfo, str]]:
-        cands = [l for l in srv.libraries if l.type in SUPPORTED_SECTION_TYPES and (entry.media_kind is None or l.type == entry.media_kind) and l.locations]
-        if direct := [(l, entry.mp_dir) for l in cands if any(is_relative_to(entry.mp_dir, loc) for loc in l.locations)]:
+    def _resolve_targets(
+        self, entry: _PendingRefresh, srv: PlexServerStatus, ep: PlexServerEndpoint, roots: Sequence[str]
+    ) -> list[tuple[PlexLibraryInfo, str]]:
+        cands = [
+            l
+            for l in srv.libraries
+            if l.type in SUPPORTED_SECTION_TYPES
+            and (entry.media_kind is None or l.type == entry.media_kind)
+            and l.locations
+        ]
+        if direct := [
+            (l, entry.mp_dir) for l in cands if any(is_relative_to(entry.mp_dir, loc) for loc in l.locations)
+        ]:
             return direct
-        mp_root = max((r for r in roots if is_relative_to(entry.mp_dir, r)), key=lambda r: len(path_parts(r)), default=parent_dir(entry.mp_dir))
+        mp_root = max(
+            (r for r in roots if is_relative_to(entry.mp_dir, r)),
+            key=lambda r: len(path_parts(r)),
+            default=parent_dir(entry.mp_dir),
+        )
         rt_tail = fold_parts(path_parts(mp_root))[-1:] if mp_root else ()
         scored = []
         for lib in cands:
@@ -224,7 +290,9 @@ class TransferRefresh:
             except PlexClientError:
                 recent = []
             for loc in lib.locations:
-                sc = int(bool(rt_tail) and fold_parts(path_parts(loc))[-1:] == rt_tail) + int(any(not p.is_strm and is_relative_to(p.part_file, loc, strict=True) for p in recent))
+                sc = int(bool(rt_tail) and fold_parts(path_parts(loc))[-1:] == rt_tail) + int(
+                    any(not p.is_strm and is_relative_to(p.part_file, loc, strict=True) for p in recent)
+                )
                 if sc > 0 and mp_root:
                     rel = PurePosixPath(entry.mp_dir).relative_to(PurePosixPath(mp_root)).as_posix()
                     scored.append((sc, lib, normalize_posix_path(loc if rel in {"", "."} else f"{loc}/{rel}")))
@@ -247,22 +315,34 @@ class TransferRefresh:
             return
         servers, endpoints = self._servers_provider()
         roots = self._roots_provider()
-        synced = [s for s in servers if s.libraries_synced_at is not None and s.libraries_error is None and s.name in endpoints]
+        synced = [
+            s
+            for s in servers
+            if s.libraries_synced_at is not None and s.libraries_error is None and s.name in endpoints
+        ]
         sched_verify = False
         for entry in due:
-            t_root = max((r for r in roots if is_relative_to(entry.mp_dir, r)), key=lambda r: len(path_parts(r)), default=parent_dir(entry.mp_dir) or entry.mp_dir)
-            targets = [(s, l, pd) for s in synced for l, pd in self._resolve_targets(entry, s, endpoints[s.name], roots)]
+            t_root = max(
+                (r for r in roots if is_relative_to(entry.mp_dir, r)),
+                key=lambda r: len(path_parts(r)),
+                default=parent_dir(entry.mp_dir) or entry.mp_dir,
+            )
+            targets = [
+                (s, l, pd) for s in synced for l, pd in self._resolve_targets(entry, s, endpoints[s.name], roots)
+            ]
             if not targets:
                 if not self._store.is_root_ignored(t_root):
                     self._unmatched_dir[t_root] = entry.mp_dir
-                    self._store.add_attention(AttentionItem(
-                        item_id=f"refresh_unmatched:{t_root}",
-                        title=PurePosixPath(t_root).name or t_root,
-                        reason=f"目标目录「{t_root}」未对应任何 Plex 媒体库，未触发整库扫描，若非 Plex 使用可直接忽略",
-                        location=t_root,
-                        retryable=True,
-                        created_at=now,
-                    ))
+                    self._store.add_attention(
+                        AttentionItem(
+                            item_id=f"refresh_unmatched:{t_root}",
+                            title=PurePosixPath(t_root).name or t_root,
+                            reason=f"目标目录「{t_root}」未对应任何 Plex 媒体库，未触发整库扫描，若非 Plex 使用可直接忽略",
+                            location=t_root,
+                            retryable=True,
+                            created_at=now,
+                        )
+                    )
                 continue
             self._store.clear_ignored_root(t_root)
             self._store.clear_attention(f"refresh_unmatched:{t_root}")
@@ -271,15 +351,23 @@ class TransferRefresh:
                 try:
                     self._plex_api.refresh_section_path(endpoints[srv.name], lib.id, pdir)
                 except PlexClientError as exc:
-                    self._store.add_attention(AttentionItem(
-                        item_id=att_id, title=entry.title, year=entry.year,
-                        reason=f"通知 Plex「{srv.name}」局部扫描失败（{exc}）",
-                        location=entry.mp_dir, retryable=True, created_at=now,
-                    ))
+                    self._store.add_attention(
+                        AttentionItem(
+                            item_id=att_id,
+                            title=entry.title,
+                            year=entry.year,
+                            reason=f"通知 Plex「{srv.name}」局部扫描失败（{exc}）",
+                            location=entry.mp_dir,
+                            retryable=True,
+                            created_at=now,
+                        )
+                    )
                     continue
                 self._store.clear_attention(att_id)
                 pairs = {
-                    f: normalize_posix_path(f"{pdir}/{PurePosixPath(f).relative_to(PurePosixPath(entry.mp_dir)).as_posix()}")
+                    f: normalize_posix_path(
+                        f"{pdir}/{PurePosixPath(f).relative_to(PurePosixPath(entry.mp_dir)).as_posix()}"
+                    )
                     for f in sorted(entry.mp_files)
                     if is_relative_to(f, entry.mp_dir, strict=True)
                 }
@@ -287,8 +375,16 @@ class TransferRefresh:
                 with self._lock:
                     if (ev := self._verifies.get(vkey)) is None:
                         self._verifies[vkey] = _PendingVerify(
-                            srv.name, lib.id, lib.type, entry.mp_dir, pdir, entry.title,
-                            pairs, now + self._verify_delay, entry.year, entry.tmdb_id,
+                            srv.name,
+                            lib.id,
+                            lib.type,
+                            entry.mp_dir,
+                            pdir,
+                            entry.title,
+                            pairs,
+                            now + self._verify_delay,
+                            entry.year,
+                            entry.tmdb_id,
                         )
                     else:
                         ev.file_pairs.update(pairs)
@@ -321,13 +417,21 @@ class TransferRefresh:
             if ep is None or srv is None:
                 continue
             try:
-                recent, _ = self._plex_api.fetch_section_recent_parts(ep, item.section_id, item.section_type, limit=RECENT_PAGE_LIMIT)
+                recent, _ = self._plex_api.fetch_section_recent_parts(
+                    ep, item.section_id, item.section_type, limit=RECENT_PAGE_LIMIT
+                )
             except PlexClientError as exc:
-                self._store.add_attention(AttentionItem(
-                    item_id=f"refresh_missing:{item.server_name}:{item.mp_dir}", title=item.title, year=item.year,
-                    reason=f"无法向 Plex「{item.server_name}」核对入库结果（{exc}）",
-                    location=item.mp_dir, retryable=True, created_at=now,
-                ))
+                self._store.add_attention(
+                    AttentionItem(
+                        item_id=f"refresh_missing:{item.server_name}:{item.mp_dir}",
+                        title=item.title,
+                        year=item.year,
+                        reason=f"无法向 Plex「{item.server_name}」核对入库结果（{exc}）",
+                        location=item.mp_dir,
+                        retryable=True,
+                        created_at=now,
+                    )
+                )
                 continue
             if self._is_verified(item, recent):
                 self._store.clear_attention(f"refresh_missing:{item.server_name}:{item.mp_dir}")
@@ -344,8 +448,11 @@ class TransferRefresh:
             point_parts: list[PlexPartInfo] = []
             try:
                 found = self._plex_api.find_work_items(
-                    ep, srv, media_type="show" if item.section_type == "show" else "movie",
-                    title=item.title, year=item.year,
+                    ep,
+                    srv,
+                    media_type="show" if item.section_type == "show" else "movie",
+                    title=item.title,
+                    year=item.year,
                     media_source=MediaSource.TMDB.value if item.tmdb_id else None,
                     media_id=str(item.tmdb_id) if item.tmdb_id else None,
                     section_ids=[item.section_id],
@@ -356,13 +463,24 @@ class TransferRefresh:
             if self._is_verified(item, point_parts):
                 self._store.clear_attention(f"refresh_missing:{item.server_name}:{item.mp_dir}")
             else:
-                self._store.add_attention(AttentionItem(
-                    item_id=f"refresh_missing:{item.server_name}:{item.mp_dir}", title=item.title, year=item.year,
-                    reason=f"已通知 Plex「{item.server_name}」局部扫描，但未在媒体库看到新片入库，请核对「{item.mp_dir}」",
-                    location=item.mp_dir, retryable=True, created_at=now,
-                ))
+                self._store.add_attention(
+                    AttentionItem(
+                        item_id=f"refresh_missing:{item.server_name}:{item.mp_dir}",
+                        title=item.title,
+                        year=item.year,
+                        reason=f"已通知 Plex「{item.server_name}」局部扫描，但未在媒体库看到新片入库，请核对「{item.mp_dir}」",
+                        location=item.mp_dir,
+                        retryable=True,
+                        created_at=now,
+                    )
+                )
         if deferred or nxt is not None:
-            self._schedule_once(JOB_ID_VERIFY_DUE, self.process_due_verifies, "核对 Plex 入库结果", self._verify_delay if deferred else (nxt or self._verify_delay))
+            self._schedule_once(
+                JOB_ID_VERIFY_DUE,
+                self.process_due_verifies,
+                "核对 Plex 入库结果",
+                self._verify_delay if deferred else (nxt or self._verify_delay),
+            )
 
     @staticmethod
     def _is_verified(item: _PendingVerify, parts: Sequence[PlexPartInfo]) -> bool:
@@ -376,9 +494,13 @@ class SubscribeBackfill:
     """将 Plex 已有剧集补进 MoviePilot 订阅（点查，无全库翻页）。"""
 
     def __init__(
-        self, *, plex_api: PlexApi, store: StateStore,
+        self,
+        *,
+        plex_api: PlexApi,
+        store: StateStore,
         servers_provider: Callable[[], tuple[list[PlexServerStatus], dict[str, PlexServerEndpoint]]],
-        subscribe_chain_factory: Callable[[], Any] = SubscribeChain, clock: Callable[[], float] = time.time,
+        subscribe_chain_factory: Callable[[], Any] = SubscribeChain,
+        clock: Callable[[], float] = time.time,
     ) -> None:
         self._plex_api = plex_api
         self._store = store
@@ -402,16 +524,33 @@ class SubscribeBackfill:
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"Cirvel 补订阅「{sub.name}」失败：{exc}")
             return False
-        if isinstance(res, Mapping) and (acc := sorted({int(e) for e in (res.get("accepted") or ()) if isinstance(e, int) and not isinstance(e, bool) and e > 0})):
+        if isinstance(res, Mapping) and (
+            acc := sorted(
+                {
+                    int(e)
+                    for e in (res.get("accepted") or ())
+                    if isinstance(e, int) and not isinstance(e, bool) and e > 0
+                }
+            )
+        ):
             now = float(self._clock())
-            name, year = split_title_year(str(sub.name or "").strip() or f"订阅 #{sub.id}", parse_positive_int(sub.year))
+            name, year = split_title_year(
+                str(sub.name or "").strip() or f"订阅 #{sub.id}", parse_positive_int(sub.year)
+            )
             lbl = format_season_label(sub.season)
-            self._store.add_subscribe_activity(SubscribeBackfillActivity(
-                activity_id=f"sub:{sub.id}:{int(now * 1000)}", subscribe_id=int(sub.id),
-                title=f"{name} · {lbl}" if lbl else name, year=year,
-                poster=str(sub.poster or "").strip() or None, season=sub.season,
-                episodes=acc, summary=format_episode_ranges(acc), completed_at=now,
-            ))
+            self._store.add_subscribe_activity(
+                SubscribeBackfillActivity(
+                    activity_id=f"sub:{sub.id}:{int(now * 1000)}",
+                    subscribe_id=int(sub.id),
+                    title=f"{name} · {lbl}" if lbl else name,
+                    year=year,
+                    poster=str(sub.poster or "").strip() or None,
+                    season=sub.season,
+                    episodes=acc,
+                    summary=format_episode_ranges(acc),
+                    completed_at=now,
+                )
+            )
         return True
 
     def handle_library_new(self, payload: Mapping[str, Any]) -> bool:
@@ -443,7 +582,12 @@ class SubscribeBackfill:
                 (src == MediaSource.TMDB and tmdb_id and mid.isdigit() and tmdb_id == int(mid))
                 or (src == MediaSource.IMDb and imdb_id and imdb_id.casefold() == mid.casefold())
                 or (src == MediaSource.TVDB and tvdb_id and tvdb_id == mid)
-                or (bool(title) and fold_name(str(sub.name or "").strip()) == fold_name(title) and year and parse_positive_int(sub.year) == year)
+                or (
+                    bool(title)
+                    and fold_name(str(sub.name or "").strip()) == fold_name(title)
+                    and year
+                    and parse_positive_int(sub.year) == year
+                )
             )
             if matched:
                 self._apply_backfill(chain, sub, eps)
@@ -454,12 +598,23 @@ class SubscribeBackfill:
         if not self.enabled:
             return False
         servers, endpoints = self._servers_provider()
-        synced = [s for s in servers if s.libraries_synced_at is not None and s.libraries_error is None and s.name in endpoints and any(l.type == "show" for l in s.libraries)]
+        synced = [
+            s
+            for s in servers
+            if s.libraries_synced_at is not None
+            and s.libraries_error is None
+            and s.name in endpoints
+            and any(l.type == "show" for l in s.libraries)
+        ]
         if not synced:
             return False
         chain = self._chain_factory()
         try:
-            subs = [chain.subscription_repository.get(sid) for sid in subscribe_ids] if subscribe_ids is not None else list(chain.subscription_repository.list() or ())
+            subs = (
+                [chain.subscription_repository.get(sid) for sid in subscribe_ids]
+                if subscribe_ids is not None
+                else list(chain.subscription_repository.list() or ())
+            )
         except Exception:  # noqa: BLE001
             return False
         all_ok = True
@@ -468,13 +623,23 @@ class SubscribeBackfill:
             found_eps: set[int] = set()
             for srv in synced:
                 try:
-                    msrc = str(sub.media_source.value if hasattr(sub.media_source, "value") else (sub.media_source or "")) or None
-                    items = self._plex_api.find_work_items(
-                        endpoints[srv.name], srv, media_type="show",
-                        title=str(sub.name or "").strip() or None, year=parse_positive_int(sub.year),
-                        media_source=msrc, media_id=str(sub.media_id or "").strip() or None, season=target_s,
+                    msrc = (
+                        str(sub.media_source.value if hasattr(sub.media_source, "value") else (sub.media_source or ""))
+                        or None
                     )
-                    found_eps.update(it.episode for it in items if it.season == target_s and it.episode and it.episode > 0)
+                    items = self._plex_api.find_work_items(
+                        endpoints[srv.name],
+                        srv,
+                        media_type="show",
+                        title=str(sub.name or "").strip() or None,
+                        year=parse_positive_int(sub.year),
+                        media_source=msrc,
+                        media_id=str(sub.media_id or "").strip() or None,
+                        season=target_s,
+                    )
+                    found_eps.update(
+                        it.episode for it in items if it.season == target_s and it.episode and it.episode > 0
+                    )
                 except PlexClientError:
                     all_ok = False
             if found_eps and not self._apply_backfill(chain, sub, sorted(found_eps)):
@@ -500,7 +665,13 @@ def classify_plexmatch_content(content: str) -> tuple[Literal["managed", "single
     return "user_content", None
 
 
-def resolve_show_root(target_path: str, *, is_dir_target: bool = False, configured_local_roots: Sequence[str] = (), category: Optional[str] = None) -> Optional[str]:
+def resolve_show_root(
+    target_path: str,
+    *,
+    is_dir_target: bool = False,
+    configured_local_roots: Sequence[str] = (),
+    category: Optional[str] = None,
+) -> Optional[str]:
     norm = normalize_posix_path(target_path)
     parent = norm if is_dir_target else parent_dir(norm)
     if not parent or parent == "/":
@@ -508,17 +679,27 @@ def resolve_show_root(target_path: str, *, is_dir_target: bool = False, configur
     cand = parent
     if SEASON_DIR_RE.match(PurePosixPath(parent).name) and (a := parent_dir(parent)) and a != "/":
         cand = a
-    elif (a := parent_dir(parent)) and a != "/" and SEASON_DIR_RE.match(PurePosixPath(a).name) and (a2 := parent_dir(a)) and a2 != "/":
+    elif (
+        (a := parent_dir(parent))
+        and a != "/"
+        and SEASON_DIR_RE.match(PurePosixPath(a).name)
+        and (a2 := parent_dir(a))
+        and a2 != "/"
+    ):
         cand = a2
     try:
-        if (cr := DirectoryHelper().get_media_cleanup_root(FileURI(storage="local", path=norm))) is not None and is_relative_to(normalize_posix_path(str(cr)), cand):
+        if (
+            cr := DirectoryHelper().get_media_cleanup_root(FileURI(storage="local", path=norm))
+        ) is not None and is_relative_to(normalize_posix_path(str(cr)), cand):
             return None
     except Exception:  # noqa: BLE001
         pass
     if any((nr := normalize_posix_path(r)) and is_relative_to(nr, cand) for r in configured_local_roots):
         return None
     leaf = fold_name(PurePosixPath(cand).name.strip())
-    if leaf in _TYPE_DIR_NAMES or (category and leaf in {fold_name(s.strip()) for s in str(category).replace("\\", "/").split("/") if s.strip()}):
+    if leaf in _TYPE_DIR_NAMES or (
+        category and leaf in {fold_name(s.strip()) for s in str(category).replace("\\", "/").split("/") if s.strip()}
+    ):
         return None
     return cand
 
@@ -540,13 +721,23 @@ class PlexMatch:
         if key not in self._reported:
             self._reported.add(key)
             name, year = split_title_year(PurePosixPath(root).name)
-            self._store.add_attention(AttentionItem(
-                item_id=key, title=f"{name}（.plexmatch）", year=year,
-                reason="媒体库所在存储为只读，无法写入 .plexmatch" if exc.errno == errno.EROFS else "没有目录写入权限，无法写入 .plexmatch",
-                location=root, retryable=False, created_at=float(self._clock()),
-            ))
+            self._store.add_attention(
+                AttentionItem(
+                    item_id=key,
+                    title=f"{name}（.plexmatch）",
+                    year=year,
+                    reason="媒体库所在存储为只读，无法写入 .plexmatch"
+                    if exc.errno == errno.EROFS
+                    else "没有目录写入权限，无法写入 .plexmatch",
+                    location=root,
+                    retryable=False,
+                    created_at=float(self._clock()),
+                )
+            )
 
-    def ensure_plexmatch(self, show_root: str, tmdb_id: int) -> Literal["written", "updated", "unchanged", "skipped_user_content", "skipped_missing_dir", "failed"]:
+    def ensure_plexmatch(
+        self, show_root: str, tmdb_id: int
+    ) -> Literal["written", "updated", "unchanged", "skipped_user_content", "skipped_missing_dir", "failed"]:
         norm = normalize_posix_path(show_root)
         if not norm or not os.path.isdir(norm):
             return "skipped_missing_dir"
@@ -586,10 +777,23 @@ class PlexMatch:
         self._store.clear_attention(f"plexmatch_perm:{norm}", f"plexmatch_ro:{norm}")
         return "updated" if existed else "written"
 
-    def handle_transfer_target(self, target: Optional[ParsedTransferTarget], *, configured_local_roots: Sequence[str] = ()) -> Optional[str]:
-        if not self.enabled or target is None or target.media_kind != "show" or target.tmdb_id is None or not os.path.lexists(target.target_path):
+    def handle_transfer_target(
+        self, target: Optional[ParsedTransferTarget], *, configured_local_roots: Sequence[str] = ()
+    ) -> Optional[str]:
+        if (
+            not self.enabled
+            or target is None
+            or target.media_kind != "show"
+            or target.tmdb_id is None
+            or not os.path.lexists(target.target_path)
+        ):
             return None
-        root = resolve_show_root(target.target_path, is_dir_target=target.is_dir, configured_local_roots=configured_local_roots, category=target.category)
+        root = resolve_show_root(
+            target.target_path,
+            is_dir_target=target.is_dir,
+            configured_local_roots=configured_local_roots,
+            category=target.category,
+        )
         return self.ensure_plexmatch(root, target.tmdb_id) if root else None
 
     def backfill_from_transfer_history(self, *, configured_local_roots: Sequence[str] = ()) -> PlexMatchBackfillSummary:
@@ -597,14 +801,20 @@ class PlexMatch:
         while rows := fetch_local_tv_tmdb_page(after_id=after_id, limit=500):
             for rec in rows:
                 after_id = rec.id
-                if (tid := parse_positive_int(rec.media_id)) is None or not (dest := normalize_posix_path(str(rec.dest or ""))):
+                if (tid := parse_positive_int(rec.media_id)) is None or not (
+                    dest := normalize_posix_path(str(rec.dest or ""))
+                ):
                     continue
                 summary.scanned_records += 1
-                is_dir = (isinstance(rec.dest_fileitem, Mapping) and rec.dest_fileitem.get("type") == "dir") or str(rec.dest or "").strip().endswith("/")
+                is_dir = (isinstance(rec.dest_fileitem, Mapping) and rec.dest_fileitem.get("type") == "dir") or str(
+                    rec.dest or ""
+                ).strip().endswith("/")
                 latest[dest] = (tid, rec.category, is_dir)
         by_root: dict[str, set[int]] = {}
         for dest, (tid, cat, is_dir) in latest.items():
-            if root := resolve_show_root(dest, is_dir_target=is_dir, configured_local_roots=configured_local_roots, category=cat):
+            if root := resolve_show_root(
+                dest, is_dir_target=is_dir, configured_local_roots=configured_local_roots, category=cat
+            ):
                 by_root.setdefault(root, set()).add(tid)
         exts = host_video_extensions()
         for root, tids in by_root.items():

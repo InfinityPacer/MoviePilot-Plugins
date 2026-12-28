@@ -317,16 +317,16 @@ class ReleaseLocal:
         hashes: set[str] = set()
         for job in self._store.list_jobs(kinds=frozenset({"release_phase2"})):
             payload = job.payload
-            for s in (payload.get("files") or ()):
+            for s in payload.get("files") or ():
                 if isinstance(s, Mapping):
                     if (hid := parse_optional_int(s.get("history_id"))) is not None:
                         hids.add(hid)
                     if dh := str(s.get("download_hash") or "").strip().lower():
                         hashes.add(dh)
-            for raw_hid in (payload.get("extra_history_ids") or ()):
+            for raw_hid in payload.get("extra_history_ids") or ():
                 if (hid := parse_optional_int(raw_hid)) is not None:
                     hids.add(hid)
-            for raw_h in (payload.get("torrent_hashes") or ()):
+            for raw_h in payload.get("torrent_hashes") or ():
                 if dh := str(raw_h or "").strip().lower():
                     hashes.add(dh)
         return hids, hashes
@@ -575,6 +575,7 @@ class ReleaseLocal:
             return False, "未找到对应的待确认项", self.get_status()
         item = ReleaseSmallConfirmItem.model_validate(raw)
         if action == "keep_local":
+
             def _keep(s: dict[str, Any]) -> None:
                 s["small_confirms"].pop(gid, None)
                 if item.unit_key and item.unit_key not in s["kept_unit_keys"]:
@@ -597,7 +598,7 @@ class ReleaseLocal:
         if total_now > item.local_size:
             return False, "本地文件体积已变大，已取消释放", self.get_status()
         for f in item.files:
-            for cs in (f.get("checked_strms") or [f]):
+            for cs in f.get("checked_strms") or [f]:
                 res = self._plex_api.check_strm(
                     ep,
                     strm_part_id=int(cs["strm_part_id"]),
@@ -749,9 +750,7 @@ class ReleaseLocal:
                     visited_torrents.add(tkey)
                     continue
 
-                video_grecs = dedup_latest_by_dest(
-                    [r for r in raw_grecs if is_video_path(str(r.dest or ""), vexts)]
-                )
+                video_grecs = dedup_latest_by_dest([r for r in raw_grecs if is_video_path(str(r.dest or ""), vexts)])
                 aux_hids = [
                     r.id
                     for r in raw_grecs
@@ -1341,9 +1340,7 @@ class ReleaseLocal:
         if (ep := self._servers_provider()[1].get(it.server_name)) is None:
             return
         t_hashes = list(
-            dict.fromkeys(
-                dh for f in it.files if (dh := str(f.get("download_hash") or "").strip().lower())
-            )
+            dict.fromkeys(dh for f in it.files if (dh := str(f.get("download_hash") or "").strip().lower()))
         )
         self._phase1_unlink(
             gid=it.group_id,
@@ -1522,7 +1519,9 @@ class ReleaseLocal:
                         }
                     )
                 )
-                self._schedule_once(job_id, lambda x=job_id: self.process_phase2_job(x), f"释放本地收尾：{job.title}", 15.0)
+                self._schedule_once(
+                    job_id, lambda x=job_id: self.process_phase2_job(x), f"释放本地收尾：{job.title}", 15.0
+                )
                 return False
 
             for s in specs:
@@ -1533,7 +1532,7 @@ class ReleaseLocal:
                         str(s["section_type"]),
                         [str(s["rating_key"])],
                     )
-                    for cs in (s.get("checked_strms") or [s]):
+                    for cs in s.get("checked_strms") or [s]:
                         smap = self._plex_api.fetch_items_by_keys(
                             ep,
                             str(cs["strm_section_id"]),
