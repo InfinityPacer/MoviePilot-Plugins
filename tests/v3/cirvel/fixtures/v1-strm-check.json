@@ -1,0 +1,198 @@
+{
+  "schema": 1,
+  "description": "Cirvel 对外只读接口 POST /cirvel/api/v1/strm/check 跨仓同源契约样例（与 Cirvel fixtures/external-api/v1-strm-check.json 与 contract.md 3.3 保持一致）。",
+  "route": {
+    "method": "POST",
+    "path": "/cirvel/api/v1/strm/check",
+    "auth_header": "X-Plex-Token",
+    "response_headers": {
+      "Cache-Control": "no-store"
+    },
+    "max_body_bytes": 4096,
+    "timeouts_seconds": {
+      "runtime_budget": 30,
+      "proxy": 35,
+      "plugin": 40
+    }
+  },
+  "requests": {
+    "scheduled": {
+      "strm_part_id": 456,
+      "local_part_id": 123,
+      "trigger": "scheduled"
+    },
+    "manual": {
+      "strm_part_id": 456,
+      "local_part_id": 123,
+      "trigger": "manual"
+    },
+    "invalid_missing_local_part_id": {
+      "strm_part_id": 456
+    },
+    "invalid_same_part_id": {
+      "strm_part_id": 123,
+      "local_part_id": 123
+    }
+  },
+  "responses": {
+    "usable": {
+      "status": 200,
+      "body": {
+        "status": "usable",
+        "size": 4831838208
+      }
+    },
+    "unavailable_missing": {
+      "status": 200,
+      "body": {
+        "status": "unavailable",
+        "reason": "missing"
+      }
+    },
+    "unavailable_strm_invalid": {
+      "status": 200,
+      "body": {
+        "status": "unavailable",
+        "reason": "strm_invalid"
+      }
+    },
+    "unavailable_empty_resource": {
+      "status": 200,
+      "body": {
+        "status": "unavailable",
+        "reason": "empty_resource"
+      }
+    },
+    "unsafe_local_on_remote_mount": {
+      "status": 200,
+      "body": {
+        "status": "unsafe",
+        "reason": "local_on_remote_mount"
+      }
+    },
+    "unsafe_plex_local_part": {
+      "status": 200,
+      "body": {
+        "status": "unsafe",
+        "reason": "plex_local_part"
+      }
+    },
+    "unsafe_same_disk": {
+      "status": 200,
+      "body": {
+        "status": "unsafe",
+        "reason": "same_disk"
+      }
+    },
+    "unknown_timeout": {
+      "status": 200,
+      "body": {
+        "status": "unknown",
+        "reason": "timeout"
+      }
+    },
+    "bad_request_invalid": {
+      "status": 400,
+      "body": {
+        "error": "invalid_request",
+        "message": "strm_part_id 与 local_part_id 必须为不同的正整数"
+      }
+    },
+    "bad_request_mismatch": {
+      "status": 400,
+      "body": {
+        "error": "part_kind_mismatch",
+        "message": "两个版本不属于同一部作品或类型不匹配"
+      }
+    },
+    "unauthorized_admin_required": {
+      "status": 401,
+      "body": {
+        "error": "admin_required",
+        "message": "MoviePilot 里的 Plex 令牌不是服务器管理员令牌"
+      }
+    },
+    "forbidden_unclaimed": {
+      "status": 403,
+      "body": {
+        "error": "unclaimed",
+        "message": "Plex 服务器尚未完成认领"
+      }
+    },
+    "not_found_part": {
+      "status": 404,
+      "body": {
+        "error": "part_not_found",
+        "message": "未找到对应的媒体文件记录"
+      }
+    },
+    "method_not_allowed": {
+      "status": 405,
+      "body": {
+        "error": "method_not_allowed",
+        "message": "仅支持 POST 请求"
+      }
+    },
+    "body_too_large": {
+      "status": 413,
+      "body": {
+        "error": "body_too_large",
+        "message": "请求体超过大小限制"
+      }
+    },
+    "rate_limited": {
+      "status": 429,
+      "headers": {
+        "Retry-After": "120"
+      },
+      "body": {
+        "error": "rate_limited",
+        "message": "本小时网盘检查额度已用完"
+      }
+    },
+    "host_paused": {
+      "status": 429,
+      "headers": {
+        "Retry-After": "300"
+      },
+      "body": {
+        "error": "host_paused",
+        "message": "目标主机已暂停访问"
+      }
+    },
+    "queue_busy": {
+      "status": 429,
+      "headers": {
+        "Retry-After": "15"
+      },
+      "body": {
+        "error": "queue_busy",
+        "message": "检查队列繁忙，请稍后再试"
+      }
+    },
+    "quiet_hours": {
+      "status": 429,
+      "headers": {
+        "Retry-After": "1800"
+      },
+      "body": {
+        "error": "quiet_hours",
+        "message": "当前不在静默分析维护时段"
+      }
+    },
+    "plex_db_unavailable": {
+      "status": 503,
+      "body": {
+        "error": "plex_db_unavailable",
+        "message": "暂时无法读取 Plex 数据库"
+      }
+    },
+    "upstream_timeout": {
+      "status": 504,
+      "body": {
+        "error": "upstream_timeout",
+        "message": "检查网盘超时"
+      }
+    }
+  }
+}

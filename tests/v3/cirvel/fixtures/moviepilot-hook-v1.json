@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "description": "Cirvel 与 MoviePilot 插件（Cirvel）之间的状态查询、Plex 格式 Webhook 推送与释放本地共享样例，双仓测试共用。",
+  "description": "Cirvel 与 MoviePilot 插件（Cirvel）之间的状态查询与 Plex 格式 Webhook 推送共享样例，双仓测试共用。",
   "header": "X-Cirvel-Key",
   "auth": {
     "missing_or_empty_key_status": 401,
@@ -23,9 +23,11 @@
           "features": {
             "linked_cleanup": true,
             "cloud_delete": false,
+            "cloud_strm_remove": false,
             "release_local": false,
             "ingest_notify": false,
             "play_notify": false,
+            "delete_notify": false,
             "alert_notify": false
           }
         }
@@ -38,9 +40,11 @@
           "features": {
             "linked_cleanup": false,
             "cloud_delete": false,
+            "cloud_strm_remove": false,
             "release_local": false,
             "ingest_notify": false,
             "play_notify": false,
+            "delete_notify": false,
             "alert_notify": false
           }
         }
@@ -55,11 +59,18 @@
       },
       "unauthorized": {
         "status": 401,
-        "cases": ["empty_key", "missing_header", "wrong_key"]
+        "cases": [
+          "empty_key",
+          "missing_header",
+          "wrong_key"
+        ]
       },
       "plugin_not_installed": {
         "status": 404,
-        "cases": ["not_installed", "disabled"]
+        "cases": [
+          "not_installed",
+          "disabled"
+        ]
       }
     }
   },
@@ -88,10 +99,29 @@
       "temporary_unavailable": 503
     },
     "status_handling": {
-      "delivered": [200, 204],
-      "rotate_item_backoff": [500],
-      "pause_queue_backoff": [301, 302, 401, 403, 404, 405, 429, 502, 503, 504],
-      "drop_item": [400, 422]
+      "delivered": [
+        200,
+        204
+      ],
+      "rotate_item_backoff": [
+        500
+      ],
+      "pause_queue_backoff": [
+        301,
+        302,
+        401,
+        403,
+        404,
+        405,
+        429,
+        502,
+        503,
+        504
+      ],
+      "drop_item": [
+        400,
+        422
+      ]
     },
     "samples": {
       "media_deleted_movie": {
@@ -108,8 +138,12 @@
           "title": "Interstellar",
           "year": 2014,
           "Guid": [
-            { "id": "imdb://tt0816692" },
-            { "id": "tmdb://157336" }
+            {
+              "id": "imdb://tt0816692"
+            },
+            {
+              "id": "tmdb://157336"
+            }
           ]
         },
         "Extra": {
@@ -123,7 +157,10 @@
             "year": 2014,
             "season": null,
             "episode": null,
-            "guids": ["imdb://tt0816692", "tmdb://157336"],
+            "guids": [
+              "imdb://tt0816692",
+              "tmdb://157336"
+            ],
             "library_id": "1"
           },
           "deleted_parts": [
@@ -159,8 +196,12 @@
           "index": 1,
           "year": 2005,
           "Guid": [
-            { "id": "tmdb://2316" },
-            { "id": "tvdb://73244" }
+            {
+              "id": "tmdb://2316"
+            },
+            {
+              "id": "tvdb://73244"
+            }
           ]
         },
         "Extra": {
@@ -174,7 +215,10 @@
             "year": 2005,
             "season": 1,
             "episode": 1,
-            "guids": ["tmdb://2316", "tvdb://73244"],
+            "guids": [
+              "tmdb://2316",
+              "tvdb://73244"
+            ],
             "library_id": "2"
           },
           "deleted_parts": [
@@ -239,8 +283,12 @@
           "year": 2014,
           "summary": "近未来的地球已不适合耕种，前宇航员穿越虫洞为人类寻找新家园。",
           "Guid": [
-            { "id": "imdb://tt0816692" },
-            { "id": "tmdb://157336" }
+            {
+              "id": "imdb://tt0816692"
+            },
+            {
+              "id": "tmdb://157336"
+            }
           ]
         },
         "Extra": {
@@ -249,16 +297,27 @@
           "kind": "movie",
           "library_id": "1",
           "library_name": "电影",
-          "guids": ["imdb://tt0816692", "tmdb://157336"],
+          "guids": [
+            "imdb://tt0816692",
+            "tmdb://157336"
+          ],
           "quality": "4K · DV · HEVC",
-          "audio": ["英语 TrueHD Atmos 7.1", "国语 AAC 2.0"],
-          "subtitles": ["简中"],
+          "audio": [
+            "英语 TrueHD Atmos 7.1",
+            "国语 AAC 2.0"
+          ],
+          "subtitles": [
+            "简中"
+          ],
           "size": 67001489817,
           "source": "mixed",
           "summary": "近未来的地球已不适合耕种，前宇航员穿越虫洞为人类寻找新家园。",
           "rating": 8.5,
           "duration_ms": 10140000,
-          "genres": ["科幻", "冒险"]
+          "genres": [
+            "科幻",
+            "冒险"
+          ]
         }
       },
       "library_new_episode": {
@@ -279,8 +338,12 @@
           "year": 2010,
           "summary": "华生退伍归来结识夏洛克。",
           "Guid": [
-            { "id": "tmdb://19885" },
-            { "id": "tvdb://176941" }
+            {
+              "id": "tmdb://19885"
+            },
+            {
+              "id": "tvdb://176941"
+            }
           ]
         },
         "Extra": {
@@ -289,21 +352,36 @@
           "kind": "episode",
           "library_id": "2",
           "library_name": "剧集",
-          "guids": ["tmdb://19885", "tvdb://176941"],
+          "guids": [
+            "tmdb://19885",
+            "tvdb://176941"
+          ],
           "season": 1,
-          "episodes": [1],
+          "episodes": [
+            1
+          ],
           "episode_titles": [
-            { "index": 1, "title": "粉色的研究" }
+            {
+              "index": 1,
+              "title": "粉色的研究"
+            }
           ],
           "quality": "1080P · H264",
-          "audio": ["英语 DTS-HD MA 5.1"],
-          "subtitles": ["简英双语"],
+          "audio": [
+            "英语 DTS-HD MA 5.1"
+          ],
+          "subtitles": [
+            "简英双语"
+          ],
           "size": 4509715660,
           "source": "strm",
           "summary": "华生退伍归来结识夏洛克。",
           "rating": 8.7,
           "duration_ms": 5340000,
-          "genres": ["犯罪", "剧情"]
+          "genres": [
+            "犯罪",
+            "剧情"
+          ]
         }
       },
       "library_new_season": {
@@ -323,8 +401,12 @@
           "year": 2010,
           "summary": "现代伦敦的侦探故事。",
           "Guid": [
-            { "id": "tmdb://19885" },
-            { "id": "tvdb://176941" }
+            {
+              "id": "tmdb://19885"
+            },
+            {
+              "id": "tvdb://176941"
+            }
           ]
         },
         "Extra": {
@@ -333,22 +415,43 @@
           "kind": "season",
           "library_id": "2",
           "library_name": "剧集",
-          "guids": ["tmdb://19885", "tvdb://176941"],
+          "guids": [
+            "tmdb://19885",
+            "tvdb://176941"
+          ],
           "season": 1,
-          "episodes": [1, 2, 3],
+          "episodes": [
+            1,
+            2,
+            3
+          ],
           "episode_titles": [
-            { "index": 1, "title": "粉色的研究" },
-            { "index": 2, "title": "盲眼银行家" },
-            { "index": 3, "title": "致命游戏" }
+            {
+              "index": 1,
+              "title": "粉色的研究"
+            },
+            {
+              "index": 2,
+              "title": "盲眼银行家"
+            },
+            {
+              "index": 3,
+              "title": "致命游戏"
+            }
           ],
           "quality": "1080P · H264",
-          "subtitles": ["简中"],
+          "subtitles": [
+            "简中"
+          ],
           "size": 13529146982,
           "source": "local",
           "summary": "现代伦敦的侦探故事。",
           "rating": 8.7,
           "duration_ms": 5340000,
-          "genres": ["犯罪", "剧情"]
+          "genres": [
+            "犯罪",
+            "剧情"
+          ]
         }
       },
       "library_new_summary": {
@@ -379,7 +482,10 @@
               "year": 2014,
               "library_id": "1",
               "library_name": "电影",
-              "guids": ["imdb://tt0816692", "tmdb://157336"],
+              "guids": [
+                "imdb://tt0816692",
+                "tmdb://157336"
+              ],
               "source": "mixed",
               "size": 67001489817
             },
@@ -389,7 +495,10 @@
               "year": 2001,
               "library_id": "1",
               "library_name": "电影",
-              "guids": ["imdb://tt0245429", "tmdb://129"],
+              "guids": [
+                "imdb://tt0245429",
+                "tmdb://129"
+              ],
               "source": "strm"
             }
           ],
@@ -400,152 +509,20 @@
               "title": "神探夏洛克",
               "year": 2010,
               "season": 1,
-              "episodes": [1, 2, 3],
+              "episodes": [
+                1,
+                2,
+                3
+              ],
               "episode_count": 3,
               "library_id": "2",
               "library_name": "剧集",
-              "guids": ["tmdb://19885", "tvdb://176941"],
+              "guids": [
+                "tmdb://19885",
+                "tvdb://176941"
+              ],
               "source": "local",
               "size": 13529146982
-            }
-          ]
-        }
-      }
-    }
-  },
-  "release": {
-    "poll_interval_secs": 3600,
-    "max_checked_age_secs": 7200,
-    "statuses": ["ok", "unavailable", "unsafe", "unknown"],
-    "size_only_when_ok": true,
-    "stop_group_on_non_ok": true,
-    "list": {
-      "method": "POST",
-      "path": "/api/v1/plugin/Cirvel/release/list",
-      "content_type": "application/json",
-      "request": {
-        "server_uuid": "a1b2c3d4e5f60708090a0b0c0d0e0f10"
-      },
-      "responses": {
-        "ok": {
-          "status": 200,
-          "body": {
-            "groups": [
-              {
-                "group_id": "torrent:0123456789abcdef0123456789abcdef01234567",
-                "files": [
-                  {
-                    "strm_part_id": 123,
-                    "local_path": "/media/shows/The Office/Season 01/S01E01.mkv",
-                    "local_size": 4831838208
-                  },
-                  {
-                    "strm_part_id": 124,
-                    "local_path": "/media/shows/The Office/Season 01/S01E02.mkv",
-                    "local_size": 4912046080
-                  }
-                ]
-              },
-              {
-                "group_id": "file:history-42",
-                "files": [
-                  {
-                    "strm_part_id": 205,
-                    "local_path": "/media/movies/Interstellar (2014)/Interstellar.mkv",
-                    "local_size": 9876543210
-                  }
-                ]
-              }
-            ]
-          }
-        },
-        "empty": {
-          "status": 200,
-          "body": {
-            "groups": []
-          }
-        },
-        "plugin_outdated": {
-          "status": 404,
-          "behavior": "treat_as_empty"
-        },
-        "unauthorized": {
-          "status": 401
-        },
-        "temporary_unavailable": {
-          "status": 503
-        }
-      }
-    },
-    "result": {
-      "method": "POST",
-      "path": "/api/v1/plugin/Cirvel/release/result",
-      "content_type": "application/json",
-      "responses": {
-        "ok": 200,
-        "unauthorized": 401,
-        "plugin_disabled_or_uninstalled": 404,
-        "temporary_unavailable": 503
-      },
-      "plugin_behavior": {
-        "duplicate_group_id": 200,
-        "empty_or_wrong_key": 401,
-        "plugin_disabled_or_uninstalled": 404,
-        "temporary_unavailable": 503
-      },
-      "samples": {
-        "all_ok": {
-          "server_uuid": "a1b2c3d4e5f60708090a0b0c0d0e0f10",
-          "group_id": "torrent:0123456789abcdef0123456789abcdef01234567",
-          "checked_at": 1766700000,
-          "files": [
-            {
-              "strm_part_id": 123,
-              "status": "ok",
-              "size": 4831838208
-            },
-            {
-              "strm_part_id": 124,
-              "status": "ok",
-              "size": 4912046080
-            }
-          ]
-        },
-        "stopped_on_unavailable": {
-          "server_uuid": "a1b2c3d4e5f60708090a0b0c0d0e0f10",
-          "group_id": "torrent:0123456789abcdef0123456789abcdef01234567",
-          "checked_at": 1766700010,
-          "files": [
-            {
-              "strm_part_id": 123,
-              "status": "ok",
-              "size": 4831838208
-            },
-            {
-              "strm_part_id": 124,
-              "status": "unavailable"
-            }
-          ]
-        },
-        "unsafe": {
-          "server_uuid": "a1b2c3d4e5f60708090a0b0c0d0e0f10",
-          "group_id": "file:history-42",
-          "checked_at": 1766700020,
-          "files": [
-            {
-              "strm_part_id": 205,
-              "status": "unsafe"
-            }
-          ]
-        },
-        "unknown": {
-          "server_uuid": "a1b2c3d4e5f60708090a0b0c0d0e0f10",
-          "group_id": "file:history-42",
-          "checked_at": 1766700030,
-          "files": [
-            {
-              "strm_part_id": 205,
-              "status": "unknown"
             }
           ]
         }
