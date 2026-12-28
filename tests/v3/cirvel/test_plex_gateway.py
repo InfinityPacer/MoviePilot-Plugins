@@ -1,0 +1,194 @@
+"""
+薄 Plex 网关单测、v1-strm-check.json 跨仓契约校验与架构红线 AST 守门。
+"""
+
+from __future__ import annotations
+
+import ast
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from app.plugins.cirvel.plex_gateway import PlexGateway, PlexServerEndpoint
+from app.plugins.cirvel.schemas import PlexLibraryInfo, PlexServerStatus
+from app.schemas.system import MediaServerConf, ServiceInfo
+from tests.v3.cirvel._helpers import make_test_gateway
+
+PLUGIN_DIR = Path(__file__).resolve().parents[3] / "plugins.v3" / "cirvel"
+FIXTURE_PATH = Path(__file__).resolve().parent / "fixtures" / "v1-strm-check.json"
+
+
+def test_plex_gateway_has_zero_full_library_pagination_methods() -> None:
+    """守门：plex_gateway.py 绝不保留任何整库分页接口、while True 翻页循环或禁用 Plex 路径。"""
+    src = (PLUGIN_DIR / "plex_gateway.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    method_names = {n.name for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    forbidden = {
+        "fetch_section_active_parts",
+        "iter_section_media_items",
+        "_iter_section_active_pages",
+        "fetch_section_shows",
+        "collect_section_strm_dirs",
+    }
+    assert not (method_names & forbidden), f"发现禁止的整库分页接口：{method_names & forbidden}"
+    assert not any(isinstance(n, ast.While) for n in ast.walk(tree)), "plex_gateway.py 不得出现 while 分页循环"
+    for bad in ("file%3D=", "/folder", "refresh_library_by_items"):
+        assert bad not in src, f"plex_gateway.py 出现禁用 Plex 路径/调用：{bad}"
+
+
+def test_plugin_wide_architecture_red_lines() -> None:
+    """全插件后端守门：禁调三处宿主禁区、零 time.sleep 原地等、零第三方插件名、零私有常驻大循环。"""
+    forbidden_calls = ("refresh_library_by_items", "delete_media_file", "list_transfer_history")
+    for py_file in sorted(PLUGIN_DIR.glob("*.py")):
+        text = py_file.read_text(encoding="utf-8")
+        tree = ast.parse(text, filename=py_file.name)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute) and node.attr in forbidden_calls:
+                pytest.fail(f"{py_file.name}:{node.lineno} 禁止调用宿主接口 {node.attr}")
+            if isinstance(node, ast.ImportFrom) and node.module == "app.sdk.queries":
+                imported = {a.name for a in node.names}
+                assert "list_transfer_history" not in imported, f"{py_file.name} 禁止导入 list_transfer_history"
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "sleep":
+                pytest.fail(f"{py_file.name}:{node.lineno} 禁止原地 sleep")
+        assert "_worker_thread" not in text and "_background_loop" not in text
+
+
+def test_discover_servers_reuses_mediaserver_helper_without_extra_http() -> None:
+    """宿主 MediaServerHelper 已连接时直接复用 machineIdentifier 与媒体库，不发多余 HTTP。"""
+    def handler(method: str, host: str, path: str, query: dict, body: Any):
+        raise AssertionError(f"已连接服务不应再发 HTTP：{method} {path}")
+
+    fake_sec = SimpleNamespace(key="1", title="电影", type="movie", locations=["/media/movies", "/media/strm"])
+    fake_inst = SimpleNamespace(_plex=SimpleNamespace(machineIdentifier="mid-host-1"), _libraries=[fake_sec])
+    conf = MediaServerConf(name="MainPlex", type="plex", enabled=True, config={"host": "http://plex:32400", "token": "TOK1"})
+    svc = ServiceInfo(name="MainPlex", type="plex", instance=fake_inst, config=conf)
+    helper = SimpleNamespace(
+        get_configs=lambda: {"MainPlex": conf},
+        get_services=lambda type_filter=None: {"MainPlex": svc},
+    )
+    gw, adapter = make_test_gateway(handler, ms_helper_factory=lambda: helper)
+    ok, statuses, endpoints = gw.discover_servers(force_http=False)
+    assert ok is True
+    assert len(statuses) == 1
+    assert statuses[0].server_id == "mid-host-1"
+    assert statuses[0].libraries[0].is_multi_root is True
+    assert endpoints["MainPlex"].token == "TOK1"
+    assert adapter.calls == []
+
+
+def test_find_work_items_filters_deleted_vlib_and_checks_guids() -> None:
+    """find_work_items 点查过滤 deletedAt、/cirvel/vlib/ 与冲突外部编号。"""
+    def handler(method: str, host: str, path: str, headers: dict, query: dict, body: Any):
+        assert headers["X-Plex-Token"] == "TOK"
+        if path == "/library/sections/1/all" and query.get("guid") == "tmdb://157336":
+            return 200, {"MediaContainer": {"totalSize": 3, "Metadata": [
+                {
+                    "ratingKey": "700", "title": "Interstellar", "year": 2014,
+                    "Guid": [{"id": "tmdb://157336"}],
+                    "Media": [
+                        {"id": 10, "Part": [{"id": 123, "file": "/media/movies/Interstellar (2014)/Interstellar.mkv", "size": 5000}]},
+                        {"id": 11, "Part": [{"id": 456, "file": "/media/strm/Interstellar (2014)/Interstellar.strm", "size": 5000}]},
+                        {"id": 12, "deletedAt": 1700000000, "Part": [{"id": 789, "file": "/media/movies/deleted.mkv", "size": 5000}]},
+                        {"id": 13, "Part": [{"id": 790, "file": "/cirvel/vlib/movies/borrowed.mkv", "size": 5000}]},
+                    ],
+                },
+                {
+                    "ratingKey": "701", "title": "Interstellar", "year": 2014,
+                    "Guid": [{"id": "tmdb://999999"}],
+                    "Media": [{"id": 14, "Part": [{"id": 791, "file": "/media/movies/wrong.mkv", "size": 5000}]}],
+                },
+            ]}}
+        return 200, {"MediaContainer": {"totalSize": 0, "Metadata": []}}
+
+    fake_oper = SimpleNamespace(exists=lambda **kw: None)
+    gw, _ = make_test_gateway(handler, include_headers=True, ms_oper_factory=lambda: fake_oper)
+    ep = PlexServerEndpoint("MainPlex", "http://plex:32400", "TOK")
+    srv = PlexServerStatus(name="MainPlex", host="http://plex:32400", server_id="s1", libraries=[PlexLibraryInfo(id="1", title="Movies", type="movie", locations=["/media/movies"])])
+    items = gw.find_work_items(ep, srv, media_type="movie", title="Interstellar", year=2014, media_source="themoviedb", media_id="157336")
+    assert len(items) == 1
+    assert items[0].rating_key == "700"
+    assert [p.part_id for p in items[0].parts] == [123, 456]
+
+
+def test_sample_strm_single_page_only_and_delete_skip_hook_header() -> None:
+    """网盘对应抽样只请求 Start=0, Size=200 一页；删版本必带 X-Cirvel-Skip-Hook: 1。"""
+    def handler(method: str, host: str, path: str, headers: dict, query: dict, body: Any):
+        if method == "DELETE":
+            assert headers.get("X-Cirvel-Skip-Hook") == "1"
+            assert headers.get("X-Plex-Token") == "TOK"
+            return 204, ""
+        assert query.get("X-Plex-Container-Start") == "0"
+        assert query.get("X-Plex-Container-Size") == "200"
+        return 200, {"MediaContainer": {"totalSize": 9999, "Metadata": [
+            {"ratingKey": "1", "title": "A", "Media": [{"id": 1, "Part": [{"id": 1, "file": "/strm/movies/A/a.strm"}]}]},
+        ]}}
+
+    gw, adapter = make_test_gateway(handler, include_headers=True)
+    ep = PlexServerEndpoint("MainPlex", "http://plex:32400", "TOK")
+    paths = gw.sample_section_strm_paths(ep, "1", "movie", prefix="/strm/movies", limit=5)
+    assert paths == ["/strm/movies/A/a.strm"]
+    assert len(adapter.calls) == 1  # 绝不翻第二页
+    assert gw.delete_media_version(ep, "1", 1) == "deleted"
+
+
+def test_v1_strm_check_contract_fixture() -> None:
+    """对照同源契约样例 tests/v3/cirvel/fixtures/v1-strm-check.json 逐项校验 check_strm。"""
+    fixture = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
+    assert fixture["route"]["path"] == "/cirvel/api/v1/strm/check"
+    assert fixture["route"]["auth_header"] == "X-Plex-Token"
+
+    ep = PlexServerEndpoint("MainPlex", "http://cirvel:32400", "ADMIN_TOK")
+
+    # 1. 本地参数校验拒绝缺失/相同 part_id（不发网络）
+    bad_gw, bad_adapter = make_test_gateway(lambda *a: (500, {}), include_headers=True)
+    assert bad_gw.check_strm(ep, strm_part_id=123, local_part_id=123).status == "error"
+    assert bad_gw.check_strm(ep, strm_part_id=456, local_part_id=0).status == "error"
+    assert bad_adapter.calls == []
+
+    # 2. 逐项映射 fixture 中的响应
+    cases = [
+        ("usable", "usable", 4831838208, None),
+        ("unavailable_missing", "unavailable", None, None),
+        ("unsafe_local_on_remote_mount", "unsafe", None, None),
+        ("unsafe_plex_local_part", "unsafe", None, None),
+        ("unknown_timeout", "unknown", None, None),
+        ("unauthorized_admin_required", "admin_required", None, None),
+        ("rate_limited", "rate_limited", None, 120),
+        ("host_paused", "host_paused", None, 300),
+        ("queue_busy", "queue_busy", None, 15),
+        ("quiet_hours", "quiet_hours", None, 1800),
+        ("upstream_timeout", "error", None, None),
+    ]
+    for case_name, exp_status, exp_size, exp_ra in cases:
+        spec = fixture["responses"][case_name]
+
+        def _handler(method: str, host: str, path: str, headers: dict, query: dict, body: Any, s=spec):
+            assert method == "POST" and path == "/cirvel/api/v1/strm/check"
+            assert headers["X-Plex-Token"] == "ADMIN_TOK"
+            assert body == {"strm_part_id": 456, "local_part_id": 123, "trigger": "scheduled"}
+            return s["status"], s["body"], s.get("headers", {})
+
+        gw, _ = make_test_gateway(_handler, include_headers=True)
+        res = gw.check_strm(ep, strm_part_id=456, local_part_id=123, trigger="scheduled")
+        assert res.status == exp_status, f"case {case_name}: got {res}"
+        if exp_size is not None:
+            assert res.size == exp_size
+        if exp_ra is not None:
+            assert res.retry_after == exp_ra
+
+    # 3. 非 part_not_found 404 时调 /cirvel/health 区分旧版 Cirvel 与直连原生 Plex
+    def _old_cirvel(method, host, path, headers, query, body):
+        if path == "/cirvel/health":
+            return 200, {"ok": True}
+        return 404, {"error": "not_found"}
+
+    gw_old, _ = make_test_gateway(_old_cirvel, include_headers=True)
+    res_old = gw_old.check_strm(ep, strm_part_id=456, local_part_id=123, trigger="manual")
+    assert res_old.status == "unsupported_server" and res_old.reason == "cirvel_outdated"
+
+    gw_native, _ = make_test_gateway(lambda *a: (404, {}), include_headers=True)
+    res_native = gw_native.check_strm(ep, strm_part_id=456, local_part_id=123, trigger="manual")
+    assert res_native.status == "unsupported_server" and res_native.reason == "native_plex"
