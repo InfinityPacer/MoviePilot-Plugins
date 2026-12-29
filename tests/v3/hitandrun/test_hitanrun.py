@@ -199,3 +199,117 @@ def test_event_log_brief_supports_brushflow_payload():
     assert HitAndRun._HitAndRun__format_event_brief(event) == (
         "event_name=brushflow_download_added | hash=abc123 | 站点=示例站点 | 种子=示例种子 | 下载器=TR"
     )
+
+
+def test_detail_page_hr_duration_parsing_supports_h3_and_h5():
+    """详情页H&R字段可区分H3(3day)/H5(5day)，不误匹配顶部H&R入口链接。"""
+    parse = HitAndRun._HitAndRun__parse_hr_duration_from_detail
+    row = (
+        '<td class="rowfollow"><b>制作组:&nbsp;</b>SampleGroup&nbsp;&nbsp;&nbsp;'
+        '<b>H&amp;R:&nbsp;</b>{}</td></tr>'
+    )
+    header = "<a href='hnr.php?id=10001'><font class = 'color_bonus'>H&R:</font></a>2<br />"
+
+    assert parse(row.format("5day")) == 120.0
+    assert parse(row.format("3day")) == 72.0
+    assert parse(header + row.format("3day")) == 72.0
+    assert parse(header) is None
+    assert parse(row.format("31day")) is None
+    assert parse("") is None
+
+
+def test_init_hr_status_prefers_detail_duration_and_falls_back_to_site_config():
+    """开启自动识别后优先使用详情页时长，解析失败回退站点配置。"""
+    from app.plugins.hitandrun.entities import HNRStatus, TorrentTask
+    from app.plugins.hitandrun.hnrconfig import SiteConfig
+
+    def _task():
+        return TorrentTask(
+            site=1,
+            site_name="示例站",
+            title="Example Movie 2024",
+            hit_and_run=True,
+            page_url="https://example.com/details.php?id=10001",
+        )
+
+    plugin = HitAndRun()
+    site_config = SiteConfig(
+        site_name="示例站",
+        hr_duration=120.0,
+        hr_deadline_days=20,
+        hr_ratio=99.0,
+        hr_active=False,
+        auto_hr_duration=True,
+    )
+    plugin._hnr_config = SimpleNamespace(get_site_config=lambda site_name: site_config, site_infos={})
+
+    resolved_task = _task()
+    plugin.__dict__["_HitAndRun__resolve_hr_duration_from_detail"] = lambda torrent_task: 72.0
+    plugin._HitAndRun__init_hr_status(resolved_task)
+    assert resolved_task.hr_duration == 72.0
+    assert resolved_task.hr_duration_source == "detail"
+    assert resolved_task.hr_status == HNRStatus.IN_PROGRESS
+
+    fallback_task = _task()
+    plugin.__dict__["_HitAndRun__resolve_hr_duration_from_detail"] = lambda torrent_task: None
+    plugin._HitAndRun__init_hr_status(fallback_task)
+    assert fallback_task.hr_duration == 120.0
+    assert fallback_task.hr_duration_source == "site"
+    assert fallback_task.hr_status == HNRStatus.IN_PROGRESS
+
+
+def test_resolve_hr_duration_from_detail_fetches_page_with_site_cookie(monkeypatch):
+    """自动识别使用站点Cookie请求种子详情页，并拒绝携带Cookie跨域名请求。"""
+    import importlib
+
+    hitandrun_module = importlib.import_module("app.plugins.hitandrun")
+
+    captured = {}
+
+    class _FakeResponse:
+        status_code = 200
+        content = '<b>H&amp;R:&nbsp;</b>3day'.encode("utf-8")
+
+    class _FakeRequestUtils:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+        def get_res(self, url):
+            captured["url"] = url
+            return _FakeResponse()
+
+    monkeypatch.setattr(hitandrun_module, "RequestUtils", _FakeRequestUtils)
+
+    site = SimpleNamespace(
+        cookie="uid=1; passkey=secret",
+        ua="test-ua",
+        proxy=0,
+        timeout=15,
+        domain="example.com",
+        url="https://example.com/",
+    )
+    plugin = HitAndRun()
+    plugin._hnr_config = None
+    plugin.site_oper = SimpleNamespace(get=lambda site_id: site)
+
+    from app.plugins.hitandrun.entities import TorrentTask
+
+    task = TorrentTask(
+        site=1,
+        site_name="示例站",
+        title="Example Movie 2024",
+        page_url="https://example.com/details.php?id=10001",
+    )
+    assert plugin._HitAndRun__resolve_hr_duration_from_detail(task) == 72.0
+    assert captured["url"] == "https://example.com/details.php?id=10001"
+    assert captured["cookies"] == "uid=1; passkey=secret"
+
+    captured.clear()
+    other_site_task = TorrentTask(
+        site=1,
+        site_name="示例站",
+        title="Example Movie 2024",
+        page_url="https://other.example.org/details.php?id=10001",
+    )
+    assert plugin._HitAndRun__resolve_hr_duration_from_detail(other_site_task) is None
+    assert captured == {}

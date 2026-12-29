@@ -90,6 +90,7 @@ class TorrentHistory(BaseModel):
 class TorrentTask(TorrentHistory):
     hr_status: Optional[HNRStatus] = HNRStatus.PENDING  # H&R状态
     hr_duration: Optional[float] = None  # H&R时间（小时）
+    hr_duration_source: Optional[str] = None  # H&R时间来源：site=站点配置，detail=种子详情页
     hr_ratio: Optional[float] = None  # H&R分享率
     hr_deadline_days: Optional[float] = None  # H&R满足要求的期限（天数）
     ratio: Optional[float] = 0.0  # 分享率

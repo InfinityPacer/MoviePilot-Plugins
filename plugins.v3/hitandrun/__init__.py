@@ -1,11 +1,13 @@
+import re
 import threading
 import time
 from dataclasses import fields
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple, Type, TypeVar, Union
+from urllib.parse import urlparse
 
 import pytz
-from app.sdk.network import SitesHelper
+from app.sdk.network import RequestUtils, SitesHelper
 from apscheduler.schedulers.background import BackgroundScheduler
 from pydantic import BaseModel
 
@@ -28,6 +30,12 @@ from app.sdk.utilities import StringUtils
 
 lock = threading.Lock()
 T = TypeVar('T', bound=BaseModel)
+
+# 种子详情页中的H&R时长字段，彩虹岛示例：<b>H&amp;R:&nbsp;</b>5day（H3为3day，H5为5day）
+DETAIL_HR_DURATION_PATTERN = re.compile(
+    r"H(?:&amp;|&)R\s*:\s*(?:&nbsp;|\s)*</b>\s*(\d+(?:\.\d+)?)\s*(days?|d|天|hours?|h|小时)",
+    re.IGNORECASE,
+)
 
 
 class HitAndRun(_PluginBase):
@@ -481,6 +489,24 @@ class HitAndRun(_PluginBase):
                                         }
                                     }
                                 ]
+                            },
+                            {
+                                'component': 'VCol',
+                                'props': {
+                                    'cols': 12,
+                                    'md': 4
+                                },
+                                'content': [
+                                    {
+                                        'component': 'VSwitch',
+                                        'props': {
+                                            'model': 'auto_hr_duration',
+                                            'label': '自动识别H&R时长',
+                                            'hint': '从种子详情页解析该种子自己的H&R时长（如H3/H5），解析失败时回退站点配置',
+                                            'persistent-hint': True
+                                        }
+                                    }
+                                ]
                             }
                         ]
                     },
@@ -684,6 +710,7 @@ class HitAndRun(_PluginBase):
             "hr_deadline_days": 14,
             "additional_seed_time": 24,
             "auto_cleanup_days": 7,
+            "auto_hr_duration": False,
             "site_config_str": self.__get_demo_config()
         }
 
@@ -1542,13 +1569,14 @@ class HitAndRun(_PluginBase):
         site_config = self.__get_site_config(site_name=torrent_task.site_name)
         additional_seed_time = site_config.additional_seed_time or 0
         required_seeding_time = (torrent_task.hr_duration + additional_seed_time)
+        duration_source = "种子详情页" if torrent_task.hr_duration_source == "detail" else "站点配置"
 
         logger.info(
             f"站点： {torrent_task.site_name}，"
             f"种子 {torrent_task.identifier} {status_description}，"
             f"H&R状态: {torrent_task.hr_status.to_chinese()}，"
             f"做种时间: {FormatHelper.format_hour(torrent_task.seeding_time)} 小时，"
-            f"所需做种时间: {FormatHelper.format_hour(required_seeding_time, 'hour')} 小时，"
+            f"所需做种时间: {FormatHelper.format_hour(required_seeding_time, 'hour')} 小时（来源: {duration_source}），"
             f"所需分享率: {torrent_task.hr_ratio:.1f}，"
             f"截止时间: {torrent_task.formatted_deadline()}")
 
@@ -1575,10 +1603,136 @@ class HitAndRun(_PluginBase):
         if torrent_task.hit_and_run:
             torrent_task.hr_ratio = site_config.hr_ratio
             torrent_task.hr_duration = site_config.hr_duration
+            torrent_task.hr_duration_source = "site"
             torrent_task.hr_deadline_days = site_config.hr_deadline_days
             torrent_task.hr_status = HNRStatus.IN_PROGRESS
+
+            # 站点开启自动识别时，优先使用种子详情页上的H&R时长（如H3=72小时、H5=120小时）
+            if site_config.auto_hr_duration:
+                hours = self.__resolve_hr_duration_from_detail(torrent_task=torrent_task)
+                if hours is not None:
+                    torrent_task.hr_duration = hours
+                    torrent_task.hr_duration_source = "detail"
+                    logger.info(
+                        f"站点 {torrent_task.site_name}，种子 {torrent_task.identifier} "
+                        f"从详情页识别到H&R时长为 {FormatHelper.format_hour(hours, 'hour')} 小时")
         else:
             torrent_task.hr_status = HNRStatus.UNRESTRICTED
+
+    def __resolve_hr_duration_from_detail(self, torrent_task: TorrentTask) -> Optional[float]:
+        """
+        从种子详情页解析该种子自己的H&R时长（小时），失败返回None由调用方回退站点配置
+        """
+        if not torrent_task.page_url:
+            logger.warning(
+                f"站点 {torrent_task.site_name}，种子 {torrent_task.identifier} 缺少详情页地址，无法自动识别H&R时长")
+            return None
+
+        site = self.__get_site_info(site_id=torrent_task.site)
+        if not site:
+            logger.warning(f"站点 {torrent_task.site_name}，未找到站点配置，无法自动识别H&R时长")
+            return None
+
+        cookie = getattr(site, "cookie", None)
+        if not cookie:
+            logger.warning(f"站点 {torrent_task.site_name}，未配置站点Cookie，无法自动识别H&R时长")
+            return None
+
+        if not self.__is_same_site_domain(page_url=torrent_task.page_url, site=site):
+            logger.warning(
+                f"站点 {torrent_task.site_name}，种子详情页地址与站点域名不一致，跳过自动识别H&R时长：{torrent_task.page_url}")
+            return None
+
+        try:
+            response = RequestUtils(
+                cookies=cookie,
+                ua=getattr(site, "ua", None) or settings.USER_AGENT,
+                proxies=settings.PROXY if getattr(site, "proxy", 0) else None,
+                timeout=getattr(site, "timeout", None) or 15,
+            ).get_res(torrent_task.page_url)
+            if not response or response.status_code != 200:
+                logger.warning(
+                    f"站点 {torrent_task.site_name}，请求种子详情页失败，无法自动识别H&R时长："
+                    f"status={getattr(response, 'status_code', None)}")
+                return None
+            html_text = response.content.decode("utf-8", errors="ignore")
+        except Exception as e:
+            logger.warning(f"站点 {torrent_task.site_name}，请求种子详情页异常，无法自动识别H&R时长：{e}")
+            return None
+
+        hours = self.__parse_hr_duration_from_detail(html_text)
+        if hours is None:
+            logger.warning(
+                f"站点 {torrent_task.site_name}，种子 {torrent_task.identifier} 未能从详情页解析到H&R时长，回退站点配置")
+        return hours
+
+    def __get_site_info(self, site_id: Optional[int]) -> Optional[Any]:
+        """
+        获取站点配置信息（含Cookie/UA/代理等）
+        """
+        if not site_id:
+            return None
+        if self._hnr_config and self._hnr_config.site_infos:
+            site_info = self._hnr_config.site_infos.get(site_id) or self._hnr_config.site_infos.get(str(site_id))
+            if site_info:
+                return site_info
+        return self.site_oper.get(site_id) if self.site_oper else None
+
+    @staticmethod
+    def __is_same_site_domain(page_url: str, site: Any) -> bool:
+        """
+        校验详情页地址与站点域名是否属于同一站点，避免携带站点Cookie请求其它域名
+        """
+        page_host = (urlparse(page_url).hostname or "").lower()
+        if not page_host:
+            return False
+
+        candidates = []
+        domain = getattr(site, "domain", None)
+        if domain:
+            candidates.append(str(domain).strip().lower())
+        site_url = getattr(site, "url", None)
+        if site_url:
+            site_host = (urlparse(site_url).hostname or "").lower()
+            if site_host:
+                candidates.append(site_host)
+
+        for host in candidates:
+            if page_host == host or page_host.endswith("." + host) or host.endswith("." + page_host):
+                return True
+        return False
+
+    @staticmethod
+    def __parse_hr_duration_from_detail(html_text: str) -> Optional[float]:
+        """
+        解析种子详情页中的H&R时长，如 <b>H&amp;R:&nbsp;</b>5day → 120小时，3day → 72小时
+        """
+        if not html_text:
+            return None
+        match = DETAIL_HR_DURATION_PATTERN.search(html_text)
+        if not match:
+            return None
+
+        hours = HitAndRun.__normalize_hr_duration(value=match.group(1), unit=match.group(2))
+        return hours if hours is not None else None
+
+    @staticmethod
+    def __normalize_hr_duration(value: str, unit: str) -> Optional[float]:
+        """
+        将详情页的H&R时长归一化为小时数
+        """
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return None
+        if number <= 0:
+            return None
+        unit = (unit or "").lower()
+        hours = number * 24 if unit in ("day", "days", "d", "天") else number
+        # 限制在合理范围内（最长30天），避免异常页面数据污染任务
+        if hours <= 0 or hours > 24 * 30:
+            return None
+        return hours
 
     def __save_torrent_task(self, key: str, torrent_tasks: Dict[str, TorrentTask]):
         """
@@ -2008,6 +2162,9 @@ class HitAndRun(_PluginBase):
   hr_active: false
   # H&R满足要求的期限（天数），需在此天数内满足H&R要求
   hr_deadline_days: 14
+  # 自动识别H&R时长（可选），开启后从种子详情页解析该种子自己的H&R时长（如H3=72小时、H5=120小时），
+  # 解析失败时回退到 hr_duration
+  # auto_hr_duration: true
 
 - # 站点名称，用于标识适用于哪个站点
   site_name: '站点2'
