@@ -467,12 +467,15 @@ class PlexApi:
         params: dict[str, Any],
         action: str,
         http: Optional[RequestUtils] = None,
+        *,
+        timeout: Optional[float] = None,
     ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         resp = self._request(
             ep,
             "get",
             path,
             params={"excludeElements": _EX_EL, "excludeFields": _EX_FD, **params},
+            timeout=timeout,
             http=http,
         )
         if resp.status_code != 200:
@@ -759,7 +762,8 @@ class PlexApi:
             return []
         raw_all: list[dict[str, Any]] = []
         step = max(1, int(batch_size))
-        with self._http_scope(use_session=True) as http:
+        # 大库首次冷盘 type=2 批读会触发 PMS MetadataCounterCache 重建（50 万库 SSD 实测 8.3s），放宽至 30s 防机械盘超时。
+        with self._http_scope(use_session=True, timeout=30.0) as http:
             for i in range(0, len(unique), step):
                 chunk = unique[i : i + step]
                 params = {
@@ -769,7 +773,7 @@ class PlexApi:
                     "X-Plex-Container-Start": 0,
                     "X-Plex-Container-Size": len(chunk),
                 }
-                _, raw = self._query_metadata_once(ep, path, params, action, http)
+                _, raw = self._query_metadata_once(ep, path, params, action, http, timeout=30.0)
                 raw_all.extend(raw)
         return raw_all
 
