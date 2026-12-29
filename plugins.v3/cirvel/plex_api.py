@@ -39,6 +39,9 @@ _EX_FD = (
     "grandparentArt,grandparentThumb,banner,viewOffset,viewCount,lastViewedAt"
 )
 _METADATA_KEY_RE = re.compile(r"^(?:/library/metadata/)?(\d+)(?:/children)?/?$")
+_ART_PATH_RE = re.compile(
+    r"^(?:/photo/:/transcode(?:[/?]|$)|/library/metadata/\d+/(?:art|thumb|poster|banner)(?:[/?]|$))"
+)
 
 
 def _is_int(v: Any) -> bool:
@@ -842,19 +845,36 @@ class PlexApi:
     ) -> list[PlexMediaItemInfo]:
         if not (rk := normalize_plex_rating_key(show_rk)):
             return []
-        params: dict[str, Any] = {
+        base_params: dict[str, Any] = {
             "type": 4,
             "show.id": rk,
             "includeGuids": 1,
-            "X-Plex-Container-Start": 0,
-            "X-Plex-Container-Size": 500,
         }
         if season is not None:
-            params["season.index"] = int(season)
-        _, raw = self._query_section_once(ep, section_id, params, "单剧分集")
+            base_params["season.index"] = int(season)
+        step = 500
+        max_pages = 20
+        start = 0
+        pages = 0
+        raw_all: list[dict[str, Any]] = []
+        with self._http_scope(use_session=True) as http:
+            while pages < max_pages:
+                params = {
+                    **base_params,
+                    "X-Plex-Container-Start": start,
+                    "X-Plex-Container-Size": step,
+                }
+                total, raw = self._query_section_once(ep, section_id, params, "单剧分集", http)
+                if not raw:
+                    break
+                raw_all.extend(raw)
+                start += len(raw)
+                pages += 1
+                if start >= total or len(raw) < step:
+                    break
         filtered = [
             m
-            for m in raw
+            for m in raw_all
             if not m.get("grandparentRatingKey") or normalize_plex_rating_key(m.get("grandparentRatingKey")) == rk
         ]
         return self._extract_items(filtered, section_id=section_id, section_type="show", show_guids=show_guids)
@@ -1169,7 +1189,14 @@ class PlexApi:
         )
 
     def fetch_art_bytes(self, ep: PlexServerEndpoint, art_path: str) -> Optional[bytes]:
-        if not (cleaned := (art_path or "").strip()).startswith("/") or ".." in cleaned:
+        cleaned = (art_path or "").strip()
+        if (
+            not cleaned
+            or cleaned.startswith("//")
+            or ".." in cleaned
+            or any(ch.isspace() for ch in cleaned)
+            or not _ART_PATH_RE.match(cleaned)
+        ):
             return None
         try:
             resp = self._request(ep, "get", cleaned, extra_headers={"Accept": "image/*"}, timeout=10.0)

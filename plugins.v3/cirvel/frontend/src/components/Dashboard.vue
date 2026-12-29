@@ -72,8 +72,8 @@ onBeforeUnmount(stopTimer)
       :error="isError"
       :refreshing="refreshing"
       :allow-refresh="props.allowRefresh"
-      open-label="进入"
-      @open="bridge.openAppPage('main')"
+      :open-label="snapshot.sidebarNavEnabled ? '进入' : ''"
+      @open="snapshot.sidebarNavEnabled && bridge.openAppPage('main')"
       @refresh="refresh"
     />
   </VCard>

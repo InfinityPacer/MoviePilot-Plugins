@@ -45,14 +45,6 @@ const { hasHostHeaderTab, syncHeaderTab } = useHostDynamicHeaderTab({
   modelValue: activeTab,
   appendButtons: [
     {
-      title: '刷新状态',
-      icon: 'mdi-refresh',
-      variant: 'text',
-      show: computed(() => activeTab.value === 'status'),
-      loading: computed(() => Boolean(statusRef.value?.refreshing)),
-      action: () => statusRef.value?.refresh(),
-    },
-    {
       title: 'Cirvel 教程',
       icon: 'mdi-book-open-page-variant-outline',
       variant: 'text',
@@ -95,6 +87,9 @@ function handleConfigSaved(payload: CirvelPluginConfig) {
   loadedConfig.value = { ...payload }
   emit('saved', payload)
   emit('action')
+  if (!payload.enabled || !payload.sidebar_nav_enabled) {
+    void bridge.navigateTo('/plugins')
+  }
 }
 
 function scrollToPending() {
@@ -124,18 +119,6 @@ onMounted(() => void loadPluginConfig())
         <VTab value="settings" prepend-icon="mdi-cog-outline">设置</VTab>
       </VTabs>
       <div class="d-flex align-center ga-1">
-        <VBtn
-          v-if="activeTab === 'status'"
-          aria-label="刷新状态"
-          color="default"
-          icon
-          size="small"
-          variant="text"
-          :loading="Boolean(statusRef?.refreshing)"
-          @click="statusRef?.refresh()"
-        >
-          <VIcon icon="mdi-refresh" size="18" />
-        </VBtn>
         <VBtn
           color="default"
           href="https://cirvel.tidewren.com/guide/integrations/#integrations-moviepilot"

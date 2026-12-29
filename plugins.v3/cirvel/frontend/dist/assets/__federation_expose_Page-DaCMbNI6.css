@@ -1,0 +1,17 @@
+
+.cv-dialog-page[data-v-18c877e0] {
+  container-type: inline-size;
+  min-inline-size: 0;
+}
+.cv-dialog-body[data-v-18c877e0] {
+  display: flex;
+  flex-direction: column;
+  gap: 1.25rem;
+  inline-size: 100%;
+  padding: 1.25rem 1.5rem 3.75rem;
+}
+@container (width <= 600px) {
+.cv-dialog-body[data-v-18c877e0] {
+    padding-inline: 0.75rem;
+}
+}

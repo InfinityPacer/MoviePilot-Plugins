@@ -10,6 +10,7 @@ const _export_sfc = (sfc, props) => {
 
 const BOOL_FIELD_KEYS = [
   "enabled",
+  "sidebarNavEnabled",
   "transferRefreshEnabled",
   "subscribeBackfillEnabled",
   "plexmatchEnabled",
@@ -73,6 +74,7 @@ function normalizeConfigDraft(raw) {
   const s = raw && typeof raw === "object" ? raw : {};
   return {
     enabled: boolOr(s.enabled, true),
+    sidebarNavEnabled: boolOr(s.sidebar_nav_enabled, true),
     pluginKey: typeof s.plugin_key === "string" ? s.plugin_key.trim() : "",
     transferRefreshEnabled: boolOr(s.transfer_refresh_enabled, true),
     subscribeBackfillEnabled: boolOr(s.subscribe_backfill_enabled, true),
@@ -110,6 +112,7 @@ function serializeConfigPayload(draft) {
   })).filter((i) => i.plex_prefix && i.storage && i.cloud_prefix);
   const payload = {
     enabled: draft.enabled,
+    sidebar_nav_enabled: draft.sidebarNavEnabled,
     transfer_refresh_enabled: draft.transferRefreshEnabled,
     subscribe_backfill_enabled: draft.subscribeBackfillEnabled,
     plexmatch_enabled: draft.plexmatchEnabled,
@@ -144,13 +147,20 @@ function useHostBridge(props) {
     const fn = getSdk()?.ui?.confirm ?? injectedConfirm;
     return typeof fn === "function" ? Boolean(await fn(options)) : false;
   };
-  async function openAppPage(navKey = "main") {
+  async function navigateTo(path) {
     const push = getSdk()?.navigation?.push;
     if (!push) return false;
-    await push({ path: `/plugin-app/${getPluginId()}/${navKey}` });
-    return true;
+    try {
+      await push({ path });
+      return true;
+    } catch {
+      return false;
+    }
   }
-  return { getSdk, getApi, getPluginId, getToast, confirm, openAppPage };
+  function openAppPage(navKey = "main") {
+    return navigateTo(`/plugin-app/${getPluginId()}/${navKey}`);
+  }
+  return { getSdk, getApi, getPluginId, getToast, confirm, navigateTo, openAppPage };
 }
 async function copyToClipboard(text) {
   if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {

@@ -129,7 +129,7 @@ onBeforeUnmount(() => window.visualViewport?.removeEventListener('resize', updat
   box-shadow: var(--app-overlay-shadow, 0 12px 28px rgba(15, 23, 42, 0.16));
 }
 .cv-savebar-card--dialog {
-  max-inline-size: 54rem;
+  max-inline-size: 64rem;
   margin-inline: auto;
   padding: 0.75rem 1.5rem;
   border: 0;

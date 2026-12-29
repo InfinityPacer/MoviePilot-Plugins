@@ -58,6 +58,7 @@
 | 配置项 | 标识 | 类型 | 默认值 | 说明 | 备注 |
 | --- | --- | --- | --- | --- | --- |
 | 启用 Cirvel 插件 | `enabled` | bool | `true` | 控制插件整体启停 | 停用后仍可编辑与试算目录对应 |
+| 在侧边栏显示入口 | `sidebar_nav_enabled` | bool | `true` | 控制左侧导航栏是否显示 Cirvel 入口 | 关闭后仍可从插件弹窗查看状态与设置 |
 | 插件密钥 | `plugin_key` | str | 自动生成 | 供 Cirvel 验证连接身份（48 位十六进制） | 更换后旧密钥立即失效 |
 | 整理后刷新 Plex | `transfer_refresh_enabled` | bool | `true` | 本地整理完成后局部刷新对应目录并核对入库 | 不触发整库扫描 |
 | 已有集数补进订阅 | `subscribe_backfill_enabled` | bool | `true` | 自动把 Plex 已有剧集补进订阅 | 避免重复下载 |

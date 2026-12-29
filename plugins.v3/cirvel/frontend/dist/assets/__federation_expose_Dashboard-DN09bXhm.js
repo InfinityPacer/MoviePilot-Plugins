@@ -1,6 +1,6 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
-import { u as useCirvelStatus, C as CirvelStage } from './useCirvelState-Bnk0Ao5G.js';
-import { u as useHostBridge, _ as _export_sfc } from './layout-DxD7NfLz.js';
+import { u as useCirvelStatus, C as CirvelStage } from './useCirvelState-DnYDDMpc.js';
+import { u as useHostBridge, _ as _export_sfc } from './layout-CdS80q6d.js';
 
 const {defineComponent:_defineComponent} = await importShared('vue');
 
@@ -61,10 +61,10 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
             error: _unref(isError),
             refreshing: _unref(refreshing),
             "allow-refresh": props.allowRefresh,
-            "open-label": "进入",
-            onOpen: _cache[0] || (_cache[0] = ($event) => _unref(bridge).openAppPage("main")),
+            "open-label": _unref(snapshot).sidebarNavEnabled ? "进入" : "",
+            onOpen: _cache[0] || (_cache[0] = ($event) => _unref(snapshot).sidebarNavEnabled && _unref(bridge).openAppPage("main")),
             onRefresh: _unref(refresh)
-          }, null, 8, ["enabled", "connected", "last-message-relative", "server-name", "stats", "new-arrivals", "pending-decision-count", "loading", "error", "refreshing", "allow-refresh", "onRefresh"])
+          }, null, 8, ["enabled", "connected", "last-message-relative", "server-name", "stats", "new-arrivals", "pending-decision-count", "loading", "error", "refreshing", "allow-refresh", "open-label", "onRefresh"])
         ]),
         _: 1
       });
@@ -72,6 +72,6 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
   }
 });
 
-const Dashboard = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-3f3e7a8c"]]);
+const Dashboard = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-db5534c5"]]);
 
 export { Dashboard as default };

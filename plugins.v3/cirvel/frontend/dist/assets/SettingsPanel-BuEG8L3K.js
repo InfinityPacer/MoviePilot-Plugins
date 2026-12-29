@@ -1,5 +1,5 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
-import { _ as _export_sfc, l as cloudMappingsSignature, e as ensureSentencePeriod, f as formatBytes, p as protectedTagsSignature, m as normalizeSeedDays, n as notifyCirvelStatusChanged, u as useHostBridge, c as createCirvelApi, o as normalizeConfigDraft, q as countConfigDiffs, t as cloneConfigDraft, P as PluginKeyBox, v as parseProtectedTags, w as serializeConfigPayload } from './layout-DxD7NfLz.js';
+import { _ as _export_sfc, l as cloudMappingsSignature, e as ensureSentencePeriod, f as formatBytes, p as protectedTagsSignature, m as normalizeSeedDays, n as notifyCirvelStatusChanged, u as useHostBridge, c as createCirvelApi, o as normalizeConfigDraft, q as countConfigDiffs, t as cloneConfigDraft, P as PluginKeyBox, v as parseProtectedTags, w as serializeConfigPayload } from './layout-CdS80q6d.js';
 import { s as splitBreakablePath } from './pendingMeta-JkHdbab1.js';
 
 const {defineComponent:_defineComponent$6} = await importShared('vue');
@@ -116,7 +116,7 @@ const _sfc_main$6 = /* @__PURE__ */ _defineComponent$6({
   }
 });
 
-const CirvelSaveBar = /* @__PURE__ */ _export_sfc(_sfc_main$6, [["__scopeId", "data-v-e315f2db"]]);
+const CirvelSaveBar = /* @__PURE__ */ _export_sfc(_sfc_main$6, [["__scopeId", "data-v-a7213b35"]]);
 
 const {defineComponent:_defineComponent$5} = await importShared('vue');
 
@@ -1949,7 +1949,10 @@ const _hoisted_11 = {
   "aria-label": "整理与入库"
 };
 const _hoisted_12 = { class: "cv-reading-liner" };
-const _hoisted_13 = { class: "d-flex flex-wrap align-center ga-2 mt-2" };
+const _hoisted_13 = {
+  key: 0,
+  class: "d-flex flex-wrap align-center ga-2 mt-2"
+};
 const _hoisted_14 = {
   key: 0,
   class: "cv-action-hint"
@@ -2092,6 +2095,14 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
     }
     async function handleBackfillPlexmatch() {
       if (!runtimeActionsEnabled.value || backfillingPlexmatch.value) return;
+      if (!await bridge.confirm({
+        type: "warn",
+        title: "按整理记录补全 .plexmatch",
+        content: "仅适配默认重命名目录结构。将按本地剧集整理记录批量写入 .plexmatch（保留多行自定义规则，更新单行 TMDB 编号），可能触发 Plex 重新匹配已入库剧集并重新扫描片头片尾，确定继续吗？",
+        confirmText: "确认补全",
+        cancelText: "取消"
+      }))
+        return;
       backfillingPlexmatch.value = true;
       try {
         const res = await cirvelApi.backfillPlexmatch();
@@ -2253,7 +2264,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
           }, 8, ["variant", "class"])
         ])) : (_openBlock(), _createElementBlock("div", _hoisted_5, [
           _createElementVNode("section", _hoisted_6, [
-            _cache[20] || (_cache[20] = _createElementVNode("div", { class: "cv-group-head" }, [
+            _cache[21] || (_cache[21] = _createElementVNode("div", { class: "cv-group-head" }, [
               _createElementVNode("span", { class: "cv-group-title cv-canvas-pill" }, "基础")
             ], -1)),
             _createVNode(_component_VCard, {
@@ -2270,14 +2281,22 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                     badge: draft.enabled ? "" : "已停用",
                     "badge-tone": "neutral",
                     description: draft.enabled ? "接收 Cirvel 的消息，在 MoviePilot 删本地文件时保住 STRM。" : "下面可以先设好，打开后才生效。"
-                  }, null, 8, ["modelValue", "badge", "description"])
+                  }, null, 8, ["modelValue", "badge", "description"]),
+                  _createVNode(_component_VDivider),
+                  _createVNode(SettingToggleRow, {
+                    id: "cv-sidebar-nav",
+                    modelValue: draft.sidebarNavEnabled,
+                    "onUpdate:modelValue": _cache[1] || (_cache[1] = ($event) => draft.sidebarNavEnabled = $event),
+                    title: "在侧边栏显示入口",
+                    description: "关闭后收起左侧导航栏的 Cirvel 入口，仍可从「系统 → 插件」打开弹窗查看状态与设置。"
+                  }, null, 8, ["modelValue"])
                 ])
               ]),
               _: 1
             }, 8, ["variant", "class"])
           ]),
           _createElementVNode("section", _hoisted_8, [
-            _cache[22] || (_cache[22] = _createElementVNode("div", { class: "cv-group-head" }, [
+            _cache[23] || (_cache[23] = _createElementVNode("div", { class: "cv-group-head" }, [
               _createElementVNode("span", { class: "cv-group-title cv-canvas-pill" }, "连接密钥")
             ], -1)),
             _createVNode(_component_VCard, {
@@ -2287,7 +2306,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
               default: _withCtx(() => [
                 _createElementVNode("div", _hoisted_9, [
                   _createElementVNode("div", _hoisted_10, [
-                    _cache[21] || (_cache[21] = _createElementVNode("div", { class: "cv-setting-row__copy" }, [
+                    _cache[22] || (_cache[22] = _createElementVNode("div", { class: "cv-setting-row__copy" }, [
                       _createElementVNode("div", { class: "cv-item-title" }, "插件密钥"),
                       _createElementVNode("div", { class: "cv-desc mt-1" }, "填进 Cirvel 面板的「MoviePilot」页，换新后旧密钥立即失效。")
                     ], -1)),
@@ -2300,7 +2319,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                       "rotate-disabled": !runtimeActionsEnabled.value,
                       "rotate-hint": runtimeActionBlockedReason.value ? draft.enabled ? "保存启用后才能换新密钥" : "启用插件后才能换新密钥" : null,
                       onRotate: requestRotateKey,
-                      onCopyFailed: _cache[1] || (_cache[1] = ($event) => _unref(bridge).getToast()?.error?.("未能访问剪贴板，请显示后手动复制"))
+                      onCopyFailed: _cache[2] || (_cache[2] = ($event) => _unref(bridge).getToast()?.error?.("未能访问剪贴板，请显示后手动复制"))
                     }, null, 8, ["plugin-key", "rotating", "rotate-disabled", "rotate-hint"])
                   ])
                 ])
@@ -2309,7 +2328,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
             }, 8, ["variant", "class"])
           ]),
           _createElementVNode("section", _hoisted_11, [
-            _cache[24] || (_cache[24] = _createElementVNode("div", { class: "cv-group-head" }, [
+            _cache[25] || (_cache[25] = _createElementVNode("div", { class: "cv-group-head" }, [
               _createElementVNode("span", { class: "cv-group-title cv-canvas-pill" }, "整理与入库")
             ], -1)),
             _createVNode(_component_VCard, {
@@ -2321,7 +2340,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                   _createVNode(SettingToggleRow, {
                     id: "cv-refresh-plex",
                     modelValue: draft.transferRefreshEnabled,
-                    "onUpdate:modelValue": _cache[2] || (_cache[2] = ($event) => draft.transferRefreshEnabled = $event),
+                    "onUpdate:modelValue": _cache[3] || (_cache[3] = ($event) => draft.transferRefreshEnabled = $event),
                     title: "整理后刷新 Plex",
                     description: "整理完成后只刷新新片所在的文件夹，不用全库扫描。"
                   }, null, 8, ["modelValue"]),
@@ -2329,7 +2348,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                   _createVNode(SettingToggleRow, {
                     id: "cv-backfill-sub",
                     modelValue: draft.subscribeBackfillEnabled,
-                    "onUpdate:modelValue": _cache[3] || (_cache[3] = ($event) => draft.subscribeBackfillEnabled = $event),
+                    "onUpdate:modelValue": _cache[4] || (_cache[4] = ($event) => draft.subscribeBackfillEnabled = $event),
                     title: "已有集数补进订阅",
                     description: "Plex 里已有的集数算进订阅进度，不会重复下载。"
                   }, null, 8, ["modelValue"]),
@@ -2337,13 +2356,13 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                   _createVNode(SettingToggleRow, {
                     id: "cv-plexmatch",
                     modelValue: draft.plexmatchEnabled,
-                    "onUpdate:modelValue": _cache[4] || (_cache[4] = ($event) => draft.plexmatchEnabled = $event),
+                    "onUpdate:modelValue": _cache[5] || (_cache[5] = ($event) => draft.plexmatchEnabled = $event),
                     title: "生成 .plexmatch",
                     description: "整理剧集时写入识别文件，帮 Plex 准确认出剧集。",
-                    "align-top": ""
+                    "align-top": draft.plexmatchEnabled
                   }, {
                     default: _withCtx(() => [
-                      _createElementVNode("div", _hoisted_13, [
+                      draft.plexmatchEnabled ? (_openBlock(), _createElementBlock("div", _hoisted_13, [
                         _createVNode(_component_VBtn, {
                           color: "default",
                           size: "small",
@@ -2352,23 +2371,23 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                           loading: backfillingPlexmatch.value,
                           onClick: handleBackfillPlexmatch
                         }, {
-                          default: _withCtx(() => [..._cache[23] || (_cache[23] = [
+                          default: _withCtx(() => [..._cache[24] || (_cache[24] = [
                             _createTextVNode("按整理记录补全一次", -1)
                           ])]),
                           _: 1
                         }, 8, ["disabled", "loading"]),
                         runtimeActionBlockedReason.value ? (_openBlock(), _createElementBlock("span", _hoisted_14, _toDisplayString(runtimeActionBlockedReason.value), 1)) : _createCommentVNode("", true)
-                      ])
+                      ])) : _createCommentVNode("", true)
                     ]),
                     _: 1
-                  }, 8, ["modelValue"])
+                  }, 8, ["modelValue", "align-top"])
                 ])
               ]),
               _: 1
             }, 8, ["variant", "class"])
           ]),
           _createElementVNode("section", _hoisted_15, [
-            _cache[26] || (_cache[26] = _createElementVNode("div", { class: "cv-group-head" }, [
+            _cache[27] || (_cache[27] = _createElementVNode("div", { class: "cv-group-head" }, [
               _createElementVNode("span", { class: "cv-group-title cv-canvas-pill" }, "清理与空间释放")
             ], -1)),
             _createVNode(_component_VCard, {
@@ -2382,7 +2401,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                   _createVNode(SettingToggleRow, {
                     id: "cv-linked-cleanup",
                     modelValue: draft.linkedCleanupEnabled,
-                    "onUpdate:modelValue": _cache[5] || (_cache[5] = ($event) => draft.linkedCleanupEnabled = $event),
+                    "onUpdate:modelValue": _cache[6] || (_cache[6] = ($event) => draft.linkedCleanupEnabled = $event),
                     title: "联动清理",
                     badge: "会删文件",
                     description: "在 Plex 里删片时，一起删掉本地源文件、种子和整理记录，无法恢复。"
@@ -2391,7 +2410,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                   _createVNode(SettingToggleRow, {
                     id: "cv-delete-cloud",
                     modelValue: draft.cloudDeleteEnabled,
-                    "onUpdate:modelValue": _cache[6] || (_cache[6] = ($event) => draft.cloudDeleteEnabled = $event),
+                    "onUpdate:modelValue": _cache[7] || (_cache[7] = ($event) => draft.cloudDeleteEnabled = $event),
                     title: "删除网盘文件",
                     badge: "会删文件",
                     description: "在 Plex 里删 STRM 时，一起删掉网盘里对应的视频，无法恢复。"
@@ -2400,7 +2419,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                   _createVNode(SettingToggleRow, {
                     id: "cv-remove-cloud-strm",
                     modelValue: draft.cloudStrmRemoveEnabled,
-                    "onUpdate:modelValue": _cache[7] || (_cache[7] = ($event) => draft.cloudStrmRemoveEnabled = $event),
+                    "onUpdate:modelValue": _cache[8] || (_cache[8] = ($event) => draft.cloudStrmRemoveEnabled = $event),
                     title: "同步移除 STRM",
                     description: "在 MoviePilot 整理历史里删网盘文件时，同步移除 Plex 里对应的 STRM，不碰网盘视频。"
                   }, null, 8, ["modelValue"]),
@@ -2412,14 +2431,14 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                     "baseline-sig": baselineMappingsSig.value,
                     api: _unref(cirvelApi),
                     toast: _unref(bridge).getToast(),
-                    "onUpdate:mappings": _cache[8] || (_cache[8] = ($event) => draft.cloudMappings = $event),
-                    onValidationChange: _cache[9] || (_cache[9] = ($event) => cloudValidation.value = $event)
+                    "onUpdate:mappings": _cache[9] || (_cache[9] = ($event) => draft.cloudMappings = $event),
+                    onValidationChange: _cache[10] || (_cache[10] = ($event) => cloudValidation.value = $event)
                   }, null, 8, ["visible", "mappings", "baseline-sig", "api", "toast"]),
                   _createVNode(_component_VDivider),
                   _createVNode(SettingToggleRow, {
                     id: "cv-release-local",
                     modelValue: draft.releaseLocalEnabled,
-                    "onUpdate:modelValue": _cache[10] || (_cache[10] = ($event) => draft.releaseLocalEnabled = $event),
+                    "onUpdate:modelValue": _cache[11] || (_cache[11] = ($event) => draft.releaseLocalEnabled = $event),
                     title: "释放本地",
                     badge: "会删文件",
                     description: "同一部电影或同一集的 STRM 可访问且单文件字节数相等时，通过 Plex 删除本地版本并清理关联下载，需 Plex 开启「允许删除媒体」且目录可写。"
@@ -2442,18 +2461,18 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                     toast: _unref(bridge).getToast(),
                     "confirm-dialog": _unref(bridge).confirm,
                     "save-before-confirm": saveReleaseConfigBeforeConfirm,
-                    "onUpdate:minDays": _cache[11] || (_cache[11] = ($event) => draft.releaseLocalMinDays = $event),
-                    "onUpdate:includeUnseeded": _cache[12] || (_cache[12] = ($event) => draft.releaseLocalIncludeUnseeded = $event),
-                    "onUpdate:pendingKeepCount": _cache[13] || (_cache[13] = ($event) => pendingReleaseKeepCount.value = $event),
+                    "onUpdate:minDays": _cache[12] || (_cache[12] = ($event) => draft.releaseLocalMinDays = $event),
+                    "onUpdate:includeUnseeded": _cache[13] || (_cache[13] = ($event) => draft.releaseLocalIncludeUnseeded = $event),
+                    "onUpdate:pendingKeepCount": _cache[14] || (_cache[14] = ($event) => pendingReleaseKeepCount.value = $event),
                     onConfirmed: handleReleaseConfirmed,
-                    onKeptRestored: _cache[14] || (_cache[14] = ($event) => keptLocalCount.value = $event)
+                    onKeptRestored: _cache[15] || (_cache[15] = ($event) => keptLocalCount.value = $event)
                   }, null, 8, ["enabled", "min-days", "include-unseeded", "protected-tags", "confirmed", "confirmed-min-days", "confirmed-include-unseeded", "kept-local-count", "runtime-actions-enabled", "runtime-action-blocked-reason", "needs-save-before-confirm", "api", "toast", "confirm-dialog"]),
                   _createVNode(_component_VExpandTransition, null, {
                     default: _withCtx(() => [
                       _withDirectives(_createElementVNode("div", null, [
                         _createVNode(_component_VDivider),
                         _createElementVNode("div", _hoisted_17, [
-                          _cache[25] || (_cache[25] = _createElementVNode("div", { class: "cv-setting-row__copy" }, [
+                          _cache[26] || (_cache[26] = _createElementVNode("div", { class: "cv-setting-row__copy" }, [
                             _createElementVNode("label", {
                               for: "cv-protected-tags",
                               class: "cv-item-title cv-setting-label"
@@ -2473,7 +2492,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                             multiple: "",
                             placeholder: "输入标签后按回车添加，例如 H&R、保种",
                             variant: "outlined",
-                            "onUpdate:modelValue": _cache[15] || (_cache[15] = ($event) => draft.protectedTags = _unref(parseProtectedTags)($event))
+                            "onUpdate:modelValue": _cache[16] || (_cache[16] = ($event) => draft.protectedTags = _unref(parseProtectedTags)($event))
                           }, null, 8, ["model-value"])
                         ])
                       ], 512), [
@@ -2489,13 +2508,13 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
           ]),
           _createVNode(NotifySection, {
             "ingest-enabled": draft.ingestNotifyEnabled,
-            "onUpdate:ingestEnabled": _cache[16] || (_cache[16] = ($event) => draft.ingestNotifyEnabled = $event),
+            "onUpdate:ingestEnabled": _cache[17] || (_cache[17] = ($event) => draft.ingestNotifyEnabled = $event),
             "play-enabled": draft.playNotifyEnabled,
-            "onUpdate:playEnabled": _cache[17] || (_cache[17] = ($event) => draft.playNotifyEnabled = $event),
+            "onUpdate:playEnabled": _cache[18] || (_cache[18] = ($event) => draft.playNotifyEnabled = $event),
             "delete-enabled": draft.deleteNotifyEnabled,
-            "onUpdate:deleteEnabled": _cache[18] || (_cache[18] = ($event) => draft.deleteNotifyEnabled = $event),
+            "onUpdate:deleteEnabled": _cache[19] || (_cache[19] = ($event) => draft.deleteNotifyEnabled = $event),
             "alert-enabled": draft.alertNotifyEnabled,
-            "onUpdate:alertEnabled": _cache[19] || (_cache[19] = ($event) => draft.alertNotifyEnabled = $event),
+            "onUpdate:alertEnabled": _cache[20] || (_cache[20] = ($event) => draft.alertNotifyEnabled = $event),
             "runtime-actions-enabled": runtimeActionsEnabled.value,
             "runtime-action-blocked-reason": runtimeActionBlockedReason.value,
             "card-variant": cardVariant.value,
@@ -2509,6 +2528,6 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
   }
 });
 
-const SettingsPanel = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-f341dc04"]]);
+const SettingsPanel = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-497b493f"]]);
 
 export { CirvelSaveBar as C, SettingsPanel as S };

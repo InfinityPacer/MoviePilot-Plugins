@@ -154,12 +154,9 @@ def _check_url(raw: Any, *, whitelist_only: bool) -> Optional[str]:
 def _detect_temp_image_suffix(raw: bytes) -> Optional[str]:
     if raw.startswith(b"\x89PNG\r\n\x1a\n"):
         return ".png"
-    if raw.startswith(b"\xff\xd8\xff"):
+    if raw.startswith(b"\xff\xd8\xff") and len(raw) >= 5:
         return ".jpg"
-    head = raw.lstrip()[:16].lower()
-    if head.startswith((b"<html", b"<!doctype", b"<xml", b"<?xml", b"{")):
-        return None
-    return ".jpg"
+    return None
 
 
 def safe_whitelisted_image_url(raw: Any) -> Optional[str]:
@@ -433,6 +430,19 @@ class Notifier:
         ):
             return MediaType.TV
         return MediaType.MOVIE
+
+    def obtain_poster_url(self, guids: Sequence[str], media_type: Literal["movie", "tv"]) -> Optional[str]:
+        """按 TMDB 编号无状态补取一张海报地址，失败静默返回 None。"""
+        if self._obtain_img is None or (tmdb_id := parse_plex_guids(guids)[0]) is None:
+            return None
+        mtype = MediaType.TV if media_type == "tv" else MediaType.MOVIE
+        try:
+            return _check_url(
+                self._obtain_img(mediaid=tmdb_id, mtype=mtype, image_type=MediaImageType.Poster),
+                whitelist_only=False,
+            )
+        except Exception:  # noqa: BLE001
+            return None
 
     def _obtain_from_guids(self, payload: Mapping[str, Any], card: Mapping[str, Any]) -> Optional[str]:
         if self._obtain_img is None:

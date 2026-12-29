@@ -1,8 +1,8 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
-import { c as createEmptyStatusViewModel, C as CirvelStage } from './useCirvelState-Bnk0Ao5G.js';
-import { D as DialogHeader } from './DialogHeader-BaGBM-vs.js';
-import { S as StatusPanel } from './StatusPanel-Ns29jdyu.js';
-import { u as useHostBridge, _ as _export_sfc } from './layout-DxD7NfLz.js';
+import { c as createEmptyStatusViewModel, C as CirvelStage } from './useCirvelState-DnYDDMpc.js';
+import { D as DialogHeader } from './DialogHeader-D5dNBJeI.js';
+import { S as StatusPanel } from './StatusPanel-Df1QnGLa.js';
+import { _ as _export_sfc } from './layout-CdS80q6d.js';
 
 const {defineComponent:_defineComponent} = await importShared('vue');
 
@@ -25,25 +25,18 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
   setup(__props, { emit: __emit }) {
     const props = __props;
     const emit = __emit;
-    emit("layout", { maxWidth: "58rem" });
-    const bridge = useHostBridge(props);
+    emit("layout", { maxWidth: "72rem" });
     const panelRef = ref(null);
     const miniSnapshot = computed(() => panelRef.value?.snapshot ?? createEmptyStatusViewModel());
-    async function handleOpenFullPage() {
-      if (await bridge.openAppPage("main")) emit("close");
-    }
     return (_ctx, _cache) => {
       return _openBlock(), _createElementBlock("section", _hoisted_1, [
         _createVNode(DialogHeader, {
-          "show-refresh": "",
-          refreshing: Boolean(panelRef.value?.refreshing),
           "show-switch": props.show_switch,
           "switch-label": "设置",
           "switch-icon": "mdi-cog-outline",
-          onRefresh: _cache[0] || (_cache[0] = ($event) => panelRef.value?.refresh()),
-          onSwitch: _cache[1] || (_cache[1] = ($event) => emit("switch")),
-          onClose: _cache[2] || (_cache[2] = ($event) => emit("close"))
-        }, null, 8, ["refreshing", "show-switch"]),
+          onSwitch: _cache[0] || (_cache[0] = ($event) => emit("switch")),
+          onClose: _cache[1] || (_cache[1] = ($event) => emit("close"))
+        }, null, 8, ["show-switch"]),
         _createElementVNode("div", _hoisted_2, [
           _createVNode(CirvelStage, {
             compact: "",
@@ -59,11 +52,10 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
             loading: panelRef.value?.isLoading ?? true,
             error: panelRef.value?.isError ?? false,
             refreshing: Boolean(panelRef.value?.refreshing),
-            "open-label": "打开整页",
+            "open-label": "",
             "hide-pending-pill": "",
-            onOpen: handleOpenFullPage,
-            onRefresh: _cache[3] || (_cache[3] = ($event) => panelRef.value?.refresh()),
-            onOpenSettings: _cache[4] || (_cache[4] = ($event) => emit("switch"))
+            onRefresh: _cache[2] || (_cache[2] = ($event) => panelRef.value?.refresh()),
+            onOpenSettings: _cache[3] || (_cache[3] = ($event) => emit("switch"))
           }, null, 8, ["enabled", "connected", "last-message-relative", "server-name", "stats", "new-arrivals", "pending-decision-count", "show-settings-entry", "loading", "error", "refreshing"]),
           _createVNode(StatusPanel, {
             ref_key: "panelRef",
@@ -73,9 +65,10 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
             "plugin-id": props.pluginId,
             "show-settings-entry": props.show_switch,
             "nested-in-dialog": "",
+            "two-column": "",
             "hide-error-state": "",
-            onOpenSettings: _cache[5] || (_cache[5] = ($event) => emit("switch")),
-            onRefreshed: _cache[6] || (_cache[6] = ($event) => emit("action"))
+            onOpenSettings: _cache[4] || (_cache[4] = ($event) => emit("switch")),
+            onRefreshed: _cache[5] || (_cache[5] = ($event) => emit("action"))
           }, null, 8, ["api", "host-sdk", "plugin-id", "show-settings-entry"])
         ])
       ]);
@@ -83,6 +76,6 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
   }
 });
 
-const Page = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-1acb5a32"]]);
+const Page = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-18c877e0"]]);
 
 export { Page as default };

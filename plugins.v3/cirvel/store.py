@@ -326,6 +326,20 @@ def check_path_gone(
         pass
     except OSError:
         return "unreadable"
+    if expected_dev is not None:
+        # 无论挂载点为空或父目录非空，只要最近现存父目录设备号不匹配即判为掉盘，防止子挂载掉线误判已删。
+        anc = PurePosixPath(norm).parent
+        while True:
+            state, dev = _probe_dir(anc.as_posix())
+            if state == "unreadable":
+                return "unreadable"
+            if state in {"nonempty", "empty"}:
+                if dev != expected_dev:
+                    return "unreadable"
+                break
+            if anc.parent == anc:
+                return "unreadable"
+            anc = anc.parent
     matched = [
         r for raw in roots if (r := normalize_posix_path(raw)) and r != "/" and is_relative_to(norm, r, strict=True)
     ]
@@ -487,6 +501,7 @@ class StateStore:
         self._save_data = save_data
         self._clock = clock
         self._lock = threading.RLock()
+        self._save_lock = threading.Lock()
         self._conn: dict[str, Any] = {"last_message_at": None, "last_server_uuid": None, "last_server_name": None}
         self._seen_hooks: dict[tuple[str, str], None] = {}
         self._keep_dirs: dict[str, dict[str, Any]] = {}
@@ -604,38 +619,46 @@ class StateStore:
             "kept_unit_keys": list(self._release["kept_unit_keys"]),
         }
 
+    def _runtime_payload_locked(self) -> dict[str, Any]:
+        return {
+            "connection": dict(self._conn),
+            "seen_hooks": [[u, e] for u, e in list(self._seen_hooks)[-MAX_SEEN_HOOKS:]],
+            "keep_strm_dirs": list(self._keep_dirs.values()),
+            "pending_jobs": {k: v.model_dump(mode="json") for k, v in self._jobs.items()},
+            "attention_items": {k: v.model_dump(mode="json") for k, v in self._att.items()},
+            "release_local": self._release_copy_locked(),
+            "ignored_unmatched_roots": sorted(self._ignored_roots),
+            "subscribe_backfill_done": self._sub_done,
+        }
+
     def save_runtime_state(self) -> None:
-        with self._lock:
-            payload = {
-                "connection": dict(self._conn),
-                "seen_hooks": [[u, e] for u, e in list(self._seen_hooks)[-MAX_SEEN_HOOKS:]],
-                "keep_strm_dirs": list(self._keep_dirs.values()),
-                "pending_jobs": {k: v.model_dump(mode="json") for k, v in self._jobs.items()},
-                "attention_items": {k: v.model_dump(mode="json") for k, v in self._att.items()},
-                "release_local": self._release_copy_locked(),
-                "ignored_unmatched_roots": sorted(self._ignored_roots),
-                "subscribe_backfill_done": self._sub_done,
-            }
-        self._save_data(DATA_KEY_RUNTIME_STATE, payload)
+        # 统一以 _save_lock -> _lock 顺序串行化快照与落盘，避免并发晚写覆盖新状态或死锁。
+        with self._save_lock:
+            with self._lock:
+                payload = self._runtime_payload_locked()
+            self._save_data(DATA_KEY_RUNTIME_STATE, payload)
 
     def save_activity_log(self) -> None:
-        with self._lock:
-            keep = _recent_days(float(self._clock()), STATS_RETENTION_DAYS)
-            self._stats_daily = {d: v for d, v in self._stats_daily.items() if d in keep}
-            payload = {
-                "recent_activities": [a.model_dump(mode="json") for a in self._recent],
-                "subscribe_activities": [a.model_dump(mode="json") for a in self._sub_acts],
-                "stats": {
-                    "since": self._stats_since,
-                    "total_freed_bytes": self._stats_freed,
-                    "total_cleaned_count": self._stats_cleaned,
-                    "daily": {k: {**v, "added_keys": list(v["added_keys"])} for k, v in self._stats_daily.items()},
-                },
-            }
-        try:
-            self._save_data(DATA_KEY_ACTIVITY_LOG, payload)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(f"Cirvel 保存动态记录失败：{type(exc).__name__}")
+        with self._save_lock:
+            with self._lock:
+                keep = _recent_days(float(self._clock()), STATS_RETENTION_DAYS)
+                self._stats_daily = {d: v for d, v in self._stats_daily.items() if d in keep}
+                payload = {
+                    "recent_activities": [a.model_dump(mode="json") for a in self._recent],
+                    "subscribe_activities": [a.model_dump(mode="json") for a in self._sub_acts],
+                    "stats": {
+                        "since": self._stats_since,
+                        "total_freed_bytes": self._stats_freed,
+                        "total_cleaned_count": self._stats_cleaned,
+                        "daily": {
+                            k: {**v, "added_keys": list(v["added_keys"])} for k, v in self._stats_daily.items()
+                        },
+                    },
+                }
+            try:
+                self._save_data(DATA_KEY_ACTIVITY_LOG, payload)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"Cirvel 保存动态记录失败：{type(exc).__name__}")
 
     def get_connection(self, plugin_key: str) -> CirvelConnectionStatus:
         with self._lock:
@@ -729,7 +752,7 @@ class StateStore:
         """同一次事件派生的全部任务与去重标记在单次落盘内整批提交，失败全量回滚；去重标记已存在则返回 False。"""
         if not jobs and seen_hook is None:
             return True
-        with self._lock:
+        with self._save_lock, self._lock:
             if seen_hook is not None and seen_hook in self._seen_hooks:
                 return False
             prev_jobs: dict[str, Optional[PendingJob]] = {}
@@ -742,7 +765,7 @@ class StateStore:
             if seen_hook is not None:
                 self._record_seen_hook_locked(seen_hook)
             try:
-                self.save_runtime_state()
+                self._save_data(DATA_KEY_RUNTIME_STATE, self._runtime_payload_locked())
             except Exception:
                 for jid, prev in prev_jobs.items():
                     if prev is None:

@@ -1,8 +1,9 @@
 import type { CirvelPluginConfig, CloudPathMappingInput } from '@/types/cirvel'
 
-/** 本地表单编辑态配置结构，与后端 17 个持久化字段一一对应。 */
+/** 本地表单编辑态配置结构，与后端 18 个持久化字段一一对应。 */
 export interface CirvelConfigDraft {
   enabled: boolean
+  sidebarNavEnabled: boolean
   pluginKey: string
   transferRefreshEnabled: boolean
   subscribeBackfillEnabled: boolean
@@ -23,6 +24,7 @@ export interface CirvelConfigDraft {
 
 const BOOL_FIELD_KEYS: Array<keyof CirvelConfigDraft> = [
   'enabled',
+  'sidebarNavEnabled',
   'transferRefreshEnabled',
   'subscribeBackfillEnabled',
   'plexmatchEnabled',
@@ -98,6 +100,7 @@ export function normalizeConfigDraft(raw?: Record<string, unknown> | null): Cirv
   const s = raw && typeof raw === 'object' ? raw : {}
   return {
     enabled: boolOr(s.enabled, true),
+    sidebarNavEnabled: boolOr(s.sidebar_nav_enabled, true),
     pluginKey: typeof s.plugin_key === 'string' ? s.plugin_key.trim() : '',
     transferRefreshEnabled: boolOr(s.transfer_refresh_enabled, true),
     subscribeBackfillEnabled: boolOr(s.subscribe_backfill_enabled, true),
@@ -141,6 +144,7 @@ export function serializeConfigPayload(draft: CirvelConfigDraft): CirvelPluginCo
 
   const payload: CirvelPluginConfig = {
     enabled: draft.enabled,
+    sidebar_nav_enabled: draft.sidebarNavEnabled,
     transfer_refresh_enabled: draft.transferRefreshEnabled,
     subscribe_backfill_enabled: draft.subscribeBackfillEnabled,
     plexmatch_enabled: draft.plexmatchEnabled,

@@ -1241,22 +1241,41 @@ describe('Cirvel components integration', () => {
     expect(widget.text()).not.toContain('最新入库')
   })
 
-  it('keeps snapshot on silent poll error, points docs to integration guide, guards empty seed input, clears cloud preview on discard, and checks openAppPage before close', async () => {
+  it('keeps snapshot on silent poll error, points docs to integration guide, guards empty seed input, clears cloud preview on discard, and removes redundant refresh/open-page chrome', async () => {
     const GUIDE_URL = 'https://cirvel.tidewren.com/guide/integrations/#integrations-moviepilot'
 
-    // 1. 教程链接统一指向 MoviePilot 集成章节
+    // 1. 教程链接统一指向 MoviePilot 集成章节，顶栏不再渲染多余刷新按钮
     const header = mount(DialogHeader, {
       global: { plugins: [makeVuetify()], stubs: { VDialogCloseBtn: VDialogCloseBtnStub } },
     })
     const headerLinks = header.findAll('a').map(a => a.attributes('href'))
     expect(headerLinks).toEqual([GUIDE_URL, GUIDE_URL])
+    expect(header.find('button[aria-label="刷新状态"]').exists()).toBe(false)
 
+    const registeredHeaderConfigs: Array<{ appendButtons?: Array<{ title?: string }> }> = []
     const { api: appApi } = createFakeHostApi()
-    const appPage = mount(AppPage, { props: { api: appApi }, global: { plugins: [makeVuetify()] } })
+    const appPage = mount(AppPage, {
+      props: { api: appApi },
+      global: {
+        plugins: [makeVuetify()],
+        provide: {
+          registerDynamicHeaderTab: (cfg: { appendButtons?: Array<{ title?: string }> }) => {
+            registeredHeaderConfigs.push(cfg)
+          },
+          unregisterDynamicHeaderTab: () => undefined,
+        },
+      },
+    })
     await flushPromises()
-    expect(appPage.findAll('a').some(a => a.attributes('href') === GUIDE_URL)).toBe(true)
-    expect(appPage.find('.cirvel-mark').exists()).toBe(false)
-    expect(appPage.find('.cirvel-wordmark').exists()).toBe(false)
+    expect(appPage.find('button[aria-label="刷新状态"]').exists()).toBe(false)
+    expect(registeredHeaderConfigs.at(-1)?.appendButtons?.map(b => b.title)).toEqual(['Cirvel 教程'])
+
+    const appPageFallback = mount(AppPage, { props: { api: appApi }, global: { plugins: [makeVuetify()] } })
+    await flushPromises()
+    expect(appPageFallback.findAll('a').some(a => a.attributes('href') === GUIDE_URL)).toBe(true)
+    expect(appPageFallback.find('button[aria-label="刷新状态"]').exists()).toBe(false)
+    expect(appPageFallback.find('.cirvel-mark').exists()).toBe(false)
+    expect(appPageFallback.find('.cirvel-wordmark').exists()).toBe(false)
 
     // 2. 静默轮询偶发失败保留现有快照，不写 errorMessage 打白状态页
     let failPoll = false
@@ -1286,32 +1305,18 @@ describe('Cirvel components integration', () => {
     expect(statusVm.isError).toBe(false)
     expect(statusVm.errorMessage).toBeNull()
 
-    // 3. Page.vue 先确认 openAppPage('main') 成功再 emit('close')
-    const pageNoNav = mount(Page, {
+    // 3. Page.vue 状态弹窗顶栏无刷新按钮、舞台右上角无「打开整页」按钮且舞台主区域不可点开整页，宽弹框与 Config 一致为 72rem
+    const pageDialog = mount(Page, {
       props: { api: appApi },
       global: { plugins: [makeVuetify()], stubs: { VDialogCloseBtn: VDialogCloseBtnStub } },
     })
     await flushPromises()
-    const openBtnNoNav = pageNoNav.findAll('button').find(b => b.text().includes('打开整页'))
-    expect(openBtnNoNav).toBeDefined()
-    await openBtnNoNav!.trigger('click')
-    await flushPromises()
-    expect(pageNoNav.emitted('close')).toBeUndefined()
-
-    const pushMock = vi.fn(async () => undefined)
-    const pageWithNav = mount(Page, {
-      props: {
-        api: appApi,
-        hostSdk: { context: { pluginId: 'Cirvel' }, api: appApi, navigation: { push: pushMock } },
-      },
-      global: { plugins: [makeVuetify()], stubs: { VDialogCloseBtn: VDialogCloseBtnStub } },
-    })
-    await flushPromises()
-    const openBtnWithNav = pageWithNav.findAll('button').find(b => b.text().includes('打开整页'))
-    await openBtnWithNav!.trigger('click')
-    await flushPromises()
-    expect(pushMock).toHaveBeenCalledWith({ path: '/plugin-app/Cirvel/main' })
-    expect(pageWithNav.emitted('close')).toHaveLength(1)
+    expect(pageDialog.emitted('layout')).toEqual([[{ maxWidth: '72rem' }]])
+    expect(pageDialog.find('button[aria-label="刷新状态"]').exists()).toBe(false)
+    expect(pageDialog.find('button.cv-open-btn').exists()).toBe(false)
+    expect(pageDialog.text()).not.toContain('打开整页')
+    expect(pageDialog.find('.cv-stage__main').attributes('role')).toBeUndefined()
+    expect(pageDialog.findComponent(StatusPanel).props('twoColumn')).toBe(true)
 
     // 4. 临时删空最少做种天数不误报范围扩大；放弃网盘草稿同步清空旧试算结果
     const confirmedStatus = buildMockStatusData('normal')
@@ -1516,5 +1521,150 @@ describe('Cirvel components integration', () => {
       expect(b.classes()).not.toContain('v-btn')
       expect(b.classes()).not.toContain('text-primary')
     }
+  })
+
+  it('controls sidebar nav toggle, redirects AppPage to /plugins on hide/disable, and hides Dashboard entry when sidebarNavEnabled is false', async () => {
+    const pushMock = vi.fn(async () => undefined)
+    const { api, put } = createFakeHostApi(async (url: string) => {
+      if (url.endsWith('/status')) return { success: true, message: '', data: buildMockStatusData('normal') }
+      if (url.endsWith('/downloaders')) return { success: true, message: '', data: buildMockDownloaders() }
+      if (url === 'plugin/form/Cirvel') {
+        return {
+          success: true,
+          message: '',
+          data: { model: { enabled: true, sidebar_nav_enabled: true, plugin_key: buildSamplePluginKey(0) } },
+        }
+      }
+      if (url === 'system/global') return { success: true, message: '', data: { GLOBAL_IMAGE_CACHE: false } }
+      return { success: true, message: '', data: null }
+    })
+
+    // 1. AppPage 设置页切换「在侧边栏显示入口」关闭并保存后，平滑跳回 /plugins
+    const appPage = mount(AppPage, {
+      props: {
+        api,
+        hostSdk: { context: { pluginId: 'Cirvel' }, api, navigation: { push: pushMock } },
+      },
+      global: { plugins: [makeVuetify()] },
+    })
+    await flushPromises()
+
+    const settingsTab = appPage.findAll('button').find(b => b.text().includes('设置'))
+    expect(settingsTab).toBeDefined()
+    await settingsTab!.trigger('click')
+    await flushPromises()
+
+    const sidebarToggle = appPage.find('#cv-sidebar-nav')
+    expect(sidebarToggle.exists()).toBe(true)
+    expect((sidebarToggle.element as HTMLInputElement).checked).toBe(true)
+    await sidebarToggle.setValue(false)
+    await flushPromises()
+
+    const saveBtn = appPage.findAll('button').find(b => b.text().trim() === '保存')
+    expect(saveBtn).toBeDefined()
+    await saveBtn!.trigger('click')
+    await flushPromises()
+
+    expect(put).toHaveBeenCalledWith(
+      'plugin/Cirvel',
+      expect.objectContaining({ enabled: true, sidebar_nav_enabled: false }),
+      expect.anything(),
+    )
+    expect(pushMock).toHaveBeenCalledWith({ path: '/plugins' })
+
+    // 2. Dashboard 在 sidebar_nav_enabled=false 时隐藏右上「进入」按钮且点击不跳转，为 true 时正常展示并跳转
+    const dashPush = vi.fn(async () => undefined)
+    const statusHidden = buildMockStatusData('normal')
+    statusHidden.sidebar_nav_enabled = false
+    const { api: hiddenApi } = createFakeHostApi(async (url: string) => {
+      if (url.endsWith('/status')) return { success: true, message: '', data: statusHidden }
+      if (url === 'system/global') return { success: true, message: '', data: { GLOBAL_IMAGE_CACHE: false } }
+      return { success: true, message: '', data: null }
+    })
+    const dashHidden = mount(Dashboard, {
+      props: {
+        api: hiddenApi,
+        allowRefresh: false,
+        hostSdk: { context: { pluginId: 'Cirvel' }, api: hiddenApi, navigation: { push: dashPush } },
+      },
+      global: { plugins: [makeVuetify()] },
+    })
+    await flushPromises()
+    expect(dashHidden.find('button.cv-open-btn').exists()).toBe(false)
+    expect(dashHidden.find('.cv-stage__main').attributes('role')).toBeUndefined()
+    await dashHidden.find('.cv-stage__main').trigger('click')
+    expect(dashPush).not.toHaveBeenCalled()
+
+    const statusShown = buildMockStatusData('normal')
+    statusShown.sidebar_nav_enabled = true
+    const { api: shownApi } = createFakeHostApi(async (url: string) => {
+      if (url.endsWith('/status')) return { success: true, message: '', data: statusShown }
+      if (url === 'system/global') return { success: true, message: '', data: { GLOBAL_IMAGE_CACHE: false } }
+      return { success: true, message: '', data: null }
+    })
+    const dashShown = mount(Dashboard, {
+      props: {
+        api: shownApi,
+        allowRefresh: false,
+        hostSdk: { context: { pluginId: 'Cirvel' }, api: shownApi, navigation: { push: dashPush } },
+      },
+      global: { plugins: [makeVuetify()] },
+    })
+    await flushPromises()
+    const enterBtn = dashShown.find('button.cv-open-btn')
+    expect(enterBtn.exists()).toBe(true)
+    expect(enterBtn.text()).toContain('进入')
+    await enterBtn.trigger('click')
+    await flushPromises()
+    expect(dashPush).toHaveBeenCalledWith({ path: '/plugin-app/Cirvel/main' })
+  })
+
+  it('hides .plexmatch backfill until enabled and requires warning confirmation before POST', async () => {
+    const { api, post } = createFakeHostApi()
+    const confirmMock = vi.fn(async () => false)
+    const wrapper = mount(SettingsPanel, {
+      props: {
+        api,
+        hostSdk: { context: { pluginId: 'Cirvel' }, api, ui: { confirm: confirmMock } },
+        initialConfig: {
+          enabled: true,
+          plugin_key: buildSamplePluginKey(0),
+          plexmatch_enabled: false,
+        },
+      },
+      global: { plugins: [makeVuetify()] },
+    })
+    await flushPromises()
+
+    // 关闭态隐藏补全按钮，且设置行内不堆砌大段风险说明文字
+    expect(wrapper.findAll('button').some(b => b.text().includes('按整理记录补全一次'))).toBe(false)
+    expect(wrapper.text()).not.toContain('仅适配默认重命名目录结构')
+
+    // 开启后露出补全按钮，行内依然简洁，风险说明仅在二次确认弹窗展示
+    await wrapper.find('#cv-plexmatch').setValue(true)
+    await flushPromises()
+    const backfillBtn = wrapper.findAll('button').find(b => b.text().includes('按整理记录补全一次'))
+    expect(backfillBtn).toBeDefined()
+    expect(wrapper.text()).not.toContain('仅适配默认重命名目录结构')
+
+    // 点取消不发请求
+    await backfillBtn!.trigger('click')
+    await flushPromises()
+    expect(confirmMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'warn',
+        title: '按整理记录补全 .plexmatch',
+        content: expect.stringContaining('重新扫描片头片尾'),
+        confirmText: '确认补全',
+        cancelText: '取消',
+      }),
+    )
+    expect(post).not.toHaveBeenCalledWith('plugin/Cirvel/plexmatch/backfill', expect.anything(), expect.anything())
+
+    // 点确认才发 POST /plexmatch/backfill
+    confirmMock.mockResolvedValueOnce(true)
+    await backfillBtn!.trigger('click')
+    await flushPromises()
+    expect(post).toHaveBeenCalledWith('plugin/Cirvel/plexmatch/backfill', {}, expect.anything())
   })
 })

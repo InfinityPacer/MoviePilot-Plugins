@@ -14,6 +14,7 @@ export function buildEmptyStatusData(_scenario?: CirvelScenarioId): CirvelStatus
   void _scenario
   return {
     enabled: true,
+    sidebar_nav_enabled: true,
     host_compat: { history_deleted_supported: true, message: null },
     connection: {
       connected: false,

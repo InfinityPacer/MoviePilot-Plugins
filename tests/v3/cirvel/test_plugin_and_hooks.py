@@ -198,7 +198,7 @@ def test_lifecycle_two_plugindata_keys_single_cleanup_service_and_cold_start_gua
 
     _, form_defaults = plugin.get_form()
     expected_keys = {
-        "enabled", "plugin_key", "transfer_refresh_enabled", "subscribe_backfill_enabled",
+        "enabled", "sidebar_nav_enabled", "plugin_key", "transfer_refresh_enabled", "subscribe_backfill_enabled",
         "plexmatch_enabled", "linked_cleanup_enabled", "cloud_delete_enabled", "cloud_strm_remove_enabled",
         "cloud_mappings", "release_local_enabled", "release_local_min_days", "release_local_include_unseeded",
         "protected_tags", "ingest_notify_enabled", "play_notify_enabled", "delete_notify_enabled",
@@ -924,3 +924,73 @@ def test_clear_attention_removes_all_ids_and_status_timeout_never_blocks_loop() 
         release.set()
         plugin._get_servers = orig_get  # type: ignore[method-assign]
         plugin.stop_service()
+
+
+def test_sidebar_nav_enabled_and_store_save_lock_serialization() -> None:
+    """sidebar_nav_enabled 控制侧栏入口与状态回显；StateStore 并发落盘串行保序且无死锁。"""
+    from app.plugins.cirvel import schemas as cirvel_schemas
+
+    plugin, _, _, _ = make_plugin(lambda *a: (200, {}), ms_helper_factory=_ms_helper)
+    key = "s" * 48
+
+    # 默认开启侧栏入口
+    plugin.init_plugin({"enabled": True, "plugin_key": key})
+    assert len(plugin.get_sidebar_nav()) == 1
+    assert plugin.get_status().sidebar_nav_enabled is True
+    assert plugin.api_get_status().data.sidebar_nav_enabled is True
+
+    # 关闭侧栏入口后返回空数组，但插件保持启用
+    plugin.init_plugin({"enabled": True, "sidebar_nav_enabled": False, "plugin_key": key})
+    assert plugin.get_state() is True
+    assert plugin.get_sidebar_nav() == []
+    assert plugin.get_status().sidebar_nav_enabled is False
+
+    # 停用插件时无论 sidebar_nav_enabled 为何均返回空数组
+    plugin.init_plugin({"enabled": False, "sidebar_nav_enabled": True, "plugin_key": key})
+    assert plugin.get_sidebar_nav() == []
+    assert plugin.get_status().sidebar_nav_enabled is True
+    plugin.stop_service()
+
+    # StateStore 并发 save_runtime_state（经 add_attention）与 put_jobs 串行落盘，不死锁也不让旧快照覆盖新状态
+    persisted: dict[str, Any] = {}
+    save_order: list[tuple[int, int]] = []
+    first_entered = threading.Event()
+    allow_first_finish = threading.Event()
+
+    def _ordered_save(k: str, val: Any) -> None:
+        if k == DATA_KEY_RUNTIME_STATE:
+            snap = (len(val["attention_items"]), len(val["pending_jobs"]))
+            save_order.append(snap)
+            if len(save_order) == 1:
+                first_entered.set()
+                assert allow_first_finish.wait(timeout=5.0)
+        persisted[k] = copy.deepcopy(val)
+
+    store = StateStore(get_data=persisted.get, save_data=_ordered_save, clock=FakeClock())
+    errors: list[BaseException] = []
+
+    def _t_att() -> None:
+        try:
+            store.add_attention(cirvel_schemas.AttentionItem(item_id="a1", title="A1", reason="r", created_at=1.0))
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    def _t_job() -> None:
+        try:
+            assert first_entered.wait(timeout=5.0)
+            store.put_jobs([PendingJob(job_id="j1", kind="plex_delete", title="J1", created_at=2.0)])
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    t1 = threading.Thread(target=_t_att)
+    t2 = threading.Thread(target=_t_job)
+    t1.start()
+    t2.start()
+    assert first_entered.wait(timeout=5.0)
+    allow_first_finish.set()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+    assert not t1.is_alive() and not t2.is_alive() and not errors
+    assert save_order == [(1, 0), (1, 1)]
+    assert "a1" in persisted[DATA_KEY_RUNTIME_STATE]["attention_items"]
+    assert "j1" in persisted[DATA_KEY_RUNTIME_STATE]["pending_jobs"]

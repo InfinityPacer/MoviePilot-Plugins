@@ -377,6 +377,7 @@ class CirvelStatsStatus(BaseModel):
 class CirvelStatusData(BaseModel):
     plugin_version: str
     enabled: bool
+    sidebar_nav_enabled: bool = True
     host_compat: HostCompatStatus
     connection: CirvelConnectionStatus = Field(default_factory=CirvelConnectionStatus)
     stats: CirvelStatsStatus = Field(default_factory=CirvelStatsStatus)

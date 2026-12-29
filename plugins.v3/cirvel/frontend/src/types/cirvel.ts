@@ -170,6 +170,7 @@ export interface ReleaseLocalStatus {
 /** GET /status 返回数据（兼容顶层与分组载荷）。 */
 export interface CirvelStatusData {
   enabled: boolean
+  sidebar_nav_enabled?: boolean
   host_compat?: { history_deleted_supported: boolean; message: string | null }
   connection: {
     connected: boolean
@@ -189,9 +190,10 @@ export interface CirvelStatusData {
   stats?: { week_added_titles: number; week_freed_bytes: number; total_freed_bytes: number } | null
 }
 
-/** 与后端 PUT /api/v1/plugin/Cirvel 对齐的 17 字段配置契约。 */
+/** 与后端 PUT /api/v1/plugin/Cirvel 对齐的 18 字段配置契约。 */
 export interface CirvelPluginConfig {
   enabled: boolean
+  sidebar_nav_enabled: boolean
   plugin_key?: string
   transfer_refresh_enabled: boolean
   subscribe_backfill_enabled: boolean
@@ -296,6 +298,7 @@ export interface SettingsSaveBarState {
 
 export interface CirvelStatusViewModel {
   enabled: boolean
+  sidebarNavEnabled: boolean
   hostCompatWarning?: string
   serverNotices: PlexServerNotice[]
   connection: { connected: boolean; lastMessageRelative?: string; serverName?: string; pluginKey: string }

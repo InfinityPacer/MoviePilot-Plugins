@@ -24,14 +24,22 @@ export function useHostBridge(props: HostBridgeProps) {
     return typeof fn === 'function' ? Boolean(await fn(options)) : false
   }
 
-  async function openAppPage(navKey = 'main'): Promise<boolean> {
+  async function navigateTo(path: string): Promise<boolean> {
     const push = getSdk()?.navigation?.push
     if (!push) return false
-    await push({ path: `/plugin-app/${getPluginId()}/${navKey}` })
-    return true
+    try {
+      await push({ path })
+      return true
+    } catch {
+      return false
+    }
   }
 
-  return { getSdk, getApi, getPluginId, getToast, confirm, openAppPage }
+  function openAppPage(navKey = 'main'): Promise<boolean> {
+    return navigateTo(`/plugin-app/${getPluginId()}/${navKey}`)
+  }
+
+  return { getSdk, getApi, getPluginId, getToast, confirm, navigateTo, openAppPage }
 }
 
 /** 复制纯文本到剪贴板，非安全上下文提供临时文本域回退。 */

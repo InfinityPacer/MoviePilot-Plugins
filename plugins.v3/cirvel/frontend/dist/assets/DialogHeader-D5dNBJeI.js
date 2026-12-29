@@ -1,5 +1,5 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
-import { C as CirvelMark, a as CirvelWordmark, _ as _export_sfc } from './layout-DxD7NfLz.js';
+import { C as CirvelMark, a as CirvelWordmark, _ as _export_sfc } from './layout-CdS80q6d.js';
 
 const {defineComponent:_defineComponent} = await importShared('vue');
 
@@ -14,13 +14,11 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
   __name: "DialogHeader",
   props: {
     subtitle: { default: "" },
-    showRefresh: { type: Boolean, default: false },
-    refreshing: { type: Boolean, default: false },
     showSwitch: { type: Boolean, default: false },
     switchLabel: { default: "" },
     switchIcon: { default: "" }
   },
-  emits: ["refresh", "switch", "close"],
+  emits: ["switch", "close"],
   setup(__props, { emit: __emit }) {
     const emit = __emit;
     return (_ctx, _cache) => {
@@ -42,7 +40,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                 _createVNode(CirvelMark, { size: 28 }),
                 _createVNode(CirvelWordmark, { height: 15 }),
                 __props.subtitle ? (_openBlock(), _createElementBlock(_Fragment, { key: 0 }, [
-                  _cache[3] || (_cache[3] = _createElementVNode("span", { class: "text-medium-emphasis cv-hide-xs" }, "·", -1)),
+                  _cache[2] || (_cache[2] = _createElementVNode("span", { class: "text-medium-emphasis cv-hide-xs" }, "·", -1)),
                   _createElementVNode("span", _hoisted_4, _toDisplayString(__props.subtitle), 1)
                 ], 64)) : _createCommentVNode("", true)
               ]),
@@ -62,7 +60,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                       size: "16",
                       start: ""
                     }),
-                    _cache[4] || (_cache[4] = _createTextVNode("教程 ", -1))
+                    _cache[3] || (_cache[3] = _createTextVNode("教程 ", -1))
                   ]),
                   _: 1
                 }),
@@ -85,31 +83,13 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                   ]),
                   _: 1
                 }),
-                __props.showRefresh ? (_openBlock(), _createBlock(_component_VBtn, {
-                  key: 0,
-                  "aria-label": "刷新状态",
-                  color: "default",
-                  icon: "",
-                  size: "small",
-                  variant: "text",
-                  loading: __props.refreshing,
-                  onClick: _cache[0] || (_cache[0] = ($event) => emit("refresh"))
-                }, {
-                  default: _withCtx(() => [
-                    _createVNode(_component_VIcon, {
-                      icon: "mdi-refresh",
-                      size: "19"
-                    })
-                  ]),
-                  _: 1
-                }, 8, ["loading"])) : _createCommentVNode("", true),
                 __props.showSwitch && __props.switchLabel ? (_openBlock(), _createBlock(_component_VBtn, {
-                  key: 1,
+                  key: 0,
                   color: "default",
                   size: "small",
                   variant: "text",
                   class: "cv-compact-btn",
-                  onClick: _cache[1] || (_cache[1] = ($event) => emit("switch"))
+                  onClick: _cache[0] || (_cache[0] = ($event) => emit("switch"))
                 }, {
                   default: _withCtx(() => [
                     __props.switchIcon ? (_openBlock(), _createBlock(_component_VIcon, {
@@ -125,7 +105,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                 })) : _createCommentVNode("", true),
                 _createVNode(_component_VDialogCloseBtn, {
                   "inner-class": "cv-dialog-close-btn",
-                  onClick: _cache[2] || (_cache[2] = ($event) => emit("close"))
+                  onClick: _cache[1] || (_cache[1] = ($event) => emit("close"))
                 })
               ])
             ])
@@ -138,6 +118,6 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
   }
 });
 
-const DialogHeader = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-ed334446"]]);
+const DialogHeader = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-7c7c7705"]]);
 
 export { DialogHeader as D };
