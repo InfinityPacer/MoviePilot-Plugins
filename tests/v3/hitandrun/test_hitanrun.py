@@ -46,7 +46,7 @@ def test_v3_metadata_and_empty_capabilities_are_explicit():
     package_v3 = json.loads((REPO_ROOT / "package.v3.json").read_text(encoding="utf-8"))
     package_v2 = json.loads((REPO_ROOT / "package.v2.json").read_text(encoding="utf-8"))
 
-    assert HitAndRun.plugin_version == "2.0.2"
+    assert HitAndRun.plugin_version == "2.0.3"
     assert package_v3["HitAndRun"]["version"] == HitAndRun.plugin_version
     assert package_v3["HitAndRun"]["system_version"] == ">=3.0.0"
     assert package_v2["HitAndRun"]["v3"] is False
@@ -216,10 +216,13 @@ def test_detail_page_hr_duration_parsing_supports_h3_and_h5():
     assert parse(header) is None
     assert parse(row.format("31day")) is None
     assert parse("") is None
+    # 兼容字段后由其它标签闭合的结构
+    assert parse("<span>H&amp;R:</span>3day") == 72.0
+    assert parse("<b>H&amp;R:</b>&nbsp;5day") == 120.0
 
 
 def test_init_hr_status_prefers_detail_duration_and_falls_back_to_site_config():
-    """开启自动识别后优先使用详情页时长，解析失败回退站点配置。"""
+    """初始化只处理本地状态：优先使用传入的详情页时长，缺失时回退站点配置。"""
     from app.plugins.hitandrun.entities import HNRStatus, TorrentTask
     from app.plugins.hitandrun.hnrconfig import SiteConfig
 
@@ -244,18 +247,53 @@ def test_init_hr_status_prefers_detail_duration_and_falls_back_to_site_config():
     plugin._hnr_config = SimpleNamespace(get_site_config=lambda site_name: site_config, site_infos={})
 
     resolved_task = _task()
-    plugin.__dict__["_HitAndRun__resolve_hr_duration_from_detail"] = lambda torrent_task: 72.0
-    plugin._HitAndRun__init_hr_status(resolved_task)
+    plugin._HitAndRun__init_hr_status(resolved_task, detail_hr_duration=72.0)
     assert resolved_task.hr_duration == 72.0
     assert resolved_task.hr_duration_source == "detail"
     assert resolved_task.hr_status == HNRStatus.IN_PROGRESS
 
     fallback_task = _task()
-    plugin.__dict__["_HitAndRun__resolve_hr_duration_from_detail"] = lambda torrent_task: None
-    plugin._HitAndRun__init_hr_status(fallback_task)
+    plugin._HitAndRun__init_hr_status(fallback_task, detail_hr_duration=None)
     assert fallback_task.hr_duration == 120.0
     assert fallback_task.hr_duration_source == "site"
     assert fallback_task.hr_status == HNRStatus.IN_PROGRESS
+
+    pending_task = _task()
+    plugin._HitAndRun__init_hr_status(pending_task, allow_pending=True)
+    assert pending_task.hr_duration == 120.0
+    assert pending_task.hr_duration_source == "pending"
+
+    no_page_task = TorrentTask(
+        site=1,
+        site_name="示例站",
+        title="Example Movie 2024",
+        hit_and_run=True,
+    )
+    plugin._HitAndRun__init_hr_status(no_page_task, allow_pending=True)
+    assert no_page_task.hr_duration == 120.0
+    assert no_page_task.hr_duration_source == "site"
+
+
+def test_site_config_inherits_global_auto_hr_duration_when_omitted():
+    """站点独立配置未设置 auto_hr_duration 时应继承全局开关，而不是覆盖为 False。"""
+    from app.plugins.hitandrun.hnrconfig import HNRConfig, SiteConfig
+
+    assert SiteConfig().auto_hr_duration is None
+    assert HNRConfig().auto_hr_duration is False
+
+    enabled = HNRConfig(
+        enable_site_config=True,
+        auto_hr_duration=True,
+        site_config_str="- site_name: '示例站'\n  hr_duration: 72.0\n",
+    )
+    assert enabled.site_configs["示例站"].auto_hr_duration is True
+
+    disabled = HNRConfig(
+        enable_site_config=True,
+        auto_hr_duration=False,
+        site_config_str="- site_name: '示例站'\n  hr_duration: 72.0\n",
+    )
+    assert disabled.site_configs["示例站"].auto_hr_duration is False
 
 
 def test_resolve_hr_duration_from_detail_fetches_page_with_site_cookie(monkeypatch):
@@ -268,7 +306,8 @@ def test_resolve_hr_duration_from_detail_fetches_page_with_site_cookie(monkeypat
 
     class _FakeResponse:
         status_code = 200
-        content = '<b>H&amp;R:&nbsp;</b>3day'.encode("utf-8")
+        text = '<b>H&amp;R:&nbsp;</b>3day'
+        content = b""
 
     class _FakeRequestUtils:
         def __init__(self, **kwargs):
@@ -313,3 +352,66 @@ def test_resolve_hr_duration_from_detail_fetches_page_with_site_cookie(monkeypat
     )
     assert plugin._HitAndRun__resolve_hr_duration_from_detail(other_site_task) is None
     assert captured == {}
+
+    # 仅允许同域或其子域，父域与非 http(s) 协议均拒绝
+    site_subdomain = SimpleNamespace(
+        cookie="uid=1; passkey=secret",
+        ua="test-ua",
+        proxy=0,
+        timeout=15,
+        domain="sub.example.com",
+        url="https://sub.example.com/",
+    )
+    plugin.site_oper = SimpleNamespace(get=lambda site_id: site_subdomain)
+    parent_domain_task = TorrentTask(
+        site=1,
+        site_name="示例站",
+        title="Example Movie 2024",
+        page_url="https://example.com/details.php?id=10001",
+    )
+    assert plugin._HitAndRun__resolve_hr_duration_from_detail(parent_domain_task) is None
+    assert captured == {}
+
+    scheme_task = TorrentTask(
+        site=1,
+        site_name="示例站",
+        title="Example Movie 2024",
+        page_url="ftp://example.com/details.php?id=10001",
+    )
+    assert plugin._HitAndRun__resolve_hr_duration_from_detail(scheme_task) is None
+    assert captured == {}
+
+
+def test_process_event_resolves_detail_outside_lock(monkeypatch):
+    """下载事件在进入全局锁之前完成详情页解析，避免网络请求阻塞其他流程。"""
+    import importlib
+
+    hitandrun_module = importlib.import_module("app.plugins.hitandrun")
+
+    order = []
+
+    class _FakeLock:
+        def __enter__(self):
+            order.append("lock_enter")
+            return self
+
+        def __exit__(self, exc_type, exc_val, exc_tb):
+            order.append("lock_exit")
+            return False
+
+    monkeypatch.setattr(hitandrun_module, "lock", _FakeLock())
+    plugin = HitAndRun()
+    plugin._hnr_config = SimpleNamespace(sites=[1], site_infos={}, downloader=None,
+                                         get_site_config=lambda site_name: None)
+    plugin.downloader_helper = SimpleNamespace(get_service=lambda **kwargs: None)
+    plugin.__dict__["_HitAndRun__resolve_detail_hr_duration_for_task"] = (
+        lambda torrent_task: order.append("resolve") or 72.0
+    )
+
+    plugin._HitAndRun__process_event(
+        "abc123",
+        {"site": 1, "site_name": "示例站", "title": "Example Movie 2024", "hit_and_run": True},
+        None,
+    )
+
+    assert order == ["resolve", "lock_enter", "lock_exit"]

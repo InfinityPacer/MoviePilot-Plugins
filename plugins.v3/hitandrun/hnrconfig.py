@@ -22,7 +22,7 @@ class BaseConfig(BaseModel):
     hr_ratio: Optional[float] = None  # H&R分享率
     hr_active: Optional[bool] = False  # H&R激活
     hr_deadline_days: Optional[float] = None  # H&R满足要求的期限（天数）
-    auto_hr_duration: Optional[bool] = False  # 自动从种子详情页识别H&R时长（如H3/H5）
+    auto_hr_duration: Optional[bool] = None  # 自动从种子详情页识别H&R时长（如H3/H5），站点未配置时继承全局
 
     # 模型配置：兼容 Pydantic V1/V2
     # 说明：原本通过 V1 的 Config.json_dumps 钩子设置 ensure_ascii=False，
@@ -56,6 +56,7 @@ class HNRConfig(BaseConfig):
     全局配置类，继承自基础配置类，添加全局特有的配置项
     """
     enabled: Optional[bool] = False  # 启用插件
+    auto_hr_duration: Optional[bool] = False  # 自动从种子详情页识别H&R时长（如H3/H5）
     check_period: int = 5  # 检查周期
     sites: List[int] = []  # 站点列表
     site_infos: Dict = {}  # 站点信息字典
