@@ -106,9 +106,24 @@ def test_frontend_federation_entries_are_tracked() -> None:
 
 def test_frontend_workflow_verifies_each_generation_distributable() -> None:
     """PR 阶段必须分别重建 V2/V3 产物，避免过期 dist 进入发布分支。"""
-    workflow = FRONTEND_WORKFLOW.read_text(encoding="utf-8")
+    import yaml
 
-    assert "generation: [v2, v3]" in workflow
-    assert "plugins.${{ matrix.generation }}/subscribeassistantenhanced/frontend" in workflow
-    assert "yarn build" in workflow
-    assert "git status --porcelain --untracked-files=all -- dist" in workflow
+    workflow_text = FRONTEND_WORKFLOW.read_text(encoding="utf-8")
+    parsed = yaml.safe_load(workflow_text)
+    dist_job = parsed["jobs"]["distributable"]
+    matrix_pairs = {
+        (entry["plugin"], entry["generation"])
+        for entry in dist_job["strategy"]["matrix"]["include"]
+    }
+
+    assert {
+        ("subscribeassistantenhanced", "v2"),
+        ("subscribeassistantenhanced", "v3"),
+        ("cirvel", "v3"),
+    }.issubset(matrix_pairs)
+    assert (
+        dist_job["defaults"]["run"]["working-directory"]
+        == "plugins.${{ matrix.generation }}/${{ matrix.plugin }}/frontend"
+    )
+    assert "yarn build" in workflow_text
+    assert "git status --porcelain --untracked-files=all -- dist" in workflow_text

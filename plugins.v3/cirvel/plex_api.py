@@ -17,6 +17,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from typing import Any, Literal, Optional
+from urllib.parse import parse_qs, unquote, urlsplit
 
 import requests
 
@@ -39,9 +40,49 @@ _EX_FD = (
     "grandparentArt,grandparentThumb,banner,viewOffset,viewCount,lastViewedAt"
 )
 _METADATA_KEY_RE = re.compile(r"^(?:/library/metadata/)?(\d+)(?:/children)?/?$")
-_ART_PATH_RE = re.compile(
-    r"^(?:/photo/:/transcode(?:[/?]|$)|/library/metadata/\d+/(?:art|thumb|poster|banner)(?:[/?]|$))"
-)
+_ART_META_PATH_RE = re.compile(r"^/library/metadata/[1-9]\d*/(?:art|thumb|poster|banner)(?:/\d+)?$")
+_MAX_ART_BYTES = 2 * 1024 * 1024
+
+
+def _is_safe_plex_art_path(cleaned: str) -> bool:
+    if (
+        not cleaned
+        or not cleaned.startswith("/")
+        or cleaned.startswith("//")
+        or "\\" in cleaned
+        or any(ch.isspace() or ord(ch) < 32 for ch in cleaned)
+    ):
+        return False
+    try:
+        parts = urlsplit(cleaned)
+    except ValueError:
+        return False
+    if parts.scheme or parts.netloc or parts.fragment:
+        return False
+    decoded_path = unquote(parts.path)
+    if ".." in decoded_path or "\\" in decoded_path or any(ord(ch) < 32 for ch in decoded_path):
+        return False
+    q = parse_qs(parts.query, keep_blank_values=True)
+    if _ART_META_PATH_RE.match(decoded_path):
+        return "url" not in q
+    if decoded_path != "/photo/:/transcode":
+        return False
+    urls = q.get("url")
+    if not urls or len(urls) != 1:
+        return False
+    inner_raw = urls[0]
+    if not inner_raw or inner_raw.startswith("//") or "\\" in inner_raw:
+        return False
+    try:
+        inner = urlsplit(inner_raw)
+    except ValueError:
+        return False
+    if inner.scheme or inner.netloc or inner.fragment:
+        return False
+    inner_path = unquote(inner.path)
+    if ".." in inner_path or "\\" in inner_path or any(ord(ch) < 32 for ch in inner_path):
+        return False
+    return bool(_ART_META_PATH_RE.match(inner_path))
 
 
 def _is_int(v: Any) -> bool:
@@ -252,6 +293,7 @@ class PlexApi:
         extra_headers: Optional[dict[str, str]] = None,
         timeout: Optional[float] = None,
         http: Optional[RequestUtils] = None,
+        stream: bool = False,
     ) -> requests.Response:
         if not ep.host:
             raise PlexClientError("媒体服务器地址为空或格式无效")
@@ -267,6 +309,7 @@ class PlexApi:
                     extra_headers=extra_headers,
                     timeout=eff,
                     http=scoped,
+                    stream=stream,
                 )
         headers = {
             "Accept": "application/json",
@@ -278,7 +321,13 @@ class PlexApi:
         try:
             if method == "get":
                 resp = http.get_res(
-                    url, params=params, headers=headers, allow_redirects=False, raise_exception=True, timeout=eff
+                    url,
+                    params=params,
+                    headers=headers,
+                    allow_redirects=False,
+                    raise_exception=True,
+                    timeout=eff,
+                    stream=stream,
                 )
             elif method == "delete":
                 resp = http.delete_res(
@@ -1190,20 +1239,36 @@ class PlexApi:
 
     def fetch_art_bytes(self, ep: PlexServerEndpoint, art_path: str) -> Optional[bytes]:
         cleaned = (art_path or "").strip()
-        if (
-            not cleaned
-            or cleaned.startswith("//")
-            or ".." in cleaned
-            or any(ch.isspace() for ch in cleaned)
-            or not _ART_PATH_RE.match(cleaned)
-        ):
+        if not _is_safe_plex_art_path(cleaned):
             return None
         try:
-            resp = self._request(ep, "get", cleaned, extra_headers={"Accept": "image/*"}, timeout=10.0)
-        except PlexClientError:
+            with self._http_scope(timeout=10.0) as scoped:
+                resp = self._request(
+                    ep,
+                    "get",
+                    cleaned,
+                    extra_headers={"Accept": "image/*"},
+                    timeout=10.0,
+                    http=scoped,
+                    stream=True,
+                )
+                try:
+                    if resp.status_code != 200:
+                        return None
+                    cl = resp.headers.get("Content-Length")
+                    if cl and cl.strip().isdigit() and int(cl.strip()) > _MAX_ART_BYTES:
+                        return None
+                    chunks: list[bytes] = []
+                    total = 0
+                    for chunk in resp.iter_content(chunk_size=65536):
+                        if not chunk:
+                            continue
+                        total += len(chunk)
+                        if total > _MAX_ART_BYTES:
+                            return None
+                        chunks.append(chunk)
+                    return b"".join(chunks) if total > 0 else None
+                finally:
+                    resp.close()
+        except (PlexClientError, requests.RequestException):
             return None
-        return (
-            bytes(resp.content)
-            if (resp.status_code == 200 and resp.content and len(resp.content) <= 2 * 1024 * 1024)
-            else None
-        )

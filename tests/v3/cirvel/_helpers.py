@@ -4,6 +4,7 @@ Cirvel 插件测试共用替身、HTTP 适配器、可控时钟与数据库辅�
 
 from __future__ import annotations
 
+import io
 import json
 import time
 from types import SimpleNamespace
@@ -61,11 +62,15 @@ class FakePlexAdapter(BaseAdapter):
         resp.url = request.url or ""
         resp.headers.update(resp_headers)
         if isinstance(payload, bytes):
-            resp._content = payload
+            raw_bytes = payload
         elif isinstance(payload, (dict, list)):
-            resp._content = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            raw_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         else:
-            resp._content = str(payload).encode("utf-8")
+            raw_bytes = str(payload).encode("utf-8")
+        resp.raw = io.BytesIO(raw_bytes)
+        if not stream:
+            resp._content = raw_bytes
+            resp._content_consumed = True
         return resp
 
     def close(self) -> None:

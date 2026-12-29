@@ -700,7 +700,7 @@ class Cirvel(_PluginBase):
             return err
         thumb_bytes: Optional[bytes] = None
         try:
-            form = await request.form()
+            form = await request.form(max_part_size=4 * 1024 * 1024)
             raw_p = form.get("payload")
             if not isinstance(raw_p, str) or not isinstance(payload := json.loads(raw_p), dict):
                 return JSONResponse(status_code=400, content={"error": "invalid_payload"})

@@ -741,7 +741,7 @@ def test_fetch_show_episodes_pagination_over_500_and_art_path_guard() -> None:
     assert len(api_cap.fetch_show_episodes(ep, "2", "777")) == 10000
     assert len(ad_cap.calls) == 20
 
-    # fetch_art_bytes 仅允许 /photo/:/transcode 与 /library/metadata/<digits>/(art|thumb|poster|banner)
+    # fetch_art_bytes 仅允许受控 /photo/:/transcode?url=/library/metadata/... 与直连 /library/metadata/...
     art_api, art_ad = make_test_plex_api(lambda *a: (200, b"\x89PNG\r\n\x1a\nOK"), include_headers=True)
     for bad_path in (
         "",
@@ -750,8 +750,18 @@ def test_fetch_show_episodes_pagination_over_500_and_art_path_guard() -> None:
         "/status/sessions",
         "/:/prefs",
         "/library/metadata/1/children",
+        "/library/metadata/0/thumb/1",
         "/library/metadata/abc/thumb/1",
         "/library/metadata/1/art/../children",
+        "/library/metadata/1/art/%2e%2e/children",
+        "/library/metadata/1/thumb/99?url=http://127.0.0.1:8080/secret",
+        "/photo/:/transcode",
+        "/photo/:/transcode?width=320",
+        "/photo/:/transcode?width=320&url=http%3A%2F%2F127.0.0.1%3A8080%2Fsecret",
+        "/photo/:/transcode?width=320&url=%2F%2Fevil.example%2Fa.jpg",
+        "/photo/:/transcode?width=320&url=%2Flibrary%2Fmetadata%2F1%2Fart%2F%252e%252e%2Fchildren",
+        "/photo/:/transcode?width=320&url=%2F%3A%2Fprefs",
+        "/photo/:/transcode?url=%2Flibrary%2Fmetadata%2F1%2Fthumb&url=%2Fstatus%2Fsessions",
         "/photo/:/transcodeEvil",
         "/library/metadata/1/thumb/99\r\nX-Injected: 1",
     ):
@@ -767,3 +777,6 @@ def test_fetch_show_episodes_pagination_over_500_and_art_path_guard() -> None:
     ):
         assert art_api.fetch_art_bytes(ep, ok_path) == b"\x89PNG\r\n\x1a\nOK"
     assert len(art_ad.calls) == 5
+
+    over_api, _ = make_test_plex_api(lambda *a: (200, b"A" * (2 * 1024 * 1024 + 1)), include_headers=True)
+    assert over_api.fetch_art_bytes(ep, "/library/metadata/1/poster") is None

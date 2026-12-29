@@ -858,6 +858,35 @@ def test_moviepilot_hook_v1_fixture_contract(tmp_path: Path) -> None:
     ).status_code == 200
     assert sent_msgs[-1]["native_image"] is True and Path(str(sent_msgs[-1]["image"])).exists()
 
+    # 6. 超 1 MiB 的大批入库汇总（6000 部明细 > 1.2 MiB）不被 Starlette 默认表单字段上限拒绝
+    huge_sum = copy.deepcopy(samples["library_new_summary"])
+    huge_sum["Extra"]["event_id"] = "huge-summary-6000"
+    huge_sum["Extra"]["movie_count"] = 6000
+    huge_sum["Extra"]["card"] = {
+        "kind": "summary",
+        "title": "新增 6000 部影视",
+        "rows": [],
+        "quotes": [{"heading": "电影 6000 部", "lines": ["Large Batch Movie Title 00001 等"], "expandable": False}],
+        "footer": "Home Plex",
+    }
+    huge_sum["Extra"]["movies"] = [
+        {
+            "item_id": i,
+            "title": f"Large Batch Movie Title {i:05d}",
+            "year": 2024,
+            "library_id": "1",
+            "library_name": "电影媒体库",
+            "guids": [f"tmdb://{100000 + i}", f"imdb://tt{1000000 + i}"],
+            "source": "strm",
+            "size": 10737418240,
+        }
+        for i in range(1, 6001)
+    ]
+    assert len(json.dumps(huge_sum).encode("utf-8")) > 1024 * 1024
+    r_huge = asyncio.run(_asgi_post_hook(app, huge_sum, key=key))
+    assert r_huge.status_code == 200
+    assert sent_msgs[-1]["notice_type"] == "ingest_summary"
+
     # 6. library_new 4 份样例 + duplicate_event_id + unknown_event + disabled 404
     for sname in ("library_new_movie", "library_new_episode", "library_new_season", "library_new_summary"):
         r_ln = asyncio.run(_asgi_post_hook(app, samples[sname], key=key))
