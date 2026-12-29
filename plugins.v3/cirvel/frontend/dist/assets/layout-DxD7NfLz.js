@@ -179,12 +179,13 @@ async function copyToClipboard(text) {
 
 const {defineComponent:_defineComponent$2} = await importShared('vue');
 
-const {toDisplayString:_toDisplayString,createElementVNode:_createElementVNode$2,resolveComponent:_resolveComponent,createVNode:_createVNode,createTextVNode:_createTextVNode,normalizeClass:_normalizeClass,withCtx:_withCtx,openBlock:_openBlock$2,createBlock:_createBlock,createCommentVNode:_createCommentVNode,createElementBlock:_createElementBlock$2} = await importShared('vue');
+const {toDisplayString:_toDisplayString,createElementVNode:_createElementVNode$2,resolveComponent:_resolveComponent,createVNode:_createVNode,openBlock:_openBlock$2,createElementBlock:_createElementBlock$2,createCommentVNode:_createCommentVNode,Fragment:_Fragment,createTextVNode:_createTextVNode,withCtx:_withCtx,createBlock:_createBlock,normalizeClass:_normalizeClass} = await importShared('vue');
 
 const _hoisted_1$2 = { class: "d-flex flex-column ga-2 cv-min-0" };
 const _hoisted_2 = { class: "cv-mono cv-keybox__val" };
 const _hoisted_3 = { class: "cv-keybox__actions" };
-const _hoisted_4 = {
+const _hoisted_4 = ["disabled"];
+const _hoisted_5 = {
   key: 0,
   class: "cv-action-hint"
 };
@@ -236,50 +237,77 @@ const _sfc_main$2 = /* @__PURE__ */ _defineComponent$2({
         }, [
           _createElementVNode$2("code", _hoisted_2, _toDisplayString(displayKey.value), 1),
           _createElementVNode$2("div", _hoisted_3, [
-            __props.pluginKey ? (_openBlock$2(), _createBlock(_component_VBtn, {
-              key: 0,
-              color: __props.tone === "stage" ? void 0 : "default",
-              size: "small",
-              variant: __props.tone === "stage" ? "outlined" : "text",
-              class: _normalizeClass({ "cv-btn-ghost": __props.tone === "stage" }),
-              onClick: _cache[0] || (_cache[0] = ($event) => revealed.value = !revealed.value)
-            }, {
-              default: _withCtx(() => [
+            __props.tone === "stage" ? (_openBlock$2(), _createElementBlock$2(_Fragment, { key: 0 }, [
+              __props.pluginKey ? (_openBlock$2(), _createElementBlock$2("button", {
+                key: 0,
+                type: "button",
+                class: "cv-stage-key-btn cv-btn-ghost",
+                onClick: _cache[0] || (_cache[0] = ($event) => revealed.value = !revealed.value)
+              }, [
                 _createVNode(_component_VIcon, {
                   icon: revealed.value ? "mdi-eye-off-outline" : "mdi-eye-outline",
                   size: "15",
-                  start: ""
+                  "aria-hidden": "true"
                 }, null, 8, ["icon"]),
-                _createTextVNode(_toDisplayString(revealed.value ? "隐藏" : "显示"), 1)
-              ]),
-              _: 1
-            }, 8, ["color", "variant", "class"])) : _createCommentVNode("", true),
-            _createVNode(_component_VBtn, {
-              color: __props.tone === "stage" ? void 0 : "primary",
-              size: "small",
-              variant: __props.tone === "stage" ? "outlined" : "tonal",
-              class: _normalizeClass({ "cv-btn-tide": __props.tone === "stage" }),
-              disabled: !__props.pluginKey,
-              onClick: handleCopy
-            }, {
-              default: _withCtx(() => [
+                _createElementVNode$2("span", null, _toDisplayString(revealed.value ? "隐藏" : "显示"), 1)
+              ])) : _createCommentVNode("", true),
+              _createElementVNode$2("button", {
+                type: "button",
+                class: "cv-stage-key-btn cv-btn-tide",
+                disabled: !__props.pluginKey,
+                onClick: handleCopy
+              }, [
                 _createVNode(_component_VIcon, {
                   icon: copied.value ? "mdi-check" : "mdi-content-copy",
                   size: "14",
-                  start: ""
+                  "aria-hidden": "true"
                 }, null, 8, ["icon"]),
-                _createTextVNode(_toDisplayString(copied.value ? "已复制" : "复制"), 1)
-              ]),
-              _: 1
-            }, 8, ["color", "variant", "class", "disabled"]),
+                _createElementVNode$2("span", null, _toDisplayString(copied.value ? "已复制" : "复制"), 1)
+              ], 8, _hoisted_4)
+            ], 64)) : (_openBlock$2(), _createElementBlock$2(_Fragment, { key: 1 }, [
+              __props.pluginKey ? (_openBlock$2(), _createBlock(_component_VBtn, {
+                key: 0,
+                color: "default",
+                size: "small",
+                variant: "text",
+                onClick: _cache[1] || (_cache[1] = ($event) => revealed.value = !revealed.value)
+              }, {
+                default: _withCtx(() => [
+                  _createVNode(_component_VIcon, {
+                    icon: revealed.value ? "mdi-eye-off-outline" : "mdi-eye-outline",
+                    size: "15",
+                    start: ""
+                  }, null, 8, ["icon"]),
+                  _createTextVNode(_toDisplayString(revealed.value ? "隐藏" : "显示"), 1)
+                ]),
+                _: 1
+              })) : _createCommentVNode("", true),
+              _createVNode(_component_VBtn, {
+                color: "primary",
+                size: "small",
+                variant: "tonal",
+                disabled: !__props.pluginKey,
+                onClick: handleCopy
+              }, {
+                default: _withCtx(() => [
+                  _createVNode(_component_VIcon, {
+                    icon: copied.value ? "mdi-check" : "mdi-content-copy",
+                    size: "14",
+                    start: ""
+                  }, null, 8, ["icon"]),
+                  _createTextVNode(_toDisplayString(copied.value ? "已复制" : "复制"), 1)
+                ]),
+                _: 1
+              }, 8, ["disabled"])
+            ], 64)),
             __props.canRotate ? (_openBlock$2(), _createBlock(_component_VBtn, {
-              key: 1,
+              key: 2,
               color: "default",
               size: "small",
               variant: "text",
               disabled: __props.rotateDisabled,
               loading: __props.rotating,
-              onClick: _cache[1] || (_cache[1] = ($event) => emit("rotate"))
+              onClick: _cache[2] || (_cache[2] = ($event) => emit("rotate"))
             }, {
               default: _withCtx(() => [
                 _createVNode(_component_VIcon, {
@@ -287,19 +315,19 @@ const _sfc_main$2 = /* @__PURE__ */ _defineComponent$2({
                   size: "16",
                   start: ""
                 }),
-                _cache[2] || (_cache[2] = _createTextVNode("换新 ", -1))
+                _cache[3] || (_cache[3] = _createTextVNode("换新 ", -1))
               ]),
               _: 1
             }, 8, ["disabled", "loading"])) : _createCommentVNode("", true)
           ])
         ], 2),
-        __props.canRotate && __props.rotateHint ? (_openBlock$2(), _createElementBlock$2("div", _hoisted_4, _toDisplayString(__props.rotateHint), 1)) : _createCommentVNode("", true)
+        __props.canRotate && __props.rotateHint ? (_openBlock$2(), _createElementBlock$2("div", _hoisted_5, _toDisplayString(__props.rotateHint), 1)) : _createCommentVNode("", true)
       ]);
     };
   }
 });
 
-const PluginKeyBox = /* @__PURE__ */ _export_sfc(_sfc_main$2, [["__scopeId", "data-v-e70be857"]]);
+const PluginKeyBox = /* @__PURE__ */ _export_sfc(_sfc_main$2, [["__scopeId", "data-v-e9194e77"]]);
 
 const {defineComponent:_defineComponent$1} = await importShared('vue');
 

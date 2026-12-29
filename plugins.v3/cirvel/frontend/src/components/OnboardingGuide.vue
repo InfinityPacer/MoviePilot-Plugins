@@ -50,9 +50,10 @@ const STEPS = [
           <PluginKeyBox :plugin-key="pluginKey" tone="stage" @copy-failed="emit('copyFailed')" />
         </div>
         <div v-else-if="step.num === 3 && showSettingsEntry" class="mt-auto pt-1">
-          <VBtn size="small" variant="outlined" class="cv-onboard-btn" @click="emit('openSettings')">
-            前往设置<VIcon icon="mdi-chevron-right" size="16" end />
-          </VBtn>
+          <button type="button" class="cv-onboard-btn" @click="emit('openSettings')">
+            <span>前往设置</span>
+            <VIcon icon="mdi-chevron-right" size="16" aria-hidden="true" />
+          </button>
         </div>
       </div>
     </div>
@@ -148,9 +149,44 @@ const STEPS = [
   line-height: 1.5;
 }
 .cv-onboard-btn {
-  border-color: rgba(255, 255, 255, 0.16);
-  background: rgba(255, 255, 255, 0.06);
-  color: rgba(235, 242, 242, 0.92);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.22rem;
+  appearance: none;
+  margin: 0;
+  min-block-size: 1.85rem;
+  padding: 0.3rem 0.62rem 0.3rem 0.78rem;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  border-radius: 0.5rem;
+  background: rgba(11, 15, 19, 0.78);
+  color: #f2f7f7;
+  font-family: inherit;
+  font-size: 0.8125rem;
+  font-weight: 500;
+  line-height: 1.2;
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+  transition:
+    background-color 160ms ease,
+    border-color 160ms ease,
+    color 160ms ease;
+}
+.cv-onboard-btn :deep(.v-icon) {
+  color: currentColor;
+}
+.cv-onboard-btn:hover {
+  border-color: rgba(255, 255, 255, 0.34);
+  background: rgba(20, 27, 34, 0.9);
+  color: #ffffff;
+}
+.cv-onboard-btn:active {
+  background: rgba(26, 35, 44, 0.96);
+}
+.cv-onboard-btn:focus-visible {
+  outline: 2px solid rgba(127, 214, 200, 0.85);
+  outline-offset: 2px;
 }
 .cv-step-grid {
   display: grid;
@@ -161,6 +197,11 @@ const STEPS = [
 @media (width <= 960px) {
   .cv-onboard-grid {
     grid-template-columns: minmax(0, 1fr);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .cv-onboard-btn {
+    transition: none;
   }
 }
 </style>
