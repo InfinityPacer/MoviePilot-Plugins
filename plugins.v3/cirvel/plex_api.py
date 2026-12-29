@@ -1,11 +1,11 @@
 """
-薄 Plex 接口客户端与 Cirvel 对外校验客户端。
+薄 Plex 接口客户端与 Cirvel 对外只读接口客户端。
 
 复用宿主 MediaServerHelper 读取配置、令牌、身份与物理媒体库清单（排除 Cirvel 虚拟库），
 单点 _request 合并 X-Plex-Token，仅提供作品点查、/library/all 按编号批读（电影/剧根/单集）、
-duplicate=1 电影/单集多版本筛选分页、局部刷新、/activities、
+GET /cirvel/api/v1/strm/duplicates 游标分页、局部刷新、/activities、
 带 X-Cirvel-Skip-Hook: 1 的 DELETE、单页抽样（Start: 0, Size: 200）
-与 POST /cirvel/api/v1/strm/check，严禁无条件整库分页。
+与 POST /cirvel/api/v1/strm/check，严禁任何 /library/all 分页循环与无条件整库分页。
 """
 
 from __future__ import annotations
@@ -178,10 +178,30 @@ class StrmCheckResult:
     http_status: int = 200
 
 
+CirvelConfigErrorKind = Literal["admin_required", "unclaimed", "secure_required", "unsupported_server"]
+_DUPLICATES_503_MESSAGES: dict[str, str] = {
+    "snapshot_building": "Cirvel 正在建立媒体库快照，请稍后重试",
+    "plex_schema_unsupported": "当前 Plex 数据库结构暂不受支持，请检查 Cirvel 版本后重试",
+    "plex_db_unavailable": "Cirvel 暂时无法读取 Plex 媒体库数据库，请稍后重试",
+    "runtime_unavailable": "Cirvel 运行时服务暂不可用，请稍后重试",
+    "plex_unavailable": "Plex 服务暂不可用，请稍后重试",
+    "env_limited": "当前 Cirvel 运行环境受限，暂时无法读取多版本条目",
+}
+
+
 class PlexClientError(RuntimeError):
-    def __init__(self, message: str, *, status_code: Optional[int] = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: Optional[int] = None,
+        error_code: str = "",
+        attention_code: Optional[CirvelConfigErrorKind] = None,
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
+        self.error_code = error_code
+        self.attention_code = attention_code
 
 
 class PlexApi:
@@ -537,51 +557,190 @@ class PlexApi:
                 )
         return out
 
-    def fetch_duplicate_items(
+    def _classify_cirvel_config_error(
+        self,
+        ep: PlexServerEndpoint,
+        status_code: int,
+        err: str,
+        *,
+        native_plex_msg: str,
+        allow_404_probe: bool = True,
+        http: Optional[RequestUtils] = None,
+    ) -> Optional[tuple[CirvelConfigErrorKind, str, str]]:
+        """识别 Cirvel 对外接口四类配置阻断，404 时探测 /cirvel/health 区分旧版 Cirvel 与原生 Plex。"""
+        if status_code == 401 and err == "admin_required":
+            return (
+                "admin_required",
+                "admin_required",
+                "MoviePilot 里的 Plex 令牌不是服务器管理员令牌，请在 MoviePilot 系统设置更换 Plex 管理员令牌后再试",
+            )
+        if status_code == 403 and err == "unclaimed":
+            return (
+                "unclaimed",
+                "unclaimed",
+                "Plex 服务器尚未完成认领，请在 Plex 完成服务器认领后再使用释放本地",
+            )
+        if status_code == 403 and err == "secure_required":
+            return (
+                "secure_required",
+                "secure_required",
+                "Plex 服务器要求安全连接（HTTPS），请在 MoviePilot 系统设置将 Plex 地址改为 HTTPS 后再试",
+            )
+        if status_code == 404 and allow_404_probe:
+            is_cirvel = False
+            try:
+                is_cirvel = self._request(ep, "get", "/cirvel/health", timeout=5.0, http=http).status_code == 200
+            except PlexClientError:
+                pass
+            return (
+                "unsupported_server",
+                "cirvel_outdated" if is_cirvel else "native_plex",
+                "当前 Cirvel 版本过旧，请升级后再使用释放本地" if is_cirvel else native_plex_msg,
+            )
+        return None
+
+    @staticmethod
+    def _parse_strm_duplicate_item(raw: Any, *, media_type: Literal["movie", "show"]) -> Optional[PlexMediaItemInfo]:
+        """映射 Cirvel 多版本条目，过滤异常本地路径，仅保留同时含有效本地与 STRM Part 的项。"""
+        if not isinstance(raw, dict):
+            return None
+        sec_int = _pos_int(raw.get("section_id"))
+        if sec_int is None or not (rk := normalize_plex_rating_key(raw.get("rating_key"))):
+            return None
+        local_parts: list[PlexPartInfo] = []
+        raw_locals = raw.get("local_parts")
+        for p in raw_locals if isinstance(raw_locals, list) else ():
+            if not isinstance(p, dict):
+                continue
+            part_id = _pos_int(p.get("part_id"))
+            media_id = _pos_int(p.get("media_id"))
+            pf = normalize_posix_path(str(p.get("file") or ""))
+            if part_id is None or media_id is None or not pf or is_vlib_path(pf) or pf.lower().endswith(".strm"):
+                continue
+            psz = int(p["size"]) if _is_int(p.get("size")) and p["size"] >= 0 else None
+            local_parts.append(
+                PlexPartInfo(
+                    part_id=part_id,
+                    part_file=pf,
+                    plex_dir=normalize_posix_path(PurePosixPath(pf).parent.as_posix()),
+                    size=psz,
+                    is_strm=False,
+                    media_id=media_id,
+                    media_part_count=1,
+                )
+            )
+        strm_parts: list[PlexPartInfo] = []
+        raw_strms = raw.get("strm_parts")
+        for p in raw_strms if isinstance(raw_strms, list) else ():
+            if not isinstance(p, dict):
+                continue
+            part_id = _pos_int(p.get("part_id"))
+            if part_id is None:
+                continue
+            strm_parts.append(
+                PlexPartInfo(
+                    part_id=part_id,
+                    part_file="",
+                    plex_dir="",
+                    size=None,
+                    is_strm=True,
+                    media_id=_pos_int(p.get("media_id")),
+                    media_part_count=1,
+                )
+            )
+        if not local_parts or not strm_parts:
+            return None
+        return PlexMediaItemInfo(
+            rating_key=rk,
+            section_id=str(sec_int),
+            section_type=media_type,
+            title=str(raw.get("title") or "").strip(),
+            show_title=str(raw.get("show_title") or "").strip() or None,
+            year=int(raw["year"]) if _is_int(raw.get("year")) else None,
+            season=int(raw["season"]) if _is_int(raw.get("season")) else None,
+            episode=int(raw["episode"]) if _is_int(raw.get("episode")) else None,
+            guids=_canonical_guids(raw.get("guids")),
+            show_guids=_canonical_guids(raw.get("show_guids")),
+            parts=(*local_parts, *strm_parts),
+            grandparent_rating_key=normalize_plex_rating_key(raw.get("grandparent_rating_key")),
+        )
+
+    def fetch_strm_duplicates(
         self,
         ep: PlexServerEndpoint,
         *,
         media_type: Literal["movie", "show"],
-        page_size: int = 200,
+        limit: int = 500,
     ) -> list[PlexMediaItemInfo]:
-        """仅拉取真实 PMS duplicate=1 的电影（type=1）或单集（type=4）多版本筛选分页。"""
-        mtype = SUPPORTED_SECTION_TYPES[media_type]
-        step = max(1, min(500, int(page_size)))
-        start = 0
+        """经 Cirvel 只读游标接口 /cirvel/api/v1/strm/duplicates 分页拉取同条目多版本候选。"""
+        if media_type not in SUPPORTED_SECTION_TYPES:
+            raise ValueError(f"unsupported media_type: {media_type}")
+        step = max(1, min(500, int(limit)))
+        after_id = 0
         seen: set[tuple[str, str]] = set()
         results: list[PlexMediaItemInfo] = []
-        with self._http_scope(use_session=True) as http:
+        with self._http_scope(use_session=True, timeout=40.0) as http:
             while True:
-                mc, raw = self._query_metadata_once(
+                resp = self._request(
                     ep,
-                    "/library/all",
-                    {
-                        "type": mtype,
-                        "duplicate": 1,
-                        "includeGuids": 1,
-                        "X-Plex-Container-Start": start,
-                        "X-Plex-Container-Size": step,
-                    },
-                    "筛选多版本条目",
-                    http,
+                    "get",
+                    "/cirvel/api/v1/strm/duplicates",
+                    params={"media_type": media_type, "after_id": after_id, "limit": step},
+                    timeout=40.0,
+                    http=http,
                 )
-                if not raw:
-                    break
-                added = 0
-                for info in self._extract_items(raw, section_id=None, section_type=media_type):
+                body = self._json_dict(resp)
+                if resp.status_code != 200:
+                    err = str(body.get("error") or "").strip()
+                    msg = str(body.get("message") or "").strip()
+                    if cfg_err := self._classify_cirvel_config_error(
+                        ep,
+                        resp.status_code,
+                        err,
+                        native_plex_msg="当前直连原生 Plex 而非 Cirvel，无法使用释放本地",
+                        http=http,
+                    ):
+                        att_code, reason, detail = cfg_err
+                        raise PlexClientError(
+                            detail,
+                            status_code=resp.status_code,
+                            error_code=reason,
+                            attention_code=att_code,
+                        )
+                    if resp.status_code == 503:
+                        detail = _DUPLICATES_503_MESSAGES.get(err) or msg or "Cirvel 服务暂不可用，请稍后重试"
+                        raise PlexClientError(detail, status_code=503, error_code=err)
+                    if resp.status_code == 504:
+                        raise PlexClientError(
+                            "读取多版本条目超时，请稍后重试",
+                            status_code=504,
+                            error_code=err or "upstream_timeout",
+                        )
+                    if resp.status_code == 401:
+                        detail = msg or "读取多版本条目被拒绝，请检查 Plex 令牌是否有效"
+                    elif resp.status_code == 403:
+                        detail = msg or "读取多版本条目没有权限，请检查管理员令牌"
+                    else:
+                        detail = msg or f"读取多版本条目返回 HTTP {resp.status_code}"
+                    raise PlexClientError(detail, status_code=resp.status_code, error_code=err)
+
+                raw_items = body.get("items")
+                if not isinstance(raw_items, list):
+                    raise PlexClientError("Cirvel 返回的多版本条目格式异常", status_code=200)
+                for raw in raw_items:
+                    info = self._parse_strm_duplicate_item(raw, media_type=media_type)
+                    if info is None:
+                        continue
                     key = (info.section_id, info.rating_key)
-                    if info.section_id and key not in seen:
+                    if key not in seen:
                         seen.add(key)
                         results.append(info)
-                        added += 1
-                total = int(mc["totalSize"]) if _is_int(mc.get("totalSize")) else None
-                start += len(raw)
-                if total is not None and start >= total:
+                next_raw = body.get("next_after_id")
+                if next_raw is None:
                     break
-                if total is None and len(raw) < step:
+                if not _is_int(next_raw) or next_raw <= 0 or next_raw <= after_id:
                     break
-                if added == 0 and _is_int(mc.get("offset")) and int(mc["offset"]) + len(raw) <= start - len(raw):
-                    break
+                after_id = next_raw
         return results
 
     def _fetch_raw_by_keys(
@@ -989,43 +1148,15 @@ class PlexApi:
                 retry_after=ra,
                 http_status=429,
             )
-        if resp.status_code == 401 and err == "admin_required":
-            return StrmCheckResult(
-                "admin_required",
-                reason="admin_required",
-                message="MoviePilot 里的 Plex 令牌不是服务器管理员令牌，请在 MoviePilot 系统设置更换 Plex 管理员令牌后再试",
-                http_status=401,
-            )
-        if resp.status_code == 403 and err == "unclaimed":
-            return StrmCheckResult(
-                "unclaimed",
-                reason="unclaimed",
-                message="Plex 服务器尚未完成认领，请在 Plex 完成服务器认领后再使用释放本地",
-                http_status=403,
-            )
-        if resp.status_code == 403 and err == "secure_required":
-            return StrmCheckResult(
-                "secure_required",
-                reason="secure_required",
-                message="Plex 服务器要求安全连接（HTTPS），请在 MoviePilot 系统设置将 Plex 地址改为 HTTPS 后再试",
-                http_status=403,
-            )
-        if resp.status_code == 404 and err != "part_not_found":
-            is_cirvel = False
-            try:
-                is_cirvel = self._request(ep, "get", "/cirvel/health", timeout=5.0).status_code == 200
-            except PlexClientError:
-                pass
-            return StrmCheckResult(
-                "unsupported_server",
-                reason="cirvel_outdated" if is_cirvel else "native_plex",
-                message=(
-                    "当前 Cirvel 版本过旧，请升级后再使用释放本地"
-                    if is_cirvel
-                    else "当前直连原生 Plex 而非 Cirvel，无法校验网盘 STRM"
-                ),
-                http_status=404,
-            )
+        if cfg_err := self._classify_cirvel_config_error(
+            ep,
+            resp.status_code,
+            err,
+            native_plex_msg="当前直连原生 Plex 而非 Cirvel，无法校验网盘 STRM",
+            allow_404_probe=(err != "part_not_found"),
+        ):
+            att_code, reason, detail = cfg_err
+            return StrmCheckResult(att_code, reason=reason, message=detail, http_status=resp.status_code)
         return StrmCheckResult(
             "error",
             reason=err or f"http_{resp.status_code}",

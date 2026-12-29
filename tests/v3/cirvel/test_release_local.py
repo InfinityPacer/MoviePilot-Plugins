@@ -2,7 +2,7 @@
 媒体库中心版「释放本地（只留 STRM）」全路径单测与回归：
 - 单条 SQL 分库 JOIN 查询与整理历史索引 EXPLAIN QUERY PLAN 守门；
 - 确认状态机（含 include_unseeded 扩范围重确认 / 收窄保留、409、精简持久键与无 small_confirm_items）；
-- 同条目 duplicate=1（基于真实脱敏 PMS 样本）、分库 MediaServerItem（含 /library/metadata/<id>(/children)
+- 同条目经 Cirvel 只读游标接口 GET /cirvel/api/v1/strm/duplicates、分库 MediaServerItem（含 /library/metadata/<id>(/children)
   与电视剧共同季集）统一候选流；
 - 单文件字节数严格相等（更小、更大、多 Part 全部跳过）、Plex 原生单版本 DELETE（带 X-Cirvel-Skip-Hook: 1）
   与复用 fetch_items_by_keys 删后验证（零 GET /library/metadata/<rk> 触发 foreground）；
@@ -15,7 +15,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 import time
 from pathlib import Path
@@ -31,11 +30,9 @@ from app.db.uow import run_sync_transaction
 from app.plugins.cirvel.cleanup import LocalCleanup
 from app.plugins.cirvel.delete_sync import DeleteSync
 from app.plugins.cirvel.history import (
-    build_mediaserver_items_by_ids_stmt,
     build_split_library_rows_stmt,
     build_transfers_by_hash_stmt,
     build_transfers_by_identity_stmt,
-    fetch_mediaserver_identities_by_keys,
     fetch_split_library_rows,
     fetch_transfer_by_id,
 )
@@ -67,7 +64,39 @@ from tests.v3.cirvel._helpers import (
     make_test_plex_api,
 )
 
-DUP_NATIVE_FIXTURE_PATH = Path(__file__).resolve().parent / "fixtures" / "plex-duplicate-native.json"
+def _dup_item(
+    *,
+    section_id: int,
+    rating_key: int,
+    title: str,
+    local_parts: list[dict[str, Any]],
+    strm_parts: list[dict[str, Any]],
+    show_title: str | None = None,
+    year: int | None = None,
+    season: int | None = None,
+    episode: int | None = None,
+    grandparent_rating_key: int | None = None,
+    guids: list[str] | None = None,
+    show_guids: list[str] | None = None,
+) -> dict[str, Any]:
+    return {
+        "section_id": section_id,
+        "rating_key": rating_key,
+        "title": title,
+        "show_title": show_title,
+        "year": year,
+        "season": season,
+        "episode": episode,
+        "grandparent_rating_key": grandparent_rating_key,
+        "guids": list(guids or ()),
+        "show_guids": list(show_guids or ()),
+        "local_parts": local_parts,
+        "strm_parts": strm_parts,
+    }
+
+
+def _dup_page(media_type: str, items: list[dict[str, Any]], *, next_after_id: int | None = None) -> dict[str, Any]:
+    return {"media_type": media_type, "items": items, "next_after_id": next_after_id}
 
 
 def _explain_stmt(stmt: Any) -> str:
@@ -147,15 +176,12 @@ def _make_release_stack(
 
 
 def test_real_sql_explain_query_plan_split_library_single_join_and_history_indexes() -> None:
-    """EXPLAIN QUERY PLAN 守门：单条分库 JOIN、条目编号点查与整理历史查询均走索引且零全表扫描。"""
+    """EXPLAIN QUERY PLAN 守门：单条分库 JOIN 与整理历史查询均走索引且零全表扫描。"""
     p_hash = _explain_stmt(build_transfers_by_hash_stmt("AaBb1122"))
     assert "ix_transferhistory_download_hash" in p_hash and "SCAN transferhistory" not in p_hash
 
     p_ident = _explain_stmt(build_transfers_by_identity_stmt(media_source="themoviedb", media_id="157336"))
     assert "ix_transferhistory_media_identity" in p_ident and "SCAN transferhistory" not in p_ident
-
-    p_item_ids = _explain_stmt(build_mediaserver_items_by_ids_stmt("MainPlex", ["29", "/library/metadata/29"]))
-    assert "ux_mediaserveritem_server_item_id" in p_item_ids and "SCAN mediaserveritem" not in p_item_ids
 
     # 填充样本并执行 ANALYZE，校验单条分库 JOIN 子查询走索引且兼容虚拟库覆写 library 为同值
     insert_mediaserver_row(server="MainPlex", library="1", item_id="/library/metadata/11", item_type="电影", media_source="themoviedb", media_id="157336")
@@ -184,12 +210,6 @@ def test_real_sql_explain_query_plan_split_library_single_join_and_history_index
         ("8801", "/library/metadata/52", "157337"),
         ("3", "/library/metadata/300/children", "83867"),
         ("4", "400", "83867"),
-    }
-    ids_map = fetch_mediaserver_identities_by_keys("MainPlex", ["300", "400", "11"])
-    assert ids_map == {
-        "300": ("themoviedb", "83867"),
-        "400": ("themoviedb", "83867"),
-        "11": ("themoviedb", "157336"),
     }
 
 
@@ -274,16 +294,14 @@ def test_confirmation_state_machine_include_unseeded_409_and_persisted_keys() ->
 
 def test_same_item_mixed_strict_byte_equality_native_delete_and_physical_freed_bytes(tmp_path: Path) -> None:
     """
-    同条目混合（基于真实 PMS duplicate=1 样本结构）：
-    - 更小、更大与多 Part STRM/本地均跳过，无 small_confirm_items；
+    同条目混合（基于 Cirvel /cirvel/api/v1/strm/duplicates）：
+    - 更小、更大与异常路径本地条目均跳过，无 small_confirm_items；
     - 仅单文件字节严格相等时调用 DELETE /library/metadata/{rk}/media/{mid}（带 X-Cirvel-Skip-Hook: 1）；
-    - 删后验证复用 fetch_items_by_keys（零 GET /library/metadata/）；
-    - 物理释放字节按 inode 准确核算：硬链接 4096（不双计），复制 8192；不碰网盘整理记录并清已消失伴随字幕记录。
+    - 零 GET /library/metadata/ 触发 foreground，零 /library/all?duplicate=1；
+    - 物理释放字节按 inode 准确核算：硬链接 4096（不双计），复制 6000；不碰网盘整理记录并清已消失伴随字幕记录。
     """
     clock = FakeClock(1766700000.0)
     old_date = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(clock.now - 10 * 86400))
-    native = json.loads(DUP_NATIVE_FIXTURE_PATH.read_text(encoding="utf-8"))
-    assert native["1"]["MediaContainer"]["Metadata"][0]["librarySectionID"] == 5
 
     # 1. 硬链接电影（4096 B）+ 伴随字幕 + 网盘记录
     dl_hl = tmp_path / "downloads" / "DemoHL"
@@ -344,40 +362,52 @@ def test_same_item_mixed_strict_byte_equality_native_delete_and_physical_freed_b
     skip_hook_headers: list[str] = []
     strm_check_sizes = {16: 4096, 26: 3000, 36: 3999, 46: 4097}
 
-    def _movie_meta_list() -> list[dict[str, Any]]:
-        hl_media = [{"id": 16, "Part": [{"id": 16, "size": 84, "file": "/library/cloud/DemoHL/DemoHL.strm"}]}]
+    def _movie_dup_list() -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = []
         if ("11", 7) not in deleted_media_ids:
-            hl_media.insert(0, {"id": 7, "Part": [{"id": 7, "size": 4096, "file": str(dest_hl)}]})
-        cp_media = [{"id": 26, "Part": [{"id": 26, "size": 84, "file": "/library/cloud/DemoCopy/DemoCopy.strm"}]}]
+            items.append(
+                _dup_item(
+                    section_id=5, rating_key=11, title="DemoHL", year=2026, guids=["tmdb://603"],
+                    local_parts=[{"media_id": 7, "part_id": 7, "file": str(dest_hl), "size": 4096}],
+                    strm_parts=[{"media_id": 16, "part_id": 16}],
+                )
+            )
         if ("12", 17) not in deleted_media_ids:
-            cp_media.insert(0, {"id": 17, "Part": [{"id": 17, "size": 3000, "file": str(dest_cp)}]})
-        return [
-            {"ratingKey": "11", "type": "movie", "librarySectionID": 5, "year": 2026, "title": "DemoHL", "Guid": [{"id": "tmdb://603"}], "Media": hl_media},
-            {"ratingKey": "12", "type": "movie", "librarySectionID": 5, "year": 2026, "title": "DemoCopy", "Guid": [{"id": "tmdb://604"}], "Media": cp_media},
-            {"ratingKey": "13", "type": "movie", "librarySectionID": 5, "year": 2026, "title": "Smaller", "Guid": [{"id": "tmdb://605"}], "Media": [
-                {"id": 27, "Part": [{"id": 27, "size": 4096, "file": str(m_small)}]},
-                {"id": 36, "Part": [{"id": 36, "size": 84, "file": "/library/cloud/Smaller/Smaller.strm"}]},
-            ]},
-            {"ratingKey": "14", "type": "movie", "librarySectionID": 5, "year": 2026, "title": "Larger", "Guid": [{"id": "tmdb://606"}], "Media": [
-                {"id": 37, "Part": [{"id": 37, "size": 4096, "file": str(m_larger)}]},
-                {"id": 46, "Part": [{"id": 46, "size": 84, "file": "/library/cloud/Larger/Larger.strm"}]},
-            ]},
-            {"ratingKey": "15", "type": "movie", "librarySectionID": 5, "year": 2026, "title": "SplitCD", "Guid": [{"id": "tmdb://607"}], "Media": [
-                {"id": 47, "Part": [{"id": 47, "size": 4096, "file": str(m_multi)}, {"id": 48, "size": 4096, "file": str(m_multi.with_name("SplitCD.cd2.mkv"))}]},
-                {"id": 56, "Part": [{"id": 56, "size": 84, "file": "/library/cloud/SplitCD/SplitCD.strm"}]},
-            ]},
-        ]
+            items.append(
+                _dup_item(
+                    section_id=5, rating_key=12, title="DemoCopy", year=2026, guids=["tmdb://604"],
+                    local_parts=[{"media_id": 17, "part_id": 17, "file": str(dest_cp), "size": 3000}],
+                    strm_parts=[{"media_id": 26, "part_id": 26}],
+                )
+            )
+        items.extend([
+            _dup_item(
+                section_id=5, rating_key=13, title="Smaller", year=2026, guids=["tmdb://605"],
+                local_parts=[{"media_id": 27, "part_id": 27, "file": str(m_small), "size": 4096}],
+                strm_parts=[{"media_id": 36, "part_id": 36}],
+            ),
+            _dup_item(
+                section_id=5, rating_key=14, title="Larger", year=2026, guids=["tmdb://606"],
+                local_parts=[{"media_id": 37, "part_id": 37, "file": str(m_larger), "size": 4096}],
+                strm_parts=[{"media_id": 46, "part_id": 46}],
+            ),
+            # 异常本地路径（虚拟库 / .strm 后缀）不得进入候选
+            _dup_item(
+                section_id=5, rating_key=15, title="SplitCD", year=2026, guids=["tmdb://607"],
+                local_parts=[
+                    {"media_id": 47, "part_id": 47, "file": "/cirvel/vlib/5/SplitCD.mkv", "size": 4096},
+                    {"media_id": 48, "part_id": 48, "file": "/library/cloud/SplitCD/SplitCD.strm", "size": 84},
+                ],
+                strm_parts=[{"media_id": 56, "part_id": 56}],
+            ),
+        ])
+        return items
 
     def handler(method: str, host: str, path: str, headers: dict, query: dict, body: Any):
         if path == "/status/sessions":
             return 200, {"MediaContainer": {"Metadata": []}}
-        if path == "/library/all" and query.get("duplicate") == "1" and query.get("type") == "1":
-            items = [m for m in _movie_meta_list() if len(m["Media"]) >= 2]
-            return 200, {"MediaContainer": {"size": len(items), "totalSize": len(items), "offset": 0, "Metadata": items}}
-        if path == "/library/sections/5/all" and query.get("id"):
-            want = set(str(query["id"]).split(","))
-            items = [m for m in _movie_meta_list() if m["ratingKey"] in want]
-            return 200, {"MediaContainer": {"totalSize": len(items), "Metadata": items}}
+        if path == "/cirvel/api/v1/strm/duplicates" and query.get("media_type") == "movie":
+            return 200, _dup_page("movie", _movie_dup_list())
         if path == "/cirvel/api/v1/strm/check":
             return 200, {"status": "usable", "size": strm_check_sizes[body["strm_part_id"]]}
         if method == "DELETE" and path.startswith("/library/metadata/"):
@@ -434,6 +464,7 @@ def test_same_item_mixed_strict_byte_equality_native_delete_and_physical_freed_b
 
     assert skip_hook_headers == ["1", "1"]
     assert not any(c["method"] == "GET" and c["path"].startswith("/library/metadata/") for c in adapter.calls)
+    assert not any(c["path"] == "/library/all" and "duplicate" in c["query"] for c in adapter.calls)
     assert not dest_hl.exists() and not src_hl.exists()
     assert not dest_cp.exists() and not src_cp.exists()
     assert m_small.exists() and m_larger.exists() and m_multi.exists()
@@ -495,8 +526,8 @@ def test_split_library_movie_and_tv_common_seasons_and_empty_verify_after_destro
     def handler(method: str, host: str, path: str, headers: dict, query: dict, body: Any):
         if path == "/status/sessions":
             return 200, {"MediaContainer": {"Metadata": []}}
-        if path == "/library/all" and query.get("duplicate") == "1":
-            return 200, {"MediaContainer": {"size": 0, "totalSize": 0, "offset": 0, "Metadata": []}}
+        if path == "/cirvel/api/v1/strm/duplicates":
+            return 200, _dup_page(str(query.get("media_type") or "movie"), [])
         if path == "/library/all" and query.get("id"):
             ids = set(str(query["id"]).split(","))
             if query.get("type") == "1":
@@ -669,8 +700,8 @@ def test_split_library_vlib_overwrite_source_vlib_and_live_guid_guards(tmp_path:
                     ]
                 }
             }
-        if path == "/library/all" and query.get("duplicate") == "1":
-            return 200, {"MediaContainer": {"size": 0, "totalSize": 0, "offset": 0, "Metadata": []}}
+        if path == "/cirvel/api/v1/strm/duplicates":
+            return 200, _dup_page(str(query.get("media_type") or "movie"), [])
         if path == "/library/all" and query.get("id"):
             ids = str(query["id"]).split(",")
             if query.get("type") == "1":
@@ -820,44 +851,52 @@ def test_kept_keys_survive_history_clear_season_pack_split_hardlink_no_history_a
 
     deleted_rks: set[str] = set()
 
-    def _movies_all() -> list[dict[str, Any]]:
-        nh_media = [{"id": 22, "Part": [{"id": 222, "size": 84, "file": "/strm/NoHist.strm"}]}]
-        if "20" not in deleted_rks:
-            nh_media.insert(0, {"id": 21, "Part": [{"id": 211, "size": 4096, "file": str(nh_d)}]})
-        return [
-            {"ratingKey": "10", "type": "movie", "librarySectionID": 1, "year": 2020, "title": "KeepMovie", "Guid": [{"id": "tmdb://88000"}], "Media": [
-                {"id": 11, "Part": [{"id": 111, "size": 4096, "file": str(kept_m)}]},
-                {"id": 12, "Part": [{"id": 112, "size": 84, "file": "/strm/KeepMovie.strm"}]},
-            ]},
-            {"ratingKey": "20", "type": "movie", "librarySectionID": 1, "year": 2023, "title": "NoHist", "Guid": [{"id": "tmdb://88020"}], "Media": nh_media},
+    def _movies_dups() -> list[dict[str, Any]]:
+        out = [
+            _dup_item(
+                section_id=1, rating_key=10, title="KeepMovie", year=2020, guids=["tmdb://88000"],
+                local_parts=[{"media_id": 11, "part_id": 111, "file": str(kept_m), "size": 4096}],
+                strm_parts=[{"media_id": 12, "part_id": 112}],
+            )
         ]
+        if "20" not in deleted_rks:
+            out.append(
+                _dup_item(
+                    section_id=1, rating_key=20, title="NoHist", year=2023, guids=["tmdb://88020"],
+                    local_parts=[{"media_id": 21, "part_id": 211, "file": str(nh_d), "size": 4096}],
+                    strm_parts=[{"media_id": 22, "part_id": 222}],
+                )
+            )
+        return out
 
-    def _eps_all() -> list[dict[str, Any]]:
+    def _eps_dups() -> list[dict[str, Any]]:
         return [
-            {"ratingKey": "801", "grandparentRatingKey": "800", "grandparentTitle": "KeepShow", "title": "Ep1", "type": "episode", "librarySectionID": 2, "parentIndex": 1, "index": 1, "Guid": [{"id": "tmdb://98001"}], "Media": [
-                {"id": 81, "Part": [{"id": 811, "size": 2048, "file": str(kept_e)}]},
-                {"id": 82, "Part": [{"id": 812, "size": 84, "file": "/strm/KeepShow/S01E01.strm"}]},
-            ]},
-            {"ratingKey": "811", "grandparentRatingKey": "810", "grandparentTitle": "PackKeepShow", "title": "Ep1", "type": "episode", "librarySectionID": 2, "parentIndex": 1, "index": 1, "Guid": [{"id": "tmdb://98101"}], "Media": [
-                {"id": 91, "Part": [{"id": 911, "size": 2048, "file": str(pk_d1)}]},
-                {"id": 92, "Part": [{"id": 912, "size": 84, "file": "/strm/PackKeepShow/S01E01.strm"}]},
-            ]},
-            {"ratingKey": "812", "grandparentRatingKey": "810", "grandparentTitle": "PackKeepShow", "title": "Ep2", "type": "episode", "librarySectionID": 2, "parentIndex": 1, "index": 2, "Guid": [{"id": "tmdb://98102"}], "Media": [
-                {"id": 93, "Part": [{"id": 913, "size": 2048, "file": str(pk_d2)}]},
-                {"id": 94, "Part": [{"id": 914, "size": 84, "file": "/strm/PackKeepShow/S01E02.strm"}]},
-            ]},
+            _dup_item(
+                section_id=2, rating_key=801, title="Ep1", show_title="KeepShow", season=1, episode=1,
+                grandparent_rating_key=800, guids=["tmdb://98001"], show_guids=["tmdb://88001"],
+                local_parts=[{"media_id": 81, "part_id": 811, "file": str(kept_e), "size": 2048}],
+                strm_parts=[{"media_id": 82, "part_id": 812}],
+            ),
+            _dup_item(
+                section_id=2, rating_key=811, title="Ep1", show_title="PackKeepShow", season=1, episode=1,
+                grandparent_rating_key=810, guids=["tmdb://98101"], show_guids=["tmdb://88010"],
+                local_parts=[{"media_id": 91, "part_id": 911, "file": str(pk_d1), "size": 2048}],
+                strm_parts=[{"media_id": 92, "part_id": 912}],
+            ),
+            _dup_item(
+                section_id=2, rating_key=812, title="Ep2", show_title="PackKeepShow", season=1, episode=2,
+                grandparent_rating_key=810, guids=["tmdb://98102"], show_guids=["tmdb://88010"],
+                local_parts=[{"media_id": 93, "part_id": 913, "file": str(pk_d2), "size": 2048}],
+                strm_parts=[{"media_id": 94, "part_id": 914}],
+            ),
         ]
 
     def handler(method: str, host: str, path: str, headers: dict, query: dict, body: Any):
         if path == "/status/sessions":
             return 200, {"MediaContainer": {"Metadata": []}}
-        if path == "/library/all" and query.get("duplicate") == "1":
-            items = [m for m in (_movies_all() if query.get("type") == "1" else _eps_all()) if len(m["Media"]) >= 2]
-            return 200, {"MediaContainer": {"size": len(items), "totalSize": len(items), "offset": 0, "Metadata": items}}
-        if path == "/library/sections/1/all" and query.get("id"):
-            want = set(query["id"].split(","))
-            items = [m for m in _movies_all() if m["ratingKey"] in want]
-            return 200, {"MediaContainer": {"totalSize": len(items), "Metadata": items}}
+        if path == "/cirvel/api/v1/strm/duplicates":
+            mt = str(query.get("media_type") or "movie")
+            return 200, _dup_page(mt, _movies_dups() if mt == "movie" else _eps_dups())
         if path == "/cirvel/api/v1/strm/check":
             return 200, {"status": "usable", "size": 4096 if body["local_part_id"] in {111, 211} else 2048}
         if method == "DELETE" and path.startswith("/library/metadata/"):
@@ -1026,31 +1065,37 @@ def test_include_unseeded_media_only_delete_offline_guard_and_cross_mount_resolu
     deleted_rks: set[str] = set()
 
     def _movies() -> list[dict[str, Any]]:
-        m_solo = [{"id": 2, "Part": [{"id": 102, "size": 84, "file": "/plex_strm/Solo.strm"}]}]
+        out: list[dict[str, Any]] = []
         if "10" not in deleted_rks:
-            m_solo.insert(0, {"id": 1, "Part": [{"id": 101, "size": 4096, "file": "/plex_movies/Solo (2022)/Solo.mkv"}]})
-        m_ex = [{"id": 4, "Part": [{"id": 202, "size": 84, "file": "/plex_strm/ExtraLink.strm"}]}]
+            out.append(
+                _dup_item(
+                    section_id=1, rating_key=10, title="Solo", year=2022, guids=["tmdb://9101"],
+                    local_parts=[{"media_id": 1, "part_id": 101, "file": "/plex_movies/Solo (2022)/Solo.mkv", "size": 4096}],
+                    strm_parts=[{"media_id": 2, "part_id": 102}],
+                )
+            )
         if "20" not in deleted_rks:
-            m_ex.insert(0, {"id": 3, "Part": [{"id": 201, "size": 3000, "file": "/plex_movies/ExtraLink (2022)/ExtraLink.mkv"}]})
-        return [
-            {"ratingKey": "10", "type": "movie", "librarySectionID": 1, "year": 2022, "title": "Solo", "Guid": [{"id": "tmdb://9101"}], "Media": m_solo},
-            {"ratingKey": "20", "type": "movie", "librarySectionID": 1, "year": 2022, "title": "ExtraLink", "Guid": [{"id": "tmdb://9102"}], "Media": m_ex},
-            {"ratingKey": "30", "type": "movie", "librarySectionID": 1, "year": 2022, "title": "Unmapped", "Guid": [{"id": "tmdb://9103"}], "Media": [
-                {"id": 5, "Part": [{"id": 301, "size": 2048, "file": "/unmapped_mount/Unmapped/Unmapped.mkv"}]},
-                {"id": 6, "Part": [{"id": 302, "size": 84, "file": "/plex_strm/Unmapped.strm"}]},
-            ]},
-        ]
+            out.append(
+                _dup_item(
+                    section_id=1, rating_key=20, title="ExtraLink", year=2022, guids=["tmdb://9102"],
+                    local_parts=[{"media_id": 3, "part_id": 201, "file": "/plex_movies/ExtraLink (2022)/ExtraLink.mkv", "size": 3000}],
+                    strm_parts=[{"media_id": 4, "part_id": 202}],
+                )
+            )
+        out.append(
+            _dup_item(
+                section_id=1, rating_key=30, title="Unmapped", year=2022, guids=["tmdb://9103"],
+                local_parts=[{"media_id": 5, "part_id": 301, "file": "/unmapped_mount/Unmapped/Unmapped.mkv", "size": 2048}],
+                strm_parts=[{"media_id": 6, "part_id": 302}],
+            )
+        )
+        return out
 
     def handler(method: str, host: str, path: str, headers: dict, query: dict, body: Any):
         if path == "/status/sessions":
             return 200, {"MediaContainer": {"Metadata": []}}
-        if path == "/library/all" and query.get("duplicate") == "1" and query.get("type") == "1":
-            items = [m for m in _movies() if len(m["Media"]) >= 2]
-            return 200, {"MediaContainer": {"size": len(items), "totalSize": len(items), "offset": 0, "Metadata": items}}
-        if path == "/library/sections/1/all" and query.get("id"):
-            want = set(query["id"].split(","))
-            items = [m for m in _movies() if m["ratingKey"] in want]
-            return 200, {"MediaContainer": {"totalSize": len(items), "Metadata": items}}
+        if path == "/cirvel/api/v1/strm/duplicates" and query.get("media_type") == "movie":
+            return 200, _dup_page("movie", _movies())
         if path == "/cirvel/api/v1/strm/check":
             return 200, {"status": "usable", "size": 4096 if body["local_part_id"] == 101 else 3000}
         if method == "DELETE" and path.startswith("/library/metadata/"):
@@ -1143,17 +1188,19 @@ def test_plex_delete_403_400_and_post_delete_failure_never_clean_sources(tmp_pat
             return 200, {"MediaContainer": {"Directory": [{"key": "1", "title": "Movies", "type": "movie", "Location": [{"path": str(tmp_path / "media")}, {"path": "/strm"}]}]}}
         if path == "/status/sessions":
             return 200, {"MediaContainer": {"Metadata": []}}
-        if path == "/library/all" and query.get("duplicate") == "1" and query.get("type") == "1":
+        if path == "/cirvel/api/v1/strm/duplicates" and query.get("media_type") == "movie":
             if mode[0] == "done":
-                return 200, {"MediaContainer": {"size": 0, "totalSize": 0, "offset": 0, "Metadata": []}}
-            return 200, {"MediaContainer": {"size": 1, "totalSize": 1, "offset": 0, "Metadata": [{
-                "ratingKey": "50", "type": "movie", "librarySectionID": 1, "year": 2024, "title": "PermFilm",
-                "Guid": [{"id": "tmdb://9301"}],
-                "Media": [
-                    {"id": 51, "Part": [{"id": 511, "size": 4096, "file": str(dst)}]},
-                    {"id": 52, "Part": [{"id": 512, "size": 84, "file": "/strm/PermFilm.strm"}]},
+                return 200, _dup_page("movie", [])
+            return 200, _dup_page(
+                "movie",
+                [
+                    _dup_item(
+                        section_id=1, rating_key=50, title="PermFilm", year=2024, guids=["tmdb://9301"],
+                        local_parts=[{"media_id": 51, "part_id": 511, "file": str(dst), "size": 4096}],
+                        strm_parts=[{"media_id": 52, "part_id": 512}],
+                    )
                 ],
-            }]}}
+            )
         if path == "/library/sections/1/all" and query.get("id"):
             if mode[0] == "strm_gone":
                 return 200, {"MediaContainer": {"totalSize": 0, "Metadata": []}}
@@ -1308,20 +1355,24 @@ def test_season_pack_wash_upgrade_rtorrent_cross_closure_multi_ep_and_io_guard(t
     checked_strms: list[int] = []
     deleted_rks: set[str] = set()
 
-    def _movies() -> list[dict[str, Any]]:
-        xs_media = [
-            {"id": 12, "Part": [{"id": 5112, "size": 84, "file": "/strm/CrossMovie/bad.strm"}]},
-            {"id": 13, "Part": [{"id": 5113, "size": 84, "file": "/strm/CrossMovie/good.strm"}]},
-        ]
+    def _movies_dups() -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
         if "511" not in deleted_rks:
-            xs_media.insert(0, {"id": 11, "Part": [{"id": 5111, "size": 4096, "file": str(xs_dst)}]})
-        return [
-            {"ratingKey": "511", "type": "movie", "librarySectionID": 1, "year": 2021, "title": "CrossMovie", "Guid": [{"id": "tmdb://51001"}], "Media": xs_media},
-            {"ratingKey": "512", "type": "movie", "librarySectionID": 1, "year": 2020, "title": "UpFilm", "Guid": [{"id": "tmdb://51002"}], "Media": [
-                {"id": 21, "Part": [{"id": 5121, "size": 4000, "file": str(up_dst)}]},
-                {"id": 22, "Part": [{"id": 5122, "size": 84, "file": "/strm/UpFilm.strm"}]},
-            ]},
-        ]
+            out.append(
+                _dup_item(
+                    section_id=1, rating_key=511, title="CrossMovie", year=2021, guids=["tmdb://51001"],
+                    local_parts=[{"media_id": 11, "part_id": 5111, "file": str(xs_dst), "size": 4096}],
+                    strm_parts=[{"media_id": 12, "part_id": 5112}, {"media_id": 13, "part_id": 5113}],
+                )
+            )
+        out.append(
+            _dup_item(
+                section_id=1, rating_key=512, title="UpFilm", year=2020, guids=["tmdb://51002"],
+                local_parts=[{"media_id": 21, "part_id": 5121, "file": str(up_dst), "size": 4000}],
+                strm_parts=[{"media_id": 22, "part_id": 5122}],
+            )
+        )
+        return out
 
     def _eps() -> list[dict[str, Any]]:
         e2_media = [{"id": 32, "Part": [{"id": 5132, "size": 84, "file": "/strm/TwoShow/E02.strm"}]}]
@@ -1341,22 +1392,44 @@ def test_season_pack_wash_upgrade_rtorrent_cross_closure_multi_ep_and_io_guard(t
             {"ratingKey": "542", "grandparentRatingKey": "540", "grandparentTitle": "DoubleEp", "title": "Ep2", "type": "episode", "librarySectionID": 2, "parentIndex": 1, "index": 2, "Media": d2_media},
         ]
 
+    def _eps_dups() -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        if "532" not in deleted_rks:
+            out.append(
+                _dup_item(
+                    section_id=2, rating_key=532, title="Ep2", show_title="TwoShow", season=1, episode=2,
+                    grandparent_rating_key=530, show_guids=["tmdb://51003"],
+                    local_parts=[{"media_id": 31, "part_id": 5131, "file": str(e2_d), "size": 3000}],
+                    strm_parts=[{"media_id": 32, "part_id": 5132}],
+                )
+            )
+        if "541" not in deleted_rks:
+            out.append(
+                _dup_item(
+                    section_id=2, rating_key=541, title="Ep1", show_title="DoubleEp", season=1, episode=1,
+                    grandparent_rating_key=540, show_guids=["tmdb://51004"],
+                    local_parts=[{"media_id": 41, "part_id": 5141, "file": str(dbl_d), "size": 3500}],
+                    strm_parts=[{"media_id": 42, "part_id": 5142}],
+                )
+            )
+        if "542" not in deleted_rks and ep2_dbl_has_strm[0]:
+            out.append(
+                _dup_item(
+                    section_id=2, rating_key=542, title="Ep2", show_title="DoubleEp", season=1, episode=2,
+                    grandparent_rating_key=540, show_guids=["tmdb://51004"],
+                    local_parts=[{"media_id": 43, "part_id": 5143, "file": str(dbl_d), "size": 3500}],
+                    strm_parts=[{"media_id": 44, "part_id": 5144}],
+                )
+            )
+        return out
+
     def handler(method: str, host: str, path: str, headers: dict, query: dict, body: Any):
-        if path == "/library/all" and query.get("duplicate") == "1":
-            items = [m for m in (_movies() if query.get("type") == "1" else _eps()) if len(m["Media"]) >= 2]
-            return 200, {"MediaContainer": {"size": len(items), "totalSize": len(items), "offset": 0, "Metadata": items}}
-        if path == "/library/sections/1/all" and query.get("id"):
-            want = set(query["id"].split(","))
-            items = [m for m in _movies() if m["ratingKey"] in want]
+        if path == "/cirvel/api/v1/strm/duplicates":
+            mt = str(query.get("media_type") or "movie")
+            return 200, _dup_page(mt, _movies_dups() if mt == "movie" else _eps_dups())
+        if path == "/library/sections/2/all" and query.get("show.id") == "540":
+            items = [e for e in _eps() if e["grandparentRatingKey"] == "540"]
             return 200, {"MediaContainer": {"totalSize": len(items), "Metadata": items}}
-        if path == "/library/sections/2/all":
-            if query.get("show.id") == "540":
-                items = [e for e in _eps() if e["grandparentRatingKey"] == "540"]
-                return 200, {"MediaContainer": {"totalSize": len(items), "Metadata": items}}
-            if query.get("id"):
-                want = set(query["id"].split(","))
-                items = [e for e in _eps() if e["ratingKey"] in want]
-                return 200, {"MediaContainer": {"totalSize": len(items), "Metadata": items}}
         if path == "/cirvel/api/v1/strm/check":
             spid = body["strm_part_id"]
             checked_strms.append(spid)
@@ -1489,17 +1562,21 @@ def test_401_admin_self_heal_403_429_unsafe_and_release_only_deferred_cross_seed
             return 200, {"MediaContainer": {"Directory": [{"key": "1", "title": "Movies", "type": "movie", "Location": [{"path": str(tmp_path / "media")}, {"path": "/strm"}]}]}}
         if path == "/status/sessions":
             return 200, {"MediaContainer": {"Metadata": []}}
-        if path == "/library/all" and query.get("duplicate") == "1" and query.get("type") == "1":
+        if path == "/cirvel/api/v1/strm/duplicates" and query.get("media_type") == "movie":
+            if check_mode[0] == "admin" and tok != "ADMIN_TOK":
+                return 401, {"error": "admin_required", "message": "需要管理员"}
             if detached[0]:
-                return 200, {"MediaContainer": {"size": 0, "totalSize": 0, "offset": 0, "Metadata": []}}
-            return 200, {"MediaContainer": {"size": 1, "totalSize": 1, "offset": 0, "Metadata": [{
-                "ratingKey": "920", "type": "movie", "librarySectionID": 1, "year": 2022, "title": "HealFilm",
-                "Guid": [{"id": "tmdb://92001"}],
-                "Media": [
-                    {"id": 1, "Part": [{"id": 9201, "size": 4096, "file": str(dst)}]},
-                    {"id": 2, "Part": [{"id": 9202, "size": 84, "file": "/strm/HealFilm.strm"}]},
+                return 200, _dup_page("movie", [])
+            return 200, _dup_page(
+                "movie",
+                [
+                    _dup_item(
+                        section_id=1, rating_key=920, title="HealFilm", year=2022, guids=["tmdb://92001"],
+                        local_parts=[{"media_id": 1, "part_id": 9201, "file": str(dst), "size": 4096}],
+                        strm_parts=[{"media_id": 2, "part_id": 9202}],
+                    )
                 ],
-            }]}}
+            )
         if path == "/library/sections/1/all" and query.get("id"):
             ml = [{"id": 2, "Part": [{"id": 9202, "size": 84, "file": "/strm/HealFilm.strm"}]}]
             if not detached[0]:
@@ -1643,25 +1720,23 @@ def test_preview_error_pagination_cooldown_cap_circular_resume_and_library_new_w
         out = []
         for idx in range(60):
             rk = str(idx + 1)
-            ml = [{"id": 2, "Part": [{"id": 5000 + idx, "size": 84, "file": f"/strm/Item_{idx:03d}.strm"}]}]
-            if rk not in deleted_rks:
-                ml.insert(0, {"id": 1, "Part": [{"id": 4000 + idx, "size": 1024, "file": str(dest_files[idx])}]})
-            out.append({
-                "ratingKey": rk, "type": "movie", "librarySectionID": 1, "year": 2020,
-                "title": f"Item_{idx:03d}", "Guid": [{"id": f"tmdb://{40000 + idx}"}], "Media": ml,
-            })
+            if rk in deleted_rks:
+                continue
+            out.append(
+                _dup_item(
+                    section_id=1, rating_key=idx + 1, title=f"Item_{idx:03d}", year=2020,
+                    guids=[f"tmdb://{40000 + idx}"],
+                    local_parts=[{"media_id": 1, "part_id": 4000 + idx, "file": str(dest_files[idx]), "size": 1024}],
+                    strm_parts=[{"media_id": 2, "part_id": 5000 + idx}],
+                )
+            )
         return out
 
     def handler(method: str, host: str, path: str, headers: dict, query: dict, body: Any):
         if path == "/status/sessions":
             return 200, {"MediaContainer": {"Metadata": []}}
-        if path == "/library/all" and query.get("duplicate") == "1" and query.get("type") == "1":
-            items = [m for m in _all_movies() if len(m["Media"]) >= 2]
-            return 200, {"MediaContainer": {"size": len(items), "totalSize": len(items), "offset": 0, "Metadata": items}}
-        if path == "/library/sections/1/all" and query.get("id"):
-            want = set(query["id"].split(","))
-            items = [m for m in _all_movies() if m["ratingKey"] in want]
-            return 200, {"MediaContainer": {"totalSize": len(items), "Metadata": items}}
+        if path == "/cirvel/api/v1/strm/duplicates" and query.get("media_type") == "movie":
+            return 200, _dup_page("movie", _all_movies())
         if path == "/cirvel/api/v1/strm/check":
             pid = body["strm_part_id"]
             check_calls.append(pid)
@@ -1806,24 +1881,32 @@ def test_delete_timeout_and_partial_season_pack_interruption_whole_pack_guard_an
     mutate_on_retry_check = [False]
     session_calls: list[str] = []
 
-    def _movie_item() -> dict[str, Any]:
-        ml = [{"id": 12, "Part": [{"id": 1002, "size": 84, "file": "/strm/TimeoutMovie.strm"}]}]
-        if "10" not in deleted_rks:
-            ml.insert(0, {"id": 11, "Part": [{"id": 1001, "size": 4096, "file": str(to_dst)}]})
-        return {"ratingKey": "10", "type": "movie", "librarySectionID": 1, "year": 2024, "title": "TimeoutMovie", "Guid": [{"id": "tmdb://66001"}], "Media": ml}
+    def _movie_dups() -> list[dict[str, Any]]:
+        if "10" in deleted_rks:
+            return []
+        return [
+            _dup_item(
+                section_id=1, rating_key=10, title="TimeoutMovie", year=2024, guids=["tmdb://66001"],
+                local_parts=[{"media_id": 11, "part_id": 1001, "file": str(to_dst), "size": 4096}],
+                strm_parts=[{"media_id": 12, "part_id": 1002}],
+            )
+        ]
 
-    def _ep_items() -> list[dict[str, Any]]:
+    def _ep_dups() -> list[dict[str, Any]]:
         out = []
         for idx in range(1, 4):
             rk = str(20 + idx)
-            ml = [{"id": 30 + idx, "Part": [{"id": 2100 + idx, "size": 84, "file": f"/strm/ThreeShow/S01E0{idx}.strm"}]}]
-            if rk not in deleted_rks:
-                ml.insert(0, {"id": 20 + idx, "Part": [{"id": 2000 + idx, "size": 2048, "file": str(sp_dsts[idx - 1])}]})
-            out.append({
-                "ratingKey": rk, "grandparentRatingKey": "20", "grandparentTitle": "ThreeShow", "title": f"Ep{idx}",
-                "type": "episode", "librarySectionID": 2, "parentIndex": 1, "index": idx,
-                "Guid": [{"id": f"tmdb://{66200 + idx}"}], "Media": ml,
-            })
+            if rk in deleted_rks:
+                continue
+            out.append(
+                _dup_item(
+                    section_id=2, rating_key=20 + idx, title=f"Ep{idx}", show_title="ThreeShow",
+                    season=1, episode=idx, grandparent_rating_key=20,
+                    guids=[f"tmdb://{66200 + idx}"], show_guids=["tmdb://66002"],
+                    local_parts=[{"media_id": 20 + idx, "part_id": 2000 + idx, "file": str(sp_dsts[idx - 1]), "size": 2048}],
+                    strm_parts=[{"media_id": 30 + idx, "part_id": 2100 + idx}],
+                )
+            )
         return out
 
     def handler(method: str, host: str, path: str, headers: dict, query: dict, body: Any):
@@ -1837,16 +1920,9 @@ def test_delete_timeout_and_partial_season_pack_interruption_whole_pack_guard_an
         if path == "/status/sessions":
             session_calls.append("sessions")
             return 200, {"MediaContainer": {"Metadata": []}}
-        if path == "/library/all" and query.get("duplicate") == "1":
-            items = [_movie_item()] if query.get("type") == "1" else _ep_items()
-            items = [m for m in items if len(m["Media"]) >= 2]
-            return 200, {"MediaContainer": {"size": len(items), "totalSize": len(items), "offset": 0, "Metadata": items}}
-        if path == "/library/sections/1/all" and query.get("id"):
-            return 200, {"MediaContainer": {"totalSize": 1, "Metadata": [_movie_item()]}}
-        if path == "/library/sections/2/all" and query.get("id"):
-            want = set(query["id"].split(","))
-            items = [e for e in _ep_items() if e["ratingKey"] in want]
-            return 200, {"MediaContainer": {"totalSize": len(items), "Metadata": items}}
+        if path == "/cirvel/api/v1/strm/duplicates":
+            mt = str(query.get("media_type") or "movie")
+            return 200, _dup_page(mt, _movie_dups() if mt == "movie" else _ep_dups())
         if path == "/cirvel/api/v1/strm/check":
             if mutate_on_retry_check[0] and body["local_part_id"] == 2002:
                 # 模拟慢核验期间用户给种子加上保护标签，实时门禁须在核验后拦截
@@ -1984,22 +2060,29 @@ def test_direct_same_path_seeding_nlink1_tvdb_enum_live_pre_delete_guards_and_42
     dup_calls = [0]
 
     def _movies() -> list[dict[str, Any]]:
-        m1 = [{"id": 2, "Part": [{"id": 102, "size": 84, "file": "/strm/DirectSeed.strm"}]}]
+        out: list[dict[str, Any]] = []
         if "10" not in deleted_rks:
-            m1.insert(0, {"id": 1, "Part": [{"id": 101, "size": 4096, "file": str(direct_file)}]})
-        m2 = [{"id": 4, "Part": [{"id": 202, "size": 84, "file": "/strm/TvdbWork.strm"}]}]
+            out.append(
+                _dup_item(
+                    section_id=1, rating_key=10, title="DirectSeed", year=2024, guids=["tmdb://77001"],
+                    local_parts=[{"media_id": 1, "part_id": 101, "file": str(direct_file), "size": 4096}],
+                    strm_parts=[{"media_id": 2, "part_id": 102}],
+                )
+            )
         if "20" not in deleted_rks:
-            m2.insert(0, {"id": 3, "Part": [{"id": 201, "size": 3000, "file": str(tvdb_dst)}]})
-        return [
-            {"ratingKey": "10", "type": "movie", "librarySectionID": 1, "year": 2024, "title": "DirectSeed", "Guid": [{"id": "tmdb://77001"}], "Media": m1},
-            {"ratingKey": "20", "type": "movie", "librarySectionID": 1, "year": 2023, "title": "TvdbPlexTitle", "Guid": [{"id": "tvdb://778899"}], "Media": m2},
-        ]
+            out.append(
+                _dup_item(
+                    section_id=1, rating_key=20, title="TvdbPlexTitle", year=2023, guids=["tvdb://778899"],
+                    local_parts=[{"media_id": 3, "part_id": 201, "file": str(tvdb_dst), "size": 3000}],
+                    strm_parts=[{"media_id": 4, "part_id": 202}],
+                )
+            )
+        return out
 
     def handler(method: str, host: str, path: str, headers: dict, query: dict, body: Any):
-        if path == "/library/all" and query.get("duplicate") == "1" and query.get("type") == "1":
+        if path == "/cirvel/api/v1/strm/duplicates" and query.get("media_type") == "movie":
             dup_calls[0] += 1
-            items = [m for m in _movies() if len(m["Media"]) >= 2]
-            return 200, {"MediaContainer": {"size": len(items), "totalSize": len(items), "offset": 0, "Metadata": items}}
+            return 200, _dup_page("movie", _movies())
         if path == "/cirvel/api/v1/strm/check":
             triggers_seen.append(body["trigger"])
             if check_429[0]:
@@ -2153,43 +2236,43 @@ def test_cross_seed_deferred_and_cleanup_enforce_seeding_downloading_pack_vanish
         s_on_files.append(f_on)
         s_off_files.append(f_off)
         s_dsts.append(f_dst)
-    insert_mediaserver_row(
-        server="MainPlex", library="2", item_id="/library/metadata/500/children", item_type="电视剧",
-        title="SeasonCross", year="2024", media_source="themoviedb", media_id="88500", seasoninfo={"1": [1, 2]},
-    )
-
     deleted_rks: set[str] = set()
     vanish_during_check = [True]
 
     def _movies() -> list[dict[str, Any]]:
         specs = [
-            ("10", "XSeedMovie", "tmdb://88100", 11, 101, 12, 102, m_dst, 4096, "/strm/XSeedMovie.strm"),
-            ("20", "VanishMovie", "tmdb://88200", 21, 201, 22, 202, v_dst, 3000, "/strm/VanishMovie.strm"),
-            ("30", "PackSolo", "tmdb://88300", 31, 301, 32, 302, p_dst, 4096, "/strm/PackSolo.strm"),
+            (10, "XSeedMovie", "tmdb://88100", 11, 101, 12, 102, m_dst, 4096),
+            (20, "VanishMovie", "tmdb://88200", 21, 201, 22, 202, v_dst, 3000),
+            (30, "PackSolo", "tmdb://88300", 31, 301, 32, 302, p_dst, 4096),
         ]
         out = []
-        for rk, title, guid, lm, lp, sm, sp, dst, sz, spath in specs:
-            ml = [{"id": sm, "Part": [{"id": sp, "size": 84, "file": spath}]}]
-            if rk not in deleted_rks:
-                ml.insert(0, {"id": lm, "Part": [{"id": lp, "size": sz, "file": str(dst)}]})
-            out.append({
-                "ratingKey": rk, "type": "movie", "librarySectionID": 1, "year": 2024,
-                "title": title, "Guid": [{"id": guid}], "Media": ml,
-            })
+        for rk, title, guid, lm, lp, sm, sp, dst, sz in specs:
+            if str(rk) in deleted_rks:
+                continue
+            out.append(
+                _dup_item(
+                    section_id=1, rating_key=rk, title=title, year=2024, guids=[guid],
+                    local_parts=[{"media_id": lm, "part_id": lp, "file": str(dst), "size": sz}],
+                    strm_parts=[{"media_id": sm, "part_id": sp}],
+                )
+            )
         return out
 
     def _eps() -> list[dict[str, Any]]:
         out = []
         for idx in (1, 2):
             rk = str(500 + idx)
-            ml = [{"id": 60 + idx, "Part": [{"id": 600 + idx, "size": 84, "file": f"/strm/SeasonCross/S01E0{idx}.strm"}]}]
-            if rk not in deleted_rks:
-                ml.insert(0, {"id": 50 + idx, "Part": [{"id": 500 + idx, "size": 2048, "file": str(s_dsts[idx - 1])}]})
-            out.append({
-                "ratingKey": rk, "grandparentRatingKey": "500", "grandparentTitle": "SeasonCross",
-                "title": f"Ep{idx}", "type": "episode", "librarySectionID": 2, "parentIndex": 1, "index": idx,
-                "Guid": [{"id": f"tmdb://{99500 + idx}"}], "Media": ml,
-            })
+            if rk in deleted_rks:
+                continue
+            out.append(
+                _dup_item(
+                    section_id=2, rating_key=500 + idx, title=f"Ep{idx}", show_title="SeasonCross",
+                    year=2024, season=1, episode=idx, grandparent_rating_key=500,
+                    guids=[f"tmdb://{99500 + idx}"], show_guids=["tmdb://88500"],
+                    local_parts=[{"media_id": 50 + idx, "part_id": 500 + idx, "file": str(s_dsts[idx - 1]), "size": 2048}],
+                    strm_parts=[{"media_id": 60 + idx, "part_id": 600 + idx}],
+                )
+            )
         return out
 
     def handler(method: str, host: str, path: str, headers: dict, query: dict, body: Any):
@@ -2202,17 +2285,9 @@ def test_cross_seed_deferred_and_cleanup_enforce_seeding_downloading_pack_vanish
             ]}}
         if path == "/status/sessions":
             return 200, {"MediaContainer": {"Metadata": []}}
-        if path == "/library/all" and query.get("duplicate") == "1":
-            items = [m for m in (_movies() if query.get("type") == "1" else _eps()) if len(m["Media"]) >= 2]
-            return 200, {"MediaContainer": {"size": len(items), "totalSize": len(items), "offset": 0, "Metadata": items}}
-        if path == "/library/sections/1/all" and query.get("id"):
-            want = set(query["id"].split(","))
-            items = [m for m in _movies() if m["ratingKey"] in want]
-            return 200, {"MediaContainer": {"totalSize": len(items), "Metadata": items}}
-        if path == "/library/sections/2/all" and query.get("id"):
-            want = set(query["id"].split(","))
-            items = [e for e in _eps() if e["ratingKey"] in want]
-            return 200, {"MediaContainer": {"totalSize": len(items), "Metadata": items}}
+        if path == "/cirvel/api/v1/strm/duplicates":
+            mt = str(query.get("media_type") or "movie")
+            return 200, _dup_page(mt, _movies() if mt == "movie" else _eps())
         if path == "/cirvel/api/v1/strm/check":
             if vanish_during_check[0] and body["local_part_id"] == 201:
                 # 慢核验期间模拟 VanishMovie 种子中途消失 -> 删前实时门禁必须拦截，绝不当仍获授权
@@ -2475,20 +2550,22 @@ def test_d2_remote_unmounted_cross_seed_with_cov_fids_on_first_run_and_manual_re
         out = []
         for i in (1, 2):
             rk = str(70 + i)
-            ml = [{"id": 80 + i, "Part": [{"id": 800 + i, "size": 84, "file": f"/strm/RemoteShow/S01E0{i}.strm"}]}]
-            if rk not in deleted_rks:
-                ml.insert(0, {"id": 70 + i, "Part": [{"id": 700 + i, "size": 2048, "file": str(dsts[i - 1])}]})
-            out.append({
-                "ratingKey": rk, "grandparentRatingKey": "70", "grandparentTitle": "RemoteShow",
-                "title": f"Ep{i}", "type": "episode", "librarySectionID": 2, "parentIndex": 1, "index": i,
-                "Guid": [{"id": f"tmdb://{74010 + i}"}], "Media": ml,
-            })
+            if rk in deleted_rks:
+                continue
+            out.append(
+                _dup_item(
+                    section_id=2, rating_key=70 + i, title=f"Ep{i}", show_title="RemoteShow",
+                    season=1, episode=i, grandparent_rating_key=70,
+                    guids=[f"tmdb://{74010 + i}"], show_guids=["tmdb://74001"],
+                    local_parts=[{"media_id": 70 + i, "part_id": 700 + i, "file": str(dsts[i - 1]), "size": 2048}],
+                    strm_parts=[{"media_id": 80 + i, "part_id": 800 + i}],
+                )
+            )
         return out
 
     def handler(method: str, host: str, path: str, headers: dict, query: dict, body: Any):
-        if path == "/library/all" and query.get("duplicate") == "1" and query.get("type") == "4":
-            items = [e for e in _eps() if len(e["Media"]) >= 2]
-            return 200, {"MediaContainer": {"size": len(items), "totalSize": len(items), "offset": 0, "Metadata": items}}
+        if path == "/cirvel/api/v1/strm/duplicates" and query.get("media_type") == "show":
+            return 200, _dup_page("show", _eps())
         if path == "/cirvel/api/v1/strm/check":
             return 200, {"status": "usable", "size": 2048}
         if method == "DELETE":
@@ -2586,14 +2663,12 @@ def test_manual_release_preserves_trigger_and_shows_offline_wait_until_recovery(
     deleted_rks: set[str] = set()
     triggers_seen: list[str] = []
 
-    def _movie_meta(rk: str, title: str, tmdb: str, dst: Path, mid: int, lpid: int, spid: int) -> dict[str, Any]:
-        ml = [{"id": mid + 10, "Part": [{"id": spid, "size": 84, "file": f"/strm/{title}.strm"}]}]
-        if rk not in deleted_rks:
-            ml.insert(0, {"id": mid, "Part": [{"id": lpid, "size": 4096, "file": str(dst)}]})
-        return {
-            "ratingKey": rk, "type": "movie", "librarySectionID": 1, "year": 2024, "title": title,
-            "Guid": [{"id": f"tmdb://{tmdb}"}], "Media": ml,
-        }
+    def _movie_dup(rk: int, title: str, tmdb: str, dst: Path, mid: int, lpid: int, spid: int) -> dict[str, Any]:
+        return _dup_item(
+            section_id=1, rating_key=rk, title=title, year=2024, guids=[f"tmdb://{tmdb}"],
+            local_parts=[{"media_id": mid, "part_id": lpid, "file": str(dst), "size": 4096}],
+            strm_parts=[{"media_id": mid + 10, "part_id": spid}],
+        )
 
     def handler(method: str, host: str, path: str, headers: dict, query: dict, body: Any):
         if path == "/identity":
@@ -2602,18 +2677,13 @@ def test_manual_release_preserves_trigger_and_shows_offline_wait_until_recovery(
             return 200, {"MediaContainer": {"Directory": [{"key": "1", "title": "Movies", "type": "movie", "Location": [{"path": str(tmp_path / "media")}, {"path": "/strm"}]}]}}
         if path == "/status/sessions":
             return 200, {"MediaContainer": {"Metadata": []}}
-        if path == "/library/all" and query.get("duplicate") == "1" and query.get("type") == "1":
+        if path == "/cirvel/api/v1/strm/duplicates" and query.get("media_type") == "movie":
             items = []
             if "991" in active_rks and "991" not in deleted_rks:
-                items.append(_movie_meta("991", "OfflineOne", "99101", dst1, 1, 9911, 9912))
+                items.append(_movie_dup(991, "OfflineOne", "99101", dst1, 1, 9911, 9912))
             if "992" in active_rks and "992" not in deleted_rks:
-                items.append(_movie_meta("992", "OfflineTwo", "99102", dst2, 2, 9921, 9922))
-            return 200, {"MediaContainer": {"size": len(items), "totalSize": len(items), "offset": 0, "Metadata": items}}
-        if path == "/library/sections/1/all" and query.get("id"):
-            rk = str(query["id"])
-            if rk == "991":
-                return 200, {"MediaContainer": {"totalSize": 1, "Metadata": [_movie_meta("991", "OfflineOne", "99101", dst1, 1, 9911, 9912)]}}
-            return 200, {"MediaContainer": {"totalSize": 1, "Metadata": [_movie_meta("992", "OfflineTwo", "99102", dst2, 2, 9921, 9922)]}}
+                items.append(_movie_dup(992, "OfflineTwo", "99102", dst2, 2, 9921, 9922))
+            return 200, _dup_page("movie", items)
         if path == "/cirvel/api/v1/strm/check":
             trig = str(body["trigger"])
             triggers_seen.append(trig)
@@ -2753,3 +2823,163 @@ def test_manual_release_preserves_trigger_and_shows_offline_wait_until_recovery(
     assert not any(t.job_id == JOB_ID_RELEASE_429 for t in st_429.linked_cleanup.tasks)
     assert not any(a.item_id == f"task:{JOB_ID_RELEASE_429}" for a in st_429.linked_cleanup.attention_items)
     plugin.stop_service()
+
+
+def test_same_item_show_guids_without_mediaserver_sync_and_duplicates_error_attentions(tmp_path: Path) -> None:
+    """
+    /cirvel/api/v1/strm/duplicates 端到端回归：
+    1. 同条目剧集直接带 show_guids，在 mediaserveritem 完全为空且片名不同、复制整理（无硬链接）时，
+       仍能命中整理历史认领种子完成释放，并将父剧外部编号交给 Notifier 二级补图；
+    2. 新落盘 release_cleanup 不含 strm_path 冗余键，且兼容含旧 strm_path 键的存量任务续删；
+    3. 503 snapshot_building 仅记入预览说明且不写永久告警；401/403/404 在预览仅写 notes、
+       在 run_cycle 发出对应配置告警；修好配置后即使候选库为空（200 items=[]）也能自动清除旧告警。
+    """
+    clock = FakeClock(1766700000.0)
+    old_date = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(clock.now - 10 * 86400))
+
+    dl_dir = tmp_path / "downloads" / "BetweenTides"
+    m_dir = tmp_path / "media" / "Between Tides (2025)" / "Season 01"
+    dl_dir.mkdir(parents=True)
+    m_dir.mkdir(parents=True)
+    src = dl_dir / "Between.Tides.S01E01.mkv"
+    dst = m_dir / "Between.Tides.S01E01.mkv"
+    src.write_bytes(b"T" * 4096)
+    dst.write_bytes(b"T" * 4096)  # copy 模式：无硬链接，必须凭 show_guids 命中整理历史
+    st = os.lstat(src)
+    hid = insert_transfer_row(
+        src=str(src), dest=str(dst), dest_storage="local", mode="copy", type="电视剧",
+        title="中文译名完全不同", year="2025", media_source="tvdb", media_id="81189",
+        seasons="S01", episodes="E01", date=old_date,
+        src_fileitem={"size": st.st_size, "fileid": f"{st.st_dev}:{st.st_ino}"},
+        downloader="QB1", download_hash="bt_h1",
+    )
+
+    dup_mode = ["ok"]
+    deleted = [False]
+    recorded_jobs: list[dict[str, Any]] = []
+
+    def handler(method: str, host: str, path: str, headers: dict, query: dict, body: Any):
+        if path == "/cirvel/health":
+            return (200, {"ok": True}) if dup_mode[0] == "404_outdated" else (404, {})
+        if path == "/cirvel/api/v1/strm/duplicates":
+            m = dup_mode[0]
+            if m == "503_snapshot":
+                return 503, {"error": "snapshot_building"}
+            if m == "401_admin":
+                return 401, {"error": "admin_required"}
+            if m == "403_unclaimed":
+                return 403, {"error": "unclaimed"}
+            if m == "403_secure":
+                return 403, {"error": "secure_required"}
+            if m in {"404_outdated", "404_native"}:
+                return 404, {"error": "not_found"}
+            if m == "empty" or deleted[0] or query.get("media_type") != "show":
+                return 200, _dup_page(str(query.get("media_type") or "show"), [])
+            return 200, _dup_page(
+                "show",
+                [
+                    _dup_item(
+                        section_id=2, rating_key=1055, title="Pilot", show_title="Between Tides",
+                        year=2025, season=1, episode=1, grandparent_rating_key=1001,
+                        guids=["tmdb://500101", "tvdb://900101"],
+                        show_guids=["imdb://tt1234567", "tmdb://1396", "tvdb://81189"],
+                        local_parts=[{"media_id": 2055, "part_id": 3055, "file": str(dst), "size": 4096}],
+                        strm_parts=[{"media_id": 2056, "part_id": 3056}],
+                    )
+                ],
+            )
+        if path == "/cirvel/api/v1/strm/check":
+            return 200, {"status": "usable", "size": 4096}
+        if method == "DELETE" and path == "/library/metadata/1055/media/2055":
+            deleted[0] = True
+            dst.unlink(missing_ok=True)
+            return 200, ""
+        return 200, {"MediaContainer": {"totalSize": 0, "Metadata": []}}
+
+    qb = FakeDownloaderClient(
+        torrents=[{
+            "hash": "bt_h1", "name": "BetweenTides", "size": 4096,
+            "save_path": str(tmp_path / "downloads"), "content_path": str(dl_dir),
+            "completion_on": int(clock.now - 10 * 86400), "amount_left": 0, "state": "uploading", "tags": "",
+        }],
+        files_by_hash={"bt_h1": [{"id": 0, "name": "BetweenTides/Between.Tides.S01E01.mkv", "size": 4096, "priority": 1}]},
+    )
+    srv = PlexServerStatus(
+        name="MainPlex", host="http://cirvel:32400", server_id="s1",
+        libraries=[PlexLibraryInfo(id="2", title="TV", type="show", locations=[str(tmp_path / "media")])],
+        libraries_synced_at=1.0,
+    )
+    ep = PlexServerEndpoint("MainPlex", "http://cirvel:32400", "ADMIN_TOK")
+    rel, _, store, _, _, sent_msgs, _ = _make_release_stack(
+        handler=handler,
+        dl_entries={"QB1": ("qbittorrent", qb, True)},
+        srv_list=[srv],
+        endpoints={"MainPlex": ep},
+        media_roots=(str(tmp_path / "media"),),
+        download_roots=(str(tmp_path / "downloads"),),
+        clock=clock,
+        delete_notify=True,
+    )
+    obtain_calls: list[dict[str, Any]] = []
+    rel._notifier._obtain_img = lambda **kw: (obtain_calls.append(kw), "https://image.tmdb.org/t/p/w1280/show.jpg")[1]
+    orig_put_job = store.put_job
+
+    def _spy_put_job(job: Any) -> None:
+        if job.kind == "release_cleanup":
+            recorded_jobs.append(job.model_dump(mode="json"))
+        orig_put_job(job)
+
+    store.put_job = _spy_put_job  # type: ignore[method-assign]
+    rel.configure(enabled=True, min_seeding_days=7, include_unseeded=False)
+    rel.confirm_release(min_seeding_days=7, include_unseeded=False)
+
+    # 1. 同条目剧集（零 MediaServerItem）：经 show_guids 命中整理历史并补图完成释放，且任务载荷无 strm_path
+    rel.run_cycle(trigger="manual")
+    assert not dst.exists() and not src.exists()
+    assert qb.removed_hashes == [("bt_h1", False)]
+    assert fetch_transfer_by_id(hid) is None
+    assert recorded_jobs and all(
+        "strm_path" not in f and all("strm_path" not in sc for sc in f.get("strm_candidates") or ())
+        for j in recorded_jobs
+        for f in j["payload"]["files"]
+    )
+    assert len(sent_msgs) == 1 and sent_msgs[0]["image"] == "https://image.tmdb.org/t/p/w1280/show.jpg"
+    assert len(obtain_calls) == 1 and str(obtain_calls[0].get("mediaid")) == "1396"
+
+    # 2. 503 snapshot_building：预览展示清晰中文说明，run_cycle 不写永久配置告警
+    dup_mode[0] = "503_snapshot"
+    rel.build_preview_snapshot(7)
+    prev_503 = rel.get_preview(min_seeding_days=7)
+    assert any("Cirvel 正在建立媒体库快照，请稍后重试" in n for n in prev_503.skipped_notes)
+    rel.run_cycle(trigger="scheduled")
+    assert store.list_attention() == []
+
+    # 3. 401/403/404 配置阻断：预览只写 skipped_notes 不落告警；run_cycle 写入对应配置告警
+    cases = [
+        ("401_admin", "release_admin_required", "admin_required", "管理员令牌"),
+        ("403_unclaimed", "release_unclaimed", "manual_check", "认领"),
+        ("403_secure", "release_secure_required", "manual_check", "HTTPS"),
+        ("404_outdated", "release_unsupported_server", "manual_check", "升级"),
+        ("404_native", "release_unsupported_server", "manual_check", "原生 Plex"),
+    ]
+    for mode_key, exp_id, exp_cat, exp_word in cases:
+        store.clear_attention(
+            "release_admin_required",
+            "release_unclaimed",
+            "release_secure_required",
+            "release_unsupported_server",
+        )
+        dup_mode[0] = mode_key
+        rel.build_preview_snapshot(7)
+        prev = rel.get_preview(min_seeding_days=7)
+        assert any(exp_word in n for n in prev.skipped_notes)
+        assert store.list_attention() == []
+
+        rel.run_cycle(trigger="scheduled")
+        att = next(a for a in store.list_attention() if a.item_id == exp_id)
+        assert att.category == exp_cat and att.retryable is True and exp_word in att.reason
+
+    # 4. 配置恢复后即使候选库为空（200 items=[]、未进入 check_strm）也自动清除所有旧配置告警
+    dup_mode[0] = "empty"
+    rel.run_cycle(trigger="scheduled")
+    assert store.list_attention() == []

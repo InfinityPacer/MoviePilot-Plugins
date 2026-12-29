@@ -220,49 +220,6 @@ def fetch_split_library_rows(server_name: str) -> list[MediaServerSyncRow]:
     return out
 
 
-def build_mediaserver_items_by_ids_stmt(server_name: str, item_ids: Sequence[str]) -> Any:
-    """按 ux_mediaserveritem_server_item_id 唯一索引批量查询条目的外部编号。"""
-    srv = (server_name or "").strip()
-    unique = tuple(dict.fromkeys(x for raw in item_ids if (x := (raw or "").strip())))
-    if not srv or not unique:
-        raise ValueError("empty server_name or item_ids")
-    return select(_MSI.c.item_id, _MSI.c.media_source, _MSI.c.media_id).where(
-        _MSI.c.server == srv,
-        _MSI.c.item_id.in_(unique),
-    )
-
-
-def fetch_mediaserver_identities_by_keys(
-    server_name: str,
-    rating_keys: Sequence[str],
-    *,
-    batch_size: int = 150,
-) -> dict[str, tuple[str, str]]:
-    """按 Plex 数字 ratingKey 查 MediaServerItem 同步表，兼容纯数字与 /library/metadata/<id>(/children)。"""
-    srv = (server_name or "").strip()
-    keys = list(dict.fromkeys(k for raw in rating_keys if (k := (raw or "").strip()) and k.isdigit()))
-    if not srv or not keys:
-        return {}
-    variant_to_key: dict[str, str] = {}
-    all_variants: list[str] = []
-    for rk in keys:
-        for v in (rk, f"/library/metadata/{rk}", f"/library/metadata/{rk}/children"):
-            variant_to_key[v] = rk
-            all_variants.append(v)
-    step = max(3, int(batch_size))
-    out: dict[str, tuple[str, str]] = {}
-    for i in range(0, len(all_variants), step):
-        stmt = build_mediaserver_items_by_ids_stmt(srv, all_variants[i : i + step])
-        rows = run_sync_transaction(lambda s, q=stmt: s.execute(q).all())
-        for raw_id, msrc, mid in rows:
-            if not (msrc and mid):
-                continue
-            rk = variant_to_key.get(str(raw_id or "").strip())
-            if rk and rk not in out:
-                out[rk] = (str(msrc).strip(), str(mid).strip())
-    return out
-
-
 def fetch_transfer_by_id(history_id: int) -> Optional[TransferRow]:
     row = run_sync_transaction(lambda s: s.execute(select(*_COLS).where(_TH.c.id == int(history_id)).limit(1)).first())
     return _to_row(row) if row is not None else None

@@ -1,5 +1,5 @@
 """
-薄 Plex 接口单测、v1-strm-check.json 跨仓契约校验与架构红线 AST 守门。
+薄 Plex 接口单测、v1-strm-check.json / v1-strm-duplicates.json 跨仓契约校验与架构红线 AST 守门。
 """
 
 from __future__ import annotations
@@ -13,6 +13,7 @@ from typing import Any
 import pytest
 
 from app.plugins.cirvel.plex_api import (
+    PlexClientError,
     PlexServerEndpoint,
     guids_compatible,
     guids_share_external_id,
@@ -24,11 +25,12 @@ from tests.v3.cirvel._helpers import make_test_plex_api
 
 PLUGIN_DIR = Path(__file__).resolve().parents[3] / "plugins.v3" / "cirvel"
 FIXTURE_PATH = Path(__file__).resolve().parent / "fixtures" / "v1-strm-check.json"
+DUP_FIXTURE_PATH = Path(__file__).resolve().parent / "fixtures" / "v1-strm-duplicates.json"
 DUP_NATIVE_FIXTURE_PATH = Path(__file__).resolve().parent / "fixtures" / "plex-duplicate-native.json"
 
 
-def test_plex_api_has_zero_full_library_pagination_methods() -> None:
-    """守门：plex_api.py 禁止无条件整库分页接口与禁用路径；仅允许 fetch_duplicate_items 带 duplicate=1 分页。"""
+def test_plex_api_forbids_unbounded_library_pagination() -> None:
+    """守门：禁止任何 /library/all 分页循环与无条件整库分页，仅允许 fetch_strm_duplicates 访问 /cirvel/api/v1/strm/duplicates。"""
     src = (PLUGIN_DIR / "plex_api.py").read_text(encoding="utf-8")
     tree = ast.parse(src)
     funcs = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
@@ -39,14 +41,23 @@ def test_plex_api_has_zero_full_library_pagination_methods() -> None:
         "_iter_section_active_pages",
         "fetch_section_shows",
         "collect_section_strm_dirs",
+        "fetch_duplicate_items",
     }
-    assert not (method_names & forbidden), f"发现禁止的整库分页接口：{method_names & forbidden}"
+    assert not (method_names & forbidden), f"发现禁止的整库或旧版分页接口：{method_names & forbidden}"
     while_owners = [fn.name for fn in funcs if any(isinstance(sub, ast.While) for sub in ast.walk(fn))]
-    assert while_owners == ["fetch_duplicate_items"], f"只允许 fetch_duplicate_items 存在分页循环：{while_owners}"
-    dup_fn = next(fn for fn in funcs if fn.name == "fetch_duplicate_items")
+    assert while_owners == ["fetch_strm_duplicates"], f"只允许 fetch_strm_duplicates 存在分页循环：{while_owners}"
+    dup_fn = next(fn for fn in funcs if fn.name == "fetch_strm_duplicates")
     dup_src = ast.get_source_segment(src, dup_fn) or ""
-    assert '"/library/all"' in dup_src and '"duplicate": 1' in dup_src and "SUPPORTED_SECTION_TYPES" in dup_src
-    for bad in ("file%3D=", "/folder", "refresh_library_by_items"):
+    assert '"/cirvel/api/v1/strm/duplicates"' in dup_src
+    assert "after_id" in dup_src and "next_after_id" in dup_src
+    assert '"/library/all"' not in dup_src and '"/library/sections/' not in dup_src
+    library_all_owners = {
+        fn.name for fn in funcs if '"/library/all"' in (ast.get_source_segment(src, fn) or "")
+    }
+    assert library_all_owners <= {"fetch_items_by_keys", "fetch_shows_by_keys"}, (
+        f"禁止除编号批读外的任何 /library/all 访问：{library_all_owners}"
+    )
+    for bad in ("file%3D=", "/folder", "refresh_library_by_items", '"duplicate": 1', "duplicate=1"):
         assert bad not in src, f"plex_api.py 出现禁用 Plex 路径/调用：{bad}"
 
 
@@ -271,8 +282,196 @@ def test_v1_strm_check_contract_fixture() -> None:
     assert res_native.status == "unsupported_server" and res_native.reason == "native_plex"
 
 
-def test_duplicate_items_native_fixture_pagination_and_rating_key_normalization() -> None:
-    """对照真实脱敏 PMS 样本 plex-duplicate-native.json 校验 duplicate=1 分页、编号归一化与按库批读。"""
+def test_v1_strm_duplicates_contract_fixture_pagination_and_errors() -> None:
+    """对照跨仓契约样例 v1-strm-duplicates.json 校验游标分页、空页续翻、非递增保护与 401/403/404/503/504 错误。"""
+    fixture = json.loads(DUP_FIXTURE_PATH.read_text(encoding="utf-8"))
+    assert fixture["schema"] == 1
+    ep_spec = fixture["endpoint"]
+    assert ep_spec["method"] == "GET"
+    assert ep_spec["path"] == "/cirvel/api/v1/strm/duplicates"
+    assert ep_spec["auth"]["header"] == "X-Plex-Token"
+    assert ep_spec["auth"]["non_admin_status"] == 401
+    assert ep_spec["auth"]["non_admin_error"] == "admin_required"
+    assert fixture["media_types"] == ["movie", "show"]
+    assert fixture["limits"] == {"default": 500, "min": 1, "max": 500}
+    assert {"default_movie", "paged_show", "invalid"} <= set(fixture["queries"].keys())
+
+    ep = PlexServerEndpoint("MainPlex", "http://cirvel:32400", "ADMIN_TOK")
+    resps = fixture["responses"]
+
+    # 1. empty 响应
+    def _empty_handler(method: str, host: str, path: str, headers: dict, query: dict, body: Any):
+        assert method == "GET" and path == ep_spec["path"]
+        assert headers["X-Plex-Token"] == "ADMIN_TOK"
+        assert query == {"media_type": "movie", "after_id": "0", "limit": "500"}
+        return 200, resps["empty"]
+
+    api_empty, ad_empty = make_test_plex_api(_empty_handler, include_headers=True)
+    assert api_empty.fetch_strm_duplicates(ep, media_type="movie") == []
+    assert len(ad_empty.calls) == 1
+
+    # 2. movie_page 游标分页：含空 items 但 next_after_id 非空中间页、去重与异常 Part 过滤
+    movie_tail = {
+        "media_type": "movie",
+        "items": [
+            # 与第一页重复的 (1, 1001) -> 应去重
+            resps["movie_page"]["items"][0],
+            # 异常本地路径（空、虚拟库、.strm 结尾）-> 应被过滤
+            {
+                "section_id": 1,
+                "rating_key": 1601,
+                "title": "BadLocal",
+                "show_title": None,
+                "year": 2024,
+                "season": None,
+                "episode": None,
+                "grandparent_rating_key": None,
+                "guids": [],
+                "show_guids": [],
+                "local_parts": [
+                    {"media_id": 7001, "part_id": 8001, "file": "", "size": 100},
+                    {"media_id": 7002, "part_id": 8002, "file": "/cirvel/vlib/1/x.mkv", "size": 100},
+                    {"media_id": 7003, "part_id": 8003, "file": "/media/movies/fake.strm", "size": 100},
+                ],
+                "strm_parts": [{"media_id": 7004, "part_id": 8004}],
+            },
+            # 缺 STRM Part -> 应被过滤
+            {
+                "section_id": 1,
+                "rating_key": 1602,
+                "title": "NoStrm",
+                "show_title": None,
+                "year": 2024,
+                "season": None,
+                "episode": None,
+                "grandparent_rating_key": None,
+                "guids": [],
+                "show_guids": [],
+                "local_parts": [{"media_id": 7005, "part_id": 8005, "file": "/media/movies/ok.mkv", "size": 100}],
+                "strm_parts": [],
+            },
+            # 正常第二部电影
+            {
+                "section_id": 1,
+                "rating_key": 1603,
+                "title": "第二部",
+                "show_title": None,
+                "year": 2025,
+                "season": None,
+                "episode": None,
+                "grandparent_rating_key": None,
+                "guids": ["TMDB://200001", "local://ignored"],
+                "show_guids": [],
+                "local_parts": [
+                    {"media_id": 7010, "part_id": 8010, "file": "/media/movies/Two/two.mkv", "size": 1024}
+                ],
+                "strm_parts": [{"media_id": 7011, "part_id": 8011}],
+            },
+        ],
+        "next_after_id": None,
+    }
+
+    def _paged_movie_handler(method: str, host: str, path: str, headers: dict, query: dict, body: Any):
+        assert path == ep_spec["path"] and query["media_type"] == "movie"
+        aid = query["after_id"]
+        if aid == "0":
+            return 200, resps["movie_page"]
+        if aid == "1001":
+            return 200, {"media_type": "movie", "items": [], "next_after_id": 1500}
+        if aid == "1500":
+            return 200, movie_tail
+        raise AssertionError(f"意外游标：{aid}")
+
+    api_m, ad_m = make_test_plex_api(_paged_movie_handler, include_headers=True)
+    movies = api_m.fetch_strm_duplicates(ep, media_type="movie", limit=200)
+    assert [c["query"]["after_id"] for c in ad_m.calls] == ["0", "1001", "1500"]
+    assert [m.rating_key for m in movies] == ["1001", "1603"]
+    assert movies[0].section_id == "1" and movies[0].section_type == "movie"
+    assert movies[0].guids == ("imdb://tt0816692", "tmdb://157336") and movies[0].show_guids == ()
+    assert [(p.part_id, p.media_id, p.is_strm, p.part_file, p.size, p.media_part_count) for p in movies[0].parts] == [
+        (9001, 5001, False, "/media/movies/潮汐之间 (2024)/潮汐之间.mkv", 4831838208, 1),
+        (9002, 5002, True, "", None, 1),
+    ]
+    assert movies[1].guids == ("tmdb://200001",)
+
+    # 3. show_page：校验权威 show_guids、季集与父剧 rating_key
+    api_s, _ = make_test_plex_api(lambda *a: (200, resps["show_page"]), include_headers=True)
+    shows = api_s.fetch_strm_duplicates(ep, media_type="show")
+    assert len(shows) == 1
+    sh = shows[0]
+    assert sh.section_id == "2" and sh.rating_key == "2005" and sh.grandparent_rating_key == "2000"
+    assert sh.section_type == "show" and sh.show_title == "风声之外" and sh.season == 1 and sh.episode == 1
+    assert sh.guids == ("tmdb://900101",)
+    assert sh.show_guids == ("imdb://tt1234567", "tmdb://1396", "tvdb://81189")
+    assert [p.part_id for p in sh.parts if not p.is_strm] == [9101]
+    assert [p.part_id for p in sh.parts if p.is_strm] == [9102]
+    assert all(p.part_file == "" and p.plex_dir == "" and p.size is None for p in sh.parts if p.is_strm)
+
+    # 4. 非递增 / 非正整数游标防御跳出，避免死循环
+    for bad_next in (1001, 500, 0, -1, True, "2000"):
+        def _loop_handler(method: str, host: str, path: str, headers: dict, query: dict, body: Any, bn=bad_next):
+            if query["after_id"] == "0":
+                return 200, resps["movie_page"]
+            return 200, {"media_type": "movie", "items": [], "next_after_id": bn}
+
+        api_loop, ad_loop = make_test_plex_api(_loop_handler, include_headers=True)
+        got = api_loop.fetch_strm_duplicates(ep, media_type="movie")
+        assert [m.rating_key for m in got] == ["1001"] and len(ad_loop.calls) == 2
+
+    # 5. 错误响应：401 / 403 / 404（旧版 Cirvel vs 原生 Plex）/ 503 / 504 / 400
+    api_401, _ = make_test_plex_api(lambda *a: (401, {"error": "admin_required", "message": "denied"}), include_headers=True)
+    with pytest.raises(PlexClientError) as exc_401:
+        api_401.fetch_strm_duplicates(ep, media_type="movie")
+    assert exc_401.value.status_code == 401 and exc_401.value.attention_code == "admin_required"
+    assert "MoviePilot" in str(exc_401.value) and "管理员令牌" in str(exc_401.value)
+
+    for code_401 in ("admin_unverified", "plex_config_unreadable"):
+        assert code_401 in fixture["errors"]["401"]
+        api_401_other, _ = make_test_plex_api(lambda *a, c=code_401: (401, {"error": c}), include_headers=True)
+        with pytest.raises(PlexClientError) as exc_other:
+            api_401_other.fetch_strm_duplicates(ep, media_type="movie")
+        assert exc_other.value.status_code == 401 and exc_other.value.attention_code is None
+
+    for code_403 in fixture["errors"]["403"]:
+        api_403, _ = make_test_plex_api(lambda *a, c=code_403: (403, {"error": c}), include_headers=True)
+        with pytest.raises(PlexClientError) as exc_403:
+            api_403.fetch_strm_duplicates(ep, media_type="movie")
+        assert exc_403.value.status_code == 403 and exc_403.value.attention_code == code_403
+
+    def _old_cirvel(method, host, path, headers, query, body):
+        if path == "/cirvel/health":
+            return 200, {"ok": True}
+        return 404, {"error": "not_found"}
+
+    api_old, _ = make_test_plex_api(_old_cirvel, include_headers=True)
+    with pytest.raises(PlexClientError) as exc_old:
+        api_old.fetch_strm_duplicates(ep, media_type="movie")
+    assert exc_old.value.status_code == 404 and exc_old.value.attention_code == "unsupported_server"
+    assert exc_old.value.error_code == "cirvel_outdated" and "升级" in str(exc_old.value)
+
+    api_native, _ = make_test_plex_api(lambda *a: (404, {}), include_headers=True)
+    with pytest.raises(PlexClientError) as exc_native:
+        api_native.fetch_strm_duplicates(ep, media_type="movie")
+    assert exc_native.value.status_code == 404 and exc_native.value.attention_code == "unsupported_server"
+    assert exc_native.value.error_code == "native_plex" and "原生 Plex" in str(exc_native.value)
+
+    for code_503 in fixture["errors"]["503"]["codes"]:
+        api_503, _ = make_test_plex_api(lambda *a, c=code_503: (503, {"error": c}), include_headers=True)
+        with pytest.raises(PlexClientError) as exc_503:
+            api_503.fetch_strm_duplicates(ep, media_type="movie")
+        assert exc_503.value.status_code == 503 and exc_503.value.attention_code is None
+        if code_503 == "snapshot_building":
+            assert str(exc_503.value) == "Cirvel 正在建立媒体库快照，请稍后重试"
+
+    for code_504 in fixture["errors"]["504"]:
+        api_504, _ = make_test_plex_api(lambda *a, c=code_504: (504, {"error": c}), include_headers=True)
+        with pytest.raises(PlexClientError) as exc_504:
+            api_504.fetch_strm_duplicates(ep, media_type="movie")
+        assert exc_504.value.status_code == 504 and exc_504.value.attention_code is None
+
+
+def test_point_lookups_native_fixture_and_rating_key_normalization() -> None:
+    """对照真实脱敏 PMS 样本 plex-duplicate-native.json 校验编号归一化、分库点查与多 Part 计数。"""
     assert normalize_plex_rating_key("11") == "11"
     assert normalize_plex_rating_key("/library/metadata/11") == "11"
     assert normalize_plex_rating_key("/library/metadata/29/children") == "29"
@@ -282,11 +481,11 @@ def test_duplicate_items_native_fixture_pagination_and_rating_key_normalization(
 
     native = json.loads(DUP_NATIVE_FIXTURE_PATH.read_text(encoding="utf-8"))
     movie_p1 = native["1"]
-    movie_p2 = {
+    movie_multi_part = {
         "MediaContainer": {
             "size": 1,
-            "totalSize": 2,
-            "offset": 1,
+            "totalSize": 1,
+            "offset": 0,
             "Metadata": [
                 {
                     "ratingKey": "12",
@@ -308,27 +507,25 @@ def test_duplicate_items_native_fixture_pagination_and_rating_key_normalization(
             ],
         }
     }
-    movie_p1_paged = {
-        "MediaContainer": {**movie_p1["MediaContainer"], "totalSize": 2},
-    }
-    ep_p1_paged = {
+    ep_p1 = {
         "MediaContainer": {**native["4"]["MediaContainer"], "totalSize": 1},
     }
 
     def handler(method: str, host: str, path: str, headers: dict, query: dict, body: Any):
         if path == "/library/all":
             assert query.get("includeGuids") == "1"
-            if query.get("duplicate") == "1":
-                if query.get("type") == "1":
-                    return 200, (movie_p1_paged if query.get("X-Plex-Container-Start") == "0" else movie_p2)
-                if query.get("type") == "4":
-                    return 200, ep_p1_paged
+            assert "duplicate" not in query
             if query.get("id"):
                 ids = set(str(query["id"]).split(","))
-                if query.get("type") == "1" and "11" in ids:
-                    return 200, movie_p1
+                if query.get("type") == "1":
+                    meta = []
+                    if "11" in ids:
+                        meta.extend(movie_p1["MediaContainer"]["Metadata"])
+                    if "12" in ids:
+                        meta.extend(movie_multi_part["MediaContainer"]["Metadata"])
+                    return 200, {"MediaContainer": {"totalSize": len(meta), "Metadata": meta}}
                 if query.get("type") == "4" and "31" in ids:
-                    return 200, ep_p1_paged
+                    return 200, ep_p1
                 if query.get("type") == "2" and "29" in ids:
                     return 200, {
                         "MediaContainer": {
@@ -348,7 +545,7 @@ def test_duplicate_items_native_fixture_pagination_and_rating_key_normalization(
         if path == "/library/sections/5/all" and query.get("id") == "11,404":
             return 200, movie_p1
         if path == "/library/sections/6/all" and query.get("show.id") == "29":
-            return 200, ep_p1_paged
+            return 200, ep_p1
         return 200, {"MediaContainer": {"totalSize": 0, "Metadata": []}}
 
     api, adapter = make_test_plex_api(
@@ -359,26 +556,18 @@ def test_duplicate_items_native_fixture_pagination_and_rating_key_normalization(
         ),
     )
     ep = PlexServerEndpoint("MainPlex", "http://plex:32400", "TOK")
-    movies = api.fetch_duplicate_items(ep, media_type="movie", page_size=1)
-    assert [m.rating_key for m in movies] == ["11", "12"]
-    assert movies[0].section_id == "5" and movies[0].year == 2026
-    assert [(p.part_id, p.media_id, p.is_strm, p.media_part_count) for p in movies[0].parts] == [
-        (7, 7, False, 1),
-        (16, 16, True, 1),
-    ]
-    assert [(p.part_id, p.media_part_count) for p in movies[1].parts if not p.is_strm] == [(91, 2), (92, 2)]
-
-    eps = api.fetch_duplicate_items(ep, media_type="show", page_size=10)
-    assert len(eps) == 1
-    assert eps[0].rating_key == "31" and eps[0].grandparent_rating_key == "29"
-    assert eps[0].section_id == "6" and eps[0].season == 1 and eps[0].episode == 1
-    assert eps[0].show_title == "Series"
 
     # fetch_items_by_keys 兼容按库点查与 /library/all 跨库批读，省略已销毁条目（零 GET /library/metadata/）
     by_sec_keys = api.fetch_items_by_keys(ep, "5", "movie", ["/library/metadata/11", "404"])
     assert list(by_sec_keys.keys()) == ["11"]
-    by_all_movies = api.fetch_items_by_keys(ep, None, "movie", ["/library/metadata/11", "404"])
-    assert list(by_all_movies.keys()) == ["11"] and by_all_movies["11"].section_id == "5"
+    by_all_movies = api.fetch_items_by_keys(ep, None, "movie", ["/library/metadata/11", "12", "404"])
+    assert list(by_all_movies.keys()) == ["11", "12"]
+    assert by_all_movies["11"].section_id == "5" and by_all_movies["11"].year == 2026
+    assert [(p.part_id, p.media_id, p.is_strm, p.media_part_count) for p in by_all_movies["11"].parts] == [
+        (7, 7, False, 1),
+        (16, 16, True, 1),
+    ]
+    assert [(p.part_id, p.media_part_count) for p in by_all_movies["12"].parts if not p.is_strm] == [(91, 2), (92, 2)]
     by_all_eps = api.fetch_items_by_keys(ep, None, "show", ["31", "404"])
     assert list(by_all_eps.keys()) == ["31"] and by_all_eps["31"].section_id == "6"
     by_all_shows = api.fetch_shows_by_keys(ep, ["/library/metadata/29/children", "999999"])
@@ -484,8 +673,6 @@ def test_find_work_items_raises_on_partial_or_total_library_error() -> None:
             PlexLibraryInfo(id="2", title="STRM", type="movie", locations=["/strm"]),
         ],
     )
-    from app.plugins.cirvel.plex_api import PlexClientError
-
     with pytest.raises(PlexClientError):
         api.find_work_items(ep, srv_two, media_type="movie", title="Interstellar", year=2014, media_source="themoviedb", media_id="157336")
 
