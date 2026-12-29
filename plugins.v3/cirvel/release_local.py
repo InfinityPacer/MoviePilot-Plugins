@@ -549,12 +549,10 @@ class ReleaseLocal:
                 0.0,
             )
             if not ok:
-                threading.Thread(
-                    target=self.build_preview_snapshot,
-                    args=(days, prot, inc),
-                    name="cirvel-preview",
-                    daemon=True,
-                ).start()
+                with self._lock:
+                    if self._same_preview_target(days, inc, prot):
+                        self._preview = _PreviewSnap()
+                raise ValueError("MoviePilot 调度器暂不可用，请稍后重试")
         return ReleasePreviewData(
             state="building",
             scanned=sc,

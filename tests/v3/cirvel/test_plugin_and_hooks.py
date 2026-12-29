@@ -179,10 +179,22 @@ def test_lifecycle_two_plugindata_keys_single_cleanup_service_and_cold_start_gua
     # 一次性任务须按宿主公开 SDK 签名注册。普通假调度器会绕过这层调用。
     with patch("app.plugins.cirvel.add_plugin_once_job", autospec=True, return_value=True) as schedule:
         plugin._schedule_once_override = None
-        assert plugin._schedule_once("test-cleanup", plugin.run_periodic_cleanup, "清理")
-        schedule.assert_called_once_with(
-            plugin_id="Cirvel", job_id="test-cleanup", func=plugin.run_periodic_cleanup, name="清理", delay_seconds=0.0
-        )
+        calls = []
+        assert plugin._schedule_once("test-cleanup", lambda: calls.append("called"), "清理")
+        schedule.assert_called_once()
+        job = schedule.call_args.kwargs
+        assert job["plugin_id"] == "Cirvel" and job["job_id"] == "test-cleanup"
+        assert job["name"] == "清理" and job["delay_seconds"] == 0
+        assert job["func"].__self__ is plugin
+        job["func"](**job["func_kwargs"])
+        assert calls == ["called"]
+
+        schedule.return_value = False
+        with pytest.raises(ValueError, match="调度器"):
+            plugin._release.get_preview()
+        schedule.return_value = True
+        assert plugin._release.get_preview().state == "building"
+        assert schedule.call_count == 3
 
     _, form_defaults = plugin.get_form()
     expected_keys = {
