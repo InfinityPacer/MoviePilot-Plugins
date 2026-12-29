@@ -168,6 +168,7 @@ const activeBgSrc = computed(() => (hasRealStageBackdrop.value ? displayedSrc.va
 const activeBgKey = computed(() => (hasRealStageBackdrop.value ? displayedKey.value : 'fallback:still'))
 const isFallbackBackdrop = computed(() => !hasRealStageBackdrop.value)
 const connState = computed(() => resolveConnectionState(props.enabled, props.connected))
+const canOpen = computed(() => props.compact && Boolean(props.openLabel))
 const showConnDetails = computed(() => !props.compact || !props.showBrand)
 const lastMsgText = computed(() => formatLastMessageText(props.lastMessageRelative))
 const headline = computed(() =>
@@ -261,7 +262,7 @@ const visibleLines = computed(() => (props.error && props.compact ? [headline.va
           </div>
 
           <button
-            v-if="compact"
+            v-if="canOpen"
             type="button"
             class="cv-stage-btn cv-open-btn"
             aria-label="打开 Cirvel 整页"
@@ -275,11 +276,11 @@ const visibleLines = computed(() => (props.error && props.compact ? [headline.va
 
       <div
         class="cv-stage__main"
-        :class="{ 'cv-stage__main--clickable': compact && !loading && !error }"
-        :role="compact && !loading && !error ? 'button' : undefined"
-        :tabindex="compact && !loading && !error ? 0 : undefined"
-        @click="compact && !loading && !error && emit('open')"
-        @keydown.enter="compact && !loading && !error && emit('open')"
+        :class="{ 'cv-stage__main--clickable': canOpen && !loading && !error }"
+        :role="canOpen && !loading && !error ? 'button' : undefined"
+        :tabindex="canOpen && !loading && !error ? 0 : undefined"
+        @click="canOpen && !loading && !error && emit('open')"
+        @keydown.enter="canOpen && !loading && !error && emit('open')"
       >
         <div v-if="loading" class="cv-skel" aria-busy="true" aria-label="正在读取插件状态">
           <VSkeletonLoader theme="dark" type="heading, text" class="bg-transparent" />
@@ -328,11 +329,11 @@ const visibleLines = computed(() => (props.error && props.compact ? [headline.va
           </div>
 
           <div
-            v-else-if="compact && (!hidePendingPill || !connected)"
+            v-else-if="compact && (!hidePendingPill || (!connected && canOpen))"
             class="d-flex flex-wrap align-center ga-2 cv-meta-row"
           >
             <button
-              v-if="!hidePendingPill && connected && pendingDecisionCount > 0"
+              v-if="!hidePendingPill && connected && pendingDecisionCount > 0 && canOpen"
               type="button"
               class="cv-stage-btn cv-pill cv-pill--sm"
               @click.stop="emit('open')"
@@ -341,8 +342,15 @@ const visibleLines = computed(() => (props.error && props.compact ? [headline.va
               <span class="cv-num">{{ pendingDecisionCount }} 件事等你决定</span>
               <VIcon icon="mdi-chevron-right" size="15" aria-hidden="true" />
             </button>
+            <span
+              v-else-if="!hidePendingPill && connected && pendingDecisionCount > 0"
+              class="cv-stage-pill cv-pill cv-pill--sm"
+            >
+              <span class="cv-dot cv-dot--disabled" aria-hidden="true" />
+              <span class="cv-num">{{ pendingDecisionCount }} 件事等你决定</span>
+            </span>
             <button
-              v-else-if="!connected"
+              v-else-if="!connected && canOpen"
               type="button"
               class="cv-stage-btn cv-pill cv-pill--sm cv-pill--tide"
               @click.stop="emit('open')"
@@ -592,13 +600,13 @@ const visibleLines = computed(() => (props.error && props.compact ? [headline.va
 }
 
 /* 舞台按钮使用原生 button 隔离宿主 Vuetify .text-primary 与 .v-theme--glass 覆写，确保四套主题下深色舞台对比度一致。 */
-.cv-stage-btn {
+.cv-stage-btn,
+.cv-stage-pill {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 0.3rem;
   flex: 0 0 auto;
-  appearance: none;
   margin: 0;
   border: 1px solid rgba(255, 255, 255, 0.2);
   background: rgba(11, 15, 19, 0.78);
@@ -608,6 +616,9 @@ const visibleLines = computed(() => (props.error && props.compact ? [headline.va
   line-height: 1.2;
   letter-spacing: 0.01em;
   white-space: nowrap;
+}
+.cv-stage-btn {
+  appearance: none;
   cursor: pointer;
   user-select: none;
   transition:

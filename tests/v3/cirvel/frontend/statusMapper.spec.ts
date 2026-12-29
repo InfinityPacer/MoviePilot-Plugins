@@ -196,4 +196,14 @@ describe('statusMapper', () => {
     expect(getPendingRenderSpec(unsafeItem).tone).toBe('error')
     expect(getPendingRenderSpec(unsafeItem).actions.map(a => a.id)).toEqual(['ignore'])
   })
+
+  it('maps sidebar_nav_enabled with default true and preserves explicit false', () => {
+    const omitted = buildEmptyStatusData()
+    delete omitted.sidebar_nav_enabled
+    expect(mapCirvelStatusToViewModel(omitted, fixedNowMs).sidebarNavEnabled).toBe(true)
+
+    const disabled = buildEmptyStatusData()
+    disabled.sidebar_nav_enabled = false
+    expect(mapCirvelStatusToViewModel(disabled, fixedNowMs).sidebarNavEnabled).toBe(false)
+  })
 })

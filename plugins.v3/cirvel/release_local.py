@@ -1621,9 +1621,6 @@ class ReleaseLocal:
                         continue
                     if status in {"no_strm", "blocked_retry"}:
                         self._set_cooldown(group.gid, now + _COOLDOWN_TRANSIENT_SECONDS, now)
-                        checked_groups += 1
-                        if checked_groups >= _MAX_GROUPS_PER_CYCLE:
-                            return
                         continue
 
                     checked_groups += 1
@@ -1953,7 +1950,7 @@ class ReleaseLocal:
             disk_state = check_path_gone(
                 str(fspec["local_mp_path"]),
                 roots=media_roots,
-                allow_empty_root=True,
+                allow_empty_root=False,
                 expected_dev=parse_optional_int(fspec.get("local_dev")),
             )
             if disk_state == "unreadable":
@@ -2221,13 +2218,16 @@ class ReleaseLocal:
             )
             for i, s in enumerate(unique_media)
         ] + list(source_deleted)
+        poster = p.get("poster")
+        if not poster and job.media_type in {"movie", "tv"}:
+            poster = self._notifier.obtain_poster_url(p.get("guids") or (), job.media_type)
         act = RecentCleanupActivity(
             activity_id=f"req:release:{gid}",
             kind="release_local",
             title=job.title,
             year=job.year,
             media_type=job.media_type,
-            poster=p.get("poster"),
+            poster=poster,
             item_count=file_count,
             counted_item_keys=[f"rel:{gid}:{i}" for i in range(file_count)],
             summary="",

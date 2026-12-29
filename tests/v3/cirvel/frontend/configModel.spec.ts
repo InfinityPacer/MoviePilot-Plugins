@@ -14,10 +14,11 @@ import {
 } from '@/data/configModel'
 
 describe('configModel', () => {
-  it('normalizes defaults for all 17 persisted config fields without mock keys', () => {
+  it('normalizes defaults for all 18 persisted config fields without mock keys', () => {
     const draft = normalizeConfigDraft(null)
     expect(draft).toEqual({
       enabled: true,
+      sidebarNavEnabled: true,
       pluginKey: '',
       transferRefreshEnabled: true,
       subscribeBackfillEnabled: true,
@@ -37,9 +38,10 @@ describe('configModel', () => {
     })
   })
 
-  it('round-trips all 17 fields including release_local_include_unseeded and delete_notify_enabled', () => {
+  it('round-trips all 18 fields including sidebar_nav_enabled, release_local_include_unseeded, and delete_notify_enabled', () => {
     const raw = {
       enabled: false,
+      sidebar_nav_enabled: false,
       plugin_key: 'a'.repeat(48),
       transfer_refresh_enabled: false,
       subscribe_backfill_enabled: false,
@@ -62,6 +64,7 @@ describe('configModel', () => {
     }
 
     const draft = normalizeConfigDraft(raw)
+    expect(draft.sidebarNavEnabled).toBe(false)
     expect(draft.protectedTags).toEqual(['H&R', '保种'])
     expect(draft.releaseLocalIncludeUnseeded).toBe(true)
     expect(draft.cloudMappings).toEqual([
@@ -85,9 +88,11 @@ describe('configModel', () => {
       'release_local_enabled',
       'release_local_include_unseeded',
       'release_local_min_days',
+      'sidebar_nav_enabled',
       'subscribe_backfill_enabled',
       'transfer_refresh_enabled',
     ])
+    expect(payload.sidebar_nav_enabled).toBe(false)
     expect(payload.release_local_include_unseeded).toBe(true)
     expect(payload.delete_notify_enabled).toBe(true)
     expect(payload.protected_tags).toBe('H&R,保种')
@@ -122,11 +127,12 @@ describe('configModel', () => {
     const draft = cloneConfigDraft(base)
     expect(countConfigDiffs(draft, base)).toBe(0)
 
+    draft.sidebarNavEnabled = false
     draft.deleteNotifyEnabled = true
     draft.releaseLocalIncludeUnseeded = true
     draft.cloudMappings[0].cloud_prefix = '/media/movies'
     expect(base.cloudMappings[0].cloud_prefix).toBe('/media')
-    expect(countConfigDiffs(draft, base)).toBe(3)
+    expect(countConfigDiffs(draft, base)).toBe(4)
     expect(cloudMappingsSignature(draft.cloudMappings)).not.toBe(cloudMappingsSignature(base.cloudMappings))
   })
 

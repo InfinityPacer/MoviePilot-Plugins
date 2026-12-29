@@ -26,7 +26,7 @@ const props = withDefaults(
 )
 const emit = defineEmits<{ saved: [CirvelPluginConfig]; switch: []; close: []; layout: [{ maxWidth: string }] }>()
 
-emit('layout', { maxWidth: '58rem' })
+emit('layout', { maxWidth: '72rem' })
 
 const panelRef = ref<InstanceType<typeof SettingsPanel> | null>(null)
 const saveBarState = ref<SettingsSaveBarState>({ dirtyCount: 0, saving: false, blockedReason: null, saveError: null })
@@ -86,9 +86,9 @@ async function handleSubmit() {
   min-inline-size: 0;
 }
 .cv-dialog-body {
-  max-inline-size: 54rem;
+  max-inline-size: 64rem;
   margin-inline: auto;
-  padding: 1.25rem 1.5rem 1.75rem;
+  padding: 1.25rem 1.5rem 3.75rem;
 }
 @container (width <= 600px) {
   .cv-dialog-body {

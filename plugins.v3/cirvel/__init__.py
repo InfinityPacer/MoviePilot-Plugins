@@ -89,6 +89,7 @@ _NAV_ICON = (
 )
 _DEFAULT_CFG: dict[str, Any] = {
     "enabled": True,
+    "sidebar_nav_enabled": True,
     "plugin_key": "",
     "transfer_refresh_enabled": True,
     "subscribe_backfill_enabled": True,
@@ -405,6 +406,7 @@ class Cirvel(_PluginBase):
             **{
                 k: bool(src.get(k, _DEFAULT_CFG[k]))
                 for k in (
+                    "sidebar_nav_enabled",
                     "transfer_refresh_enabled",
                     "subscribe_backfill_enabled",
                     "plexmatch_enabled",
@@ -500,7 +502,7 @@ class Cirvel(_PluginBase):
     def get_sidebar_nav(self) -> List[Dict[str, Any]]:
         return (
             []
-            if not self.get_state()
+            if not (self.get_state() and bool(self._cfg.get("sidebar_nav_enabled", True)))
             else [
                 {
                     "nav_key": "main",
@@ -811,6 +813,7 @@ class Cirvel(_PluginBase):
         return CirvelStatusData(
             plugin_version=self.plugin_version,
             enabled=bool(self._cfg["enabled"]),
+            sidebar_nav_enabled=bool(self._cfg.get("sidebar_nav_enabled", True)),
             host_compat=self._host_compat.model_copy(deep=True),
             connection=self._store.get_connection(str(self._cfg.get("plugin_key") or "")),
             stats=self._store.get_stats(),

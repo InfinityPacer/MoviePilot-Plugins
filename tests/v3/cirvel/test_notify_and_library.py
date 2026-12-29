@@ -23,6 +23,7 @@ from app.plugins.cirvel.notify import (
     NOTICE_TYPE_DELETE,
     NOTICE_TYPE_PLAY,
     Notifier,
+    _detect_temp_image_suffix,
     build_plugin_notification_types,
     card_to_notification,
     safe_whitelisted_image_url,
@@ -437,3 +438,58 @@ def test_subscribe_backfill_and_plexmatch_narrow_backfill(tmp_path: Path) -> Non
     assert "tmdbid: 19885" in (show_a.parent / ".plexmatch").read_text(encoding="utf-8")
     assert (os.stat(show_a.parent / ".plexmatch").st_mode & 0o777) == 0o644
     assert "title: My Custom" in (show_b.parent / ".plexmatch").read_text(encoding="utf-8")
+
+
+def test_strict_temp_image_magic_and_stateless_obtain_poster_url(tmp_path: Path) -> None:
+    """_detect_temp_image_suffix 仅接受 PNG/JPEG 魔数，obtain_poster_url 按 TMDB 编号无状态补取海报。"""
+    assert _detect_temp_image_suffix(b"\x89PNG\r\n\x1a\nrest") == ".png"
+    assert _detect_temp_image_suffix(b"\xff\xd8\xff\xe0\x00\x10JFIF") == ".jpg"
+    assert _detect_temp_image_suffix(b"\xff\xd8\xffOK") == ".jpg"
+    for bad in (
+        b"",
+        b"\xff\xd8\xff",
+        b"GIF89a123456",
+        b"RIFF1234WEBP",
+        b"%PDF-1.7",
+        b"plain text error body",
+        b"<html>502</html>",
+    ):
+        assert _detect_temp_image_suffix(bad) is None
+
+    sent: list[dict[str, Any]] = []
+    calls: list[dict[str, Any]] = []
+
+    def _obtain(*, mediaid: int, mtype: MediaType, image_type: MediaImageType) -> str:
+        calls.append({"mediaid": mediaid, "mtype": mtype, "image_type": image_type})
+        if mediaid == 500:
+            raise RuntimeError("tmdb timeout")
+        if mediaid == 403:
+            return "data:image/png;base64,AAAA"
+        return f"https://image.tmdb.org/t/p/w500/{mtype.name.lower()}-{mediaid}.jpg"
+
+    notifier = Notifier(
+        post_message_fn=lambda **kw: sent.append(kw),
+        obtain_specific_image_fn=_obtain,
+        temp_dir_provider=lambda: tmp_path,
+    )
+    notifier.configure(ingest=True, play=True, delete=True, alert=True)
+
+    # 非 PNG/JPEG 附件降级纯文本通知，不落临时图
+    notifier.deliver_card(
+        "media.deleted",
+        {"Extra": {"card": {"kind": "deleted", "title": "NotImage", "rows": [], "quotes": []}}},
+        thumb_bytes=b"plain text error body",
+    )
+    assert sent[-1]["image"] is None and sent[-1]["native_image"] is False
+    assert list(tmp_path.glob("cirvel-notify-*")) == []
+
+    # obtain_poster_url 正常补海报（电影/剧集）、过滤不安全 URL、异常或无 TMDB 编号静默返回 None
+    assert notifier.obtain_poster_url(["imdb://tt1", "tmdb://157336"], "movie") == (
+        "https://image.tmdb.org/t/p/w500/movie-157336.jpg"
+    )
+    assert calls[-1] == {"mediaid": 157336, "mtype": MediaType.MOVIE, "image_type": MediaImageType.Poster}
+    assert notifier.obtain_poster_url(["tmdb://1396"], "tv") == "https://image.tmdb.org/t/p/w500/tv-1396.jpg"
+    assert calls[-1] == {"mediaid": 1396, "mtype": MediaType.TV, "image_type": MediaImageType.Poster}
+    assert notifier.obtain_poster_url(["imdb://tt999"], "movie") is None
+    assert notifier.obtain_poster_url(["tmdb://500"], "movie") is None
+    assert notifier.obtain_poster_url(["tmdb://403"], "movie") is None

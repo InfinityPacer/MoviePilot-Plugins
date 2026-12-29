@@ -1,8 +1,8 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
-import { S as SettingsPanel, C as CirvelSaveBar } from './SettingsPanel-CX9YJhZj.js';
-import { c as createEmptyStatusViewModel, C as CirvelStage } from './useCirvelState-Bnk0Ao5G.js';
-import { S as StatusPanel } from './StatusPanel-Ns29jdyu.js';
-import { u as useHostBridge, c as createCirvelApi, _ as _export_sfc } from './layout-DxD7NfLz.js';
+import { S as SettingsPanel, C as CirvelSaveBar } from './SettingsPanel-BuEG8L3K.js';
+import { c as createEmptyStatusViewModel, C as CirvelStage } from './useCirvelState-DnYDDMpc.js';
+import { S as StatusPanel } from './StatusPanel-Df1QnGLa.js';
+import { u as useHostBridge, c as createCirvelApi, _ as _export_sfc } from './layout-CdS80q6d.js';
 
 const {inject,onActivated,onBeforeMount,onDeactivated,onUnmounted,watch} = await importShared('vue');
 
@@ -50,7 +50,7 @@ function useHostDynamicHeaderTab(options) {
 
 const {defineComponent:_defineComponent} = await importShared('vue');
 
-const {unref:_unref,createTextVNode:_createTextVNode,resolveComponent:_resolveComponent,withCtx:_withCtx,createVNode:_createVNode,openBlock:_openBlock,createBlock:_createBlock,createCommentVNode:_createCommentVNode,createElementVNode:_createElementVNode,createElementBlock:_createElementBlock} = await importShared('vue');
+const {unref:_unref,createTextVNode:_createTextVNode,resolveComponent:_resolveComponent,withCtx:_withCtx,createVNode:_createVNode,createElementVNode:_createElementVNode,openBlock:_openBlock,createElementBlock:_createElementBlock,createCommentVNode:_createCommentVNode} = await importShared('vue');
 
 const _hoisted_1 = { class: "cv-app-page" };
 const _hoisted_2 = {
@@ -99,14 +99,6 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
       modelValue: activeTab,
       appendButtons: [
         {
-          title: "刷新状态",
-          icon: "mdi-refresh",
-          variant: "text",
-          show: computed(() => activeTab.value === "status"),
-          loading: computed(() => Boolean(statusRef.value?.refreshing)),
-          action: () => statusRef.value?.refresh()
-        },
-        {
           title: "Cirvel 教程",
           icon: "mdi-book-open-page-variant-outline",
           variant: "text",
@@ -144,6 +136,9 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
       loadedConfig.value = { ...payload };
       emit("saved", payload);
       emit("action");
+      if (!payload.enabled || !payload.sidebar_nav_enabled) {
+        void bridge.navigateTo("/plugins");
+      }
     }
     function scrollToPending() {
       if (typeof document === "undefined" || typeof window === "undefined") return;
@@ -174,7 +169,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                 value: "status",
                 "prepend-icon": "mdi-pulse"
               }, {
-                default: _withCtx(() => [..._cache[10] || (_cache[10] = [
+                default: _withCtx(() => [..._cache[9] || (_cache[9] = [
                   _createTextVNode("状态", -1)
                 ])]),
                 _: 1
@@ -183,7 +178,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                 value: "settings",
                 "prepend-icon": "mdi-cog-outline"
               }, {
-                default: _withCtx(() => [..._cache[11] || (_cache[11] = [
+                default: _withCtx(() => [..._cache[10] || (_cache[10] = [
                   _createTextVNode("设置", -1)
                 ])]),
                 _: 1
@@ -192,24 +187,6 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
             _: 1
           }, 8, ["model-value"]),
           _createElementVNode("div", _hoisted_3, [
-            activeTab.value === "status" ? (_openBlock(), _createBlock(_component_VBtn, {
-              key: 0,
-              "aria-label": "刷新状态",
-              color: "default",
-              icon: "",
-              size: "small",
-              variant: "text",
-              loading: Boolean(statusRef.value?.refreshing),
-              onClick: _cache[1] || (_cache[1] = ($event) => statusRef.value?.refresh())
-            }, {
-              default: _withCtx(() => [
-                _createVNode(_component_VIcon, {
-                  icon: "mdi-refresh",
-                  size: "18"
-                })
-              ]),
-              _: 1
-            }, 8, ["loading"])) : _createCommentVNode("", true),
             _createVNode(_component_VBtn, {
               color: "default",
               href: "https://cirvel.tidewren.com/guide/integrations/#integrations-moviepilot",
@@ -224,7 +201,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                   size: "16",
                   start: ""
                 }),
-                _cache[12] || (_cache[12] = _createTextVNode("教程 ", -1))
+                _cache[11] || (_cache[11] = _createTextVNode("教程 ", -1))
               ]),
               _: 1
             })
@@ -246,10 +223,10 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
             "error-message": statusRef.value?.errorMessage ?? null,
             refreshing: Boolean(statusRef.value?.refreshing),
             "show-settings-entry": "",
-            onRefresh: _cache[2] || (_cache[2] = ($event) => statusRef.value?.refresh()),
+            onRefresh: _cache[1] || (_cache[1] = ($event) => statusRef.value?.refresh()),
             onJumpToPending: scrollToPending,
-            onOpenSettings: _cache[3] || (_cache[3] = ($event) => switchTab("settings")),
-            onCopyFailed: _cache[4] || (_cache[4] = ($event) => _unref(bridge).getToast()?.error?.("未能访问剪贴板，请显示后手动复制"))
+            onOpenSettings: _cache[2] || (_cache[2] = ($event) => switchTab("settings")),
+            onCopyFailed: _cache[3] || (_cache[3] = ($event) => _unref(bridge).getToast()?.error?.("未能访问剪贴板，请显示后手动复制"))
           }, null, 8, ["enabled", "connected", "last-message-relative", "server-name", "plugin-key", "stats", "new-arrivals", "pending-decision-count", "loading", "error", "error-message", "refreshing"]),
           _createElementVNode("div", _hoisted_5, [
             _createVNode(StatusPanel, {
@@ -263,8 +240,8 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
               "hide-new-arrivals": "",
               "hide-onboarding": "",
               "hide-error-state": "",
-              onOpenSettings: _cache[5] || (_cache[5] = ($event) => switchTab("settings")),
-              onRefreshed: _cache[6] || (_cache[6] = ($event) => emit("action"))
+              onOpenSettings: _cache[4] || (_cache[4] = ($event) => switchTab("settings")),
+              onRefreshed: _cache[5] || (_cache[5] = ($event) => emit("action"))
             }, null, 8, ["api", "host-sdk", "plugin-id"])
           ])
         ])) : (_openBlock(), _createElementBlock("div", _hoisted_6, [
@@ -277,7 +254,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
             "plugin-id": props.pluginId,
             loading: loadingConfig.value,
             onSaved: handleConfigSaved,
-            "onUpdate:saveState": _cache[7] || (_cache[7] = ($event) => saveBarState.value = $event)
+            "onUpdate:saveState": _cache[6] || (_cache[6] = ($event) => saveBarState.value = $event)
           }, null, 8, ["initial-config", "api", "host-sdk", "plugin-id", "loading"]),
           _createVNode(CirvelSaveBar, {
             mode: "page",
@@ -285,8 +262,8 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
             saving: saveBarState.value.saving,
             blocked: saveBarState.value.blockedReason,
             error: saveBarState.value.saveError,
-            onSave: _cache[8] || (_cache[8] = ($event) => settingsRef.value?.commitSave()),
-            onDiscard: _cache[9] || (_cache[9] = ($event) => settingsRef.value?.discardChanges())
+            onSave: _cache[7] || (_cache[7] = ($event) => settingsRef.value?.commitSave()),
+            onDiscard: _cache[8] || (_cache[8] = ($event) => settingsRef.value?.discardChanges())
           }, null, 8, ["dirty-count", "saving", "blocked", "error"])
         ]))
       ]);
@@ -294,6 +271,6 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
   }
 });
 
-const AppPage = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-293e673c"]]);
+const AppPage = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-6c5a1dd0"]]);
 
 export { AppPage as default };

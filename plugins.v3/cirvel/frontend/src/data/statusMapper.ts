@@ -338,6 +338,7 @@ export function mapCirvelStatusToViewModel(
 
   return {
     enabled: status.enabled,
+    sidebarNavEnabled: status.sidebar_nav_enabled ?? true,
     hostCompatWarning:
       status.host_compat && !status.host_compat.history_deleted_supported && status.host_compat.message
         ? ensureSentencePeriod(status.host_compat.message)
@@ -376,6 +377,7 @@ export function mapCirvelStatusToViewModel(
 
 export const createEmptyStatusViewModel = (): CirvelStatusViewModel => ({
   enabled: true,
+  sidebarNavEnabled: true,
   serverNotices: [],
   connection: { connected: false, pluginKey: '' },
   stats: { weekAddedTitles: 0, weekFreedBytes: 0, totalFreedBytes: 0 },

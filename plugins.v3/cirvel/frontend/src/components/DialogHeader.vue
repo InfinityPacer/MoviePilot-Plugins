@@ -5,15 +5,13 @@ import CirvelWordmark from '@/components/brand/CirvelWordmark.vue'
 withDefaults(
   defineProps<{
     subtitle?: string
-    showRefresh?: boolean
-    refreshing?: boolean
     showSwitch?: boolean
     switchLabel?: string
     switchIcon?: string
   }>(),
-  { subtitle: '', showRefresh: false, refreshing: false, showSwitch: false, switchLabel: '', switchIcon: '' },
+  { subtitle: '', showSwitch: false, switchLabel: '', switchIcon: '' },
 )
-const emit = defineEmits<{ refresh: []; switch: []; close: [] }>()
+const emit = defineEmits<{ switch: []; close: [] }>()
 </script>
 
 <template>
@@ -55,18 +53,6 @@ const emit = defineEmits<{ refresh: []; switch: []; close: [] }>()
             <VIcon icon="mdi-book-open-page-variant-outline" size="18" />
           </VBtn>
           <VBtn
-            v-if="showRefresh"
-            aria-label="刷新状态"
-            color="default"
-            icon
-            size="small"
-            variant="text"
-            :loading="refreshing"
-            @click="emit('refresh')"
-          >
-            <VIcon icon="mdi-refresh" size="19" />
-          </VBtn>
-          <VBtn
             v-if="showSwitch && switchLabel"
             color="default"
             size="small"
@@ -97,12 +83,10 @@ const emit = defineEmits<{ refresh: []; switch: []; close: [] }>()
   justify-content: space-between;
   gap: 0.5rem;
   inline-size: 100%;
-  max-inline-size: 54rem;
-  margin-inline: auto;
   padding-inline: 1.5rem;
 }
 .cv-dialog-close-btn {
-  position: static;
+  position: relative;
 }
 .cv-docs-link {
   opacity: 0.72;

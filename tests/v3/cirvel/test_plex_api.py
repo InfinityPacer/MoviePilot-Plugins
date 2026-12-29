@@ -45,12 +45,17 @@ def test_plex_api_forbids_unbounded_library_pagination() -> None:
     }
     assert not (method_names & forbidden), f"发现禁止的整库或旧版分页接口：{method_names & forbidden}"
     while_owners = [fn.name for fn in funcs if any(isinstance(sub, ast.While) for sub in ast.walk(fn))]
-    assert while_owners == ["fetch_strm_duplicates"], f"只允许 fetch_strm_duplicates 存在分页循环：{while_owners}"
+    assert while_owners == ["fetch_strm_duplicates", "fetch_show_episodes"], (
+        f"只允许 fetch_strm_duplicates 与 fetch_show_episodes 存在有界分页循环：{while_owners}"
+    )
     dup_fn = next(fn for fn in funcs if fn.name == "fetch_strm_duplicates")
     dup_src = ast.get_source_segment(src, dup_fn) or ""
     assert '"/cirvel/api/v1/strm/duplicates"' in dup_src
     assert "after_id" in dup_src and "next_after_id" in dup_src
     assert '"/library/all"' not in dup_src and '"/library/sections/' not in dup_src
+    ep_fn = next(fn for fn in funcs if fn.name == "fetch_show_episodes")
+    ep_src = ast.get_source_segment(src, ep_fn) or ""
+    assert '"show.id"' in ep_src and "max_pages" in ep_src
     library_all_owners = {
         fn.name for fn in funcs if '"/library/all"' in (ast.get_source_segment(src, fn) or "")
     }
@@ -684,3 +689,81 @@ def test_find_work_items_raises_on_partial_or_total_library_error() -> None:
     )
     with pytest.raises(PlexClientError):
         api.find_work_items(ep, srv_one_err, media_type="movie", title="Interstellar", year=2014)
+
+
+def test_fetch_show_episodes_pagination_over_500_and_art_path_guard() -> None:
+    """单剧分集支持 >500 集有界翻页（<=500 仅 1 次请求，硬上限 20 页），fetch_art_bytes 严控合法图片前缀。"""
+    total_eps = 1150
+
+    def _make_ep(idx: int) -> dict[str, Any]:
+        return {
+            "ratingKey": str(10000 + idx),
+            "grandparentRatingKey": "777",
+            "title": f"Ep {idx}",
+            "grandparentTitle": "LongAnime",
+            "parentIndex": 1,
+            "index": idx,
+            "Media": [{"id": 20000 + idx, "Part": [{"id": 30000 + idx, "file": f"/tv/LongAnime/S01E{idx:04d}.mkv", "size": 100}]}],
+        }
+
+    def paged_handler(method: str, host: str, path: str, headers: dict, query: dict, body: Any):
+        assert path == "/library/sections/2/all"
+        assert query["type"] == "4" and query["show.id"] == "777" and query["season.index"] == "1"
+        start = int(query["X-Plex-Container-Start"])
+        size = int(query["X-Plex-Container-Size"])
+        assert size == 500
+        batch = [_make_ep(i) for i in range(start + 1, min(total_eps, start + size) + 1)]
+        return 200, {"MediaContainer": {"totalSize": total_eps, "Metadata": batch}}
+
+    api, adapter = make_test_plex_api(paged_handler, include_headers=True)
+    ep = PlexServerEndpoint("MainPlex", "http://plex:32400", "TOK")
+    eps = api.fetch_show_episodes(ep, "2", "777", season=1, show_guids=("tmdb://37854",))
+    assert len(eps) == total_eps
+    assert [c["query"]["X-Plex-Container-Start"] for c in adapter.calls] == ["0", "500", "1000"]
+    assert eps[0].episode == 1 and eps[-1].episode == total_eps and eps[-1].show_guids == ("tmdb://37854",)
+
+    # <= 500 集仅请求 1 次
+    def single_handler(method: str, host: str, path: str, headers: dict, query: dict, body: Any):
+        batch = [_make_ep(i) for i in range(1, 501)]
+        return 200, {"MediaContainer": {"totalSize": 500, "Metadata": batch}}
+
+    api_one, ad_one = make_test_plex_api(single_handler, include_headers=True)
+    assert len(api_one.fetch_show_episodes(ep, "2", "777", season=1)) == 500
+    assert len(ad_one.calls) == 1
+
+    # 异常服务端永远返回满页时按 max_pages=20 硬上限停住
+    def runaway_handler(method: str, host: str, path: str, headers: dict, query: dict, body: Any):
+        start = int(query["X-Plex-Container-Start"])
+        batch = [_make_ep(i) for i in range(start + 1, start + 501)]
+        return 200, {"MediaContainer": {"totalSize": 999999, "Metadata": batch}}
+
+    api_cap, ad_cap = make_test_plex_api(runaway_handler, include_headers=True)
+    assert len(api_cap.fetch_show_episodes(ep, "2", "777")) == 10000
+    assert len(ad_cap.calls) == 20
+
+    # fetch_art_bytes 仅允许 /photo/:/transcode 与 /library/metadata/<digits>/(art|thumb|poster|banner)
+    art_api, art_ad = make_test_plex_api(lambda *a: (200, b"\x89PNG\r\n\x1a\nOK"), include_headers=True)
+    for bad_path in (
+        "",
+        "http://evil.example/art.jpg",
+        "//evil.example/library/metadata/1/art/99",
+        "/status/sessions",
+        "/:/prefs",
+        "/library/metadata/1/children",
+        "/library/metadata/abc/thumb/1",
+        "/library/metadata/1/art/../children",
+        "/photo/:/transcodeEvil",
+        "/library/metadata/1/thumb/99\r\nX-Injected: 1",
+    ):
+        assert art_api.fetch_art_bytes(ep, bad_path) is None
+    assert art_ad.calls == []
+
+    for ok_path in (
+        "/photo/:/transcode?width=320&url=%2Flibrary%2Fmetadata%2F1%2Fthumb%2F99",
+        "/library/metadata/1/art/99",
+        "/library/metadata/123/thumb/456",
+        "/library/metadata/123/poster",
+        "/library/metadata/123/banner?t=1",
+    ):
+        assert art_api.fetch_art_bytes(ep, ok_path) == b"\x89PNG\r\n\x1a\nOK"
+    assert len(art_ad.calls) == 5

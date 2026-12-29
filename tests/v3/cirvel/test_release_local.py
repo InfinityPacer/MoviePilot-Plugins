@@ -2381,7 +2381,10 @@ def test_cross_seed_deferred_and_cleanup_enforce_seeding_downloading_pack_vanish
     assert ("s_on", False) in qb_on.removed_hashes and ("s_off", False) in qb_off.removed_hashes
     assert qb_off.unwanted_calls == []
     assert len(sent_msgs) == 1 and sent_msgs[0]["image"] == "https://image.tmdb.org/t/p/w1280/rel.jpg"
-    assert len(obtain_calls) == 1
+    # 两部无整理历史的作品（SeasonCross 88500 与 VanishMovie 88200）各补一次海报写入动态，汇总通知直接复用不再重查
+    assert len(obtain_calls) == 2
+    assert {c["mediaid"] for c in obtain_calls} == {88500, 88200}
+    assert all(a.poster == "https://image.tmdb.org/t/p/w1280/rel.jpg" for a in plugin._store.list_recent())
 
     # 3. XSeedMovie.XS 下完但仅做种 1 天（未满 14 天）-> 仍保留；推进 14 天做满 -> 一次性释放并清理双下载器
     qb_off.torrents[0]["amount_left"] = 0
@@ -2983,3 +2986,230 @@ def test_same_item_show_guids_without_mediaserver_sync_and_duplicates_error_atte
     dup_mode[0] = "empty"
     rel.run_cycle(trigger="scheduled")
     assert store.list_attention() == []
+
+
+def test_hr_groups_do_not_starve_trailing_group_and_submount_dev_mismatch_blocks_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    1. 前排 55 个 H&R 保护组（未发远端 STRM 核验）不消耗 50 组探测名额，尾部的可释放组同轮立即被核验并释放；
+    2. check_path_gone 与 _check_local_files_gone 在父目录或空挂载点 st_dev 不匹配时一律返回 unreadable，
+       删超时后子挂载/磁盘掉线绝不误判已删进而误删下载源与种子。
+    """
+    from app.plugins.cirvel import store as store_mod
+    from app.plugins.cirvel.store import check_path_gone
+
+    # --- 场景 1：55 个 H&R 组不饿死第 56 个可释放组 ---
+    clock = FakeClock(1766700000.0)
+    media_root = tmp_path / "media"
+    dl_root = tmp_path / "downloads"
+    media_root.mkdir()
+    dl_root.mkdir()
+
+    torrents: list[dict[str, Any]] = []
+    files_by_hash: dict[str, list[dict[str, Any]]] = {}
+    dup_items: list[dict[str, Any]] = []
+    dst_by_rk: dict[str, Path] = {}
+
+    for i in range(56):
+        is_hr = i < 55
+        name = f"Movie{i:02d}"
+        dl_dir = dl_root / name
+        m_dir = media_root / name
+        dl_dir.mkdir()
+        m_dir.mkdir()
+        src_f = dl_dir / f"{name}.mkv"
+        src_f.write_bytes(b"X" * 2048)
+        dst_f = m_dir / f"{name}.mkv"
+        os.link(src_f, dst_f)
+        h = f"h_{i:02d}"
+        torrents.append(
+            {
+                "hash": h,
+                "name": name,
+                "size": 2048,
+                "save_path": str(dl_root),
+                "content_path": str(dl_dir),
+                # H&R 组更早完成，排在列表最前
+                "completion_on": int(clock.now - (30 - (0 if is_hr else 10)) * 86400 + i),
+                "amount_left": 0,
+                "state": "uploading",
+                "tags": "H&R" if is_hr else "",
+            }
+        )
+        files_by_hash[h] = [{"id": 0, "name": f"{name}/{name}.mkv", "size": 2048, "priority": 1}]
+        rk = 1000 + i
+        dst_by_rk[str(rk)] = dst_f
+        dup_items.append(
+            _dup_item(
+                section_id=1,
+                rating_key=rk,
+                title=name,
+                year=2024,
+                guids=[f"tmdb://{50000 + i}"],
+                local_parts=[{"media_id": 2000 + i, "part_id": 3000 + i, "file": str(dst_f), "size": 2048}],
+                strm_parts=[{"media_id": 4000 + i, "part_id": 5000 + i}],
+            )
+        )
+
+    checked_parts: list[int] = []
+    deleted_rks: set[str] = set()
+
+    def handler(method: str, host: str, path: str, headers: dict, query: dict, body: Any):
+        if path == "/cirvel/api/v1/strm/duplicates":
+            mt = str(query.get("media_type") or "movie")
+            return 200, _dup_page(mt, dup_items if mt == "movie" else [])
+        if path == "/cirvel/api/v1/strm/check":
+            checked_parts.append(int(body["local_part_id"]))
+            return 200, {"status": "usable", "size": 2048}
+        if method == "DELETE":
+            rk = path.strip("/").split("/")[2]
+            deleted_rks.add(rk)
+            dst_by_rk[rk].unlink(missing_ok=True)
+            return 200, ""
+        return 200, {"MediaContainer": {"totalSize": 0, "Metadata": []}}
+
+    qb = FakeDownloaderClient(torrents=torrents, files_by_hash=files_by_hash)
+    srv = PlexServerStatus(
+        name="MainPlex",
+        host="http://cirvel:32400",
+        server_id="s1",
+        libraries=[PlexLibraryInfo(id="1", title="Movies", type="movie", locations=[str(media_root)])],
+        libraries_synced_at=1.0,
+    )
+    ep = PlexServerEndpoint("MainPlex", "http://cirvel:32400", "ADMIN_TOK")
+    rel, _, store, _, _, _, _ = _make_release_stack(
+        handler=handler,
+        dl_entries={"QB1": ("qbittorrent", qb, True)},
+        srv_list=[srv],
+        endpoints={"MainPlex": ep},
+        media_roots=(str(media_root),),
+        download_roots=(str(dl_root),),
+        clock=clock,
+    )
+    rel.configure(enabled=True, min_seeding_days=7, include_unseeded=False)
+    rel.confirm_release(min_seeding_days=7, include_unseeded=False)
+    rel.run_cycle(trigger="scheduled")
+
+    # 前 55 个 H&R 组未进入远端核验，第 56 个（Movie55）同轮直接释放
+    assert checked_parts == [3055]
+    assert deleted_rks == {"1055"}
+    assert not dst_by_rk["1055"].exists()
+    assert not (dl_root / "Movie55" / "Movie55.mkv").exists()
+    assert qb.removed_hashes == [("h_55", False)]
+    assert all(dst_by_rk[str(1000 + i)].exists() for i in range(55))
+
+    # --- 场景 2：删除超时后异 st_dev 空挂载点或非空父目录下子挂载掉线 -> unreadable，绝不清源 ---
+    mount_parent = tmp_path / "mnt"
+    submount = mount_parent / "movies"
+    other_dir = mount_parent / "other"
+    submount.mkdir(parents=True)
+    other_dir.mkdir(parents=True)
+    real_dev = os.stat(submount).st_dev
+    fake_offline_dev = real_dev + 999
+
+    # 2a. 空挂载点 st_dev 不匹配 -> 无论 allow_empty_root 真假均返回 unreadable
+    missing_in_sub = str(submount / "Ghost (2024)" / "Ghost.mkv")
+    assert check_path_gone(missing_in_sub, roots=(str(submount),), allow_empty_root=False, expected_dev=fake_offline_dev) == "unreadable"
+    assert check_path_gone(missing_in_sub, roots=(str(submount),), allow_empty_root=True, expected_dev=fake_offline_dev) == "unreadable"
+    # 同设备号空目录仍正常判 gone
+    assert check_path_gone(missing_in_sub, roots=(str(submount),), allow_empty_root=False, expected_dev=real_dev) == "gone"
+
+    # 2b. 父目录 /mnt 非空（含 other/），子挂载 /mnt/movies 已卸载成 /mnt 同设备空目录或已不存在 -> expected_dev 不符必判 unreadable
+    assert check_path_gone(missing_in_sub, roots=(str(mount_parent),), allow_empty_root=False, expected_dev=fake_offline_dev) == "unreadable"
+    submount.rmdir()
+    assert check_path_gone(missing_in_sub, roots=(str(mount_parent),), allow_empty_root=False, expected_dev=fake_offline_dev) == "unreadable"
+
+    # 2c. 端到端：Plex DELETE 超时后本地盘掉线（目录 st_dev 变更），复核返回 unreadable 且保留下载源与种子
+    dl_to = tmp_path / "dl_timeout" / "TimeoutFilm"
+    media_to = tmp_path / "media_timeout" / "TimeoutFilm"
+    dl_to.mkdir(parents=True)
+    media_to.mkdir(parents=True)
+    src_to = dl_to / "TimeoutFilm.mkv"
+    src_to.write_bytes(b"T" * 4096)
+    dst_to = media_to / "TimeoutFilm.mkv"
+    os.link(src_to, dst_to)
+    orig_dev = os.stat(dst_to).st_dev
+
+    def timeout_handler(method: str, host: str, path: str, headers: dict, query: dict, body: Any):
+        if path == "/cirvel/api/v1/strm/duplicates":
+            mt = str(query.get("media_type") or "movie")
+            if mt != "movie":
+                return 200, _dup_page(mt, [])
+            return 200, _dup_page(
+                mt,
+                [
+                    _dup_item(
+                        section_id=1,
+                        rating_key=9001,
+                        title="TimeoutFilm",
+                        year=2024,
+                        guids=["tmdb://99001"],
+                        local_parts=[{"media_id": 9101, "part_id": 9201, "file": str(dst_to), "size": 4096}],
+                        strm_parts=[{"media_id": 9102, "part_id": 9202}],
+                    )
+                ],
+            )
+        if path == "/cirvel/api/v1/strm/check":
+            return 200, {"status": "usable", "size": 4096}
+        if method == "DELETE":
+            # 模拟连接超时且随后本地盘卸载（文件从视图消失）
+            dst_to.unlink()
+            import requests
+
+            raise requests.exceptions.ReadTimeout("plex timeout")
+        return 200, {"MediaContainer": {"totalSize": 0, "Metadata": []}}
+
+    qb_to = FakeDownloaderClient(
+        torrents=[
+            {
+                "hash": "h_to",
+                "name": "TimeoutFilm",
+                "size": 4096,
+                "save_path": str(tmp_path / "dl_timeout"),
+                "content_path": str(dl_to),
+                "completion_on": int(clock.now - 15 * 86400),
+                "amount_left": 0,
+                "state": "uploading",
+                "tags": "",
+            }
+        ],
+        files_by_hash={"h_to": [{"id": 0, "name": "TimeoutFilm/TimeoutFilm.mkv", "size": 4096, "priority": 1}]},
+    )
+    srv_to = PlexServerStatus(
+        name="MainPlex",
+        host="http://cirvel:32400",
+        server_id="s_to",
+        libraries=[PlexLibraryInfo(id="1", title="Movies", type="movie", locations=[str(tmp_path / "media_timeout")])],
+        libraries_synced_at=1.0,
+    )
+    rel_to, _, store_to, _, _, _, _ = _make_release_stack(
+        handler=timeout_handler,
+        dl_entries={"QB1": ("qbittorrent", qb_to, True)},
+        srv_list=[srv_to],
+        endpoints={"MainPlex": ep},
+        media_roots=(str(tmp_path / "media_timeout"),),
+        download_roots=(str(tmp_path / "dl_timeout"),),
+        clock=clock,
+    )
+    rel_to.configure(enabled=True, min_seeding_days=7, include_unseeded=False)
+    rel_to.confirm_release(min_seeding_days=7, include_unseeded=False)
+    rel_to.run_cycle(trigger="manual")
+
+    jobs = store_to.list_jobs(kinds=frozenset({"release_cleanup"}))
+    assert len(jobs) == 1 and jobs[0].payload["plex_deleted"] is False
+    assert src_to.exists() and qb_to.removed_hashes == []
+
+    # 复核期间模拟挂载点已掉线到不同设备（_probe_dir 返回异 dev）
+    orig_probe = store_mod._probe_dir
+    monkeypatch.setattr(
+        store_mod,
+        "_probe_dir",
+        lambda path: (orig_probe(path)[0], orig_dev + 777) if orig_probe(path)[0] in {"empty", "nonempty"} else orig_probe(path),
+    )
+    clock.advance(60.0)
+    assert rel_to.process_cleanup_job(jobs[0].job_id) is False
+    assert src_to.exists(), "异 st_dev 掉盘复核绝不能误删下载源文件"
+    assert qb_to.removed_hashes == [], "异 st_dev 掉盘复核绝不能误删种子"
+    stuck = store_to.get_job(jobs[0].job_id)
+    assert stuck is not None and stuck.category == "disk_offline"

@@ -188,6 +188,17 @@ async function requestRotateKey() {
 
 async function handleBackfillPlexmatch() {
   if (!runtimeActionsEnabled.value || backfillingPlexmatch.value) return
+  if (
+    !(await bridge.confirm({
+      type: 'warn',
+      title: '按整理记录补全 .plexmatch',
+      content:
+        '仅适配默认重命名目录结构。将按本地剧集整理记录批量写入 .plexmatch（保留多行自定义规则，更新单行 TMDB 编号），可能触发 Plex 重新匹配已入库剧集并重新扫描片头片尾，确定继续吗？',
+      confirmText: '确认补全',
+      cancelText: '取消',
+    }))
+  )
+    return
   backfillingPlexmatch.value = true
   try {
     const res = await cirvelApi.backfillPlexmatch()
@@ -358,6 +369,13 @@ defineExpose({
                   : '下面可以先设好，打开后才生效。'
               "
             />
+            <VDivider />
+            <SettingToggleRow
+              id="cv-sidebar-nav"
+              v-model="draft.sidebarNavEnabled"
+              title="在侧边栏显示入口"
+              description="关闭后收起左侧导航栏的 Cirvel 入口，仍可从「系统 → 插件」打开弹窗查看状态与设置。"
+            />
           </div>
         </VCard>
       </section>
@@ -418,9 +436,9 @@ defineExpose({
               v-model="draft.plexmatchEnabled"
               title="生成 .plexmatch"
               description="整理剧集时写入识别文件，帮 Plex 准确认出剧集。"
-              align-top
+              :align-top="draft.plexmatchEnabled"
             >
-              <div class="d-flex flex-wrap align-center ga-2 mt-2">
+              <div v-if="draft.plexmatchEnabled" class="d-flex flex-wrap align-center ga-2 mt-2">
                 <VBtn
                   color="default"
                   size="small"

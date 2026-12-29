@@ -1,7 +1,7 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
-import { S as SettingsPanel, C as CirvelSaveBar } from './SettingsPanel-CX9YJhZj.js';
-import { D as DialogHeader } from './DialogHeader-BaGBM-vs.js';
-import { _ as _export_sfc } from './layout-DxD7NfLz.js';
+import { S as SettingsPanel, C as CirvelSaveBar } from './SettingsPanel-BuEG8L3K.js';
+import { D as DialogHeader } from './DialogHeader-D5dNBJeI.js';
+import { _ as _export_sfc } from './layout-CdS80q6d.js';
 
 const {defineComponent:_defineComponent} = await importShared('vue');
 
@@ -24,7 +24,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
   setup(__props, { emit: __emit }) {
     const props = __props;
     const emit = __emit;
-    emit("layout", { maxWidth: "58rem" });
+    emit("layout", { maxWidth: "72rem" });
     const panelRef = ref(null);
     const saveBarState = ref({ dirtyCount: 0, saving: false, blockedReason: null, saveError: null });
     async function handleLeave(action) {
@@ -78,6 +78,6 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
   }
 });
 
-const Config = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-4515eabe"]]);
+const Config = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-d95cba78"]]);
 
 export { Config as default };
