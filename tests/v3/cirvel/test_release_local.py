@@ -160,9 +160,11 @@ def test_real_sql_explain_query_plan_split_library_single_join_and_history_index
     p_item_ids = _explain_stmt(build_mediaserver_items_by_ids_stmt("MainPlex", ["29", "/library/metadata/29"]))
     assert "ux_mediaserveritem_server_item_id" in p_item_ids and "SCAN mediaserveritem" not in p_item_ids
 
-    # 填充样本并执行 ANALYZE，校验单条分库 JOIN 子查询命中 ix_mediaserveritem_media_identity_type
+    # 填充样本并执行 ANALYZE，校验单条分库 JOIN 子查询走索引且兼容虚拟库覆写 library 为同值
     insert_mediaserver_row(server="MainPlex", library="1", item_id="/library/metadata/11", item_type="电影", media_source="themoviedb", media_id="157336")
     insert_mediaserver_row(server="MainPlex", library="2", item_id="/library/metadata/22", item_type="电影", media_source="themoviedb", media_id="157336")
+    insert_mediaserver_row(server="MainPlex", library="8801", item_id="/library/metadata/51", item_type="电影", media_source="themoviedb", media_id="157337")
+    insert_mediaserver_row(server="MainPlex", library="8801", item_id="/library/metadata/52", item_type="电影", media_source="themoviedb", media_id="157337")
     insert_mediaserver_row(server="MainPlex", library="1", item_id="/library/metadata/13", item_type="电影", media_source="themoviedb", media_id="999999")
     insert_mediaserver_row(server="OtherPlex", library="2", item_id="/library/metadata/99", item_type="电影", media_source="themoviedb", media_id="999999")
     insert_mediaserver_row(server="MainPlex", library="3", item_id="/library/metadata/300/children", item_type="电视剧", media_source="themoviedb", media_id="83867", seasoninfo={"1": [1, 2]})
@@ -171,12 +173,18 @@ def test_real_sql_explain_query_plan_split_library_single_join_and_history_index
 
     p_split = _explain_stmt(build_split_library_rows_stmt("MainPlex"))
     assert "SCAN mediaserveritem" not in p_split
-    assert "ix_mediaserveritem_media_identity_type" in p_split or "ix_mediaserveritem_library_browse" in p_split
+    assert (
+        "ix_mediaserveritem_media_identity_type" in p_split
+        or "ix_mediaserveritem_library_browse" in p_split
+        or "ux_mediaserveritem_server_item_id" in p_split
+    )
 
     split_rows = fetch_split_library_rows("MainPlex")
     assert {(r.library, r.item_id, r.media_id) for r in split_rows} == {
         ("1", "/library/metadata/11", "157336"),
         ("2", "/library/metadata/22", "157336"),
+        ("8801", "/library/metadata/51", "157337"),
+        ("8801", "/library/metadata/52", "157337"),
         ("3", "/library/metadata/300/children", "83867"),
         ("4", "400", "83867"),
     }
@@ -492,6 +500,22 @@ def test_split_library_movie_and_tv_common_seasons_and_empty_verify_after_destro
             return 200, {"MediaContainer": {"Metadata": []}}
         if path == "/library/all" and query.get("duplicate") == "1":
             return 200, {"MediaContainer": {"size": 0, "totalSize": 0, "offset": 0, "Metadata": []}}
+        if path == "/library/all" and query.get("id"):
+            ids = set(str(query["id"]).split(","))
+            if query.get("type") == "1":
+                meta = []
+                if "101" in ids and "101" not in destroyed_rks:
+                    meta.append({"ratingKey": "101", "librarySectionID": 1, "title": "SplitMovie", "year": 2024, "Guid": [{"id": "tmdb://7001"}], "Media": [{"id": 11, "Part": [{"id": 111, "size": 4096, "file": str(dst_m)}]}]})
+                if "201" in ids:
+                    meta.append({"ratingKey": "201", "librarySectionID": 2, "title": "SplitMovie", "year": 2024, "Guid": [{"id": "tmdb://7001"}], "Media": [{"id": 21, "Part": [{"id": 211, "size": 84, "file": "/strm_movies/SplitMovie.strm"}]}]})
+                return 200, {"MediaContainer": {"totalSize": len(meta), "Metadata": meta}}
+            if query.get("type") == "2":
+                meta = []
+                if "300" in ids:
+                    meta.append({"ratingKey": "300", "type": "show", "librarySectionID": 3, "title": "SplitShow", "year": 2024, "Guid": [{"id": "tmdb://7002"}]})
+                if "400" in ids:
+                    meta.append({"ratingKey": "400", "type": "show", "librarySectionID": 4, "title": "SplitShow", "year": 2024, "Guid": [{"id": "tmdb://7002"}]})
+                return 200, {"MediaContainer": {"totalSize": len(meta), "Metadata": meta}}
         if path == "/library/sections/1/all" and query.get("id"):
             if "101" in query["id"].split(",") and "101" not in destroyed_rks:
                 return 200, {"MediaContainer": {"totalSize": 1, "Metadata": [{"ratingKey": "101", "title": "SplitMovie", "year": 2024, "Guid": [{"id": "tmdb://7001"}], "Media": [{"id": 11, "Part": [{"id": 111, "size": 4096, "file": str(dst_m)}]}]}]}}
@@ -563,10 +587,181 @@ def test_split_library_movie_and_tv_common_seasons_and_empty_verify_after_destro
     rel.run_cycle(trigger="manual")
 
     assert set(queried_seasons) == {"1"}, f"仅可查询两库共同季，实际查询季：{queried_seasons}"
+    assert any(c["path"] == "/library/all" and c["query"].get("type") == "1" and c["query"].get("id") for c in adapter.calls)
+    assert any(c["path"] == "/library/all" and c["query"].get("type") == "2" and c["query"].get("id") for c in adapter.calls)
     assert not any(c["method"] == "GET" and c["path"].startswith("/library/metadata/") for c in adapter.calls)
     assert not dst_m.exists() and not src_m.exists()
     assert not dst_e2.exists() and not src_e2.exists()
     assert set(qb.removed_hashes) == {("sm_h1", False), ("stv_h2", False)}
+
+
+def test_split_library_vlib_overwrite_source_vlib_and_live_guid_guards(tmp_path: Path) -> None:
+    """
+    分库与虚拟库/现役外部编号回归（对应碳审 #4、#5）：
+    1. 规则虚拟库 8801 覆写两库 MediaServerItem.library、来源虚拟库 8802 共存，且 Plex/MP 挂载前缀不同：
+       不访问虚拟库与外部源、不按库循环猜测，经 /library/all(type=1/2) 定位真实物理库并解析跨挂载本地文件；
+    2. 同物理库双条目不扩大为分库配对；无共同现役电影或剧级外部编号（空编号/异源/重匹配）绝不猜且不拉分集；
+    3. 剧集无重叠季集时不请求分集；同剧同季集下同源单集外部编号冲突（如 DVD vs 播出序）绝不配对。
+    """
+    clock = FakeClock(1766700000.0)
+    mp_movies = tmp_path / "mp_local_movies"
+    mp_tv = tmp_path / "mp_local_tv"
+    m_ok = mp_movies / "VlibMovie (2024)" / "VlibMovie.mkv"
+    m_same_sec = mp_movies / "SameSec (2024)" / "SameSec.mkv"
+    m_unmatched = mp_movies / "Unmatched (2024)" / "Unmatched.mkv"
+    m_disjoint = mp_movies / "Disjoint (2024)" / "Disjoint.mkv"
+    tv_e2 = mp_tv / "VlibShow" / "Season 01" / "S01E02.mkv"
+    tv_e5_conflict = mp_tv / "VlibShow" / "Season 01" / "S01E05.mkv"
+    tv_e6_mixed_conflict = mp_tv / "VlibShow" / "Season 01" / "S01E06.mkv"
+    for p in (m_ok, m_same_sec, m_unmatched, m_disjoint, tv_e2, tv_e5_conflict, tv_e6_mixed_conflict):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"V" * 4096)
+
+    # 1. 电影：8801 覆写两库；同物理库双条目；取消匹配；异源无共同编号
+    insert_mediaserver_row(server="MainPlex", library="8801", item_id="/library/metadata/101", item_type="电影", title="VlibMovie", media_source="themoviedb", media_id="7101")
+    insert_mediaserver_row(server="MainPlex", library="8801", item_id="/library/metadata/201", item_type="电影", title="VlibMovie", media_source="themoviedb", media_id="7101")
+    insert_mediaserver_row(server="MainPlex", library="8801", item_id="102", item_type="电影", title="SameSec", media_source="themoviedb", media_id="7102")
+    insert_mediaserver_row(server="MainPlex", library="8801", item_id="103", item_type="电影", title="SameSec", media_source="themoviedb", media_id="7102")
+    insert_mediaserver_row(server="MainPlex", library="1", item_id="104", item_type="电影", title="Unmatched", media_source="themoviedb", media_id="7104")
+    insert_mediaserver_row(server="MainPlex", library="2", item_id="204", item_type="电影", title="Unmatched", media_source="themoviedb", media_id="7104")
+    insert_mediaserver_row(server="MainPlex", library="1", item_id="105", item_type="电影", title="Disjoint", media_source="themoviedb", media_id="7105")
+    insert_mediaserver_row(server="MainPlex", library="2", item_id="205", item_type="电影", title="Disjoint", media_source="themoviedb", media_id="7105")
+
+    # 2. 剧集：8801 覆写（含正常 E02 + 单集冲突 E05/E06）；异源无共同剧编号；无重叠季集
+    insert_mediaserver_row(server="MainPlex", library="8801", item_id="/library/metadata/300/children", item_type="电视剧", title="VlibShow", media_source="themoviedb", media_id="7200", seasoninfo={"1": [2, 5, 6]})
+    insert_mediaserver_row(server="MainPlex", library="8801", item_id="400", item_type="电视剧", title="VlibShow", media_source="themoviedb", media_id="7200", seasoninfo={"1": [2, 5, 6]})
+    insert_mediaserver_row(server="MainPlex", library="3", item_id="310", item_type="电视剧", title="DisjointShow", media_source="themoviedb", media_id="7210", seasoninfo={"1": [1]})
+    insert_mediaserver_row(server="MainPlex", library="4", item_id="410", item_type="电视剧", title="DisjointShow", media_source="themoviedb", media_id="7210", seasoninfo={"1": [1]})
+    insert_mediaserver_row(server="MainPlex", library="3", item_id="320", item_type="电视剧", title="NoOverlapShow", media_source="themoviedb", media_id="7220", seasoninfo={"1": [1]})
+    insert_mediaserver_row(server="MainPlex", library="4", item_id="420", item_type="电视剧", title="NoOverlapShow", media_source="themoviedb", media_id="7220", seasoninfo={"2": [1]})
+
+    movie_catalog = {
+        "101": {"ratingKey": "101", "librarySectionID": 1, "title": "VlibMovie", "year": 2024, "Guid": [{"id": "tmdb://7101"}], "Media": [{"id": 11, "Part": [{"id": 111, "size": 4096, "file": "/plex/local_movies/VlibMovie (2024)/VlibMovie.mkv"}]}]},
+        "201": {"ratingKey": "201", "librarySectionID": 2, "title": "VlibMovie", "year": 2024, "Guid": [{"id": "tmdb://7101"}], "Media": [{"id": 21, "Part": [{"id": 211, "size": 84, "file": "/strm_movies/VlibMovie.strm"}]}]},
+        "102": {"ratingKey": "102", "librarySectionID": 1, "title": "SameSec", "year": 2024, "Guid": [{"id": "tmdb://7102"}], "Media": [{"id": 12, "Part": [{"id": 112, "size": 4096, "file": "/plex/local_movies/SameSec (2024)/SameSec.mkv"}]}]},
+        "103": {"ratingKey": "103", "librarySectionID": 1, "title": "SameSec", "year": 2024, "Guid": [{"id": "tmdb://7102"}], "Media": [{"id": 13, "Part": [{"id": 113, "size": 84, "file": "/plex/local_movies/SameSec (2024)/SameSec.strm"}]}]},
+        "104": {"ratingKey": "104", "librarySectionID": 1, "title": "Unmatched", "year": 2024, "Guid": [], "Media": [{"id": 14, "Part": [{"id": 114, "size": 4096, "file": "/plex/local_movies/Unmatched (2024)/Unmatched.mkv"}]}]},
+        "204": {"ratingKey": "204", "librarySectionID": 2, "title": "Unmatched", "year": 2024, "Guid": [{"id": "tmdb://7104"}], "Media": [{"id": 24, "Part": [{"id": 214, "size": 84, "file": "/strm_movies/Unmatched.strm"}]}]},
+        "105": {"ratingKey": "105", "librarySectionID": 1, "title": "Disjoint", "year": 2024, "Guid": [{"id": "imdb://tt7105"}], "Media": [{"id": 15, "Part": [{"id": 115, "size": 4096, "file": "/plex/local_movies/Disjoint (2024)/Disjoint.mkv"}]}]},
+        "205": {"ratingKey": "205", "librarySectionID": 2, "title": "Disjoint", "year": 2024, "Guid": [{"id": "tmdb://7105"}], "Media": [{"id": 25, "Part": [{"id": 215, "size": 84, "file": "/strm_movies/Disjoint.strm"}]}]},
+    }
+    show_catalog = {
+        "300": {"ratingKey": "300", "type": "show", "librarySectionID": 3, "title": "VlibShow", "year": 2024, "Guid": [{"id": "tmdb://7200"}]},
+        "400": {"ratingKey": "400", "type": "show", "librarySectionID": 4, "title": "VlibShow", "year": 2024, "Guid": [{"id": "tmdb://7200"}]},
+        "310": {"ratingKey": "310", "type": "show", "librarySectionID": 3, "title": "DisjointShow", "year": 2024, "Guid": [{"id": "tmdb://7210"}]},
+        "410": {"ratingKey": "410", "type": "show", "librarySectionID": 4, "title": "DisjointShow", "year": 2024, "Guid": [{"id": "imdb://tt7210"}]},
+        "320": {"ratingKey": "320", "type": "show", "librarySectionID": 3, "title": "NoOverlapShow", "year": 2024, "Guid": [{"id": "tmdb://7220"}]},
+        "420": {"ratingKey": "420", "type": "show", "librarySectionID": 4, "title": "NoOverlapShow", "year": 2024, "Guid": [{"id": "tmdb://7220"}]},
+    }
+    ep_queried_shows: list[tuple[str, str]] = []
+
+    def handler(method: str, host: str, path: str, headers: dict, query: dict, body: Any):
+        assert "/library/sections/8801" not in path and "/library/sections/8802" not in path, f"禁止访问虚拟库：{path}"
+        if path == "/identity":
+            return 200, {"MediaContainer": {"machineIdentifier": "mid-vlib"}}
+        if path == "/library/sections":
+            return 200, {
+                "MediaContainer": {
+                    "Directory": [
+                        {"key": "1", "title": "LocalMovies", "type": "movie", "Location": [{"path": "/plex/local_movies"}]},
+                        {"key": "2", "title": "StrmMovies", "type": "movie", "Location": [{"path": "/strm_movies"}]},
+                        {"key": "3", "title": "LocalTV", "type": "show", "Location": [{"path": "/plex/local_tv"}]},
+                        {"key": "4", "title": "StrmTV", "type": "show", "Location": [{"path": "/strm_tv"}]},
+                        {"key": "8801", "title": "RuleVlib", "type": "movie", "Location": [{"path": "/cirvel/vlib/8801"}]},
+                        {"key": "8802", "title": "SourceVlib", "type": "show", "Location": [{"path": "/cirvel/vlib/8802"}]},
+                    ]
+                }
+            }
+        if path == "/library/all" and query.get("duplicate") == "1":
+            return 200, {"MediaContainer": {"size": 0, "totalSize": 0, "offset": 0, "Metadata": []}}
+        if path == "/library/all" and query.get("id"):
+            ids = str(query["id"]).split(",")
+            if query.get("type") == "1":
+                meta = [movie_catalog[k] for k in ids if k in movie_catalog]
+                return 200, {"MediaContainer": {"totalSize": len(meta), "Metadata": meta}}
+            if query.get("type") == "2":
+                meta = [show_catalog[k] for k in ids if k in show_catalog]
+                return 200, {"MediaContainer": {"totalSize": len(meta), "Metadata": meta}}
+        if path == "/library/sections/3/all" and query.get("show.id"):
+            ep_queried_shows.append(("3", str(query["show.id"])))
+            return 200, {
+                "MediaContainer": {
+                    "totalSize": 3,
+                    "Metadata": [
+                        {"ratingKey": "302", "grandparentRatingKey": "300", "grandparentTitle": "VlibShow", "title": "Ep2", "parentIndex": 1, "index": 2, "Guid": [{"id": "tvdb://10002"}], "Media": [{"id": 32, "Part": [{"id": 312, "size": 4096, "file": "/plex/local_tv/VlibShow/Season 01/S01E02.mkv"}]}]},
+                        {"ratingKey": "305", "grandparentRatingKey": "300", "grandparentTitle": "VlibShow", "title": "Ep5", "parentIndex": 1, "index": 5, "Guid": [{"id": "tvdb://10005"}], "Media": [{"id": 35, "Part": [{"id": 315, "size": 4096, "file": "/plex/local_tv/VlibShow/Season 01/S01E05.mkv"}]}]},
+                        {"ratingKey": "306", "grandparentRatingKey": "300", "grandparentTitle": "VlibShow", "title": "Ep6", "parentIndex": 1, "index": 6, "Guid": [{"id": "tmdb://60006"}, {"id": "tvdb://10006"}], "Media": [{"id": 36, "Part": [{"id": 316, "size": 4096, "file": "/plex/local_tv/VlibShow/Season 01/S01E06.mkv"}]}]},
+                    ],
+                }
+            }
+        if path == "/library/sections/4/all" and query.get("show.id"):
+            ep_queried_shows.append(("4", str(query["show.id"])))
+            return 200, {
+                "MediaContainer": {
+                    "totalSize": 3,
+                    "Metadata": [
+                        {"ratingKey": "402", "grandparentRatingKey": "400", "grandparentTitle": "VlibShow", "title": "Ep2", "parentIndex": 1, "index": 2, "Guid": [{"id": "tvdb://10002"}], "Media": [{"id": 42, "Part": [{"id": 412, "size": 90, "file": "/strm_tv/VlibShow/S01E02.strm"}]}]},
+                        {"ratingKey": "405", "grandparentRatingKey": "400", "grandparentTitle": "VlibShow", "title": "Ep5", "parentIndex": 1, "index": 5, "Guid": [{"id": "tvdb://10006"}], "Media": [{"id": 45, "Part": [{"id": 415, "size": 90, "file": "/strm_tv/VlibShow/S01E05.strm"}]}]},
+                        {"ratingKey": "406", "grandparentRatingKey": "400", "grandparentTitle": "VlibShow", "title": "Ep6", "parentIndex": 1, "index": 6, "Guid": [{"id": "tmdb://60006"}, {"id": "tvdb://10007"}], "Media": [{"id": 46, "Part": [{"id": 416, "size": 90, "file": "/strm_tv/VlibShow/S01E06.strm"}]}]},
+                    ],
+                }
+            }
+        return 200, {"MediaContainer": {"totalSize": 0, "Metadata": []}}
+
+    conf = MediaServerConf(name="MainPlex", type="plex", enabled=True, config={"host": "http://plex:32400", "token": "TOK"})
+    ms_helper = SimpleNamespace(get_configs=lambda: {"MainPlex": conf}, get_services=lambda type_filter=None: {})
+    api, adapter = make_test_plex_api(
+        handler,
+        include_headers=True,
+        ms_helper_factory=lambda: ms_helper,
+        ms_oper_factory=lambda: SimpleNamespace(exists=lambda **kw: None),
+    )
+    ok, discovered_srvs, discovered_eps = api.discover_servers(force_http=True)
+    assert ok is True and {lib.id for lib in discovered_srvs[0].libraries} == {"1", "2", "3", "4"}
+
+    rel, _, _, _, adapter2, _, _ = _make_release_stack(
+        handler=handler,
+        dl_entries={},
+        srv_list=discovered_srvs,
+        endpoints=discovered_eps,
+        media_roots=(str(mp_movies), str(mp_tv)),
+        download_roots=(str(tmp_path / "downloads"),),
+        clock=clock,
+    )
+    rel.configure(enabled=True, min_seeding_days=0, include_unseeded=True)
+    rel.build_preview_snapshot(0, include_unseeded=True)
+    preview = rel.get_preview(min_seeding_days=0, include_unseeded=True)
+
+    # 仅 VlibMovie 与 VlibShow S01E02 通过：跨挂载解析成功、同库/空编号/异源/单集冲突全部被拦截
+    assert preview.state == "ready"
+    assert sorted(f for g in preview.groups for f in g.files) == sorted([str(m_ok), str(tv_e2)])
+    assert ep_queried_shows == [("3", "300"), ("4", "400")]
+    assert not any(c["path"].startswith("/library/sections/1/all") or c["path"].startswith("/library/sections/2/all") for c in adapter2.calls)
+    assert not any("/library/sections/8801" in c["path"] or "/library/sections/8802" in c["path"] for c in adapter2.calls)
+    assert not any(c["method"] == "GET" and c["path"].startswith("/library/metadata/") for c in adapter2.calls)
+
+    # 单物理库 + 来源虚拟库（8802 已排除）：不进入分库点查、零外部源请求
+    one_real_srv = PlexServerStatus(
+        name="MainPlex",
+        host="http://plex:32400",
+        server_id="mid-vlib",
+        libraries=[PlexLibraryInfo(id="1", title="LocalMovies", type="movie", locations=["/plex/local_movies"])],
+        libraries_synced_at=1.0,
+    )
+    rel_single, _, _, _, adapter_single, _, _ = _make_release_stack(
+        handler=handler,
+        dl_entries={},
+        srv_list=[one_real_srv],
+        endpoints=discovered_eps,
+        media_roots=(str(mp_movies),),
+        download_roots=(str(tmp_path / "downloads"),),
+        clock=clock,
+    )
+    rel_single.configure(enabled=True, min_seeding_days=0, include_unseeded=True)
+    rel_single.build_preview_snapshot(0, include_unseeded=True)
+    preview_single = rel_single.get_preview(min_seeding_days=0, include_unseeded=True)
+    assert preview_single.state == "ready" and preview_single.groups == []
+    assert not any(c["path"] == "/library/all" and c["query"].get("id") for c in adapter_single.calls)
 
 
 def test_kept_keys_survive_history_clear_season_pack_split_hardlink_no_history_and_crash_recovery(
@@ -763,7 +958,8 @@ def test_kept_keys_survive_history_clear_season_pack_split_hardlink_no_history_a
         job_id="release_cleanup_cr1", kind="release_cleanup", title="Cr1", created_at=clock.now,
         payload={
             "group_id": "cr1", "server_id": "s1", "server_name": "MainPlex", "plex_deleted": False,
-            "media_freed_bytes": 0, "fallback_transfer_ts": 0.0,
+            "media_freed_bytes": 0, "fallback_transfer_ts": 0.0, "guids": ["tmdb://88020"],
+            "covered_paths": [str(cr_src)],
             "files": [{"title": "Cr1", "unit_key": "movie:themoviedb:88020", "local_mp_path": str(cr_dst), "local_size": 1024, "local_dev": st_cr.st_dev, "section_id": "1", "section_type": "movie", "rating_key": "20", "media_id": 21, "local_part_id": 211, "local_plex_path": str(cr_dst), "strm_section_id": "1", "strm_rating_key": "20", "strm_part_id": 222, "strm_path": "/strm/NoHist.strm"}],
             "source_specs": [{"src_path": str(cr_src), "downloader": "QB1", "download_hash": "cr1_h", "src_size": 1024, "local_size": 1024, "src_dev": st_cr.st_dev, "src_ino": st_cr.st_ino}],
             "history_ids": [], "torrent_refs": [["QB1", "cr1_h"]],
@@ -779,7 +975,8 @@ def test_kept_keys_survive_history_clear_season_pack_split_hardlink_no_history_a
         job_id="release_cleanup_cr2", kind="release_cleanup", title="Cr2", created_at=clock.now,
         payload={
             "group_id": "cr2", "server_id": "s1", "server_name": "MainPlex", "plex_deleted": False,
-            "media_freed_bytes": 0, "fallback_transfer_ts": 0.0,
+            "media_freed_bytes": 0, "fallback_transfer_ts": 0.0, "guids": ["tmdb://88020"],
+            "covered_paths": [str(cr_src)],
             "files": [{"title": "Cr2", "unit_key": "movie:themoviedb:88020", "local_mp_path": str(cr_dst), "local_size": 1024, "local_dev": st_cr.st_dev, "section_id": "1", "section_type": "movie", "rating_key": "20", "media_id": 21, "local_part_id": 211, "local_plex_path": str(nh_d), "strm_section_id": "1", "strm_rating_key": "20", "strm_part_id": 222, "strm_path": "/strm/NoHist.strm"}],
             "source_specs": [{"src_path": str(cr_src), "downloader": "QB1", "download_hash": "cr1_h", "src_size": 1024, "local_size": 1024, "src_dev": st_cr.st_dev, "src_ino": st_cr.st_ino}],
             "history_ids": [], "torrent_refs": [["QB1", "cr1_h"]],
@@ -1011,25 +1208,29 @@ def test_plex_delete_403_400_and_post_delete_failure_never_clean_sources(tmp_pat
     assert plugin._store.list_jobs(kinds=frozenset({"release_cleanup"})) == []
     assert any(a.item_id == "release_delete_forbidden:mid-perm" and a.retryable for a in plugin.get_status().linked_cleanup.attention_items)
 
-    # 2. 400 本地目录只读
+    # 2. 400 本地目录只读 -> 归类为 manual_check（状态页「等你决定」，而非自动继续）
     mode[0] = "readonly"
     plugin._release.run_cycle(trigger="manual")
     assert dst.exists() and src.exists() and qb.removed_hashes == []
     ro_att = next(a for a in plugin.get_status().linked_cleanup.attention_items if a.item_id.startswith("release_delete_readonly:"))
-    assert ro_att.category == "disk_offline" and ro_att.retryable is True
+    assert ro_att.category == "manual_check" and ro_att.retryable is True
 
-    # 3. 200 但本地文件仍在盘上 -> 绝不清源
+    # 3. 200 但本地文件仍在盘上 -> 绝不清源，且不可重试异常归类为 manual_check
     mode[0] = "still_on_disk"
     sched.clear()
     assert plugin.api_retry_task(CleanupTaskActionRequest(task_id=ro_att.item_id)).success is True
     next(fn for jid, fn, _, _ in sched if jid == JOB_ID_RELEASE_MANUAL)()
     assert dst.exists() and src.exists() and qb.removed_hashes == [] and fetch_transfer_by_id(hid) is not None
+    vf_att = next(a for a in plugin.get_status().linked_cleanup.attention_items if a.item_id.startswith("release_verify_failed:"))
+    assert vf_att.category == "manual_check" and vf_att.retryable is False
 
-    # 4. 200 删盘但 STRM 丢失 -> 绝不清源
+    # 4. 200 删盘但 STRM 丢失 -> 绝不清源，归类为 manual_check
     mode[0] = "strm_gone"
     plugin._release.reset_cooldown()
     plugin._release.run_cycle(trigger="manual")
     assert not dst.exists() and src.exists() and qb.removed_hashes == [] and fetch_transfer_by_id(hid) is not None
+    vf_strm = next(a for a in plugin.get_status().linked_cleanup.attention_items if a.item_id.startswith("release_verify_failed:"))
+    assert vf_strm.category == "manual_check" and vf_strm.retryable is False
 
     # 5. 恢复文件与 STRM，正常 200 删后通过验证 -> 完成清源与删种
     os.link(src, dst)
@@ -1722,10 +1923,11 @@ def test_delete_timeout_and_partial_season_pack_interruption_whole_pack_guard_an
     asyncio.run(plugin.api_release_confirm(ReleaseConfirmRequest(min_seeding_days=7, include_unseeded=False)))
     plugin._release.run_cycle(trigger="manual")
 
-    # 1. TimeoutMovie 任务未抛弃；ThreeShow 删 1/3 中断后整包保留（零拆种、零删源、零假完成通知）
+    # 1. TimeoutMovie 任务未抛弃；ThreeShow 删 1/3 中断后整包保留（零拆种、零删源、零假完成通知，归类 manual_check）
     jobs = {j.title: j for j in plugin._store.list_jobs(kinds=frozenset({"release_cleanup"}))}
     assert "TimeoutMovie" in jobs and jobs["TimeoutMovie"].manual_retry_only is False
     assert "ThreeShow" in jobs and jobs["ThreeShow"].manual_retry_only is True
+    assert jobs["ThreeShow"].category == "manual_check"
     assert "1/3" in (jobs["ThreeShow"].last_reason or "") and "ThreeShow S01E02" in (jobs["ThreeShow"].last_reason or "")
     assert not sp_dsts[0].exists() and sp_dsts[1].exists() and sp_dsts[2].exists()
     assert all(sf.exists() for sf in sp_srcs)
@@ -1916,3 +2118,341 @@ def test_direct_same_path_seeding_nlink1_tvdb_enum_live_pre_delete_guards_and_42
     acts = {a.title: a for a in store.list_recent()}
     assert acts["DirectSeed"].freed_bytes == 4096
     assert acts["TvdbPlexTitle"].freed_bytes == 6000
+
+
+def test_cross_seed_deferred_and_cleanup_enforce_seeding_downloading_pack_vanished_and_summary_image(
+    tmp_path: Path,
+) -> None:
+    """
+    Carbon #2 与 #8 回归：
+    1. 异目录硬链接辅种且整理记录清空：主种在 QB_On（满 15 天）完成释放后，离线恢复的 QB_Off 辅种仍须满足
+       做种天数、非下载中、整包正片完整与释放启用/确认权限（与手动删权限分离）；
+       - 未满天数（1 天 < 14 天）或正在下载：保留辅种与硬链接源文件，满期后才自动补清；
+       - 缺部分的整季/合集包辅种：整包保护，绝不拆种或删源，转 manual_check 提示；
+       - 恢复时辅种已消失：绝不凭空删除异目录硬链接文件；
+       - 整季 2 集辅种全部覆盖时合并单条延迟任务，恢复上线后整包清净；
+    2. 中途种子消失不可视作仍获授权：删前门禁拦截，删后清源阶段也不误删无主源文件；
+    3. 无整理历史（无 poster）释放通知携带作品外部编号与媒体类型，复用 Notifier 二级补图。
+    """
+    clock = FakeClock(1766700000.0)
+
+    # A. 电影：无整理历史，QB_On (15d) + QB_Off 异目录硬链接 (1d 未满 14d -> 满期后再清)
+    dl_on_m = tmp_path / "downloads" / "on" / "XSeedMovie"
+    dl_off_m = tmp_path / "downloads" / "off" / "XSeedMovie_XS"
+    m_movie = tmp_path / "media" / "XSeedMovie (2024)"
+    for d in (dl_on_m, dl_off_m, m_movie):
+        d.mkdir(parents=True)
+    m_src_on = dl_on_m / "XSeedMovie.mkv"
+    m_src_on.write_bytes(b"M" * 4096)
+    m_src_off = dl_off_m / "XSeedMovie.XS.mkv"
+    os.link(m_src_on, m_src_off)
+    m_dst = m_movie / "XSeedMovie.mkv"
+    os.link(m_src_on, m_dst)
+
+    # B. 电影：中途种子消失（测试删前门禁拦截 + 删后清源阶段不删无主源）
+    dl_on_v = tmp_path / "downloads" / "on" / "VanishMovie"
+    m_vanish = tmp_path / "media" / "VanishMovie (2024)"
+    dl_on_v.mkdir(parents=True)
+    m_vanish.mkdir(parents=True)
+    v_src = dl_on_v / "VanishMovie.mkv"
+    v_src.write_bytes(b"V" * 3000)
+    v_dst = m_vanish / "VanishMovie.mkv"
+    os.link(v_src, v_dst)
+
+    # C. 电影：QB_Off 上是合集包辅种（含另一部未覆盖正片 -> 整包保护不拆种不删源）
+    dl_on_p = tmp_path / "downloads" / "on" / "PackSolo"
+    dl_off_p = tmp_path / "downloads" / "off" / "CollectionPack"
+    m_pack = tmp_path / "media" / "PackSolo (2024)"
+    for d in (dl_on_p, dl_off_p, m_pack):
+        d.mkdir(parents=True)
+    p_src_on = dl_on_p / "PackSolo.mkv"
+    p_src_on.write_bytes(b"P" * 4096)
+    p_src_off = dl_off_p / "PackSolo.mkv"
+    os.link(p_src_on, p_src_off)
+    p_other_off = dl_off_p / "OtherMovie.mkv"
+    p_other_off.write_bytes(b"O" * 4096)
+    p_dst = m_pack / "PackSolo.mkv"
+    os.link(p_src_on, p_dst)
+
+    # D. 2 集整季包：QB_On + QB_Off 异目录硬链接整季辅种 -> 单条延迟任务覆盖全部 2 集并整包清理
+    dl_on_s = tmp_path / "downloads" / "on" / "TwoSeasonOn"
+    dl_off_s = tmp_path / "downloads" / "off" / "TwoSeasonOff"
+    m_tv = tmp_path / "media" / "SeasonCross" / "Season 01"
+    for d in (dl_on_s, dl_off_s, m_tv):
+        d.mkdir(parents=True)
+    s_on_files, s_off_files, s_dsts = [], [], []
+    for i in (1, 2):
+        f_on = dl_on_s / f"S01E0{i}.mkv"
+        f_on.write_bytes(b"E" * 2048)
+        f_off = dl_off_s / f"S01E0{i}.mkv"
+        os.link(f_on, f_off)
+        f_dst = m_tv / f"S01E0{i}.mkv"
+        os.link(f_on, f_dst)
+        s_on_files.append(f_on)
+        s_off_files.append(f_off)
+        s_dsts.append(f_dst)
+    insert_mediaserver_row(
+        server="MainPlex", library="2", item_id="/library/metadata/500/children", item_type="电视剧",
+        title="SeasonCross", year="2024", media_source="themoviedb", media_id="88500", seasoninfo={"1": [1, 2]},
+    )
+
+    deleted_rks: set[str] = set()
+    vanish_during_check = [True]
+
+    def _movies() -> list[dict[str, Any]]:
+        specs = [
+            ("10", "XSeedMovie", "tmdb://88100", 11, 101, 12, 102, m_dst, 4096, "/strm/XSeedMovie.strm"),
+            ("20", "VanishMovie", "tmdb://88200", 21, 201, 22, 202, v_dst, 3000, "/strm/VanishMovie.strm"),
+            ("30", "PackSolo", "tmdb://88300", 31, 301, 32, 302, p_dst, 4096, "/strm/PackSolo.strm"),
+        ]
+        out = []
+        for rk, title, guid, lm, lp, sm, sp, dst, sz, spath in specs:
+            ml = [{"id": sm, "Part": [{"id": sp, "size": 84, "file": spath}]}]
+            if rk not in deleted_rks:
+                ml.insert(0, {"id": lm, "Part": [{"id": lp, "size": sz, "file": str(dst)}]})
+            out.append({
+                "ratingKey": rk, "type": "movie", "librarySectionID": 1, "year": 2024,
+                "title": title, "Guid": [{"id": guid}], "Media": ml,
+            })
+        return out
+
+    def _eps() -> list[dict[str, Any]]:
+        out = []
+        for idx in (1, 2):
+            rk = str(500 + idx)
+            ml = [{"id": 60 + idx, "Part": [{"id": 600 + idx, "size": 84, "file": f"/strm/SeasonCross/S01E0{idx}.strm"}]}]
+            if rk not in deleted_rks:
+                ml.insert(0, {"id": 50 + idx, "Part": [{"id": 500 + idx, "size": 2048, "file": str(s_dsts[idx - 1])}]})
+            out.append({
+                "ratingKey": rk, "grandparentRatingKey": "500", "grandparentTitle": "SeasonCross",
+                "title": f"Ep{idx}", "type": "episode", "librarySectionID": 2, "parentIndex": 1, "index": idx,
+                "Guid": [{"id": f"tmdb://{99500 + idx}"}], "Media": ml,
+            })
+        return out
+
+    def handler(method: str, host: str, path: str, headers: dict, query: dict, body: Any):
+        if path == "/identity":
+            return 200, {"MediaContainer": {"machineIdentifier": "mid-xs"}}
+        if path == "/library/sections":
+            return 200, {"MediaContainer": {"Directory": [
+                {"key": "1", "title": "Movies", "type": "movie", "Location": [{"path": str(tmp_path / "media")}, {"path": "/strm"}]},
+                {"key": "2", "title": "TV", "type": "show", "Location": [{"path": str(tmp_path / "media")}, {"path": "/strm"}]},
+            ]}}
+        if path == "/status/sessions":
+            return 200, {"MediaContainer": {"Metadata": []}}
+        if path == "/library/all" and query.get("duplicate") == "1":
+            items = [m for m in (_movies() if query.get("type") == "1" else _eps()) if len(m["Media"]) >= 2]
+            return 200, {"MediaContainer": {"size": len(items), "totalSize": len(items), "offset": 0, "Metadata": items}}
+        if path == "/library/sections/1/all" and query.get("id"):
+            want = set(query["id"].split(","))
+            items = [m for m in _movies() if m["ratingKey"] in want]
+            return 200, {"MediaContainer": {"totalSize": len(items), "Metadata": items}}
+        if path == "/library/sections/2/all" and query.get("id"):
+            want = set(query["id"].split(","))
+            items = [e for e in _eps() if e["ratingKey"] in want]
+            return 200, {"MediaContainer": {"totalSize": len(items), "Metadata": items}}
+        if path == "/cirvel/api/v1/strm/check":
+            if vanish_during_check[0] and body["local_part_id"] == 201:
+                # 慢核验期间模拟 VanishMovie 种子中途消失 -> 删前实时门禁必须拦截，绝不当仍获授权
+                qb_on.torrents = [t for t in qb_on.torrents if t["hash"] != "v_h"]
+            sizes = {101: 4096, 201: 3000, 301: 4096, 501: 2048, 502: 2048}
+            return 200, {"status": "usable", "size": sizes[body["local_part_id"]]}
+        if method == "DELETE":
+            rk = path.strip("/").split("/")[2]
+            deleted_rks.add(rk)
+            mapping = {"10": m_dst, "20": v_dst, "30": p_dst, "501": s_dsts[0], "502": s_dsts[1]}
+            mapping[rk].unlink(missing_ok=True)
+            return 200, ""
+        return 200, {"MediaContainer": {"totalSize": 0, "Metadata": []}}
+
+    qb_on = FakeDownloaderClient(
+        torrents=[
+            {"hash": "m_on", "name": "XSeedMovie", "size": 4096, "save_path": str(tmp_path / "downloads" / "on"), "content_path": str(dl_on_m), "completion_on": int(clock.now - 15 * 86400), "amount_left": 0, "state": "uploading", "tags": ""},
+            {"hash": "v_h", "name": "VanishMovie", "size": 3000, "save_path": str(tmp_path / "downloads" / "on"), "content_path": str(dl_on_v), "completion_on": int(clock.now - 15 * 86400), "amount_left": 0, "state": "uploading", "tags": ""},
+            {"hash": "p_on", "name": "PackSolo", "size": 4096, "save_path": str(tmp_path / "downloads" / "on"), "content_path": str(dl_on_p), "completion_on": int(clock.now - 15 * 86400), "amount_left": 0, "state": "uploading", "tags": ""},
+            {"hash": "s_on", "name": "TwoSeasonOn", "size": 4096, "save_path": str(tmp_path / "downloads" / "on"), "content_path": str(dl_on_s), "completion_on": int(clock.now - 15 * 86400), "amount_left": 0, "state": "uploading", "tags": ""},
+        ],
+        files_by_hash={
+            "m_on": [{"id": 0, "name": "XSeedMovie/XSeedMovie.mkv", "size": 4096, "priority": 1}],
+            "v_h": [{"id": 0, "name": "VanishMovie/VanishMovie.mkv", "size": 3000, "priority": 1}],
+            "p_on": [{"id": 0, "name": "PackSolo/PackSolo.mkv", "size": 4096, "priority": 1}],
+            "s_on": [{"id": 0, "name": "TwoSeasonOn/S01E01.mkv", "size": 2048, "priority": 1}, {"id": 1, "name": "TwoSeasonOn/S01E02.mkv", "size": 2048, "priority": 1}],
+        },
+        online=True,
+    )
+    qb_off = FakeDownloaderClient(
+        torrents=[
+            {"hash": "m_off", "name": "XSeedMovie.XS", "size": 4096, "save_path": str(tmp_path / "downloads" / "off"), "content_path": str(dl_off_m), "completion_on": int(clock.now - 1 * 86400), "amount_left": 100, "state": "downloading", "tags": ""},
+            {"hash": "p_off", "name": "CollectionPack", "size": 8192, "save_path": str(tmp_path / "downloads" / "off"), "content_path": str(dl_off_p), "completion_on": int(clock.now - 20 * 86400), "amount_left": 0, "state": "uploading", "tags": ""},
+            {"hash": "s_off", "name": "TwoSeasonOff", "size": 4096, "save_path": str(tmp_path / "downloads" / "off"), "content_path": str(dl_off_s), "completion_on": int(clock.now - 20 * 86400), "amount_left": 0, "state": "uploading", "tags": ""},
+        ],
+        files_by_hash={
+            "m_off": [{"id": 0, "name": "XSeedMovie_XS/XSeedMovie.XS.mkv", "size": 4096, "priority": 1}],
+            "p_off": [{"id": 0, "name": "CollectionPack/PackSolo.mkv", "size": 4096, "priority": 1}, {"id": 1, "name": "CollectionPack/OtherMovie.mkv", "size": 4096, "priority": 1}],
+            "s_off": [{"id": 0, "name": "TwoSeasonOff/S01E01.mkv", "size": 2048, "priority": 1}, {"id": 1, "name": "TwoSeasonOff/S01E02.mkv", "size": 2048, "priority": 1}],
+        },
+        online=False,
+    )
+    helper = FakeDownloaderHelper({"QB_On": ("qbittorrent", qb_on, True), "QB_Off": ("qbittorrent", qb_off, True)})
+
+    def _ms_helper():
+        s1 = SimpleNamespace(key="1", title="Movies", type="movie", locations=[str(tmp_path / "media"), "/strm"])
+        s2 = SimpleNamespace(key="2", title="TV", type="show", locations=[str(tmp_path / "media"), "/strm"])
+        inst = SimpleNamespace(_plex=SimpleNamespace(machineIdentifier="mid-xs"), _libraries=[s1, s2])
+        conf = MediaServerConf(name="MainPlex", type="plex", enabled=True, config={"host": "http://plex:32400", "token": "TOK"})
+        svc = ServiceInfo(name="MainPlex", type="plex", instance=inst, config=conf)
+        return SimpleNamespace(get_configs=lambda: {"MainPlex": conf}, get_services=lambda type_filter=None: {"MainPlex": svc})
+
+    dl = DownloaderClient(
+        helper_factory=lambda: helper,
+        remove_torrents_fn=lambda **kw: (qb_on if kw["downloader"] == "QB_On" else qb_off).delete_torrents(delete_file=kw["delete_file"], ids=kw["hashs"]),
+    )
+    plugin, _, _, _ = make_plugin(
+        handler, clock=clock, downloader_client=dl,
+        ms_helper_factory=_ms_helper, ms_oper_factory=lambda: SimpleNamespace(exists=lambda **kw: None),
+    )
+    sent_msgs: list[dict[str, Any]] = []
+    obtain_calls: list[dict[str, Any]] = []
+    plugin.post_message = lambda **kw: sent_msgs.append(kw)
+    plugin._notifier._obtain_img = lambda **kw: (obtain_calls.append(kw), "https://image.tmdb.org/t/p/w1280/rel.jpg")[1]
+    plugin.init_plugin({
+        "enabled": True, "plugin_key": "k" * 48,
+        "linked_cleanup_enabled": True, "release_local_enabled": True,
+        "release_local_min_days": 14, "delete_notify_enabled": True,
+    })
+    plugin._store.record_downloader_roots("QB_Off", [str(tmp_path / "downloads" / "off")])
+    asyncio.run(plugin.api_release_confirm(ReleaseConfirmRequest(min_seeding_days=14, include_unseeded=False)))
+
+    # 1. 首轮：VanishMovie 因中途种子消失被删前门禁拦截；其余 3 组清理 QB_On 并落盘延迟辅种；无历史通知触发二级补图
+    plugin._release.run_cycle(trigger="manual")
+    assert v_dst.exists() and v_src.exists(), "中途消失种子不得视作仍获授权"
+    assert not m_dst.exists() and not m_src_on.exists() and m_src_off.exists()
+    assert not p_dst.exists() and not p_src_on.exists() and p_src_off.exists()
+    assert all(not f.exists() for f in s_dsts) and all(not f.exists() for f in s_on_files) and all(f.exists() for f in s_off_files)
+    assert len(sent_msgs) == 1 and sent_msgs[0]["image"] == "https://image.tmdb.org/t/p/w1280/rel.jpg"
+    assert len(obtain_calls) == 1
+
+    # 2. 即使 linked_cleanup_enabled=True，停用 release_local 时自动释放的延迟辅种任务不得执行（权限分离）
+    qb_off.online = True
+    plugin._release.configure(enabled=False, min_seeding_days=14, release_flag=False)
+    clock.advance(601.0)
+    plugin._cleanup.process_due_jobs()
+    assert qb_off.removed_hashes == [] and m_src_off.exists() and p_src_off.exists() and all(f.exists() for f in s_off_files)
+
+    # 3. 恢复 release_local 启用并确认：
+    #    - TwoSeasonOff（2 集全覆盖且满 20 天）整包清理；
+    #    - CollectionPack（缺 OtherMovie）整包保留不拆种，转 manual_check 提醒；
+    #    - XSeedMovie.XS（正在下载中）保留等待
+    plugin._release.configure(enabled=True, min_seeding_days=14, release_flag=True)
+    plugin._release.confirm_release(min_seeding_days=14, include_unseeded=False)
+    plugin._cleanup.process_due_jobs()
+    assert qb_off.removed_hashes == [("s_off", False)]
+    assert all(not f.exists() for f in s_off_files)
+    assert p_src_off.exists() and p_other_off.exists() and qb_off.unwanted_calls == []
+    assert any(a.category == "manual_check" and "整包保留" in a.reason for a in plugin._store.list_attention())
+    assert m_src_off.exists() and ("m_off", False) not in qb_off.removed_hashes
+
+    # 4. XSeedMovie.XS 下完但仅做种 1 天（未满 14 天）-> 仍保留；推进 14 天做满 -> 自动补清辅种与硬链接
+    qb_off.torrents[0]["amount_left"] = 0
+    qb_off.torrents[0]["state"] = "uploading"
+    clock.advance(601.0)
+    plugin._cleanup.process_due_jobs()
+    assert m_src_off.exists() and ("m_off", False) not in qb_off.removed_hashes
+
+    clock.advance(14 * 86400.0)
+    plugin._cleanup.process_due_jobs()
+    assert not m_src_off.exists() and ("m_off", False) in qb_off.removed_hashes
+
+    # 5. 删后清源阶段种子消失（cleanup_release_sources）：绝不误删无主源文件
+    from app.plugins.cirvel.schemas import PendingJob
+
+    st_v = os.lstat(v_src)
+    orphan_job = PendingJob(
+        job_id="release_cleanup_orphan", kind="release_cleanup", title="VanishMovie", created_at=clock.now,
+        payload={
+            "group_id": "orphan", "server_id": "mid-xs", "server_name": "MainPlex", "plex_deleted": True,
+            "media_freed_bytes": 0, "fallback_transfer_ts": 0.0, "guids": ["tmdb://88200"],
+            "covered_paths": [str(v_src)],
+            "files": [{"title": "VanishMovie", "unit_key": "movie:themoviedb:88200", "local_mp_path": str(v_dst), "local_size": 3000, "local_dev": st_v.st_dev, "section_id": "1", "section_type": "movie", "rating_key": "20", "media_id": 21, "local_part_id": 201, "local_plex_path": str(v_dst), "strm_section_id": "1", "strm_rating_key": "20", "strm_part_id": 202, "strm_path": "/strm/VanishMovie.strm", "history_id": None}],
+            "source_specs": [{"src_path": str(v_src), "downloader": "QB_On", "download_hash": "v_h", "src_size": 3000, "local_size": 3000, "src_dev": st_v.st_dev, "src_ino": st_v.st_ino}],
+            "torrent_refs": [["QB_On", "v_h"]],
+        },
+    )
+    plugin._store.put_job(orphan_job)
+    assert plugin._release.process_cleanup_job("release_cleanup_orphan") is True
+    assert v_src.exists(), "清源阶段关联种子消失不得误删下载源文件"
+
+    # 6. 延迟辅种上线时辅种已消失：绝不凭空删除异目录硬链接文件
+    vanish_xseed_job = PendingJob(
+        job_id="xseed:release_cleanup_vanished", kind="deferred_cross_seed", title="VanishMovie",
+        created_at=clock.now, retry_after=clock.now - 1.0,
+        payload={
+            "source": "release_local", "offline_downloaders": ["QB_Off"], "min_seeding_days": 14,
+            "items": [{"src_path": str(v_src), "src_dev": st_v.st_dev, "src_ino": st_v.st_ino, "src_size": 3000, "anchor": None, "history_hash": None}],
+        },
+    )
+    plugin._store.put_job(vanish_xseed_job)
+    plugin._cleanup.process_due_jobs()
+    assert v_src.exists() and plugin._store.get_job("xseed:release_cleanup_vanished") is None
+
+    # 7. 在线清源阶段新发现未满天数/缺部分整包辅种：拒绝清源与删种，按重试/manual_check 分类保留
+    dl_on_c = tmp_path / "downloads" / "on" / "LateCross"
+    dl_on_c.mkdir(parents=True)
+    lc_src = dl_on_c / "LateCross.mkv"
+    lc_src.write_bytes(b"L" * 4096)
+    lc_other = dl_on_c / "LateOther.mkv"
+    lc_other.write_bytes(b"X" * 4096)
+    st_lc = os.lstat(lc_src)
+    qb_on.torrents.append({
+        "hash": "lc_h", "name": "LateCross", "size": 8192,
+        "save_path": str(tmp_path / "downloads" / "on"), "content_path": str(dl_on_c),
+        "completion_on": int(clock.now - 1 * 86400), "amount_left": 0, "state": "uploading", "tags": "",
+    })
+    qb_on.files_by_hash["lc_h"] = [
+        {"id": 0, "name": "LateCross/LateCross.mkv", "size": 4096, "priority": 1},
+        {"id": 1, "name": "LateCross/LateOther.mkv", "size": 4096, "priority": 1},
+    ]
+    lc_job = PendingJob(
+        job_id="release_cleanup_lc", kind="release_cleanup", title="LateCross", created_at=clock.now,
+        payload={
+            "group_id": "lc", "server_id": "mid-xs", "server_name": "MainPlex", "plex_deleted": True,
+            "media_freed_bytes": 0, "fallback_transfer_ts": 0.0, "guids": ["tmdb://88400"],
+            "covered_paths": [str(lc_src)],
+            "files": [{"title": "LateCross", "unit_key": "movie:themoviedb:88400", "local_mp_path": str(tmp_path / "media" / "LateCross.mkv"), "local_size": 4096, "local_dev": st_lc.st_dev, "section_id": "1", "section_type": "movie", "rating_key": "40", "media_id": 41, "local_part_id": 401, "local_plex_path": str(tmp_path / "media" / "LateCross.mkv"), "strm_section_id": "1", "strm_rating_key": "40", "strm_part_id": 402, "strm_path": "/strm/LateCross.strm", "history_id": None}],
+            "source_specs": [{"src_path": str(lc_src), "downloader": "QB_On", "download_hash": "lc_h", "src_size": 4096, "local_size": 4096, "src_dev": st_lc.st_dev, "src_ino": st_lc.st_ino}],
+            "torrent_refs": [["QB_On", "lc_h"]],
+        },
+    )
+    plugin._store.put_job(lc_job)
+    assert plugin._release.process_cleanup_job("release_cleanup_lc") is False
+    held_unmatured = plugin._store.get_job("release_cleanup_lc")
+    assert held_unmatured is not None and held_unmatured.category == "torrent_active" and not held_unmatured.manual_retry_only
+    assert lc_src.exists() and ("lc_h", False) not in qb_on.removed_hashes
+    # 满期后仍因缺 LateOther.mkv 被整包保护 -> manual_check 且 manual_retry_only=True
+    clock.advance(14 * 86400.0)
+    assert plugin._release.process_cleanup_job("release_cleanup_lc") is False
+    held_pack = plugin._store.get_job("release_cleanup_lc")
+    assert held_pack is not None and held_pack.category == "manual_check" and held_pack.manual_retry_only is True
+    assert lc_src.exists() and lc_other.exists() and qb_on.unwanted_calls == []
+    plugin._store.remove_job("release_cleanup_lc")
+
+    # 8. process_due_jobs 到期批跑多个 release_cleanup 时按服务器合并发 1 条汇总通知
+    sent_msgs.clear()
+    for idx, (gid, title, rk, guid) in enumerate((("b1", "BatchOne", "61", "tmdb://88601"), ("b2", "BatchTwo", "62", "tmdb://88602"))):
+        plugin._store.put_job(
+            PendingJob(
+                job_id=f"release_cleanup_{gid}", kind="release_cleanup", title=title, media_type="movie",
+                created_at=clock.now, retry_after=clock.now - 1.0,
+                payload={
+                    "group_id": gid, "server_id": "mid-xs", "server_name": "MainPlex", "plex_deleted": True,
+                    "media_freed_bytes": 1024 * (idx + 1), "fallback_transfer_ts": 0.0, "guids": [guid],
+                    "covered_paths": [],
+                    "files": [{"title": title, "unit_key": f"movie:themoviedb:8860{idx + 1}", "local_mp_path": str(tmp_path / "media" / f"{title}.mkv"), "local_size": 1024 * (idx + 1), "local_dev": st_v.st_dev, "section_id": "1", "section_type": "movie", "rating_key": rk, "media_id": 600 + idx, "local_part_id": 700 + idx, "local_plex_path": str(tmp_path / "media" / f"{title}.mkv"), "strm_section_id": "1", "strm_rating_key": rk, "strm_part_id": 800 + idx, "strm_path": f"/strm/{title}.strm", "history_id": None}],
+                    "source_specs": [], "torrent_refs": [],
+                },
+            )
+        )
+    plugin._release.process_due_jobs()
+    assert len(sent_msgs) == 1 and "已释放 2 部本地影视" in sent_msgs[0]["title"]
+    assert sent_msgs[0]["image"] == "https://image.tmdb.org/t/p/w1280/rel.jpg"
+    plugin.stop_service()

@@ -80,6 +80,7 @@ from .torrents import (
     TorrentIndex,
     TorrentSnapshot,
     supports_unwanted_files,
+    torrent_elapsed_seconds,
     torrent_rmdir_stop_dir,
 )
 
@@ -133,6 +134,7 @@ class CleanupError(RuntimeError):
         retry_delay: Optional[float] = None,
         location: Optional[str] = None,
         size: Optional[int] = None,
+        code: str = "",
     ) -> None:
         super().__init__(message)
         self.category = category
@@ -140,6 +142,7 @@ class CleanupError(RuntimeError):
         self.retry_delay = retry_delay
         self.location = location
         self.size = size
+        self.code = code
 
 
 @dataclass(frozen=True, slots=True)
@@ -342,6 +345,83 @@ class LocalCleanup:
         self.protected_tags: list[str] = list(DEFAULT_PROTECTED_TAGS)
         self.protected_tags_folded: frozenset[str] = frozenset(t.casefold() for t in DEFAULT_PROTECTED_TAGS)
         self._dd_snaps: dict[str, _DownloadDeletedSnap] = {}
+
+    def check_release_torrents_ready(
+        self,
+        torrents: Sequence[TorrentSnapshot],
+        *,
+        inventory: TorrentIndex,
+        min_secs: float,
+        now: float,
+        fallback_transfer_ts: Optional[float],
+        cov_fids: Optional[Mapping[tuple[str, str], set[int]]] = None,
+        covered_paths: frozenset[str] = frozenset(),
+        protected_tags_folded: Optional[frozenset[str]] = None,
+        allow_unmatured: bool = False,
+        retry_interval: float = RETRY_INTERVAL_SECONDS,
+    ) -> str:
+        """自动释放统一的种子资格核对：保护标签、非下载中、做种天数与整包正片全覆盖。"""
+        prot = self.protected_tags_folded if protected_tags_folded is None else protected_tags_folded
+        seeding_wait = False
+        min_days = int(round(min_secs / 86400.0)) if min_secs > 0 else 0
+        for t in torrents:
+            loc = t.mapped_content_path or t.mapped_save_path
+            check_torrent_guard(t, protected_tags_folded=prot, retry_interval=retry_interval)
+            if t.is_downloading:
+                raise CleanupError(
+                    f"种子「{t.name}」正在下载中，暂时不删，下完后自动继续",
+                    category="torrent_active",
+                    retry_delay=retry_interval,
+                    location=loc,
+                    size=t.total_size,
+                    code="downloading",
+                )
+            if min_secs > 0:
+                el = torrent_elapsed_seconds(t, now=now, fallback_transfer_ts=fallback_transfer_ts or None)
+                if el is None or el < min_secs:
+                    if not allow_unmatured:
+                        raise CleanupError(
+                            f"种子「{t.name}」做种未满 {min_days} 天，满期后自动继续",
+                            category="torrent_active",
+                            retry_delay=retry_interval,
+                            location=loc,
+                            size=t.total_size,
+                            code="unmatured",
+                        )
+                    seeding_wait = True
+
+        all_vexts = host_video_extensions()
+        exw = tuple(self._exclude_words_provider())
+        fids_map = cov_fids or {}
+        for t in torrents:
+            loc = t.mapped_content_path or t.mapped_save_path
+            tfs = inventory.get_files(t)
+            rsz = max((f.size for f in tfs if f.wanted and is_video_path(f.raw_name, all_vexts)), default=0)
+            mv = [
+                f
+                for f in tfs
+                if f.wanted
+                and is_video_path(f.raw_name, all_vexts)
+                and not is_non_main_feature(f, torrent_name=t.name, ref_size=rsz, exclude_words=exw)
+            ]
+            cids = fids_map.get((t.downloader, t.hash), set())
+            if not mv or not all(
+                (
+                    f.file_id in cids
+                    if (f.file_id is not None and cids)
+                    else normalize_posix_path(f.mapped_path) in covered_paths
+                )
+                for f in mv
+            ):
+                raise CleanupError(
+                    f"种子「{t.name}」包含未覆盖的正片文件，整包保留不拆种",
+                    category="manual_check",
+                    retryable=False,
+                    location=loc,
+                    size=t.total_size,
+                    code="incomplete_pack",
+                )
+        return "seeding" if seeding_wait else "ready"
 
     def configure(self, *, enabled: bool, protected_tags: Sequence[str]) -> None:
         cleaned = parse_protected_tags(list(protected_tags))
@@ -838,7 +918,7 @@ class LocalCleanup:
                 raise CleanupError(f"删除本地文件失败：{exc}", category="disk_offline", location=path) from exc
 
         removed_dirs: list[str] = []
-        for key, (t, all_files) in removing.items():
+        for _key, (t, all_files) in removing.items():
             if any(f.mapped_path in retained_paths for f in all_files if f.mapped_path):
                 continue
             if not self._has_peer_in_folder(
@@ -965,14 +1045,34 @@ class LocalCleanup:
         *,
         parent: PendingJob,
         offline_dls: Sequence[str],
-        src_path: str,
-        stat_info: Optional[tuple[int, int, int]],
-        anchor: Optional[tuple[str, int, str]],
-        h_hash: Optional[str],
+        src_path: str = "",
+        stat_info: Optional[tuple[int, int, int]] = None,
+        anchor: Optional[tuple[str, int, str]] = None,
+        h_hash: Optional[str] = None,
         source: Optional[str] = None,
+        items: Optional[Sequence[dict[str, Any]]] = None,
+        min_seeding_days: Optional[int] = None,
+        fallback_transfer_ts: Optional[float] = None,
     ) -> None:
         if not offline_dls:
             return
+        normalized_items = (
+            list(items)
+            if items is not None
+            else [
+                {
+                    "src_path": src_path,
+                    "src_dev": stat_info[0] if stat_info else None,
+                    "src_ino": stat_info[1] if stat_info else None,
+                    "src_size": stat_info[2] if stat_info else None,
+                    "anchor": list(anchor) if anchor else None,
+                    "history_hash": h_hash,
+                }
+            ]
+        )
+        if not normalized_items:
+            return
+        first = normalized_items[0]
         now = float(self._clock())
         never = [d for d in offline_dls if not self._store.has_seen_downloader(d)]
         reason = (
@@ -982,16 +1082,15 @@ class LocalCleanup:
         )
         payload: dict[str, Any] = {
             "offline_downloaders": list(offline_dls),
-            "src_path": src_path,
-            "src_dev": stat_info[0] if stat_info else None,
-            "src_ino": stat_info[1] if stat_info else None,
-            "src_size": stat_info[2] if stat_info else None,
-            "anchor": list(anchor) if anchor else None,
-            "history_hash": h_hash,
+            "items": normalized_items,
             "never_seen": never,
         }
         if source:
             payload["source"] = source
+        if min_seeding_days is not None:
+            payload["min_seeding_days"] = int(min_seeding_days)
+        if fallback_transfer_ts is not None:
+            payload["fallback_transfer_ts"] = float(fallback_transfer_ts)
         self._store.put_job(
             PendingJob(
                 job_id=f"xseed:{parent.job_id}",
@@ -1003,21 +1102,17 @@ class LocalCleanup:
                 retry_after=now + RETRY_INTERVAL_SECONDS,
                 category="downloader_offline",
                 last_reason=reason,
-                location=src_path,
-                size=stat_info[2] if stat_info else parent.size,
+                location=str(first["src_path"]),
+                size=first["src_size"] if first.get("src_size") is not None else parent.size,
                 group_key=parent.group_key,
                 payload=payload,
             )
         )
 
     def _can_process_job(self, job: PendingJob) -> bool:
-        if self.enabled:
-            return True
-        return (
-            job.kind == "deferred_cross_seed"
-            and job.payload.get("source") == "release_local"
-            and bool(self._release_enabled_provider())
-        )
+        if job.kind == "deferred_cross_seed" and job.payload.get("source") == "release_local":
+            return bool(self._release_enabled_provider()) and bool(self._store.get_release_state().get("confirmed"))
+        return self.enabled
 
     def process_job(self, job: PendingJob, *, inventory_box: Optional[list[Optional[TorrentIndex]]] = None) -> bool:
         if not self._can_process_job(job):
@@ -1114,8 +1209,11 @@ class LocalCleanup:
         specs: Sequence[Mapping[str, Any]],
         histories_to_delete: Sequence[int],
         roots: Sequence[str],
+        min_seeding_days: int = 0,
+        fallback_transfer_ts: Optional[float] = None,
+        authorized_torrents: Optional[frozenset[tuple[str, str]]] = None,
     ) -> tuple[list[CleanupFileRecord], list[CleanupTorrentRecord], list[str], list[int], list[str]]:
-        """释放本地成功移除本地版并保留 STRM 后复用清理：检查下载器、离线目录冲突、保护标签、清源与延迟辅种。"""
+        """释放本地成功移除本地版并保留 STRM 后复用清理：统一复核做种、整包与离线目录，只清确认范围。"""
         inv = self._downloaders.inspect_all()
         off_dls: set[str] = set()
         for s in specs:
@@ -1131,16 +1229,15 @@ class LocalCleanup:
         fids_all: dict[tuple[str, str], set[int]] = {}
         dsz_all: dict[tuple[str, str], int] = {}
         vf_all: dict[str, int] = {}
-        deferred_meta: list[
-            tuple[str, Optional[tuple[int, int, int]], Optional[tuple[str, int, str]], Optional[str]]
-        ] = []
+        mpaths_all: dict[tuple[str, str], set[str]] = {}
+        deferred_items: list[dict[str, Any]] = []
         for s in specs:
             if not s.get("src_path"):
                 continue
             sp = str(s["src_path"])
             if conflict := self.offline_root_conflict_message([sp], sorted_off):
                 raise DownloaderQueryError(conflict)
-            mt, fi, ds, vf, st_info, anc, _ = self.resolve_source_and_torrents(
+            mt, fi, ds, vf, st_info, anc, mpaths = self.resolve_source_and_torrents(
                 inv,
                 src_path=sp,
                 rec_dl=s.get("downloader"),
@@ -1156,32 +1253,60 @@ class LocalCleanup:
                 fids_all.setdefault(k, set()).update(v)
             for k, v in ds.items():
                 dsz_all[k] = max(dsz_all.get(k, 0), v)
-            deferred_meta.append((sp, st_info, anc, s.get("download_hash")))
+            for k, ps in mpaths.items():
+                mpaths_all.setdefault(k, set()).update(ps)
+            deferred_items.append(
+                {
+                    "src_path": sp,
+                    "src_dev": st_info[0] if st_info else s.get("src_dev"),
+                    "src_ino": st_info[1] if st_info else s.get("src_ino"),
+                    "src_size": st_info[2] if st_info else (s.get("src_size") or int(s.get("local_size") or 0)),
+                    "anchor": list(anc) if anc else None,
+                    "history_hash": s.get("download_hash"),
+                }
+            )
         if conflict2 := self.offline_root_conflict_message(list(vf_all), sorted_off):
             raise DownloaderQueryError(conflict2)
-        for k in sorted(mt_all):
-            check_torrent_guard(mt_all[k], protected_tags_folded=self.protected_tags_folded)
+
+        notes: list[str] = []
+        if not mt_all and authorized_torrents:
+            # 关联种子中途消失不可视作仍获授权清源，仅清理已删除本地版对应的本地整理记录
+            dhids = [
+                hid
+                for hid in dict.fromkeys(histories_to_delete)
+                if self._delete_history_fn(hid, allow_cloud=False, delete_download_files=False)
+            ]
+            notes.append("关联种子已不在下载器中，未改动下载源")
+            return [], [], [], dhids, notes
+
+        confirmed_paths = {normalize_posix_path(p) for ps in mpaths_all.values() for p in ps if p}
+        vf_confirmed = {p: sz for p, sz in vf_all.items() if normalize_posix_path(p) in confirmed_paths}
+        self.check_release_torrents_ready(
+            [mt_all[k] for k in sorted(mt_all)],
+            inventory=inv,
+            min_secs=max(0, int(min_seeding_days)) * 86400.0,
+            now=float(self._clock()),
+            fallback_transfer_ts=fallback_transfer_ts,
+            cov_fids=fids_all,
+            covered_paths=frozenset(confirmed_paths),
+        )
         sdel, rem_t, _, rdirs, dhids = self.execute_local_cleanup_step(
             inventory=inv,
             matched=mt_all,
             file_ids=fids_all,
             del_sizes=dsz_all,
-            video_files=vf_all,
+            video_files=vf_confirmed,
             histories_to_delete=histories_to_delete,
         )
-        notes: list[str] = []
-        if sorted_off and deferred_meta:
-            for idx, (sp, st_info, anc, hh) in enumerate(deferred_meta):
-                parent_j = job if len(deferred_meta) == 1 else job.model_copy(update={"job_id": f"{job.job_id}:{idx}"})
-                self.enqueue_deferred_cross_seed(
-                    parent=parent_j,
-                    offline_dls=sorted_off,
-                    src_path=sp,
-                    stat_info=st_info,
-                    anchor=anc,
-                    h_hash=hh,
-                    source="release_local",
-                )
+        if sorted_off and deferred_items:
+            self.enqueue_deferred_cross_seed(
+                parent=job,
+                offline_dls=sorted_off,
+                source="release_local",
+                items=deferred_items,
+                min_seeding_days=min_seeding_days,
+                fallback_transfer_ts=fallback_transfer_ts,
+            )
             notes.append(f"下载器（{'、'.join(sorted_off)}）当前离线，恢复后将自动补清辅种")
         return sdel, rem_t, rdirs, dhids, notes
 
@@ -1463,33 +1588,67 @@ class LocalCleanup:
                 category="downloader_offline",
                 retry_delay=RETRY_INTERVAL_SECONDS,
             )
-        sa = tuple(p["anchor"]) if isinstance(p.get("anchor"), list) and len(p["anchor"]) == 3 else None
-        matched, fids, dsizes, vfiles, _, _, _mpaths = self.resolve_source_and_torrents(
-            inv,
-            src_path=str(p.get("src_path") or ""),
-            rec_dl=None,
-            rec_hash=p.get("history_hash"),
-            src_exp_sz=p.get("src_size"),
-            src_dev=p.get("src_dev"),
-            src_ino=p.get("src_ino"),
-            downloaders_filter=frozenset(online),
-            saved_anchor=sa,  # type: ignore[arg-type]
-        )
-        if not still_off:
-            for prev_fp in p.get("deferred_paths") or ():
-                norm_fp = normalize_posix_path(str(prev_fp or ""))
-                if not norm_fp or norm_fp in vfiles:
-                    continue
-                try:
-                    pst = os.lstat(norm_fp)
-                except OSError:
-                    continue
-                if stat.S_ISREG(pst.st_mode) and not inv.candidates_for_paths([norm_fp]):
-                    vfiles[norm_fp] = pst.st_size
-        for k in sorted(matched):
-            check_torrent_guard(matched[k], protected_tags_folded=self.protected_tags_folded)
-        blocked_paths = self._offline_blocked_paths(list(vfiles), still_off) if (still_off and vfiles) else set()
-        if matched or (set(vfiles) - blocked_paths):
+        is_release = p.get("source") == "release_local"
+        matched: dict[tuple[str, str], TorrentSnapshot] = {}
+        fids: dict[tuple[str, str], set[int]] = {}
+        dsizes: dict[tuple[str, str], int] = {}
+        vfiles: dict[str, int] = {}
+        mpaths: dict[tuple[str, str], set[str]] = {}
+        for item in p["items"]:
+            sa = tuple(item["anchor"]) if isinstance(item.get("anchor"), list) and len(item["anchor"]) == 3 else None
+            mt, fi, ds, vf, _, _, mp = self.resolve_source_and_torrents(
+                inv,
+                src_path=str(item.get("src_path") or ""),
+                rec_dl=None,
+                rec_hash=item.get("history_hash"),
+                src_exp_sz=item.get("src_size"),
+                src_dev=item.get("src_dev"),
+                src_ino=item.get("src_ino"),
+                downloaders_filter=frozenset(online),
+                saved_anchor=sa,  # type: ignore[arg-type]
+            )
+            matched.update(mt)
+            vfiles.update(vf)
+            for k, v in fi.items():
+                fids.setdefault(k, set()).update(v)
+            for k, v in ds.items():
+                dsizes[k] = max(dsizes.get(k, 0), v)
+            for k, ps in mp.items():
+                mpaths.setdefault(k, set()).update(ps)
+
+        if is_release:
+            # 自动释放延迟辅种只清理当前仍匹配且满足做种/保护/整包条件的确认范围，绝不凭空删文件
+            confirmed_paths = {normalize_posix_path(fp) for ps in mpaths.values() for fp in ps if fp}
+            vfiles = {fp: sz for fp, sz in vfiles.items() if normalize_posix_path(fp) in confirmed_paths}
+            if matched:
+                if conflict := self.offline_root_conflict_message(list(vfiles), still_off):
+                    raise CleanupError(conflict, category="downloader_offline", retry_delay=RETRY_INTERVAL_SECONDS)
+                self.check_release_torrents_ready(
+                    [matched[k] for k in sorted(matched)],
+                    inventory=inv,
+                    min_secs=max(0, int(p["min_seeding_days"])) * 86400.0,
+                    now=float(self._clock()),
+                    fallback_transfer_ts=p.get("fallback_transfer_ts"),
+                    cov_fids=fids,
+                    covered_paths=frozenset(confirmed_paths),
+                )
+            blocked_paths: set[str] = set()
+        else:
+            if not still_off:
+                for prev_fp in p.get("deferred_paths") or ():
+                    norm_fp = normalize_posix_path(str(prev_fp or ""))
+                    if not norm_fp or norm_fp in vfiles:
+                        continue
+                    try:
+                        pst = os.lstat(norm_fp)
+                    except OSError:
+                        continue
+                    if stat.S_ISREG(pst.st_mode) and not inv.candidates_for_paths([norm_fp]):
+                        vfiles[norm_fp] = pst.st_size
+            for k in sorted(matched):
+                check_torrent_guard(matched[k], protected_tags_folded=self.protected_tags_folded)
+            blocked_paths = self._offline_blocked_paths(list(vfiles), still_off) if (still_off and vfiles) else set()
+        if matched or ((not is_release) and (set(vfiles) - blocked_paths)):
             dfiles, rt, kt, rdirs, _ = self.execute_local_cleanup_step(
                 inventory=inv,
                 matched=matched,
@@ -1502,7 +1661,7 @@ class LocalCleanup:
             self._record_act(
                 job,
                 now=float(self._clock()),
-                kind="plex_delete",
+                kind="release_local" if is_release else "plex_delete",
                 deleted_files=dfiles,
                 removed_torrents=rt,
                 kept_torrents=kt,

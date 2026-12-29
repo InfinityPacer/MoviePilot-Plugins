@@ -1,9 +1,10 @@
 """
 薄 Plex 接口客户端与 Cirvel 对外校验客户端。
 
-复用宿主 MediaServerHelper 读取配置、令牌、身份与媒体库清单，单点 _request 合并 X-Plex-Token，
-仅提供作品点查、按条目编号读取、duplicate=1 电影/单集多版本筛选分页、局部刷新、/activities、
-/status/sessions、带 X-Cirvel-Skip-Hook: 1 的 DELETE、单页抽样（Start: 0, Size: 200）
+复用宿主 MediaServerHelper 读取配置、令牌、身份与物理媒体库清单（排除 Cirvel 虚拟库），
+单点 _request 合并 X-Plex-Token，仅提供作品点查、/library/all 按编号批读（电影/剧根/单集）、
+duplicate=1 电影/单集多版本筛选分页、局部刷新、/activities、/status/sessions、
+带 X-Cirvel-Skip-Hook: 1 的 DELETE、单页抽样（Start: 0, Size: 200）
 与 POST /cirvel/api/v1/strm/check，严禁无条件整库分页。
 """
 
@@ -30,6 +31,8 @@ from .schemas import PlexLibraryInfo, PlexServerStatus
 from .store import is_relative_to, is_vlib_path, normalize_host, normalize_posix_path, path_parts
 
 SUPPORTED_SECTION_TYPES: dict[str, int] = {"movie": 1, "show": 4}
+_EXTERNAL_GUID_SCHEMES = frozenset({"tmdb", "imdb", "tvdb"})
+_IGNORED_GUID_SCHEMES = frozenset({"local", "plex"})
 _EX_EL = "Genre,Country,Rating,Collection,Director,Writer,Role,Producer,Similar,Style,Mood,Format,Image,OriginalImage"
 _EX_FD = (
     "summary,tagline,art,thumb,parentArt,parentThumb,"
@@ -79,12 +82,29 @@ def _source_to_guid(media_source: Optional[str], media_id: Optional[str]) -> Opt
     return f"{p}://{mid.lower()}" if p else None
 
 
+def _guid_by_source(guids: Sequence[str]) -> dict[str, set[str]]:
+    by_src: dict[str, set[str]] = {}
+    for raw in guids:
+        c = (raw or "").strip().lower()
+        if not c or "://" not in c:
+            continue
+        scheme, val = c.split("://", 1)
+        if scheme and val and scheme not in _IGNORED_GUID_SCHEMES:
+            by_src.setdefault(scheme, set()).add(val)
+    return by_src
+
+
 def guids_compatible(left: Sequence[str], right: Sequence[str]) -> bool:
-    ls = {g.lower() for g in left if g and not g.lower().startswith("local://")}
-    rs = {g.lower() for g in right if g and not g.lower().startswith("local://")}
-    if not ls or not rs or (ls & rs):
-        return True
-    return not ({g.split("://", 1)[0] for g in ls if "://" in g} & {g.split("://", 1)[0] for g in rs if "://" in g})
+    """判断两组外部编号是否不存在同源冲突；任一方缺编号或仅含不同来源编号时视为不冲突。"""
+    lm, rm = _guid_by_source(left), _guid_by_source(right)
+    return all(bool(lm[s] & rm[s]) for s in (lm.keys() & rm.keys()))
+
+
+def guids_share_external_id(left: Sequence[str], right: Sequence[str]) -> bool:
+    """判断两组外部编号共享至少一个规范外部编号（tmdb/imdb/tvdb）且不存在任何同源冲突。"""
+    lm, rm = _guid_by_source(left), _guid_by_source(right)
+    common = lm.keys() & rm.keys()
+    return bool(common & _EXTERNAL_GUID_SCHEMES) and all(bool(lm[s] & rm[s]) for s in common)
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,6 +127,15 @@ class PlexPartInfo:
     is_strm: bool
     media_id: Optional[int] = None
     media_part_count: int = 1
+
+
+@dataclass(frozen=True, slots=True)
+class PlexShowInfo:
+    rating_key: str
+    section_id: str
+    title: str
+    year: Optional[int]
+    guids: tuple[str, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -270,8 +299,14 @@ class PlexApi:
         return PlexClientError(msg, status_code=resp.status_code)
 
     @staticmethod
-    def _build_library_info(sec_id: str, title: str, sec_type: str, raw_locs: Sequence[str]) -> PlexLibraryInfo:
-        locs = list(dict.fromkeys(n for l in raw_locs if (n := normalize_posix_path(l))))
+    def _build_library_info(
+        sec_id: str, title: str, sec_type: str, raw_locs: Sequence[str]
+    ) -> Optional[PlexLibraryInfo]:
+        """构造物理媒体库信息：剔除 /cirvel/vlib 虚拟位置，纯虚拟库返回 None。"""
+        norm_locs = list(dict.fromkeys(n for loc in raw_locs if (n := normalize_posix_path(loc))))
+        locs = [n for n in norm_locs if not is_vlib_path(n)]
+        if norm_locs and not locs:
+            return None
         return PlexLibraryInfo(
             id=sec_id, title=title or sec_id, type=sec_type.lower(), locations=locs, is_multi_root=len(locs) > 1
         )
@@ -313,7 +348,7 @@ class PlexApi:
             cfg = conf.config if isinstance(conf.config, dict) else {}
             ep = PlexServerEndpoint(str(conf.name), str(cfg.get("host") or ""), str(cfg.get("token") or ""))
             endpoints[ep.name], svc = ep, services.get(ep.name)
-            sid, libs, err, lib_err, synced = None, [], None, None, None
+            sid, libs, err, lib_err, synced, libs_loaded = None, [], None, None, None, False
             if not force_http and svc and svc.instance:
                 if (
                     isinstance(mid := getattr(getattr(svc.instance, "_plex", None), "machineIdentifier", None), str)
@@ -322,22 +357,27 @@ class PlexApi:
                     sid = mid.strip()
                 if isinstance(raw_libs := getattr(svc.instance, "_libraries", None), Sequence) and raw_libs:
                     libs = [
-                        self._build_library_info(
-                            str(s.key).strip(),
-                            str(getattr(s, "title", s.key)).strip(),
-                            str(getattr(s, "type", "")).strip(),
-                            [str(loc or "") for loc in (getattr(s, "locations", None) or ())],
-                        )
+                        lib
                         for s in raw_libs
                         if str(getattr(s, "key", "") or "").strip()
+                        and (
+                            lib := self._build_library_info(
+                                str(s.key).strip(),
+                                str(getattr(s, "title", s.key)).strip(),
+                                str(getattr(s, "type", "")).strip(),
+                                [str(loc or "") for loc in (getattr(s, "locations", None) or ())],
+                            )
+                        )
+                        is not None
                     ]
+                    libs_loaded = True
                     synced = 1.0 if sid else None
             if not ep.host or not ep.token:
                 err = lib_err = "Plex 地址或令牌未填写完整"
             else:
                 if sid is None or force_http:
                     sid, err = self.fetch_server_identity(ep)
-                if sid and (not libs or force_http):
+                if sid and (not libs_loaded or force_http):
                     try:
                         libs, synced, lib_err = self.fetch_libraries(ep), 1.0, None
                     except PlexClientError as exc:
@@ -385,14 +425,19 @@ class PlexApi:
             raise self._http_error(resp, "读取媒体库列表")
         dirs = (self._json_dict(resp).get("MediaContainer") or {}).get("Directory") or []
         return [
-            self._build_library_info(
-                str(e["key"]).strip(),
-                str(e.get("title") or e["key"]).strip(),
-                str(e.get("type") or "").strip(),
-                [str(loc.get("path") or "") for loc in (e.get("Location") or ()) if isinstance(loc, dict)],
-            )
+            lib
             for e in (dirs if isinstance(dirs, list) else ())
-            if isinstance(e, dict) and e.get("key") is not None
+            if isinstance(e, dict)
+            and e.get("key") is not None
+            and (
+                lib := self._build_library_info(
+                    str(e["key"]).strip(),
+                    str(e.get("title") or e["key"]).strip(),
+                    str(e.get("type") or "").strip(),
+                    [str(loc.get("path") or "") for loc in (e.get("Location") or ()) if isinstance(loc, dict)],
+                )
+            )
+            is not None
         ]
 
     def fetch_active_sessions(self, ep: PlexServerEndpoint) -> tuple[frozenset[str], frozenset[str]]:
@@ -416,18 +461,18 @@ class PlexApi:
                         files.add(pf)
         return frozenset(keys), frozenset(files)
 
-    def _query_section_once(
+    def _query_metadata_once(
         self,
         ep: PlexServerEndpoint,
-        sec_id: str,
+        path: str,
         params: dict[str, Any],
         action: str,
         http: Optional[RequestUtils] = None,
-    ) -> tuple[int, list[dict[str, Any]]]:
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         resp = self._request(
             ep,
             "get",
-            f"/library/sections/{sec_id}/all",
+            path,
             params={"excludeElements": _EX_EL, "excludeFields": _EX_FD, **params},
             http=http,
         )
@@ -436,11 +481,19 @@ class PlexApi:
         mc = self._json_dict(resp).get("MediaContainer")
         if not isinstance(mc, dict):
             raise PlexClientError(f"Plex 返回的{action}格式异常")
-        items = (
-            [m for m in (mc.get("Metadata") or ()) if isinstance(m, dict)]
-            if isinstance(mc.get("Metadata") or [], list)
-            else []
-        )
+        raw_meta = mc.get("Metadata")
+        items = [m for m in raw_meta if isinstance(m, dict)] if isinstance(raw_meta, list) else []
+        return mc, items
+
+    def _query_section_once(
+        self,
+        ep: PlexServerEndpoint,
+        sec_id: str,
+        params: dict[str, Any],
+        action: str,
+        http: Optional[RequestUtils] = None,
+    ) -> tuple[int, list[dict[str, Any]]]:
+        mc, items = self._query_metadata_once(ep, f"/library/sections/{sec_id}/all", params, action, http)
         return (int(mc["totalSize"]) if _is_int(mc.get("totalSize")) else len(items)), items
 
     @staticmethod
@@ -520,30 +573,18 @@ class PlexApi:
         results: list[PlexMediaItemInfo] = []
         with self._http_scope(use_session=True) as http:
             while True:
-                resp = self._request(
+                mc, raw = self._query_metadata_once(
                     ep,
-                    "get",
                     "/library/all",
-                    params={
+                    {
                         "type": mtype,
                         "duplicate": 1,
                         "includeGuids": 1,
-                        "excludeElements": _EX_EL,
-                        "excludeFields": _EX_FD,
                         "X-Plex-Container-Start": start,
                         "X-Plex-Container-Size": step,
                     },
-                    http=http,
-                )
-                if resp.status_code != 200:
-                    raise self._http_error(resp, "筛选多版本条目")
-                mc = self._json_dict(resp).get("MediaContainer")
-                if not isinstance(mc, dict):
-                    raise PlexClientError("Plex 返回的多版本条目格式异常")
-                raw = (
-                    [m for m in (mc.get("Metadata") or ()) if isinstance(m, dict)]
-                    if isinstance(mc.get("Metadata") or [], list)
-                    else []
+                    "筛选多版本条目",
+                    http,
                 )
                 if not raw:
                     break
@@ -564,34 +605,89 @@ class PlexApi:
                     break
         return results
 
-    def fetch_items_by_keys(
+    def _fetch_raw_by_keys(
         self,
         ep: PlexServerEndpoint,
-        section_id: str,
-        section_type: str,
+        path: str,
+        plex_type: Literal[1, 2, 4],
         rating_keys: Sequence[str],
         *,
+        action: str,
         batch_size: int = 50,
-    ) -> dict[str, PlexMediaItemInfo]:
-        mtype = SUPPORTED_SECTION_TYPES.get(section_type)
+    ) -> list[dict[str, Any]]:
+        """复用既有 Plex 路由按逗号分隔编号分批点查，不触发 foreground。"""
         unique = list(dict.fromkeys(rk for k in rating_keys if (rk := normalize_plex_rating_key(k))))
-        if mtype is None or not unique:
-            return {}
-        res = {}
+        if not unique:
+            return []
+        raw_all: list[dict[str, Any]] = []
+        step = max(1, int(batch_size))
         with self._http_scope(use_session=True) as http:
-            for i in range(0, len(unique), max(1, batch_size)):
-                chunk = unique[i : i + batch_size]
+            for i in range(0, len(unique), step):
+                chunk = unique[i : i + step]
                 params = {
-                    "type": mtype,
+                    "type": plex_type,
                     "id": ",".join(chunk),
                     "includeGuids": 1,
                     "X-Plex-Container-Start": 0,
                     "X-Plex-Container-Size": len(chunk),
                 }
-                _, raw = self._query_section_once(ep, section_id, params, "条目点查", http)
-                for info in self._extract_items(raw, section_id=section_id, section_type=section_type):
-                    res[info.rating_key] = info
-        return res
+                _, raw = self._query_metadata_once(ep, path, params, action, http)
+                raw_all.extend(raw)
+        return raw_all
+
+    def fetch_items_by_keys(
+        self,
+        ep: PlexServerEndpoint,
+        section_id: Optional[str],
+        section_type: str,
+        rating_keys: Sequence[str],
+        *,
+        batch_size: int = 50,
+    ) -> dict[str, PlexMediaItemInfo]:
+        """按编号批读电影（type=1）或单集（type=4）；section_id 为空时走 /library/all 返回真实物理库。"""
+        mtype = SUPPORTED_SECTION_TYPES.get(section_type)
+        if mtype is None:
+            return {}
+        sec = (section_id or "").strip() or None
+        path = f"/library/sections/{sec}/all" if sec else "/library/all"
+        raw = self._fetch_raw_by_keys(
+            ep,
+            path,
+            mtype,  # type: ignore[arg-type]
+            rating_keys,
+            action="条目点查",
+            batch_size=batch_size,
+        )
+        return {
+            info.rating_key: info
+            for info in self._extract_items(raw, section_id=sec, section_type=section_type)
+            if info.section_id
+        }
+
+    def fetch_shows_by_keys(
+        self,
+        ep: PlexServerEndpoint,
+        rating_keys: Sequence[str],
+        *,
+        batch_size: int = 50,
+    ) -> dict[str, PlexShowInfo]:
+        """经 /library/all?type=2&id=...&includeGuids=1 批读剧根的真实物理库与现役外部编号。"""
+        raw = self._fetch_raw_by_keys(ep, "/library/all", 2, rating_keys, action="剧集身份点查", batch_size=batch_size)
+        out: dict[str, PlexShowInfo] = {}
+        for item in raw:
+            if item.get("deletedAt") or not (rk := normalize_plex_rating_key(item.get("ratingKey"))):
+                continue
+            sec_id = str(item.get("librarySectionID") if item.get("librarySectionID") is not None else "").strip()
+            if not sec_id:
+                continue
+            out[rk] = PlexShowInfo(
+                rating_key=rk,
+                section_id=sec_id,
+                title=str(item.get("title") or "").strip(),
+                year=int(item["year"]) if _is_int(item.get("year")) else None,
+                guids=_canonical_guids(item.get("Guid")),
+            )
+        return out
 
     def fetch_show_episodes(
         self,
@@ -676,15 +772,16 @@ class PlexApi:
             )
         except Exception:  # noqa: BLE001
             cached = None
+        cand_lib_ids = {lib.id for lib in cand_libs}
         if cached and (cached_rk := normalize_plex_rating_key(cached.item_id)):
-            target_libs = [lib for lib in cand_libs if not cached.library or lib.id == str(cached.library)] or cand_libs
-            for lib in target_libs:
-                if media_type == "movie":
-                    for info in self.fetch_items_by_keys(ep, lib.id, "movie", [cached_rk]).values():
-                        if guids_compatible(info.guids, wanted):
-                            found[(lib.id, info.rating_key)] = info
-                else:
-                    _add_show(lib.id, cached_rk, tuple(wanted))
+            if media_type == "movie":
+                for info in self.fetch_items_by_keys(ep, None, "movie", [cached_rk]).values():
+                    if info.section_id in cand_lib_ids and guids_compatible(info.guids, wanted):
+                        found[(info.section_id, info.rating_key)] = info
+            else:
+                for show in self.fetch_shows_by_keys(ep, [cached_rk]).values():
+                    if show.section_id in cand_lib_ids and guids_compatible(show.guids, wanted):
+                        _add_show(show.section_id, show.rating_key, show.guids or tuple(wanted))
 
         ptype = 1 if media_type == "movie" else 2
         terms = list(

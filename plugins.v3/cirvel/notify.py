@@ -11,7 +11,7 @@ from __future__ import annotations
 import os
 import secrets
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Optional
@@ -498,6 +498,8 @@ class Notifier:
         freed_bytes: int,
         server_name: Optional[str] = None,
         poster: Optional[str] = None,
+        guids: Sequence[str] = (),
+        media_type: Optional[Literal["movie", "tv"]] = None,
     ) -> bool:
         if not self.delete_enabled or file_count <= 0:
             return False
@@ -517,7 +519,13 @@ class Notifier:
             ),
             "footer": server_name or "Cirvel",
         }
-        return self.deliver_card("media.deleted", {"Extra": {"card": card}}, fallback_server=server_name)
+        extra: dict[str, Any] = {"card": card}
+        if cleaned_guids := [str(g).strip() for g in guids if isinstance(g, str) and str(g).strip()]:
+            extra["guids"] = cleaned_guids
+        payload: dict[str, Any] = {"Extra": extra}
+        if media_type in {"movie", "tv"}:
+            payload["Metadata"] = {"type": "show" if media_type == "tv" else "movie"}
+        return self.deliver_card("media.deleted", payload, fallback_server=server_name)
 
     def send_test(self, *, server_name: Optional[str] = None) -> str:
         sample = {**_SAMPLE_MOVIE, "footer": (server_name or "").strip() or _SAMPLE_MOVIE["footer"]}

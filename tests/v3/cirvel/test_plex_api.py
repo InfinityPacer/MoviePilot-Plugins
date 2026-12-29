@@ -12,7 +12,12 @@ from typing import Any
 
 import pytest
 
-from app.plugins.cirvel.plex_api import PlexServerEndpoint, normalize_plex_rating_key
+from app.plugins.cirvel.plex_api import (
+    PlexServerEndpoint,
+    guids_compatible,
+    guids_share_external_id,
+    normalize_plex_rating_key,
+)
 from app.plugins.cirvel.schemas import PlexLibraryInfo, PlexServerStatus
 from app.schemas.system import MediaServerConf, ServiceInfo
 from tests.v3.cirvel._helpers import make_test_plex_api
@@ -312,12 +317,34 @@ def test_duplicate_items_native_fixture_pagination_and_rating_key_normalization(
 
     def handler(method: str, host: str, path: str, headers: dict, query: dict, body: Any):
         if path == "/library/all":
-            assert query.get("duplicate") == "1"
             assert query.get("includeGuids") == "1"
-            if query.get("type") == "1":
-                return 200, (movie_p1_paged if query.get("X-Plex-Container-Start") == "0" else movie_p2)
-            if query.get("type") == "4":
-                return 200, ep_p1_paged
+            if query.get("duplicate") == "1":
+                if query.get("type") == "1":
+                    return 200, (movie_p1_paged if query.get("X-Plex-Container-Start") == "0" else movie_p2)
+                if query.get("type") == "4":
+                    return 200, ep_p1_paged
+            if query.get("id"):
+                ids = set(str(query["id"]).split(","))
+                if query.get("type") == "1" and "11" in ids:
+                    return 200, movie_p1
+                if query.get("type") == "4" and "31" in ids:
+                    return 200, ep_p1_paged
+                if query.get("type") == "2" and "29" in ids:
+                    return 200, {
+                        "MediaContainer": {
+                            "totalSize": 1,
+                            "Metadata": [
+                                {
+                                    "ratingKey": "29",
+                                    "type": "show",
+                                    "librarySectionID": 6,
+                                    "year": 2026,
+                                    "title": "Series",
+                                    "Guid": [{"id": "tmdb://83867"}],
+                                }
+                            ],
+                        }
+                    }
         if path == "/library/sections/5/all" and query.get("id") == "11,404":
             return 200, movie_p1
         if path == "/library/sections/6/all" and query.get("show.id") == "29":
@@ -328,7 +355,7 @@ def test_duplicate_items_native_fixture_pagination_and_rating_key_normalization(
         handler,
         include_headers=True,
         ms_oper_factory=lambda: SimpleNamespace(
-            exists=lambda **kw: SimpleNamespace(item_id="/library/metadata/29/children", library="6")
+            exists=lambda **kw: SimpleNamespace(item_id="/library/metadata/29/children", library="8801")
         ),
     )
     ep = PlexServerEndpoint("MainPlex", "http://plex:32400", "TOK")
@@ -347,12 +374,19 @@ def test_duplicate_items_native_fixture_pagination_and_rating_key_normalization(
     assert eps[0].section_id == "6" and eps[0].season == 1 and eps[0].episode == 1
     assert eps[0].show_title == "Series"
 
-    # fetch_items_by_keys 兼容 /library/metadata/<id> 并在单次批读中省略已销毁条目（不走 GET /library/metadata/）
-    by_keys = api.fetch_items_by_keys(ep, "5", "movie", ["/library/metadata/11", "404"])
-    assert list(by_keys.keys()) == ["11"]
+    # fetch_items_by_keys 兼容按库点查与 /library/all 跨库批读，省略已销毁条目（零 GET /library/metadata/）
+    by_sec_keys = api.fetch_items_by_keys(ep, "5", "movie", ["/library/metadata/11", "404"])
+    assert list(by_sec_keys.keys()) == ["11"]
+    by_all_movies = api.fetch_items_by_keys(ep, None, "movie", ["/library/metadata/11", "404"])
+    assert list(by_all_movies.keys()) == ["11"] and by_all_movies["11"].section_id == "5"
+    by_all_eps = api.fetch_items_by_keys(ep, None, "show", ["31", "404"])
+    assert list(by_all_eps.keys()) == ["31"] and by_all_eps["31"].section_id == "6"
+    by_all_shows = api.fetch_shows_by_keys(ep, ["/library/metadata/29/children", "999999"])
+    assert list(by_all_shows.keys()) == ["29"]
+    assert by_all_shows["29"].section_id == "6" and by_all_shows["29"].guids == ("tmdb://83867",)
     assert not any(c["method"] == "GET" and c["path"].startswith("/library/metadata/") for c in adapter.calls)
 
-    # find_work_items 对带 /library/metadata/29/children 的 MediaServerItem 缓存编号正确归一化
+    # find_work_items 对被虚拟库覆写 library=8801 的缓存剧经 /library/all?type=2 定位真实库 6，不访问 8801
     srv = PlexServerStatus(
         name="MainPlex",
         host="http://plex:32400",
@@ -360,5 +394,67 @@ def test_duplicate_items_native_fixture_pagination_and_rating_key_normalization(
         libraries=[PlexLibraryInfo(id="6", title="TV", type="show", locations=["/library/local"])],
     )
     found_show_eps = api.find_work_items(ep, srv, media_type="show", title="Series", section_ids=["6"])
-    assert [e.rating_key for e in found_show_eps] == ["31"]
+    assert [e.rating_key for e in found_show_eps] == ["31"] and found_show_eps[0].show_guids == ("tmdb://83867",)
     assert any(c["path"] == "/library/sections/6/all" and c["query"].get("show.id") == "29" for c in adapter.calls)
+    assert not any("/library/sections/8801" in c["path"] for c in adapter.calls)
+
+
+def test_virtual_libraries_excluded_and_guid_matching_contracts() -> None:
+    """discover_servers 与 fetch_libraries 均剔除 Cirvel 虚拟库；外部编号严控共享与同源冲突。"""
+    def handler(method: str, host: str, path: str, headers: dict, query: dict, body: Any):
+        if path == "/identity":
+            return 200, {"MediaContainer": {"machineIdentifier": "mid-vlib"}}
+        if path == "/library/sections":
+            return 200, {
+                "MediaContainer": {
+                    "Directory": [
+                        {"key": "1", "title": "本地电影", "type": "movie", "Location": [{"path": "/media/movies"}, {"path": "/cirvel/vlib/1"}]},
+                        {"key": "8801", "title": "规则虚拟库", "type": "movie", "Location": [{"path": "/cirvel/vlib/8801"}]},
+                        {"key": "8802", "title": "来源虚拟库", "type": "show", "Location": [{"path": "/cirvel/vlib/8802"}]},
+                    ]
+                }
+            }
+        raise AssertionError(f"意外请求：{method} {path}")
+
+    fake_libs = [
+        SimpleNamespace(key="1", title="本地电影", type="movie", locations=["/media/movies", "/cirvel/vlib/1"]),
+        SimpleNamespace(key="8801", title="规则虚拟库", type="movie", locations=["/cirvel/vlib/8801"]),
+        SimpleNamespace(key="8802", title="来源虚拟库", type="show", locations=["/cirvel/vlib/8802"]),
+    ]
+    fake_inst = SimpleNamespace(_plex=SimpleNamespace(machineIdentifier="mid-vlib"), _libraries=fake_libs)
+    conf = MediaServerConf(name="MainPlex", type="plex", enabled=True, config={"host": "http://plex:32400", "token": "TOK"})
+    svc = ServiceInfo(name="MainPlex", type="plex", instance=fake_inst, config=conf)
+    helper = SimpleNamespace(get_configs=lambda: {"MainPlex": conf}, get_services=lambda type_filter=None: {"MainPlex": svc})
+
+    api, adapter = make_test_plex_api(handler, include_headers=True, ms_helper_factory=lambda: helper)
+    ok, statuses, endpoints = api.discover_servers(force_http=False)
+    assert ok is True and adapter.calls == []
+    assert [(lib.id, lib.locations) for lib in statuses[0].libraries] == [("1", ["/media/movies"])]
+
+    http_libs = api.fetch_libraries(endpoints["MainPlex"])
+    assert [(lib.id, lib.locations) for lib in http_libs] == [("1", ["/media/movies"])]
+
+    # 宿主缓存全部为虚拟库时不应退回 HTTP 重拉
+    only_vlib_inst = SimpleNamespace(
+        _plex=SimpleNamespace(machineIdentifier="mid-vlib"),
+        _libraries=[SimpleNamespace(key="8801", title="规则虚拟库", type="movie", locations=["/cirvel/vlib/8801"])],
+    )
+    only_vlib_svc = ServiceInfo(name="MainPlex", type="plex", instance=only_vlib_inst, config=conf)
+    only_vlib_helper = SimpleNamespace(
+        get_configs=lambda: {"MainPlex": conf},
+        get_services=lambda type_filter=None: {"MainPlex": only_vlib_svc},
+    )
+    api2, adapter2 = make_test_plex_api(handler, include_headers=True, ms_helper_factory=lambda: only_vlib_helper)
+    ok2, statuses2, _ = api2.discover_servers(force_http=False)
+    assert ok2 is True and statuses2[0].libraries == [] and adapter2.calls == []
+
+    # 外部编号：共享规范编号、缺编号/异源不猜、同源冲突必拒（即使另一来源重合）
+    assert guids_share_external_id(("TMDB://100",), ("tmdb://100", "imdb://tt1")) is True
+    assert guids_share_external_id((), ("tmdb://100",)) is False
+    assert guids_share_external_id(("imdb://tt1",), ("tmdb://100",)) is False
+    assert guids_share_external_id(("local://1", "plex://movie/a"), ("local://1", "plex://movie/a")) is False
+    assert guids_share_external_id(("tmdb://100", "tvdb://10005"), ("tmdb://100", "tvdb://10006")) is False
+    assert guids_compatible((), ("tvdb://10005",)) is True
+    assert guids_compatible(("imdb://tt1",), ("tvdb://10005",)) is True
+    assert guids_compatible(("tvdb://10005",), ("tvdb://10006",)) is False
+    assert guids_compatible(("tmdb://100", "tvdb://10005"), ("tmdb://100", "tvdb://10006")) is False
