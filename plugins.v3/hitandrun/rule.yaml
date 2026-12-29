@@ -16,6 +16,9 @@
   hr_active: false
   # H&R满足要求的期限（天数），需在此天数内满足H&R要求
   hr_deadline_days: 20
+  # 自动识别H&R时长，开启后从种子详情页解析该种子自己的H&R时长（如H3=72小时、H5=120小时）
+  # 解析失败时回退到上面的 hr_duration
+  auto_hr_duration: true
 
 - # 站点名称，用于标识适用于哪个站点
   site_name: '皇后'
