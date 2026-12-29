@@ -74,6 +74,8 @@ export default defineConfig(({ mode }) => {
     },
     build: {
       target: 'esnext',
+      // 联邦模块挂载在宿主 /api/v1/plugin/file/ 子路径下，内联兜底剧照避免绝对 /assets 路径 404 与外网依赖。
+      assetsInlineLimit: 100 * 1024,
       // 保留 dynamicLoadingCss 标识符，供官方插件门禁 check_federation_css.py 解析引用样式。
       minify: false,
       cssCodeSplit: true,
