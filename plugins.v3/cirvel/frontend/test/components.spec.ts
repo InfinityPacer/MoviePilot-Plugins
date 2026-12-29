@@ -5,7 +5,10 @@ import * as components from 'vuetify/components'
 import * as directives from 'vuetify/directives'
 
 import CirvelSaveBar from '@/components/CirvelSaveBar.vue'
+import CirvelStage from '@/components/CirvelStage.vue'
 import Config from '@/components/Config.vue'
+import Dashboard from '@/components/Dashboard.vue'
+import Page from '@/components/Page.vue'
 import SettingsPanel from '@/components/SettingsPanel.vue'
 import StatusPanel from '@/components/StatusPanel.vue'
 import type { HostPluginApi } from '@/types/cirvel'
@@ -1150,5 +1153,88 @@ describe('Cirvel components integration', () => {
     await wrapper.find('#cv-min-seed-days').setValue('7')
     await flushPromises()
     expect(wrapper.text()).toContain('待确认释放清单')
+  })
+
+  it('falls back to mirrored still backdrop without C emblem or fake arrivals when no backdrop exists or real image breaks', async () => {
+    const baseProps = {
+      connected: true,
+      serverName: 'LabPlex',
+      stats: { weekAddedTitles: 0, weekFreedBytes: 16 * 1024 ** 2, totalFreedBytes: 16 * 1024 ** 2 },
+      pendingDecisionCount: 0,
+    }
+
+    // 1. 无最近入库时显示镜像兜底剧照，无大 C 叠图，也不冒充入库条目
+    const emptyStage = mount(CirvelStage, {
+      props: { ...baseProps, compact: true, newArrivals: [] },
+      global: { plugins: [makeVuetify()] },
+    })
+    await flushPromises()
+    expect(emptyStage.find('.cv-stage__emblem').exists()).toBe(false)
+    expect(emptyStage.find('.cv-stage--fallback-backdrop').exists()).toBe(true)
+    const fallbackImg = emptyStage.find('.cv-stage__backdrop')
+    expect(fallbackImg.exists()).toBe(true)
+    expect(fallbackImg.classes()).toContain('cv-stage__backdrop--fallback')
+    expect(fallbackImg.attributes('alt')).toBe('')
+    expect(fallbackImg.attributes('src')).toBeTruthy()
+    expect(emptyStage.text()).not.toContain('最新入库')
+
+    // 2. 有真实剧照时优先显示真实图且不应用兜底镜像；加载失败后自动回落到镜像兜底图
+    const realStage = mount(CirvelStage, {
+      props: {
+        ...baseProps,
+        compact: true,
+        newArrivals: [
+          {
+            id: 'ingest:1',
+            title: '极昼观测站',
+            year: 2025,
+            mediaType: 'tv',
+            specLabel: '4K',
+            timeLabel: '刚刚',
+            completedAt: 1_735_300_000,
+            stageBackdropUrl: 'https://image.tmdb.org/t/p/w1280/demo.jpg',
+            cardBackdropUrl: 'https://image.tmdb.org/t/p/w500/demo.jpg',
+          },
+        ],
+      },
+      global: { plugins: [makeVuetify()] },
+    })
+    await flushPromises()
+    expect(realStage.find('.cv-stage--fallback-backdrop').exists()).toBe(false)
+    const realImg = realStage.find('.cv-stage__backdrop')
+    expect(realImg.classes()).not.toContain('cv-stage__backdrop--fallback')
+    expect(realImg.attributes('src')).toBe('https://image.tmdb.org/t/p/w500/demo.jpg')
+    expect(realStage.text()).toContain('最新入库 · 极昼观测站')
+
+    await realImg.trigger('error')
+    await flushPromises()
+    expect(realStage.find('.cv-stage--fallback-backdrop').exists()).toBe(true)
+    expect(realStage.find('.cv-stage__backdrop').classes()).toContain('cv-stage__backdrop--fallback')
+    expect(realStage.find('.cv-stage__emblem').exists()).toBe(false)
+
+    // 3. 弹窗 Page 与小组件 Dashboard 共享无剧照兜底且不伪造入库
+    const noPosterStatus = buildMockStatusData('normal')
+    noPosterStatus.recent_activities = (noPosterStatus.recent_activities ?? []).filter(a => a.kind !== 'library_new')
+    const { api } = createFakeHostApi(async (url: string) => {
+      if (url.endsWith('/status')) return { success: true, message: '', data: noPosterStatus }
+      if (url === 'system/global') return { success: true, message: '', data: { GLOBAL_IMAGE_CACHE: false } }
+      return { success: true, message: '', data: null }
+    })
+
+    const pageDialog = mount(Page, {
+      props: { api },
+      global: { plugins: [makeVuetify()], stubs: { VDialogCloseBtn: VDialogCloseBtnStub } },
+    })
+    const widget = mount(Dashboard, {
+      props: { api, allowRefresh: false },
+      global: { plugins: [makeVuetify()] },
+    })
+    await flushPromises()
+
+    expect(pageDialog.find('.cv-stage__backdrop--fallback').exists()).toBe(true)
+    expect(pageDialog.find('.cv-stage__emblem').exists()).toBe(false)
+    expect(widget.find('.cv-stage__backdrop--fallback').exists()).toBe(true)
+    expect(widget.find('.cv-stage__emblem').exists()).toBe(false)
+    expect(widget.text()).not.toContain('最新入库')
   })
 })

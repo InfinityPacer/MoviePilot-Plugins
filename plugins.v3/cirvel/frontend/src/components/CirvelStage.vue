@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
+import fallbackStageStillUrl from '@/assets/still.webp'
 import NewArrivalsStrip from '@/components/NewArrivalsStrip.vue'
 import OnboardingGuide from '@/components/OnboardingGuide.vue'
 import CirvelMark from '@/components/brand/CirvelMark.vue'
@@ -162,7 +163,10 @@ watch(
   { immediate: true },
 )
 
-const hasStageBackdrop = computed(() => props.connected && !props.error && Boolean(displayedSrc.value))
+const hasRealStageBackdrop = computed(() => props.connected && !props.error && Boolean(displayedSrc.value))
+const activeBgSrc = computed(() => (hasRealStageBackdrop.value ? displayedSrc.value : fallbackStageStillUrl))
+const activeBgKey = computed(() => (hasRealStageBackdrop.value ? displayedKey.value : 'fallback:still'))
+const isFallbackBackdrop = computed(() => !hasRealStageBackdrop.value)
 const connState = computed(() => resolveConnectionState(props.enabled, props.connected))
 const showConnDetails = computed(() => !props.compact || !props.showBrand)
 const lastMsgText = computed(() => formatLastMessageText(props.lastMessageRelative))
@@ -199,7 +203,7 @@ const visibleLines = computed(() => (props.error && props.compact ? [headline.va
         'cv-stage--full': !compact,
         'cv-stage--compact': compact,
         'cv-stage--dialog': compact && !showBrand,
-        'cv-stage--has-backdrop': hasStageBackdrop,
+        'cv-stage--fallback-backdrop': isFallbackBackdrop,
         'cv-stage--with-strip': showArrivalsStrip || showOnboardingStrip,
       }"
       :data-layout-size-source="compact ? '' : undefined"
@@ -207,33 +211,23 @@ const visibleLines = computed(() => (props.error && props.compact ? [headline.va
       <div class="cv-stage__bg" aria-hidden="true">
         <Transition name="cv-fade">
           <img
-            v-if="hasStageBackdrop"
-            :key="`amb:${displayedKey}`"
-            :src="displayedSrc"
+            :key="`amb:${activeBgKey}`"
+            :src="activeBgSrc"
             alt=""
             class="cv-stage__ambient"
+            :class="{ 'cv-stage__ambient--fallback': isFallbackBackdrop }"
           />
         </Transition>
         <Transition name="cv-fade">
           <img
-            v-if="hasStageBackdrop"
-            :key="`fg:${displayedKey}`"
-            :src="displayedSrc"
+            :key="`fg:${activeBgKey}`"
+            :src="activeBgSrc"
             alt=""
             class="cv-stage__backdrop"
-            @error="handleImgError(activeArrival)"
+            :class="{ 'cv-stage__backdrop--fallback': isFallbackBackdrop }"
+            @error="!isFallbackBackdrop && handleImgError(activeArrival)"
           />
         </Transition>
-        <svg v-if="!hasStageBackdrop" viewBox="0 0 64 64" class="cv-stage__emblem" aria-hidden="true">
-          <path
-            d="M44 22a14 14 0 1 0 0 20"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="2.5"
-            stroke-linecap="round"
-          />
-          <circle cx="46" cy="32" r="2.2" fill="#7fd6c8" />
-        </svg>
         <div class="cv-stage__scrim" />
       </div>
 
@@ -455,6 +449,9 @@ const visibleLines = computed(() => (props.error && props.compact ? [headline.va
   opacity: 0.72;
   filter: blur(56px) saturate(1.48) brightness(0.7);
 }
+.cv-stage__ambient--fallback {
+  transform: scale(-1.12, 1.12);
+}
 .cv-stage--compact .cv-stage__ambient {
   filter: blur(42px) saturate(1.45) brightness(0.7);
 }
@@ -470,10 +467,23 @@ const visibleLines = computed(() => (props.error && props.compact ? [headline.va
   filter: contrast(1.04) saturate(1.04);
   mask-image: linear-gradient(90deg, transparent 0%, rgba(0, 0, 0, 0.48) 18%, black 38%);
 }
+/* 仅兜底剧照水平镜像，将原图左 24% 人物移至右侧避开大数字；mask-image 同步取 270deg 以维持屏幕左侧渐隐。 */
+.cv-stage__backdrop--fallback {
+  object-position: 32% 40%;
+  transform: scaleX(-1);
+  mask-image: linear-gradient(270deg, transparent 0%, rgba(0, 0, 0, 0.48) 18%, black 38%);
+}
 .cv-stage--compact .cv-stage__backdrop {
   inline-size: 72%;
   opacity: 0.96;
   mask-image: linear-gradient(90deg, transparent 0%, rgba(0, 0, 0, 0.48) 20%, black 46%);
+}
+.cv-stage--compact .cv-stage__backdrop--fallback {
+  object-position: 26% 36%;
+  mask-image: linear-gradient(270deg, transparent 0%, rgba(0, 0, 0, 0.48) 20%, black 46%);
+}
+.cv-stage--dialog .cv-stage__backdrop--fallback {
+  object-position: 30% 34%;
 }
 .cv-stage__scrim {
   position: absolute;
@@ -507,26 +517,6 @@ const visibleLines = computed(() => (props.error && props.compact ? [headline.va
       transparent 72%
     ),
     linear-gradient(180deg, rgba(9, 13, 16, 0.5) 0%, transparent 32%, rgba(9, 13, 16, 0.72) 100%);
-}
-.cv-stage--full:not(.cv-stage--has-backdrop) .cv-stage__scrim {
-  background:
-    radial-gradient(ellipse 64% 72% at 76% 42%, rgba(127, 214, 200, 0.08), transparent 68%),
-    linear-gradient(180deg, transparent 62%, rgba(12, 16, 20, 0.58) 100%);
-}
-.cv-stage__emblem {
-  position: absolute;
-  inset-block-start: 42%;
-  inset-inline-end: clamp(-1.5rem, 4vw, 3.5rem);
-  inline-size: clamp(16rem, 32vw, 27rem);
-  block-size: clamp(16rem, 32vw, 27rem);
-  transform: translateY(-50%);
-  color: rgba(230, 240, 239, 0.14);
-}
-.cv-stage--compact .cv-stage__emblem {
-  inset-block-start: 50%;
-  inset-inline-end: -1.25rem;
-  inline-size: 11.5rem;
-  block-size: 11.5rem;
 }
 
 .cv-stage__conn {
@@ -719,9 +709,13 @@ const visibleLines = computed(() => (props.error && props.compact ? [headline.va
     inset-block-end: auto;
     inline-size: 100%;
     block-size: 56%;
+    max-block-size: clamp(14rem, 44vw, 22rem);
     opacity: 0.96;
     object-position: center 16%;
     mask-image: linear-gradient(180deg, black 0%, black 58%, transparent 100%);
+  }
+  .cv-stage--full .cv-stage__backdrop--fallback {
+    object-position: 34% 38%;
   }
   .cv-stage--full .cv-stage__scrim {
     background:
@@ -752,11 +746,8 @@ const visibleLines = computed(() => (props.error && props.compact ? [headline.va
   .cv-stage--full .cv-conn-server {
     max-inline-size: 8.5rem;
   }
-  .cv-stage--full.cv-stage--has-backdrop .cv-stage__main {
+  .cv-stage--full .cv-stage__main {
     padding-block: clamp(7.25rem, 38vw, 9.75rem) 0.75rem;
-  }
-  .cv-stage--full:not(.cv-stage--has-backdrop) .cv-stage__main {
-    padding-block: 1.35rem 0.9rem;
   }
   .cv-stage--full .cv-stage__title {
     font-size: clamp(1.95rem, 8.4vw, 2.45rem);
@@ -764,9 +755,6 @@ const visibleLines = computed(() => (props.error && props.compact ? [headline.va
   .cv-stage--full .cv-stage__subline {
     margin-block-start: 0.55rem;
     font-size: 0.8125rem;
-  }
-  .cv-stage--full .cv-stage__emblem {
-    display: none;
   }
 }
 
