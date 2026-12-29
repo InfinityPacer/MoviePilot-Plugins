@@ -55,7 +55,7 @@
         "icon": "https://raw.githubusercontent.com/InfinityPacer/MoviePilot-Plugins/main/icons/cirvel.png",
         "author": "InfinityPacer",
         "level": 1,
-        "system_version": ">=3.3.6",
+        "system_version": ">=3.4.1",
         "history": {
             "v0.1.0": "首次发布。配合 Cirvel 使用。在整理历史里删本地片时保住混合库 STRM、观看进度与海报。支持 Plex 删片联动清理源文件、主辅种、整理记录和网盘视频，也支持在整理历史里删网盘文件时反向移除 Plex 的 STRM 版本。支持做种满天数后自动释放本地空间只留 STRM。支持本地整理后刷新 Plex、把 Plex 已有剧集补进订阅、生成 .plexmatch，以及通过 MoviePilot 发送入库、播放、删除和故障通知。"
         },

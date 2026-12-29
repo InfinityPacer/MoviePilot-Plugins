@@ -463,7 +463,9 @@ class LocalCleanup:
     def get_status(self) -> LinkedCleanupStatus:
         base_kinds = frozenset({"plex_delete", "history_source_cleanup", "cloud_delete", "cloud_strm_remove"})
         jobs = self._store.list_jobs(kinds=base_kinds)
-        stuck_rel = [j for j in self._store.list_jobs(kinds=frozenset({"release_cleanup"})) if j.last_reason]
+        stuck_rel = [
+            j for j in self._store.list_jobs(kinds=frozenset({"release_cleanup", "release_run"})) if j.last_reason
+        ]
         all_tasks = sorted([*jobs, *stuck_rel], key=lambda j: j.created_at)
         merged = {a.item_id: a for a in self._store.list_attention(exclude_prefixes=("refresh_", "plexmatch_"))}
         for j in all_tasks:

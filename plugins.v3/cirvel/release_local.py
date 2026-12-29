@@ -1514,23 +1514,46 @@ class ReleaseLocal:
             if not self.enabled or not rl.get("confirmed"):
                 return
             now = float(self._clock())
+            pending_manual = self._store.get_job(JOB_ID_RELEASE_MANUAL)
             pending_429 = self._store.get_job(JOB_ID_RELEASE_429)
-            if trigger == "scheduled" and pending_429 is not None:
-                if pending_429.retry_after > now:
-                    return
-                if pending_429.payload.get("trigger") == "manual":
+            if trigger == "scheduled":
+                if pending_manual is not None and pending_manual.payload.get("trigger", "manual") == "manual":
                     trigger = "manual"
-            self._store.remove_job(JOB_ID_RELEASE_MANUAL)
-            self._store.remove_job(JOB_ID_RELEASE_429)
+                elif pending_429 is not None:
+                    if pending_429.retry_after > now:
+                        return
+                    if pending_429.payload.get("trigger") == "manual":
+                        trigger = "manual"
             servers, endpoints = self._servers_provider()
             if not servers:
                 return
+            offline_msg: Optional[str] = None
+            inv: Optional[TorrentIndex] = None
             try:
                 inv = self._downloaders.inspect_all()
-            except DownloaderQueryError:
+                if inv.unavailable_downloaders:
+                    offline_msg = inv.offline_error()
+            except DownloaderQueryError as exc:
+                offline_msg = str(exc)
+            if offline_msg or inv is None:
+                # 下载器离线时保留触发来源并挂起等待，恢复上线前不删手动标记。
+                self._store.put_job(
+                    PendingJob(
+                        job_id=JOB_ID_RELEASE_MANUAL,
+                        kind="release_run",
+                        title="自动释放本地",
+                        created_at=pending_manual.created_at if pending_manual is not None else now,
+                        retry_after=now + 600.0,
+                        category="downloader_offline",
+                        last_reason=offline_msg or "下载器当前离线，恢复上线后自动继续",
+                        payload={"trigger": trigger},
+                    )
+                )
+                if pending_429 is not None:
+                    self._store.remove_job(JOB_ID_RELEASE_429)
                 return
-            if inv.unavailable_downloaders:
-                return
+            self._store.remove_job(JOB_ID_RELEASE_MANUAL)
+            self._store.remove_job(JOB_ID_RELEASE_429)
 
             min_secs = float(self.min_seeding_days) * 86400.0
             prot = self._cleanup.protected_tags_folded

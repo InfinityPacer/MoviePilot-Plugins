@@ -2548,3 +2548,208 @@ def test_d2_remote_unmounted_cross_seed_with_cov_fids_on_first_run_and_manual_re
     assert ("rem_loc", False) in qb_local.removed_hashes
     assert ("rem_xseed", False) in qb_remote.removed_hashes
     assert store.get_job(jobs[0].job_id) is None
+
+
+def test_manual_release_preserves_trigger_and_shows_offline_wait_until_recovery(tmp_path: Path) -> None:
+    """下载器离线时点击确认保留 manual 触发并展示等待原因，恢复后重试或下轮周期均沿用 manual 完成释放。"""
+    clock = FakeClock(1766700000.0)
+    d10 = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(clock.now - 10 * 86400))
+
+    # 两部电影分别覆盖「点击立即重试恢复」与「下载器查询抛错后下轮周期自动恢复」
+    dl1 = tmp_path / "downloads" / "on" / "OfflineOne"
+    dl2 = tmp_path / "downloads" / "on" / "OfflineTwo"
+    m1 = tmp_path / "media" / "OfflineOne (2024)"
+    m2 = tmp_path / "media" / "OfflineTwo (2024)"
+    for p in (dl1, dl2, m1, m2):
+        p.mkdir(parents=True)
+    src1, dst1 = dl1 / "OfflineOne.mkv", m1 / "OfflineOne.mkv"
+    src2, dst2 = dl2 / "OfflineTwo.mkv", m2 / "OfflineTwo.mkv"
+    src1.write_bytes(b"A" * 4096)
+    os.link(src1, dst1)
+    src2.write_bytes(b"B" * 4096)
+    os.link(src2, dst2)
+    st1, st2 = os.lstat(src1), os.lstat(src2)
+    insert_transfer_row(
+        src=str(src1), dest=str(dst1), dest_storage="local", type="电影", title="OfflineOne", year="2024",
+        media_source="themoviedb", media_id="99101", date=d10,
+        src_fileitem={"size": st1.st_size, "fileid": f"{st1.st_dev}:{st1.st_ino}"},
+        downloader="QB_On", download_hash="off_h1",
+    )
+    insert_transfer_row(
+        src=str(src2), dest=str(dst2), dest_storage="local", type="电影", title="OfflineTwo", year="2024",
+        media_source="themoviedb", media_id="99102", date=d10,
+        src_fileitem={"size": st2.st_size, "fileid": f"{st2.st_dev}:{st2.st_ino}"},
+        downloader="QB_On", download_hash="off_h2",
+    )
+
+    active_rks: set[str] = {"991"}
+    deleted_rks: set[str] = set()
+    triggers_seen: list[str] = []
+
+    def _movie_meta(rk: str, title: str, tmdb: str, dst: Path, mid: int, lpid: int, spid: int) -> dict[str, Any]:
+        ml = [{"id": mid + 10, "Part": [{"id": spid, "size": 84, "file": f"/strm/{title}.strm"}]}]
+        if rk not in deleted_rks:
+            ml.insert(0, {"id": mid, "Part": [{"id": lpid, "size": 4096, "file": str(dst)}]})
+        return {
+            "ratingKey": rk, "type": "movie", "librarySectionID": 1, "year": 2024, "title": title,
+            "Guid": [{"id": f"tmdb://{tmdb}"}], "Media": ml,
+        }
+
+    def handler(method: str, host: str, path: str, headers: dict, query: dict, body: Any):
+        if path == "/identity":
+            return 200, {"MediaContainer": {"machineIdentifier": "mid-off"}}
+        if path == "/library/sections":
+            return 200, {"MediaContainer": {"Directory": [{"key": "1", "title": "Movies", "type": "movie", "Location": [{"path": str(tmp_path / "media")}, {"path": "/strm"}]}]}}
+        if path == "/status/sessions":
+            return 200, {"MediaContainer": {"Metadata": []}}
+        if path == "/library/all" and query.get("duplicate") == "1" and query.get("type") == "1":
+            items = []
+            if "991" in active_rks and "991" not in deleted_rks:
+                items.append(_movie_meta("991", "OfflineOne", "99101", dst1, 1, 9911, 9912))
+            if "992" in active_rks and "992" not in deleted_rks:
+                items.append(_movie_meta("992", "OfflineTwo", "99102", dst2, 2, 9921, 9922))
+            return 200, {"MediaContainer": {"size": len(items), "totalSize": len(items), "offset": 0, "Metadata": items}}
+        if path == "/library/sections/1/all" and query.get("id"):
+            rk = str(query["id"])
+            if rk == "991":
+                return 200, {"MediaContainer": {"totalSize": 1, "Metadata": [_movie_meta("991", "OfflineOne", "99101", dst1, 1, 9911, 9912)]}}
+            return 200, {"MediaContainer": {"totalSize": 1, "Metadata": [_movie_meta("992", "OfflineTwo", "99102", dst2, 2, 9921, 9922)]}}
+        if path == "/cirvel/api/v1/strm/check":
+            trig = str(body["trigger"])
+            triggers_seen.append(trig)
+            # 模拟静默时段：只有 manual 触发能放行，scheduled 会被 429 quiet_hours 挡住
+            if trig != "manual":
+                return 429, {"error": "quiet_hours", "message": "非维护时段"}, {"Retry-After": "900"}
+            return 200, {"status": "usable", "size": 4096}
+        if method == "DELETE":
+            rk = path.strip("/").split("/")[2]
+            deleted_rks.add(rk)
+            (dst1 if rk == "991" else dst2).unlink(missing_ok=True)
+            return 200, ""
+        return 200, {"MediaContainer": {"totalSize": 0, "Metadata": []}}
+
+    qb_on = FakeDownloaderClient(
+        torrents=[
+            {"hash": "off_h1", "name": "OfflineOne", "size": 4096, "save_path": str(tmp_path / "downloads" / "on"), "content_path": str(dl1), "completion_on": int(clock.now - 10 * 86400), "amount_left": 0, "state": "uploading", "tags": ""},
+            {"hash": "off_h2", "name": "OfflineTwo", "size": 4096, "save_path": str(tmp_path / "downloads" / "on"), "content_path": str(dl2), "completion_on": int(clock.now - 10 * 86400), "amount_left": 0, "state": "uploading", "tags": ""},
+        ],
+        files_by_hash={
+            "off_h1": [{"id": 0, "name": "OfflineOne/OfflineOne.mkv", "size": 4096, "priority": 1}],
+            "off_h2": [{"id": 0, "name": "OfflineTwo/OfflineTwo.mkv", "size": 4096, "priority": 1}],
+        },
+        online=True,
+    )
+    qb_off = FakeDownloaderClient(torrents=[], files_by_hash={}, online=False)
+    helper = FakeDownloaderHelper({"QB_On": ("qbittorrent", qb_on, True), "QB_Off": ("qbittorrent", qb_off, True)})
+    helper_broken = [False]
+
+    def _helper_factory():
+        if helper_broken[0]:
+            raise RuntimeError("boom")
+        return helper
+
+    def _ms_helper():
+        sec = SimpleNamespace(key="1", title="Movies", type="movie", locations=[str(tmp_path / "media"), "/strm"])
+        inst = SimpleNamespace(_plex=SimpleNamespace(machineIdentifier="mid-off"), _libraries=[sec])
+        conf = MediaServerConf(name="MainPlex", type="plex", enabled=True, config={"host": "http://plex:32400", "token": "TOK"})
+        svc = ServiceInfo(name="MainPlex", type="plex", instance=inst, config=conf)
+        return SimpleNamespace(get_configs=lambda: {"MainPlex": conf}, get_services=lambda type_filter=None: {"MainPlex": svc})
+
+    dl = DownloaderClient(
+        helper_factory=_helper_factory,
+        remove_torrents_fn=lambda **kw: qb_on.delete_torrents(delete_file=kw["delete_file"], ids=kw["hashs"]),
+    )
+    plugin, _, _, sched = make_plugin(
+        handler, clock=clock, downloader_client=dl,
+        ms_helper_factory=_ms_helper, ms_oper_factory=lambda: SimpleNamespace(exists=lambda **kw: None),
+    )
+    plugin.init_plugin({
+        "enabled": True, "plugin_key": "k" * 48,
+        "linked_cleanup_enabled": False,
+        "release_local_enabled": True,
+        "release_local_min_days": 7,
+    })
+
+    # 1. 下载器 QB_Off 离线时点击确认 -> 不丢 manual 标记，且状态页可见 downloader_offline 等待原因
+    sched.clear()
+    asyncio.run(plugin.api_release_confirm(ReleaseConfirmRequest(min_seeding_days=7, include_unseeded=False)))
+    first_created = clock.now
+    next(fn for jid, fn, _, _ in sched if jid == JOB_ID_RELEASE_MANUAL)()
+    assert dst1.exists() and src1.exists()
+    job = plugin._store.get_job(JOB_ID_RELEASE_MANUAL)
+    assert job is not None and job.kind == "release_run"
+    assert job.payload.get("trigger") == "manual"
+    assert job.category == "downloader_offline" and "QB_Off" in (job.last_reason or "")
+    assert job.retry_after == first_created + 600.0
+
+    st = plugin.get_status()
+    assert any(t.job_id == JOB_ID_RELEASE_MANUAL and t.category == "downloader_offline" for t in st.linked_cleanup.tasks)
+    att = next(a for a in st.linked_cleanup.attention_items if a.item_id == f"task:{JOB_ID_RELEASE_MANUAL}")
+    assert att.title == "自动释放本地" and att.category == "downloader_offline" and att.retryable is True
+    assert "QB_Off" in att.reason
+
+    # 离线期间周期轮经过不冲掉 manual 标记与原创建时间
+    clock.advance(300.0)
+    plugin._release.run_cycle(trigger="scheduled")
+    job_still = plugin._store.get_job(JOB_ID_RELEASE_MANUAL)
+    assert job_still is not None and job_still.payload.get("trigger") == "manual"
+    assert job_still.created_at == first_created
+
+    # 2. QB_Off 恢复上线后点状态页「立即重试」-> 沿用 manual 通过静默时段完成释放并清除待办
+    qb_off.online = True
+    sched.clear()
+    assert plugin.api_retry_task(CleanupTaskActionRequest(task_id=att.item_id)).success is True
+    next(fn for jid, fn, _, _ in sched if jid == JOB_ID_RELEASE_MANUAL)()
+    assert triggers_seen == ["manual"]
+    assert not dst1.exists() and not src1.exists() and ("off_h1", False) in qb_on.removed_hashes
+    assert plugin._store.get_job(JOB_ID_RELEASE_MANUAL) is None
+    st_after = plugin.get_status()
+    assert not any(t.job_id == JOB_ID_RELEASE_MANUAL for t in st_after.linked_cleanup.tasks)
+    assert not any(a.item_id == f"task:{JOB_ID_RELEASE_MANUAL}" for a in st_after.linked_cleanup.attention_items)
+
+    # 3. inspect_all 抛 DownloaderQueryError 时点击确认 -> 同样保留 manual 与离线原因；恢复后下轮周期自动沿用 manual 完成
+    active_rks.add("992")
+    helper_broken[0] = True
+    sched.clear()
+    asyncio.run(plugin.api_release_confirm(ReleaseConfirmRequest(min_seeding_days=7, include_unseeded=False)))
+    next(fn for jid, fn, _, _ in sched if jid == JOB_ID_RELEASE_MANUAL)()
+    assert dst2.exists() and src2.exists()
+    err_job = plugin._store.get_job(JOB_ID_RELEASE_MANUAL)
+    assert err_job is not None and err_job.category == "downloader_offline"
+    assert err_job.payload.get("trigger") == "manual" and "下载器" in (err_job.last_reason or "")
+    assert any(a.item_id == f"task:{JOB_ID_RELEASE_MANUAL}" and a.category == "downloader_offline" for a in plugin.get_status().linked_cleanup.attention_items)
+
+    helper_broken[0] = False
+    clock.advance(601.0)
+    plugin._release.run_cycle(trigger="scheduled")
+    assert triggers_seen[-1] == "manual"
+    assert not dst2.exists() and not src2.exists() and ("off_h2", False) in qb_on.removed_hashes
+    assert plugin._store.get_job(JOB_ID_RELEASE_MANUAL) is None
+
+    # 4. 纯周期触发遇离线不误升为 manual，且普通 429 续跑（last_reason=None）不冒出到状态页等待列表
+    qb_off.online = False
+    plugin._release.run_cycle(trigger="scheduled")
+    sched_off = plugin._store.get_job(JOB_ID_RELEASE_MANUAL)
+    assert sched_off is not None and sched_off.payload.get("trigger") == "scheduled"
+    assert sched_off.category == "downloader_offline" and "QB_Off" in (sched_off.last_reason or "")
+
+    qb_off.online = True
+    deleted_rks.discard("992")
+    dl2.mkdir(parents=True, exist_ok=True)
+    m2.mkdir(parents=True, exist_ok=True)
+    src2.write_bytes(b"B" * 4096)
+    os.link(src2, dst2)
+    qb_on.torrents.append({
+        "hash": "off_h2", "name": "OfflineTwo", "size": 4096,
+        "save_path": str(tmp_path / "downloads" / "on"), "content_path": str(dl2),
+        "completion_on": int(clock.now - 10 * 86400), "amount_left": 0, "state": "uploading", "tags": "",
+    })
+    plugin._release.run_cycle(trigger="scheduled")
+    assert triggers_seen[-1] == "scheduled"
+    assert dst2.exists() and src2.exists()
+    job_429 = plugin._store.get_job(JOB_ID_RELEASE_429)
+    assert job_429 is not None and job_429.last_reason is None
+    st_429 = plugin.get_status()
+    assert not any(t.job_id == JOB_ID_RELEASE_429 for t in st_429.linked_cleanup.tasks)
+    assert not any(a.item_id == f"task:{JOB_ID_RELEASE_429}" for a in st_429.linked_cleanup.attention_items)
+    plugin.stop_service()
