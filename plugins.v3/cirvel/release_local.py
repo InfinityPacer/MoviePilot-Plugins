@@ -1705,26 +1705,22 @@ class ReleaseLocal:
 
     def _execute_plex_delete_phase(
         self,
-        *,
         ep: PlexServerEndpoint,
-        gid: str,
-        server_id: str,
-        server_name: str,
-        title: str,
-        year: Optional[int],
-        all_files: list[dict[str, Any]],
-        pending_files: list[dict[str, Any]],
-        already_deleted_count: int,
-        is_seeded: bool,
-        torrent_refs: Sequence[tuple[str, str]],
-        fallback_transfer_ts: float,
+        job: PendingJob,
+        *,
         trigger: Literal["scheduled", "manual"],
         now: float,
-        cleanup_job: Optional[PendingJob] = None,
-        build_cleanup_job: Optional[Callable[[list[dict[str, Any]], int], PendingJob]] = None,
-    ) -> tuple[Literal["verified", "continue", "stop_server", "stop_all"], Optional[PendingJob], int]:
-        """首次释放与整季中断后手动重试共用的单一路径：等长核验 -> 实时门禁 -> 删前落盘 -> 去重 DELETE -> 删后复核。"""
-        is_retry = cleanup_job is not None
+        remaining: Optional[list[dict[str, Any]]] = None,
+    ) -> Literal["verified", "continue", "stop_server", "stop_all"]:
+        """首次执行和手动续做使用同一组事实。只有需清理下载的任务才在删前持久化。"""
+        p = job.payload
+        gid, server_id, server_name = p["group_id"], p["server_id"], p["server_name"]
+        title, year = job.title, job.year
+        all_files = p["files"]
+        is_retry = remaining is not None
+        pending_files = remaining if remaining is not None else all_files
+        torrent_refs = [(dl, thash) for dl, thash in p["torrent_refs"]]
+        is_seeded = bool(torrent_refs)
 
         def _hold_retry_job(
             reason: str,
@@ -1734,7 +1730,7 @@ class ReleaseLocal:
             manual_only: bool = True,
             retry_delay: float = 30.0,
         ) -> None:
-            if cleanup_job is None:
+            if not is_seeded:
                 return
             updates: dict[str, Any] = {
                 "manual_retry_only": manual_only,
@@ -1745,7 +1741,7 @@ class ReleaseLocal:
                 updates["retry_after"] = now + retry_delay
             if location:
                 updates["location"] = location
-            self._store.put_job(cleanup_job.model_copy(update=updates))
+            self._store.put_job(job.model_copy(update=updates))
 
         # 阶段 1：逐文件确认本地在盘、STRM 可用且单文件字节数严格相等
         live_local_stats: list[tuple[str, os.stat_result]] = []
@@ -1760,7 +1756,7 @@ class ReleaseLocal:
                     )
                 else:
                     self._set_cooldown(gid, now + _COOLDOWN_TRANSIENT_SECONDS, now)
-                return "continue", cleanup_job, 0
+                return "continue"
             local_size = int(live_st.st_size)
             strm_cands: Sequence[Mapping[str, Any]] = fspec.get("strm_candidates") or (
                 {
@@ -1809,7 +1805,7 @@ class ReleaseLocal:
                             "释放本地续跑",
                             float(ra),
                         )
-                    return "stop_all", cleanup_job, 0
+                    return "stop_all"
                 if res.status in {"admin_required", "unsupported_server", "unclaimed", "secure_required"}:
                     cat = "admin_required" if res.status == "admin_required" else "manual_check"
                     self._store.add_attention(
@@ -1828,7 +1824,7 @@ class ReleaseLocal:
                             location=lpath,
                             category="manual_check",
                         )
-                    return "stop_all", cleanup_job, 0
+                    return "stop_all"
                 if res.status == "unsafe":
                     unsafe_msg = res.message or f"安全核验未通过（{res.reason}），已跳过释放"
                     self._store.add_attention(
@@ -1850,7 +1846,7 @@ class ReleaseLocal:
                         )
                     else:
                         self._set_cooldown(gid, now + _COOLDOWN_CHECK_FAILED_SECONDS, now)
-                    return "continue", cleanup_job, 0
+                    return "continue"
                 last_detail = res.message or res.reason or "大小不一致或不可用"
             if chosen is None:
                 if is_retry:
@@ -1860,7 +1856,7 @@ class ReleaseLocal:
                     )
                 else:
                     self._set_cooldown(gid, now + _COOLDOWN_CHECK_FAILED_SECONDS, now)
-                return "continue", cleanup_job, 0
+                return "continue"
 
             live_local_stats.append((lpath, live_st))
             fspec["local_size"] = local_size
@@ -1881,7 +1877,7 @@ class ReleaseLocal:
             local_plex_paths=[str(f["local_plex_path"]) for f in pending_files],
             is_seeded=is_seeded,
             torrent_refs=torrent_refs,
-            fallback_transfer_ts=fallback_transfer_ts,
+            fallback_transfer_ts=p["fallback_transfer_ts"],
         )
         if guard_state != "ok":
             if is_retry:
@@ -1891,30 +1887,23 @@ class ReleaseLocal:
                 )
             elif guard_state != "stop_all":
                 self._set_cooldown(gid, now + _COOLDOWN_TRANSIENT_SECONDS, now)
-            return ("continue" if guard_state == "skip" else guard_state), cleanup_job, 0
+            return ("continue" if guard_state == "skip" else guard_state)
 
         # 阶段 3：首次执行且有确认关联种子时，删前将原任务事实写入 pending_jobs 防止删后断联
-        media_freed = (
-            int(cleanup_job.payload["media_freed_bytes"])
-            if cleanup_job is not None
-            else _estimate_physical_freed_bytes(live_local_stats)
-        )
-        if cleanup_job is None and build_cleanup_job is not None:
-            cleanup_job = build_cleanup_job(all_files, media_freed)
-            self._store.put_job(cleanup_job)
+        if not is_retry:
+            p["media_freed_bytes"] = _estimate_physical_freed_bytes(live_local_stats)
+            if is_seeded:
+                self._store.put_job(job)
 
         # 阶段 4：对未删除目标去重调用 Plex 原生单版本 DELETE（带 X-Cirvel-Skip-Hook: 1）
-        deleted_count = already_deleted_count
-        total_targets = len(dict.fromkeys((str(f["rating_key"]), int(f["media_id"])) for f in all_files))
+        targets = {(f["rating_key"], f["media_id"]) for f in all_files}
+        pending = {(f["rating_key"], f["media_id"]): f for f in pending_files}
+        total_targets = len(targets)
+        deleted_count = total_targets - len(pending)
         interrupted: Optional[tuple[Literal["timeout", "forbidden", "readonly"], dict[str, Any], str]] = None
-        seen_del_targets: set[tuple[str, int]] = set()
-        for fspec in pending_files:
-            dkey = (str(fspec["rating_key"]), int(fspec["media_id"]))
-            if dkey in seen_del_targets:
-                continue
-            seen_del_targets.add(dkey)
+        for (rating_key, media_id), fspec in pending.items():
             try:
-                del_res = self._plex_api.delete_media_version(ep, dkey[0], dkey[1])
+                del_res = self._plex_api.delete_media_version(ep, rating_key, media_id)
             except PlexClientError as exc:
                 logger.warning(f"Cirvel 释放本地调用 Plex 删除结果未明（{fspec['title']}）：{exc}")
                 interrupted = ("timeout", fspec, str(exc))
@@ -1934,15 +1923,15 @@ class ReleaseLocal:
                     )
                 )
                 if deleted_count == 0:
-                    if cleanup_job is not None:
-                        self._store.remove_job(cleanup_job.job_id)
-                    return "stop_server", None, 0
+                    if is_seeded:
+                        self._store.remove_job(job.job_id)
+                    return "stop_server"
                 interrupted = ("forbidden", fspec, f"Plex「{server_name}」未开启「允许删除媒体」")
                 break
             if del_res == "bad_request":
                 if deleted_count == 0:
-                    if cleanup_job is not None:
-                        self._store.remove_job(cleanup_job.job_id)
+                    if is_seeded:
+                        self._store.remove_job(job.job_id)
                     self._store.add_attention(
                         AttentionItem(
                             item_id=f"release_delete_readonly:{gid}",
@@ -1957,7 +1946,7 @@ class ReleaseLocal:
                         )
                     )
                     self._set_cooldown(gid, now + _COOLDOWN_CHECK_FAILED_SECONDS, now)
-                    return "continue", None, 0
+                    return "continue"
                 interrupted = ("readonly", fspec, "本地媒体目录不可写")
                 break
             deleted_count += 1
@@ -1975,7 +1964,7 @@ class ReleaseLocal:
                         "稍后自动复核，暂未清理下载源和种子"
                     )
                 )
-                if cleanup_job is not None:
+                if is_seeded:
                     _hold_retry_job(reason, location=stop_loc, manual_only=False, retry_delay=30.0)
                 elif deleted_count > 0:
                     self._store.add_attention(
@@ -1991,14 +1980,14 @@ class ReleaseLocal:
                         )
                     )
                 self._set_cooldown(gid, now + _COOLDOWN_TRANSIENT_SECONDS, now)
-                return "continue", cleanup_job, 0
+                return "continue"
 
             partial_reason = (
                 f"已删除 {deleted_count}/{total_targets} 个本地版本，在「{stop_title}」因{detail}中断，"
                 "已保留剩余文件、下载源和种子，处理后请重试"
             )
             cat: Literal["manual_check", "disk_offline"] = "manual_check" if ikind == "forbidden" else "disk_offline"
-            if cleanup_job is not None:
+            if is_seeded:
                 _hold_retry_job(partial_reason, location=stop_loc, category=cat, manual_only=True)
             else:
                 self._store.add_attention(
@@ -2014,7 +2003,7 @@ class ReleaseLocal:
                     )
                 )
             self._set_cooldown(gid, now + _COOLDOWN_CHECK_FAILED_SECONDS, now)
-            return ("stop_server" if ikind == "forbidden" else "continue"), cleanup_job, 0
+            return ("stop_server" if ikind == "forbidden" else "continue")
 
         self._store.clear_attention(
             f"release_delete_forbidden:{server_id}",
@@ -2028,11 +2017,11 @@ class ReleaseLocal:
         if insp.transient_reason is not None:
             _hold_retry_job(insp.transient_reason, manual_only=False, retry_delay=30.0)
             self._set_cooldown(gid, now + _COOLDOWN_TRANSIENT_SECONDS, now)
-            return "continue", cleanup_job, 0
+            return "continue"
         if insp.strm_missing:
             first_m = insp.strm_missing[0]
-            if cleanup_job is not None:
-                self._store.remove_job(cleanup_job.job_id)
+            if is_seeded:
+                self._store.remove_job(job.job_id)
             self._store.add_attention(
                 AttentionItem(
                     item_id=f"release_verify_failed:{gid}",
@@ -2047,10 +2036,10 @@ class ReleaseLocal:
                 )
             )
             self._set_cooldown(gid, now + _COOLDOWN_CHECK_FAILED_SECONDS, now)
-            return "continue", None, 0
+            return "continue"
         if insp.present:
             first_p = insp.present[0]
-            if insp.verified and cleanup_job is not None:
+            if insp.verified and is_seeded:
                 _hold_retry_job(
                     f"已删除 {len(insp.verified)}/{len(all_files)} 个本地版本，"
                     f"「{first_p['title']}」等其余版本仍在，已保留剩余文件、下载源和种子，处理后请重试",
@@ -2058,8 +2047,8 @@ class ReleaseLocal:
                     manual_only=True,
                 )
             else:
-                if cleanup_job is not None:
-                    self._store.remove_job(cleanup_job.job_id)
+                if is_seeded:
+                    self._store.remove_job(job.job_id)
                 self._store.add_attention(
                     AttentionItem(
                         item_id=f"release_verify_failed:{gid}",
@@ -2074,9 +2063,9 @@ class ReleaseLocal:
                     )
                 )
             self._set_cooldown(gid, now + _COOLDOWN_CHECK_FAILED_SECONDS, now)
-            return "continue", cleanup_job, 0
+            return "continue"
 
-        return "verified", cleanup_job, media_freed
+        return "verified"
 
     def _verify_and_release_group(
         self,
@@ -2124,59 +2113,36 @@ class ReleaseLocal:
                 }
             )
 
-        cleanup_job_id = f"release_cleanup_{group.gid}"
-        torrent_refs = [(t.downloader, t.hash) for t in group.torrents]
-
-        def _build_job(files: list[dict[str, Any]], media_freed: int) -> PendingJob:
-            history_ids = list(dict.fromkeys(int(f["history_id"]) for f in files if f.get("history_id") is not None))
-            return PendingJob(
-                job_id=cleanup_job_id,
-                kind="release_cleanup",
-                title=group.title,
-                year=group.year,
-                media_type=group.candidates[0].media_type,
-                created_at=now,
-                retry_after=now + 60.0,
-                category="downloader_offline",
-                payload={
-                    "group_id": group.gid,
-                    "server_id": group.server_id,
-                    "server_name": group.server_name,
-                    "poster": group.poster,
-                    "files": files,
-                    "source_specs": list(group.source_specs),
-                    "history_ids": history_ids,
-                    "torrent_refs": [list(ref) for ref in torrent_refs],
-                    "fallback_transfer_ts": group.fallback_transfer_ts,
-                    "media_freed_bytes": media_freed,
-                    "plex_deleted": False,
-                },
-            )
-
-        outcome, cleanup_job, media_freed = self._execute_plex_delete_phase(
-            ep=ep,
-            gid=group.gid,
-            server_id=group.server_id,
-            server_name=group.server_name,
+        job = PendingJob(
+            job_id=f"release_cleanup_{group.gid}",
+            kind="release_cleanup",
             title=group.title,
             year=group.year,
-            all_files=all_files,
-            pending_files=all_files,
-            already_deleted_count=0,
-            is_seeded=group.is_seeded,
-            torrent_refs=torrent_refs,
-            fallback_transfer_ts=group.fallback_transfer_ts,
-            trigger=trigger,
-            now=now,
-            build_cleanup_job=_build_job if group.is_seeded else None,
+            media_type=group.candidates[0].media_type,
+            created_at=now,
+            retry_after=now + 60.0,
+            category="downloader_offline",
+            payload={
+                "group_id": group.gid,
+                "server_id": group.server_id,
+                "server_name": group.server_name,
+                "poster": group.poster,
+                "files": all_files,
+                "source_specs": list(group.source_specs),
+                "torrent_refs": [[t.downloader, t.hash] for t in group.torrents],
+                "fallback_transfer_ts": group.fallback_transfer_ts,
+                "plex_deleted": False,
+            },
         )
+
+        outcome = self._execute_plex_delete_phase(ep, job, trigger=trigger, now=now)
         if outcome != "verified":
             return outcome
 
-        if group.is_seeded and cleanup_job is not None:
-            cleanup_job.payload["plex_deleted"] = True
-            self._store.put_job(cleanup_job)
-            self.process_cleanup_job(cleanup_job.job_id, summary_sink=summary_sink)
+        if group.is_seeded:
+            job.payload["plex_deleted"] = True
+            self._store.put_job(job)
+            self.process_cleanup_job(job.job_id, summary_sink=summary_sink)
             return "continue"
 
         summary = self._record_release_activity(
@@ -2187,7 +2153,7 @@ class ReleaseLocal:
             poster=group.poster,
             srv_name=group.server_name,
             verified_files=all_files,
-            media_freed=media_freed,
+            media_freed=job.payload["media_freed_bytes"],
             source_deleted=(),
             removed_torrents=(),
             removed_dirs=(),
@@ -2364,23 +2330,8 @@ class ReleaseLocal:
                             )
                         )
                         return False
-                    torrent_refs = [(str(r[0]), str(r[1])) for r in p["torrent_refs"]]
-                    outcome, _, _ = self._execute_plex_delete_phase(
-                        ep=ep,
-                        gid=gid,
-                        server_id=srv_id,
-                        server_name=srv_name,
-                        title=job.title,
-                        year=job.year,
-                        all_files=verified_files,
-                        pending_files=insp.present,
-                        already_deleted_count=len(insp.verified),
-                        is_seeded=True,
-                        torrent_refs=torrent_refs,
-                        fallback_transfer_ts=float(p["fallback_transfer_ts"]),
-                        trigger="manual",
-                        now=now,
-                        cleanup_job=job,
+                    outcome = self._execute_plex_delete_phase(
+                        ep, job, trigger="manual", now=now, remaining=insp.present
                     )
                     if outcome != "verified":
                         return False
@@ -2392,7 +2343,7 @@ class ReleaseLocal:
             all_hids = list(
                 dict.fromkeys(
                     [
-                        *(int(h) for h in p["history_ids"]),
+                        *(int(f["history_id"]) for f in verified_files if f.get("history_id") is not None),
                         *self._collect_gone_companion_histories(verified_files),
                     ]
                 )
