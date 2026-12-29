@@ -1255,6 +1255,8 @@ describe('Cirvel components integration', () => {
     const appPage = mount(AppPage, { props: { api: appApi }, global: { plugins: [makeVuetify()] } })
     await flushPromises()
     expect(appPage.findAll('a').some(a => a.attributes('href') === GUIDE_URL)).toBe(true)
+    expect(appPage.find('.cirvel-mark').exists()).toBe(false)
+    expect(appPage.find('.cirvel-wordmark').exists()).toBe(false)
 
     // 2. 静默轮询偶发失败保留现有快照，不写 errorMessage 打白状态页
     let failPoll = false

@@ -232,6 +232,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
         ])) : _createCommentVNode("", true),
         activeTab.value === "status" ? (_openBlock(), _createElementBlock("div", _hoisted_4, [
           _createVNode(CirvelStage, {
+            "show-brand": false,
             enabled: heroSnapshot.value.enabled,
             connected: heroSnapshot.value.connection.connected,
             "last-message-relative": heroSnapshot.value.connection.lastMessageRelative,
@@ -293,6 +294,6 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
   }
 });
 
-const AppPage = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-49ab46e5"]]);
+const AppPage = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-293e673c"]]);
 
 export { AppPage as default };

@@ -151,6 +151,7 @@ onMounted(() => void loadPluginConfig())
 
     <div v-if="activeTab === 'status'" class="cv-app-page__full">
       <CirvelStage
+        :show-brand="false"
         :enabled="heroSnapshot.enabled"
         :connected="heroSnapshot.connection.connected"
         :last-message-relative="heroSnapshot.connection.lastMessageRelative"
