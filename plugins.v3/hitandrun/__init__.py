@@ -31,9 +31,10 @@ from app.sdk.utilities import StringUtils
 lock = threading.Lock()
 T = TypeVar('T', bound=BaseModel)
 
-# 种子详情页中的H&R时长字段，彩虹岛示例：<b>H&amp;R:&nbsp;</b>5day（H3为3day，H5为5day）
+# 种子详情页中的H&R时长字段，示例：<b>H&amp;R:&nbsp;</b>5day（H3为3day，H5为5day），
+# 兼容字段后由其它标签闭合或附带空白的情况
 DETAIL_HR_DURATION_PATTERN = re.compile(
-    r"H(?:&amp;|&)R\s*:\s*(?:&nbsp;|\s)*</b>\s*(\d+(?:\.\d+)?)\s*(days?|d|天|hours?|h|小时)",
+    r"H(?:&amp;|&)R\s*:\s*(?:&nbsp;|\s)*(?:</[^>]+>\s*){0,3}(?:&nbsp;|\s)*(\d+(?:\.\d+)?)\s*(days?|d|天|hours?|h|小时)",
     re.IGNORECASE,
 )
 
@@ -46,7 +47,7 @@ class HitAndRun(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/InfinityPacer/MoviePilot-Plugins/main/icons/hitandrun.png"
     # 插件版本
-    plugin_version = "2.0.2"
+    plugin_version = "2.0.3"
     # 插件作者
     plugin_author = "InfinityPacer"
     # 作者主页
@@ -502,7 +503,7 @@ class HitAndRun(_PluginBase):
                                         'props': {
                                             'model': 'auto_hr_duration',
                                             'label': '自动识别H&R时长',
-                                            'hint': '从种子详情页解析该种子自己的H&R时长（如H3/H5），解析失败时回退站点配置',
+                                            'hint': '从种子详情页解析该种子自己的H&R时长（如 H&R: 5day/3day），解析失败时回退站点配置',
                                             'persistent-hint': True
                                         }
                                     }
@@ -1145,6 +1146,49 @@ class HitAndRun(_PluginBase):
 
             logger.info("H&R下载任务检查完成")
 
+        # 锁外补充识别同步补录任务的H&R时长，解析完成后在锁内回写
+        self.__resolve_pending_hr_durations()
+
+    def __resolve_pending_hr_durations(self):
+        """
+        锁外解析同步补录任务的H&R时长
+        """
+        with lock:
+            torrent_tasks = self.__get_and_parse_data(key="torrents", model=TorrentTask)
+            pending_tasks = [torrent_task for torrent_task in torrent_tasks.values()
+                             if torrent_task.hit_and_run and torrent_task.hr_duration_source == "pending"]
+        if not pending_tasks:
+            return
+
+        resolved_durations: Dict[str, Optional[float]] = {}
+        for torrent_task in pending_tasks:
+            try:
+                resolved_durations[torrent_task.hash] = self.__resolve_hr_duration_from_detail(
+                    torrent_task=torrent_task)
+            except Exception as e:
+                logger.warning(
+                    f"站点 {torrent_task.site_name}，种子 {torrent_task.identifier} 自动识别H&R时长异常：{e}")
+                resolved_durations[torrent_task.hash] = None
+
+        with lock:
+            torrent_tasks = self.__get_and_parse_data(key="torrents", model=TorrentTask)
+            updated = False
+            for torrent_hash, hours in resolved_durations.items():
+                torrent_task = torrent_tasks.get(torrent_hash)
+                if not torrent_task or torrent_task.hr_duration_source != "pending":
+                    continue
+                if hours is not None:
+                    torrent_task.hr_duration = hours
+                    torrent_task.hr_duration_source = "detail"
+                    logger.info(
+                        f"站点 {torrent_task.site_name}，种子 {torrent_task.identifier} "
+                        f"从详情页识别到H&R时长为 {FormatHelper.format_hour(hours, 'hour')} 小时")
+                else:
+                    torrent_task.hr_duration_source = "site"
+                updated = True
+            if updated:
+                self.__save_torrent_task(key="torrents", torrent_tasks=torrent_tasks)
+
     def __auto_cleanup(self, torrent_tasks: Dict[str, TorrentTask]) -> None:
         """
         自动清理满足以下条件的任务
@@ -1476,11 +1520,19 @@ class HitAndRun(_PluginBase):
         """
         通用事件处理逻辑
         """
-        with lock:
-            if not torrent_hash or not torrent_data:
-                logger.info("没有获取到有效的种子任务信息，跳过处理")
-                return
+        if not torrent_hash or not torrent_data:
+            logger.info("没有获取到有效的种子任务信息，跳过处理")
+            return
 
+        # 详情页请求放在锁外，避免网络超时阻塞事件处理与定时检查
+        resolved_hr_duration = None
+        if self._hnr_config:
+            preview_task = self.__create_torrent_task(torrent_hash=torrent_hash,
+                                                      torrent_data=torrent_data,
+                                                      task_type=task_type)
+            resolved_hr_duration = self.__resolve_detail_hr_duration_for_task(torrent_task=preview_task)
+
+        with lock:
             torrent_helper = self.torrent_helper
             if not torrent_helper:
                 logger.warning("下载器实例不可用，跳过本次H&R事件处理")
@@ -1494,9 +1546,11 @@ class HitAndRun(_PluginBase):
             # 保存种子下载记录
             self.__save_and_cleanup_downloads(torrent_hash=torrent_hash, torrent_data=torrent_data, task_type=task_type)
             # 处理种子任务
-            self.__process_torrent_task(torrent_hash=torrent_hash, torrent_data=torrent_data, task_type=task_type)
+            self.__process_torrent_task(torrent_hash=torrent_hash, torrent_data=torrent_data, task_type=task_type,
+                                        detail_hr_duration=resolved_hr_duration)
 
-    def __process_torrent_task(self, torrent_hash: str, torrent_data: Union[dict, TorrentInfo], task_type: TaskType):
+    def __process_torrent_task(self, torrent_hash: str, torrent_data: Union[dict, TorrentInfo], task_type: TaskType,
+                               detail_hr_duration: Optional[float] = None):
         """
         处理并保存种子任务
         """
@@ -1508,7 +1562,7 @@ class HitAndRun(_PluginBase):
             logger.info(f"站点 {torrent_task.site_name} 没有启用 H&R 管理，跳过处理")
             return
 
-        self.__init_hr_status(torrent_task=torrent_task)
+        self.__init_hr_status(torrent_task=torrent_task, detail_hr_duration=detail_hr_duration)
 
         if not torrent_task.hit_and_run:
             logger.info(f"站点 {torrent_task.site_name}，种子 {torrent_task.identifier} 没有命中H&R，跳过处理")
@@ -1590,9 +1644,10 @@ class HitAndRun(_PluginBase):
         ratio_ok = torrent_task.ratio is not None and torrent_task.ratio > required_ratio
         return seeding_time_ok or ratio_ok
 
-    def __init_hr_status(self, torrent_task: TorrentTask):
+    def __init_hr_status(self, torrent_task: TorrentTask, detail_hr_duration: Optional[float] = None,
+                         allow_pending: bool = False):
         """
-        初始化H&R状态
+        初始化H&R状态（仅处理本地状态，不发起网络请求）
         """
         site_config = self.__get_site_config(site_name=torrent_task.site_name)
 
@@ -1609,15 +1664,30 @@ class HitAndRun(_PluginBase):
 
             # 站点开启自动识别时，优先使用种子详情页上的H&R时长（如H3=72小时、H5=120小时）
             if site_config.auto_hr_duration:
-                hours = self.__resolve_hr_duration_from_detail(torrent_task=torrent_task)
-                if hours is not None:
-                    torrent_task.hr_duration = hours
+                if detail_hr_duration is not None:
+                    torrent_task.hr_duration = detail_hr_duration
                     torrent_task.hr_duration_source = "detail"
                     logger.info(
                         f"站点 {torrent_task.site_name}，种子 {torrent_task.identifier} "
-                        f"从详情页识别到H&R时长为 {FormatHelper.format_hour(hours, 'hour')} 小时")
+                        f"从详情页识别到H&R时长为 {FormatHelper.format_hour(detail_hr_duration, 'hour')} 小时")
+                elif allow_pending and torrent_task.page_url:
+                    # 同步补录等无法在锁外预先解析的场景，标记为待解析，由定时检查在锁外补充
+                    torrent_task.hr_duration_source = "pending"
         else:
             torrent_task.hr_status = HNRStatus.UNRESTRICTED
+
+    def __resolve_detail_hr_duration_for_task(self, torrent_task: TorrentTask) -> Optional[float]:
+        """
+        判断任务是否需要并解析种子详情页的H&R时长（会发起网络请求，禁止在持有全局锁时调用）
+        """
+        if not self._hnr_config or torrent_task.site not in self._hnr_config.sites:
+            return None
+        site_config = self.__get_site_config(site_name=torrent_task.site_name)
+        if not site_config or not site_config.auto_hr_duration:
+            return None
+        if not torrent_task.hit_and_run and not site_config.hr_active:
+            return None
+        return self.__resolve_hr_duration_from_detail(torrent_task=torrent_task)
 
     def __resolve_hr_duration_from_detail(self, torrent_task: TorrentTask) -> Optional[float]:
         """
@@ -1655,7 +1725,9 @@ class HitAndRun(_PluginBase):
                     f"站点 {torrent_task.site_name}，请求种子详情页失败，无法自动识别H&R时长："
                     f"status={getattr(response, 'status_code', None)}")
                 return None
-            html_text = response.content.decode("utf-8", errors="ignore")
+            html_text = getattr(response, "text", None)
+            if not isinstance(html_text, str) or not html_text:
+                html_text = response.content.decode("utf-8", errors="ignore")
         except Exception as e:
             logger.warning(f"站点 {torrent_task.site_name}，请求种子详情页异常，无法自动识别H&R时长：{e}")
             return None
@@ -1683,7 +1755,11 @@ class HitAndRun(_PluginBase):
         """
         校验详情页地址与站点域名是否属于同一站点，避免携带站点Cookie请求其它域名
         """
-        page_host = (urlparse(page_url).hostname or "").lower()
+        parsed_url = urlparse(page_url)
+        if (parsed_url.scheme or "").lower() not in ("http", "https"):
+            return False
+
+        page_host = (parsed_url.hostname or "").lower()
         if not page_host:
             return False
 
@@ -1698,7 +1774,8 @@ class HitAndRun(_PluginBase):
                 candidates.append(site_host)
 
         for host in candidates:
-            if page_host == host or page_host.endswith("." + host) or host.endswith("." + page_host):
+            # 仅允许与站点同域或其子域，避免携带Cookie请求父域等其它域名
+            if page_host == host or page_host.endswith("." + host):
                 return True
         return False
 
@@ -1912,7 +1989,7 @@ class HitAndRun(_PluginBase):
             return None
 
         torrent_task.hit_and_run = True
-        self.__init_hr_status(torrent_task=torrent_task)
+        self.__init_hr_status(torrent_task=torrent_task, allow_pending=True)
         return torrent_task
 
     def __get_site_config(self, site_name: str) -> Optional[SiteConfig]:

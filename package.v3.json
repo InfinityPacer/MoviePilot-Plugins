@@ -296,12 +296,13 @@
         "name": "H&R助手",
         "description": "监听下载、订阅、刷流等行为，对H&R种子进行自动标签管理。",
         "labels": "站点,H&R",
-        "version": "2.0.2",
+        "version": "2.0.3",
         "icon": "https://raw.githubusercontent.com/InfinityPacer/MoviePilot-Plugins/main/icons/hitandrun.png",
         "author": "InfinityPacer",
         "level": 2,
         "system_version": ">=3.0.0",
         "history": {
+            "v2.0.3": "支持从种子详情页自动识别单种H&R时长（H3/H5），解析失败回退站点配置；站点独立配置可继承全局开关；详情页请求移出全局锁；收紧详情页地址校验。",
             "v2.0.2": "修复读取旧版缓存触发日志异常导致下载事件中断、H&R 跟踪被跳过的问题。事件日志改为仅记录任务摘要，不再把站点 Cookie 和带 passkey 的下载链接写入日志。",
             "v2.0.1": "修复插件加载时下载器未就绪会永久缓存空下载器引用、导致「H&R助手检查服务」每轮报 'NoneType' object has no attribute 'get_torrents' 且无法自愈的问题；下载器重连后自动重新绑定，获取种子失败时跳过本轮而不误判任务已删除。",
             "v2.0.0": "迁移至 MoviePilot V3 稳定接口，保持 H&R 种子标签管理流程。"
