@@ -1,32 +1,32 @@
 
-.cv-app-page[data-v-49ab46e5] {
+.cv-app-page[data-v-293e673c] {
   container-type: inline-size;
   min-inline-size: 0;
 }
-.cv-app-page__full[data-v-49ab46e5] {
+.cv-app-page__full[data-v-293e673c] {
   inline-size: 100%;
   padding: 0.25rem 0.5rem 2.5rem;
 }
-.cv-app-lower[data-v-49ab46e5] {
+.cv-app-lower[data-v-293e673c] {
   padding-block-start: 1.5rem;
 }
-.cv-app-page__settings[data-v-49ab46e5] {
+.cv-app-page__settings[data-v-293e673c] {
   max-inline-size: 62rem;
   margin-inline: auto;
   padding: 0.25rem 0.5rem 2.5rem;
 }
 @media (width <= 960px) {
-.cv-app-page__full[data-v-49ab46e5],
-  .cv-app-page__settings[data-v-49ab46e5] {
+.cv-app-page__full[data-v-293e673c],
+  .cv-app-page__settings[data-v-293e673c] {
     padding-block-end: calc(6.5rem + env(safe-area-inset-bottom, 0px));
 }
 }
 @media (width <= 600px) {
-.cv-app-page__full[data-v-49ab46e5],
-  .cv-app-page__settings[data-v-49ab46e5] {
+.cv-app-page__full[data-v-293e673c],
+  .cv-app-page__settings[data-v-293e673c] {
     padding: 0.125rem 0.125rem calc(6.5rem + env(safe-area-inset-bottom, 0px));
 }
-.cv-app-lower[data-v-49ab46e5] {
+.cv-app-lower[data-v-293e673c] {
     padding-block-start: 1.25rem;
 }
 }
