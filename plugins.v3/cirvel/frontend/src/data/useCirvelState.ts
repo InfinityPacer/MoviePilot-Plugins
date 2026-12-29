@@ -45,7 +45,7 @@ export function useCirvelStatus(
         applyStatus(res.data)
         if (force) getToast()?.success?.(res.message || '状态已更新')
       } else {
-        errorMessage.value = res.message
+        if (!options?.silent || !rawStatus.value) errorMessage.value = res.message
         if (force) getToast()?.error?.(res.message)
       }
     } finally {

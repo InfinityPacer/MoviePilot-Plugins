@@ -53,8 +53,27 @@ const confirming = ref(false)
 const restoringKept = ref(false)
 const keepLocalUnitKeys = ref<string[]>([])
 const manualChecklistOpen = ref(false)
+const minDaysInput = ref(String(props.minDays))
 let pollTimer: ReturnType<typeof setTimeout> | undefined
 let loadSeq = 0
+
+watch(
+  () => props.minDays,
+  next => {
+    minDaysInput.value = String(next)
+  },
+)
+
+function handleMinDaysInput(raw: string | number | null | undefined) {
+  const text = raw === null || raw === undefined ? '' : String(raw)
+  minDaysInput.value = text
+  if (text.trim() === '') return
+  emit('update:minDays', normalizeSeedDays(text, props.minDays))
+}
+
+function handleMinDaysBlur() {
+  minDaysInput.value = String(props.minDays)
+}
 
 function stopPolling() {
   if (pollTimer) {
@@ -365,7 +384,7 @@ defineExpose({ clearPendingKeep })
         </div>
         <VTextField
           id="cv-min-seed-days"
-          :model-value="minDays"
+          :model-value="minDaysInput"
           class="cv-days-input cv-num"
           color="primary"
           density="compact"
@@ -375,7 +394,8 @@ defineExpose({ clearPendingKeep })
           suffix="天"
           type="number"
           variant="outlined"
-          @update:model-value="emit('update:minDays', normalizeSeedDays($event))"
+          @update:model-value="handleMinDaysInput"
+          @blur="handleMinDaysBlur"
         />
       </div>
 

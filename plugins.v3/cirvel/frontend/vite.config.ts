@@ -5,6 +5,7 @@ import vue from '@vitejs/plugin-vue'
 import { defineConfig, normalizePath, type Plugin } from 'vite'
 import { configDefaults } from 'vitest/config'
 
+const TEST_ROOT = normalizePath(fileURLToPath(new URL('../../../tests/v3/cirvel/frontend', import.meta.url)))
 const REPOSITORY_ROOT = normalizePath(fileURLToPath(new URL('../../..', import.meta.url)))
 
 const isTestMode = (mode: string): boolean => mode === 'test' || process.env.VITEST === 'true'
@@ -69,6 +70,7 @@ export default defineConfig(({ mode }) => {
     resolve: {
       alias: {
         '@': fileURLToPath(new URL('./src', import.meta.url)),
+        '@tests': TEST_ROOT,
       },
       dedupe: ['vue', 'vuetify', 'vitest', '@vue/test-utils'],
     },
@@ -100,9 +102,9 @@ export default defineConfig(({ mode }) => {
         },
       },
       exclude: [...configDefaults.exclude, '**/.worktrees/**'],
-      include: ['test/**/*.spec.ts'],
+      include: [`${TEST_ROOT}/**/*.spec.ts`],
       restoreMocks: true,
-      setupFiles: ['test/setup.ts'],
+      setupFiles: [`${TEST_ROOT}/setup.ts`],
       server: {
         deps: {
           inline: ['vuetify'],

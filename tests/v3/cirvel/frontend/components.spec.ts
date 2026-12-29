@@ -4,10 +4,12 @@ import { createVuetify } from 'vuetify'
 import * as components from 'vuetify/components'
 import * as directives from 'vuetify/directives'
 
+import AppPage from '@/components/AppPage.vue'
 import CirvelSaveBar from '@/components/CirvelSaveBar.vue'
 import CirvelStage from '@/components/CirvelStage.vue'
 import Config from '@/components/Config.vue'
 import Dashboard from '@/components/Dashboard.vue'
+import DialogHeader from '@/components/DialogHeader.vue'
 import Page from '@/components/Page.vue'
 import SettingsPanel from '@/components/SettingsPanel.vue'
 import StatusPanel from '@/components/StatusPanel.vue'
@@ -1236,5 +1238,132 @@ describe('Cirvel components integration', () => {
     expect(widget.find('.cv-stage__backdrop--fallback').exists()).toBe(true)
     expect(widget.find('.cv-stage__emblem').exists()).toBe(false)
     expect(widget.text()).not.toContain('最新入库')
+  })
+
+  it('keeps snapshot on silent poll error, points docs to integration guide, guards empty seed input, clears cloud preview on discard, and checks openAppPage before close', async () => {
+    const GUIDE_URL = 'https://cirvel.tidewren.com/guide/integrations/#integrations-moviepilot'
+
+    // 1. 教程链接统一指向 MoviePilot 集成章节
+    const header = mount(DialogHeader, {
+      global: { plugins: [makeVuetify()], stubs: { VDialogCloseBtn: VDialogCloseBtnStub } },
+    })
+    const headerLinks = header.findAll('a').map(a => a.attributes('href'))
+    expect(headerLinks).toEqual([GUIDE_URL, GUIDE_URL])
+
+    const { api: appApi } = createFakeHostApi()
+    const appPage = mount(AppPage, { props: { api: appApi }, global: { plugins: [makeVuetify()] } })
+    await flushPromises()
+    expect(appPage.findAll('a').some(a => a.attributes('href') === GUIDE_URL)).toBe(true)
+
+    // 2. 静默轮询偶发失败保留现有快照，不写 errorMessage 打白状态页
+    let failPoll = false
+    const { api: pollApi } = createFakeHostApi(async (url: string) => {
+      if (url.endsWith('/status')) {
+        if (failPoll) return { success: false, message: '网络超时', data: null }
+        return { success: true, message: '', data: buildMockStatusData('normal') }
+      }
+      if (url === 'system/global') return { success: true, message: '', data: { GLOBAL_IMAGE_CACHE: false } }
+      return { success: true, message: '', data: null }
+    })
+    const statusPanel = mount(StatusPanel, {
+      props: { api: pollApi, twoColumn: true, hideNewArrivals: true, hideOnboarding: true },
+      global: { plugins: [makeVuetify()] },
+    })
+    await flushPromises()
+    const statusVm = statusPanel.vm as unknown as {
+      isError: boolean
+      errorMessage: string | null
+      silentPoll?: () => Promise<void>
+    }
+    expect(statusVm.isError).toBe(false)
+    failPoll = true
+    // 触发跨标签状态变更事件走 silent fetch
+    window.dispatchEvent(new CustomEvent('cirvel:status-changed'))
+    await flushPromises()
+    expect(statusVm.isError).toBe(false)
+    expect(statusVm.errorMessage).toBeNull()
+
+    // 3. Page.vue 先确认 openAppPage('main') 成功再 emit('close')
+    const pageNoNav = mount(Page, {
+      props: { api: appApi },
+      global: { plugins: [makeVuetify()], stubs: { VDialogCloseBtn: VDialogCloseBtnStub } },
+    })
+    await flushPromises()
+    const openBtnNoNav = pageNoNav.findAll('button').find(b => b.text().includes('打开整页'))
+    expect(openBtnNoNav).toBeDefined()
+    await openBtnNoNav!.trigger('click')
+    await flushPromises()
+    expect(pageNoNav.emitted('close')).toBeUndefined()
+
+    const pushMock = vi.fn(async () => undefined)
+    const pageWithNav = mount(Page, {
+      props: {
+        api: appApi,
+        hostSdk: { context: { pluginId: 'Cirvel' }, api: appApi, navigation: { push: pushMock } },
+      },
+      global: { plugins: [makeVuetify()], stubs: { VDialogCloseBtn: VDialogCloseBtnStub } },
+    })
+    await flushPromises()
+    const openBtnWithNav = pageWithNav.findAll('button').find(b => b.text().includes('打开整页'))
+    await openBtnWithNav!.trigger('click')
+    await flushPromises()
+    expect(pushMock).toHaveBeenCalledWith({ path: '/plugin-app/Cirvel/main' })
+    expect(pageWithNav.emitted('close')).toHaveLength(1)
+
+    // 4. 临时删空最少做种天数不误报范围扩大；放弃网盘草稿同步清空旧试算结果
+    const confirmedStatus = buildMockStatusData('normal')
+    confirmedStatus.release_local = {
+      enabled: true,
+      confirmed: true,
+      confirmed_min_days: 7,
+      min_seeding_days: 7,
+      include_unseeded: false,
+      kept_local_count: 0,
+    }
+    const { api: settingsApi } = createFakeHostApi(async (url: string) => {
+      if (url.endsWith('/status')) return { success: true, message: '', data: confirmedStatus }
+      if (url.endsWith('/downloaders')) return { success: true, message: '', data: buildMockDownloaders() }
+      if (url.endsWith('/cloud-mappings/candidates')) {
+        return { success: true, message: '', data: buildMockCloudCandidates() }
+      }
+      return { success: true, message: '', data: null }
+    })
+    const settings = mount(SettingsPanel, {
+      props: {
+        api: settingsApi,
+        initialConfig: {
+          enabled: true,
+          plugin_key: buildSamplePluginKey(0),
+          cloud_delete_enabled: true,
+          cloud_mappings: [],
+          release_local_enabled: true,
+          release_local_min_days: 7,
+          release_local_include_unseeded: false,
+        },
+      },
+      global: { plugins: [makeVuetify()] },
+    })
+    await flushPromises()
+    expect(settings.text()).not.toContain('待确认释放清单')
+
+    const daysInput = settings.find('#cv-min-seed-days')
+    await daysInput.setValue('')
+    await flushPromises()
+    expect(settings.text()).not.toContain('待确认释放清单')
+    await daysInput.trigger('blur')
+    await flushPromises()
+    expect((daysInput.element as HTMLInputElement).value).toBe('7')
+
+    const addMapBtn = settings.findAll('button').find(b => b.text().includes('添加对应'))
+    await addMapBtn!.trigger('click')
+    await flushPromises()
+    const previewMapBtn = settings.findAll('button').find(b => b.text().includes('试算对应结果'))
+    await previewMapBtn!.trigger('click')
+    await flushPromises()
+    expect(settings.text()).toContain('试算结果')
+
+    ;(settings.vm as unknown as { discardChanges: () => void }).discardChanges()
+    await flushPromises()
+    expect(settings.text()).not.toContain('试算结果')
   })
 })

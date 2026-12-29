@@ -39,7 +39,7 @@ NOTICE_TYPE_DELETE = "media_deleted"
 NOTICE_TYPE_ALERT = "server_alert"
 
 _TEMP_IMAGE_PREFIX = "cirvel-notify-"
-_TEMP_IMAGE_SUFFIX = ".jpg"
+_TEMP_IMAGE_SUFFIXES = frozenset({".jpg", ".png"})
 _TEMP_IMAGE_TTL_SECONDS = 24 * 3600.0
 _TEMP_IMAGE_MAX_COUNT = 32
 _WHITELIST_HOSTS = frozenset({"image.tmdb.org", "assets.fanart.tv", "plex.tv"})
@@ -149,6 +149,17 @@ def _check_url(raw: Any, *, whitelist_only: bool) -> Optional[str]:
             url if (p.scheme.lower() == "https" and (host in _WHITELIST_HOSTS or host.endswith(".plex.tv"))) else None
         )
     return url if p.scheme.lower() in {"http", "https"} else None
+
+
+def _detect_temp_image_suffix(raw: bytes) -> Optional[str]:
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if raw.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    head = raw.lstrip()[:16].lower()
+    if head.startswith((b"<html", b"<!doctype", b"<xml", b"<?xml", b"{")):
+        return None
+    return ".jpg"
 
 
 def safe_whitelisted_image_url(raw: Any) -> Optional[str]:
@@ -370,7 +381,7 @@ class Notifier:
         entries: list[tuple[float, Path]] = []
         removed = 0
         try:
-            candidates = list(td.glob(f"{_TEMP_IMAGE_PREFIX}*{_TEMP_IMAGE_SUFFIX}"))
+            candidates = [p for p in td.glob(f"{_TEMP_IMAGE_PREFIX}*") if p.suffix.lower() in _TEMP_IMAGE_SUFFIXES]
         except OSError:
             return 0
         for path in candidates:
@@ -470,10 +481,10 @@ class Notifier:
                     if (art_path and endpoint and self._plex_api)
                     else None
                 )
-                if raw_bytes:
+                if raw_bytes and (suffix := _detect_temp_image_suffix(raw_bytes)):
                     td = self._temp_dir()
                     td.mkdir(parents=True, exist_ok=True)
-                    temp_file = td / f"{_TEMP_IMAGE_PREFIX}{secrets.token_hex(8)}{_TEMP_IMAGE_SUFFIX}"
+                    temp_file = td / f"{_TEMP_IMAGE_PREFIX}{secrets.token_hex(8)}{suffix}"
                     temp_file.write_bytes(raw_bytes)
                     self.cleanup_temp_images(keep_path=temp_file)
                     send_img, native_image = str(temp_file), True

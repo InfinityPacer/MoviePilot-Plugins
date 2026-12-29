@@ -359,3 +359,82 @@ def test_cloud_narrow_retransfer_sql_plan_and_over_500_transfers_guard(tmp_path:
     mgr.process_due_jobs()
     assert chain.deleted_items == []
     assert ("115", "/cloud/movies/ReAdded (2023)/ReAdded.mkv") in chain.files
+
+
+def test_reverse_strm_remove_multi_episode_and_plex_error_retry_and_structured_stats() -> None:
+    """
+    回归 P-BE3 & D3 & 去中文解析统计：
+    1. 双集网盘记录（episodes="E01-E02"）反向移 STRM 设 episode=None，一次移除两集绑定的同一 STRM；
+    2. 候选库查询抛 PlexClientError 时转 CloudSyncError 重试，绝不误删待办；
+    3. 统计计数走结构化 removed_plex_versions，不依赖匹配中文文案。
+    """
+    deleted_plex: list[tuple[str, int]] = []
+    fail_strm_lib = [True]
+
+    def handler(method: str, host: str, path: str, headers: dict, query: dict, body: Any):
+        if method == "DELETE" and path.startswith("/library/metadata/"):
+            parts = path.strip("/").split("/")
+            deleted_plex.append((parts[2], int(parts[4])))
+            return 204, ""
+        if path == "/library/sections/1/all":
+            return 200, {"MediaContainer": {"totalSize": 0, "Metadata": []}}
+        if path == "/library/sections/2/all":
+            if fail_strm_lib[0]:
+                return 503, {"error": "busy"}
+            if query.get("guid") == "tmdb://55501":
+                return 200, {"MediaContainer": {"totalSize": 1, "Metadata": [{
+                    "ratingKey": "500", "title": "DoubleShow", "year": 2024, "Guid": [{"id": "tmdb://55501"}],
+                }]}}
+            if query.get("show.id") == "500":
+                return 200, {"MediaContainer": {"totalSize": 2, "Metadata": [
+                    {"ratingKey": "501", "grandparentRatingKey": "500", "parentIndex": 1, "index": 1, "Media": [{"id": 61, "Part": [{"id": 601, "file": "/strm/tv/DoubleShow/Season 01/DoubleShow.S01E01-E02.strm"}]}]},
+                    {"ratingKey": "502", "grandparentRatingKey": "500", "parentIndex": 1, "index": 2, "Media": [{"id": 62, "Part": [{"id": 602, "file": "/strm/tv/DoubleShow/Season 01/DoubleShow.S01E01-E02.strm"}]}]},
+                ]}}
+        return 200, {"MediaContainer": {"totalSize": 0, "Metadata": []}}
+
+    api, _ = make_test_plex_api(handler, include_headers=True, ms_oper_factory=lambda: SimpleNamespace(exists=lambda **kw: None))
+    chain = _FakeCloudChain({})
+    storage = CloudStorage(chain_factory=lambda: chain, helper_factory=_FakeStorageHelper)
+    clock = FakeClock()
+    data: dict[str, Any] = {}
+    store = StateStore(get_data=data.get, save_data=data.__setitem__, clock=clock)
+    srv = PlexServerStatus(
+        name="MainPlex",
+        host="http://plex:32400",
+        server_id="s1",
+        libraries=[
+            PlexLibraryInfo(id="1", title="LocalTV", type="show", locations=["/local/tv"]),
+            PlexLibraryInfo(id="2", title="StrmTV", type="show", locations=["/strm/tv"]),
+        ],
+        libraries_synced_at=1.0,
+    )
+    ep = PlexServerEndpoint("MainPlex", "http://plex:32400", "TOK")
+    mgr = CloudCleaner(store=store, plex_api=api, servers_provider=lambda: ([srv], {"MainPlex": ep}), storage=storage, clock=clock)
+    mgr.configure(
+        delete_enabled=False, strm_remove_enabled=True,
+        raw_mappings=[{"plex_prefix": "/strm/tv", "storage": "115", "cloud_prefix": "/cloud/tv", "server_id": "s1"}],
+    )
+
+    job = mgr.enqueue_reverse_strm_remove({
+        "history_id": 201, "title": "DoubleShow", "year": "2024", "type": "电视剧",
+        "media_source": "themoviedb", "media_id": "55501", "seasons": "S01", "episodes": "E01-E02",
+        "dest": "/cloud/tv/DoubleShow/Season 01/DoubleShow.S01E01-E02.mkv",
+        "dest_storage": "115", "destination_status": "deleted",
+    })
+    assert job is not None and job.payload["episode"] is None
+
+    # 1. STRM 库报错 -> 不得当成空列表删掉待办，转重试
+    mgr.process_due_jobs()
+    assert deleted_plex == []
+    paused = store.get_job(job.job_id)
+    assert paused is not None and paused.category == "disk_offline"
+
+    # 2. STRM 库恢复 -> 一次移除第 1、2 集对应的双集 STRM，且结构化计数入库统计
+    fail_strm_lib[0] = False
+    clock.advance(60.0)
+    mgr.process_due_jobs()
+    assert deleted_plex == [("501", 61), ("502", 62)]
+    assert store.get_job(job.job_id) is None
+    recent = store.list_recent()
+    assert recent and recent[0].removed_plex_versions == 2
+    assert store.get_stats().week_cleaned_count == 1

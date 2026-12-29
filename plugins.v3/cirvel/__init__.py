@@ -188,7 +188,6 @@ class Cirvel(_PluginBase):
         )
         self._downloaders = downloader_client or DownloaderClient(
             remove_torrents_fn=lambda **kw: self.chain.remove_torrents(**kw),
-            on_roots_observed=self._store.record_downloader_roots,
         )
         self._notifier = Notifier(
             post_message_fn=lambda **kw: self.post_message(**kw),
@@ -209,12 +208,9 @@ class Cirvel(_PluginBase):
             store=self._store,
             downloaders=self._downloaders,
             delete_sync=self._delete_sync,
-            servers_provider=lambda: self._get_servers()[0],
             roots_provider=self._get_cleanup_roots,
             media_roots_provider=lambda: self._get_directory_roots()[0],
             exclude_words_provider=self._get_exclude_words,
-            schedule_once=self._schedule_once,
-            release_enabled_provider=lambda: self._release.enabled,
             clock=self._clock,
         )
         self._cloud = CloudCleaner(
@@ -233,7 +229,6 @@ class Cirvel(_PluginBase):
             servers_provider=self._get_servers,
             media_roots_provider=lambda: self._get_directory_roots()[0],
             download_roots_provider=self._get_cleanup_roots,
-            exclude_words_provider=self._get_exclude_words,
             schedule_once=self._schedule_once,
             clock=self._clock,
         )
@@ -346,7 +341,7 @@ class Cirvel(_PluginBase):
                         dl_maps.append(nm)
         except Exception:  # noqa: BLE001
             pass
-        return tuple(dict.fromkeys((*m_roots, *d_roots, *dl_maps, *self._store.all_downloader_roots())))
+        return tuple(dict.fromkeys((*m_roots, *d_roots, *dl_maps)))
 
     def _get_exclude_words(self) -> list[str]:
         try:
@@ -674,7 +669,7 @@ class Cirvel(_PluginBase):
             fut = asyncio.get_running_loop().run_in_executor(None, lambda: self._get_servers(force_refresh=True))
             fut.add_done_callback(lambda f: None if f.cancelled() else f.exception())
             await asyncio.wait({fut}, timeout=_STATUS_REFRESH_TIMEOUT)
-            servers, _ = self._get_servers(force_refresh=False)
+            servers = self._get_cached_servers()
             matched = next((s for s in servers if suid and s.server_id == suid), None)
         await asyncio.to_thread(
             self._store.record_contact, suid or None, matched.name if matched else None, force_persist=True

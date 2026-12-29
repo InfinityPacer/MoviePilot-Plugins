@@ -1,8 +1,8 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
-import { c as createEmptyStatusViewModel, C as CirvelStage } from './useCirvelState-Dvwzo-OO.js';
-import { D as DialogHeader } from './DialogHeader-DR81n6sV.js';
-import { S as StatusPanel } from './StatusPanel-CrSihe1r.js';
-import { u as useHostBridge, _ as _export_sfc } from './layout-Cd7WCD32.js';
+import { c as createEmptyStatusViewModel, C as CirvelStage } from './useCirvelState-BUYnP-tL.js';
+import { D as DialogHeader } from './DialogHeader-5AsfP5Jj.js';
+import { S as StatusPanel } from './StatusPanel-Cfq5Ee26.js';
+import { u as useHostBridge, _ as _export_sfc } from './layout-CQin94hf.js';
 
 const {defineComponent:_defineComponent} = await importShared('vue');
 
@@ -29,9 +29,8 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
     const bridge = useHostBridge(props);
     const panelRef = ref(null);
     const miniSnapshot = computed(() => panelRef.value?.snapshot ?? createEmptyStatusViewModel());
-    function handleOpenFullPage() {
-      emit("close");
-      void bridge.openAppPage("main");
+    async function handleOpenFullPage() {
+      if (await bridge.openAppPage("main")) emit("close");
     }
     return (_ctx, _cache) => {
       return _openBlock(), _createElementBlock("section", _hoisted_1, [
@@ -84,6 +83,6 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
   }
 });
 
-const Page = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-2cf71050"]]);
+const Page = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-1acb5a32"]]);
 
 export { Page as default };

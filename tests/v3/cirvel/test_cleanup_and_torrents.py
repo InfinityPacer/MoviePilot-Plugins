@@ -20,7 +20,7 @@ from starlette.requests import Request
 from app.plugins.cirvel.cleanup import LocalCleanup
 from app.plugins.cirvel.cloud import CloudStorage
 from app.plugins.cirvel.delete_sync import DeleteSync
-from app.plugins.cirvel.history import delete_local_transfer_record, delete_transfer_record, fetch_transfer_by_id
+from app.plugins.cirvel.history import delete_transfer_record, fetch_transfer_by_id
 from app.plugins.cirvel.schemas import IntegrationEvent, IntegrationEventItem, IntegrationEventPart
 from app.plugins.cirvel.store import StateStore
 from app.plugins.cirvel.torrents import DownloaderClient
@@ -49,7 +49,6 @@ def _make_cleanup(
     dl = DownloaderClient(
         helper_factory=lambda: dl_helper,
         remove_torrents_fn=remove_torrents_fn,
-        on_roots_observed=store.record_downloader_roots,
     )
     api, _ = make_test_plex_api(lambda *a: (200, {}))
     ds = DeleteSync(
@@ -59,11 +58,10 @@ def _make_cleanup(
     )
     mgr = LocalCleanup(
         store=store, downloaders=dl, delete_sync=ds,
-        servers_provider=lambda: (),
         roots_provider=lambda: (str(tmp_path / "downloads"), str(tmp_path / "media")),
         media_roots_provider=lambda: (str(tmp_path / "media"),),
         exclude_words_provider=lambda: (),
-        schedule_once=lambda *a: True, clock=clock,
+        clock=clock,
     )
     mgr.configure(enabled=True, protected_tags=["H&R"])
     return mgr, store, data
@@ -133,7 +131,7 @@ def test_remove_torrent_via_chain_before_unlink_and_local_history_only(tmp_path:
     assert not dl_dir.exists()
     assert fetch_transfer_by_id(local_hid) is None
     assert fetch_transfer_by_id(cloud_hid) is not None
-    assert delete_local_transfer_record(cloud_hid) is False
+    assert delete_transfer_record(cloud_hid) is False
     assert delete_transfer_record(cloud_hid, allow_cloud=False) is False
     assert fetch_transfer_by_id(cloud_hid) is not None
     assert spy_send_event.call_count == 0
@@ -404,18 +402,20 @@ def test_plex_delete_strm_mixed_keeps_local_and_separates_record_vs_source_permi
         downloader="QB1", download_hash="sepcld1",
     )
 
-    # 3. 同次删除本地与 STRM（本地 dest 已删）
-    both_loc_src = dl_root / "both_loc" / "BothDel.mkv"
-    both_loc_src.write_bytes(b"B" * 2048)
-    both_cld_src = dl_root / "both_cld" / "BothDel.mkv"
-    both_cld_src.write_bytes(b"B" * 2048)
-    (media_root / "BothDel (2021)" / "keep.txt").write_text("alive", encoding="utf-8")
+    # 3. 同次删除本地与 STRM（P-BE4：网盘记录的 src 指向已被 Plex 删掉的本地媒体文件且所在目录为空，
+    #    STRM 子任务设 can_clean_source=False，仅清网盘整理记录，不重复进本地清源触发 unreadable 误报）
+    solo_media_root = tmp_path / "solo_media"
+    both_media_dir = solo_media_root / "BothDel (2021)"
+    both_media_dir.mkdir(parents=True)
+    both_media_dest = both_media_dir / "BothDel.mkv"
+    both_src = dl_root / "both_loc" / "BothDel.mkv"
+    both_src.write_bytes(b"B" * 2048)
     hid_both_loc = insert_transfer_row(
-        src=str(both_loc_src), dest=str(media_root / "BothDel (2021)" / "BothDel.mkv"), dest_storage="local",
+        src=str(both_src), dest=str(both_media_dest), dest_storage="local",
         title="BothDel", year="2021", media_source="themoviedb", media_id="62003", dest_fileitem={"size": 2048},
     )
     hid_both_cld = insert_transfer_row(
-        src=str(both_cld_src), dest="/cloud/BothDel (2021)/BothDel.mkv", dest_storage="115",
+        src=str(both_media_dest), dest="/cloud/BothDel (2021)/BothDel.mkv", dest_storage="115",
         title="BothDel", year="2021", media_source="themoviedb", media_id="62003", dest_fileitem={"size": 2048},
     )
 
@@ -479,12 +479,12 @@ def test_plex_delete_strm_mixed_keeps_local_and_separates_record_vs_source_permi
     assert sep_media.exists() and sep_src.exists()
     assert qb.removed_hashes == []
 
-    # 执行场景 3：混合同时删本地和 STRM
+    # 执行场景 3：混合同时删本地和 STRM（P-BE4：STRM 子任务仅清网盘记录，不因空目录触发 disk_offline）
     ev_both = IntegrationEvent(
         event_id="ev-both-del", type="media.deleted", time=int(clock.now),
         item=IntegrationEventItem(type="movie", title="BothDel", year=2021, guids=["tmdb://62003"]),
         deleted_parts=[
-            IntegrationEventPart(path=str(media_root / "BothDel (2021)" / "BothDel.mkv"), kind="local", size=2048),
+            IntegrationEventPart(path=str(both_media_dest), kind="local", size=2048),
             IntegrationEventPart(path="/media/strm/BothDel (2021)/BothDel.strm", kind="strm", size=2048),
         ],
         remaining_parts=[],
@@ -494,11 +494,14 @@ def test_plex_delete_strm_mixed_keeps_local_and_separates_record_vs_source_permi
     assert jobs_both[0].payload["part_kind"] == "local" and jobs_both[0].payload["paired_deleted_local"] is False
     assert jobs_both[1].payload["part_kind"] == "strm" and jobs_both[1].payload["has_remaining_local"] is False
     assert jobs_both[1].payload["paired_deleted_local"] is True
+    mgr._roots_provider = lambda: (str(dl_root), str(media_root), str(solo_media_root))
     store.put_jobs(jobs_both)
     mgr.process_due_jobs()
     assert fetch_transfer_by_id(hid_both_loc) is None
     assert fetch_transfer_by_id(hid_both_cld) is None
-    assert not both_loc_src.exists() and not both_cld_src.exists()
+    assert not both_src.exists()
+    assert store.list_jobs(kinds=frozenset({"plex_delete"})) == []
+    assert not any(a.category == "disk_offline" for a in mgr.get_status().attention_items)
 
     # 混合同时删本地和外部 STRM（无对应网盘记录）时，STRM 任务静默结束，不写入误报未匹配说明
     ext_dir = media_root / "ExtStrm (2021)"
@@ -804,8 +807,8 @@ def test_single_episode_unwanted_holds_lock_and_rtorrent_retains_source(tmp_path
     assert ep1_rt.exists()
 
 
-def test_offline_cross_seed_deferred_and_different_dir_hardlink_cleanup(tmp_path: Path) -> None:
-    """无关辅种下载器离线时不阻塞在线清理，上线后按 (dev, ino) 核对并清理异目录硬链接辅种。"""
+def test_offline_downloader_pauses_whole_job_and_cleans_hardlink_on_recovery(tmp_path: Path) -> None:
+    """方案 A：任意已启用下载器离线时，需动源文件的任务整件暂停等待（写明离线名），恢复后一次清净双下载器与硬链接。"""
     dir_online = tmp_path / "downloads" / "dl1" / "Dune"
     dir_offline = tmp_path / "downloads" / "dl2_other" / "Dune_XSeed"
     media_dir = tmp_path / "media" / "Dune (2021)"
@@ -818,11 +821,20 @@ def test_offline_cross_seed_deferred_and_different_dir_hardlink_cleanup(tmp_path
     (media_dir / "keep.strm").write_text("http://example/dune", encoding="utf-8")
 
     st = os.lstat(src_online)
-    insert_transfer_row(
+    hid_local = insert_transfer_row(
         src=str(src_online), dest=str(media_dir / "Dune.mkv"), dest_storage="local", title="Dune", year="2021",
         media_source="themoviedb", media_id="438631",
         src_fileitem={"size": st.st_size, "fileid": f"{st.st_dev}:{st.st_ino}"},
         downloader="DL_Online", download_hash="on11",
+    )
+    # 另建一条保留本地版的混合 STRM 网盘记录：不触碰下载器，离线时照常清理记录
+    kept_media = tmp_path / "media" / "RecordOnly (2021)" / "RecordOnly.mkv"
+    kept_media.parent.mkdir(parents=True)
+    kept_media.write_bytes(b"R" * 1024)
+    hid_cloud_only = insert_transfer_row(
+        src=str(tmp_path / "downloads" / "rec_only.mkv"), dest="/cloud/RecordOnly (2021)/RecordOnly.mkv",
+        dest_storage="115", title="RecordOnly", year="2021", media_source="themoviedb", media_id="438632",
+        dest_fileitem={"size": 1024},
     )
 
     dl_on = FakeDownloaderClient(
@@ -843,30 +855,40 @@ def test_offline_cross_seed_deferred_and_different_dir_hardlink_cleanup(tmp_path
 
     clock = FakeClock()
     mgr, store, _ = _make_cleanup(tmp_path, dl_helper=helper, remove_torrents_fn=_remove, clock=clock)
-    store.record_downloader_roots("DL_Offline", [str(tmp_path / "downloads" / "dl2_other")])
 
     ev = IntegrationEvent(
         event_id="ev-dune", type="media.deleted", time=int(clock.now),
         item=IntegrationEventItem(type="movie", title="Dune", year=2021, guids=["tmdb://438631"]),
         deleted_parts=[IntegrationEventPart(path=str(media_dir / "Dune.mkv"), kind="local", size=3072)],
     )
-    for j in mgr.build_plex_delete_jobs("id:s1", ev):
-        store.put_job(j)
+    ev_rec_only = IntegrationEvent(
+        event_id="ev-rec-only", type="media.deleted", time=int(clock.now),
+        item=IntegrationEventItem(type="movie", title="RecordOnly", year=2021, guids=["tmdb://438632"]),
+        deleted_parts=[IntegrationEventPart(path="/strm/RecordOnly (2021)/RecordOnly.strm", kind="strm", size=1024)],
+        remaining_parts=[IntegrationEventPart(path=str(kept_media), kind="local", size=1024)],
+    )
+    store.put_jobs([*mgr.build_plex_delete_jobs("id:s1", ev), *mgr.build_plex_delete_jobs("id:s1", ev_rec_only)])
 
+    # DL_Offline 离线：不动下载源的 RecordOnly 立即清完记录；需删源的 Dune 整件暂停等待
     mgr.process_due_jobs()
-    assert not src_online.exists()
-    assert dl_on.removed_hashes == [("on11", False)]
-    assert src_offline_hl.exists()
-    xseed_jobs = store.list_jobs(kinds=frozenset({"deferred_cross_seed"}))
-    assert len(xseed_jobs) == 1
-    assert xseed_jobs[0].payload["offline_downloaders"] == ["DL_Offline"]
+    assert fetch_transfer_by_id(hid_cloud_only) is None
+    assert src_online.exists() and src_offline_hl.exists()
+    assert dl_on.removed_hashes == [] and dl_off.removed_hashes == []
+    assert fetch_transfer_by_id(hid_local) is not None
+    pending = store.list_jobs(kinds=frozenset({"plex_delete"}))
+    assert len(pending) == 1
+    assert pending[0].category == "downloader_offline"
+    assert "DL_Offline" in (pending[0].last_reason or "")
 
+    # DL_Offline 恢复上线后 -> 一次清完两个下载器的主/辅种、双处硬链接与整理记录
     dl_off.online = True
     clock.advance(601.0)
     mgr.process_due_jobs()
+    assert dl_on.removed_hashes == [("on11", False)]
     assert dl_off.removed_hashes == [("off22", False)]
-    assert not src_offline_hl.exists()
-    assert store.list_jobs(kinds=frozenset({"deferred_cross_seed"})) == []
+    assert not src_online.exists() and not src_offline_hl.exists()
+    assert fetch_transfer_by_id(hid_local) is None
+    assert store.list_jobs(kinds=frozenset({"plex_delete"})) == []
 
 
 def test_history_source_cleanup_hr_blocked_paths_and_rule4_transitive_protection(tmp_path: Path) -> None:
@@ -1077,19 +1099,20 @@ def test_protected_tag_defers_and_never_connected_offline_downloader_prompts(tmp
     for j in mgr.build_plex_delete_jobs("id:s1", ev):
         store.put_job(j)
 
+    # 1. NeverDL 离线 -> 方案 A 整件暂停并提示离线下载器名称
+    mgr.process_due_jobs()
+    assert src.exists()
+    assert any(a.category == "downloader_offline" and "NeverDL" in a.reason for a in mgr.get_status().attention_items)
+
+    # 2. NeverDL 恢复上线后，命中保护标签 H&R -> 暂缓并提示 protected_tag
+    dl_never.online = True
+    clock.advance(601.0)
     mgr.process_due_jobs()
     assert src.exists()
     assert any(a.category == "protected_tag" for a in mgr.get_status().attention_items)
 
-    # 去掉保护标签后，因 NeverDL 从未连上记录目录根 -> 暂缓删源并明确提示「从未连接成功」
+    # 3. 摘掉保护标签后放行清理
     qb.torrents[0]["tags"] = ""
-    clock.advance(601.0)
-    mgr.process_due_jobs()
-    assert src.exists(), "存在从未连接记录根目录的离线下载器时应暂缓删源"
-    assert any("从未连接成功" in a.reason for a in mgr.get_status().attention_items)
-
-    # 当 NeverDL 记录了无关根目录（或上线）后 -> 在线侧立刻放行清理并挂延迟辅种待办
-    store.record_downloader_roots("NeverDL", [str(tmp_path / "other_unrelated_disk")])
     clock.advance(601.0)
     mgr.process_due_jobs()
     assert not src.exists()
@@ -1141,8 +1164,6 @@ def test_plex_delete_offline_shared_root_defers_subtitle_history_and_301_ep_long
     helper = FakeDownloaderHelper({"QB1": ("qbittorrent", qb_on, True), "QB_Off": ("qbittorrent", qb_off, True)})
     clock = FakeClock()
     mgr, store, _ = _make_cleanup(tmp_path, dl_helper=helper, remove_torrents_fn=lambda **kw: qb_on.delete_torrents(delete_file=kw["delete_file"], ids=kw["hashs"]), clock=clock)
-    # QB_Off 曾记录共用同一目录根 shared_root
-    store.record_downloader_roots("QB_Off", [str(shared_root)])
 
     ev = IntegrationEvent(
         event_id="ev-shared", type="media.deleted", time=int(clock.now),
@@ -1200,12 +1221,13 @@ def test_plex_delete_offline_shared_root_defers_subtitle_history_and_301_ep_long
     assert fetch_transfer_by_id(hid_ep1) is None
 
 
-def test_history_source_and_deferred_xseed_offline_root_protection(tmp_path: Path) -> None:
+def test_history_source_offline_persists_anchor_and_preserves_partial_hr_cleanup_when_online(tmp_path: Path) -> None:
     """
-    Carbon §3 P0 回归：
-    1. _run_history_source 对 safe_vfiles 检查 offline_root_conflicts，离线下载器共用目录根或从未连上时不误删；
-    2. _run_deferred_xseed 部分离线（online 且 still_off 非空）时将落在 still_off 根目录内（或从未连上）的路径
-       纳入 blocked_paths，保护仍离线下载器的 H&R 文件，全部恢复后再完成收尾。
+    方案 A + 铁律 3 ① 回归：
+    1. history_source_cleanup 遇任一下载器离线时，先从在线下载器或 _dd_snaps 提取 anchor 落盘进 job.payload，
+       再整件暂停在 pending_jobs（category=downloader_offline）；
+    2. 即使数小时后重启（_dd_snaps 清空），离线下载器恢复上线后仍能凭持久化 anchor 认出跨盘辅种；
+       其中带 H&R 保护标签的辅种及共享路径保持不动，其余未受保护的在线辅种照常清理。
     """
     dl_root = tmp_path / "downloads"
     dir_orig = dl_root / "orig" / "Arrival"
@@ -1250,7 +1272,6 @@ def test_history_source_and_deferred_xseed_offline_root_protection(tmp_path: Pat
 
     clock = FakeClock()
     mgr, store, _ = _make_cleanup(tmp_path, dl_helper=helper, remove_torrents_fn=_remove, clock=clock)
-    store.record_downloader_roots("QB_Off", [str(dl_root / "shared_off")])
 
     mgr.record_download_deleted({
         "hash": "orig_arr_hash",
@@ -1263,104 +1284,33 @@ def test_history_source_and_deferred_xseed_offline_root_protection(tmp_path: Pat
     })
     assert job is not None
 
-    # 1. QB_Off 离线且共用 shared_off 根目录 -> shared_file 绝不删，arr_shared 暂缓，独立 free_file 可安全清
+    # 1. QB_Off 离线 -> 整件暂停，不动任何文件/种子，同时已将主种 anchor 持久化进待办载荷
     mgr.process_due_jobs()
-    assert shared_file.exists(), "_run_history_source 必须保护落在离线下载器目录根内的 safe_vfiles"
+    assert shared_file.exists() and free_file.exists()
+    assert qb_on.removed_hashes == [] and qb_off.removed_hashes == []
+    paused = store.get_job(job.job_id)
+    assert paused is not None and paused.category == "downloader_offline"
+    assert "QB_Off" in (paused.last_reason or "")
+    assert paused.payload.get("anchor") == ["Arrival.2016", 4096, "Arrival/Arrival.mkv"]
+
+    # 2. 清空内存 _dd_snaps 模拟重启，QB_Off 恢复上线 -> 凭持久化 anchor 认出辅种：
+    #    带 H&R 的 arr_off_hr 与共享路径 arr_shared 保留，独立未受保护的 arr_free 照常清理（铁律 3 ①）
+    mgr._dd_snaps.clear()
+    qb_off.online = True
+    clock.advance(601.0)
+    mgr.process_due_jobs()
+    assert shared_file.exists(), "共享路径上的 H&R 辅种文件必须保留"
     assert ("arr_shared", False) not in qb_on.removed_hashes
+    assert ("arr_off_hr", False) not in qb_off.removed_hashes
     assert not free_file.exists() and ("arr_free", False) in qb_on.removed_hashes
-    assert store.get_job(job.job_id) is not None
+    held = store.get_job(job.job_id)
+    assert held is not None and held.category == "protected_tag"
 
-    # 2. _run_deferred_xseed 部分离线场景：DL_A 恢复上线（与仍离线的 DL_B 共用 shared_off），DL_C 从未记录根目录
-    dir_part = dl_root / "part_shared" / "PartFilm"
-    dir_part.mkdir(parents=True)
-    part_file = dir_part / "PartFilm.mkv"
-    part_file.write_bytes(b"P" * 4096)
-    st_p = os.lstat(part_file)
-
-    dl_a = FakeDownloaderClient(
-        torrents=[{"hash": "pa1", "name": "PartFilm", "size": 4096, "save_path": str(dl_root / "part_shared"), "content_path": str(dir_part), "completion_on": 1700000000, "amount_left": 0, "state": "uploading", "tags": ""}],
-        files_by_hash={"pa1": [{"id": 0, "name": "PartFilm/PartFilm.mkv", "size": 4096, "priority": 1}]},
-        online=True,
-    )
-    dl_b = FakeDownloaderClient(
-        torrents=[{"hash": "pb1", "name": "PartFilm.HR", "size": 4096, "save_path": str(dl_root / "part_shared"), "content_path": str(dir_part), "completion_on": 1700000000, "amount_left": 0, "state": "uploading", "tags": "H&R"}],
-        files_by_hash={"pb1": [{"id": 0, "name": "PartFilm/PartFilm.mkv", "size": 4096, "priority": 1}]},
-        online=False,
-    )
-    helper2 = FakeDownloaderHelper({
-        "DL_A": ("qbittorrent", dl_a, True),
-        "DL_B": ("qbittorrent", dl_b, True),
-    })
-
-    def _remove2(*, hashs: str, delete_file: bool, downloader: str) -> bool:
-        cli = dl_a if downloader == "DL_A" else dl_b
-        return cli.delete_torrents(delete_file=delete_file, ids=hashs)
-
-    mgr2, store2, _ = _make_cleanup(tmp_path, dl_helper=helper2, remove_torrents_fn=_remove2, clock=clock)
-    store2.record_downloader_roots("DL_B", [str(dl_root / "part_shared")])
-    from app.plugins.cirvel.schemas import PendingJob
-
-    parent = PendingJob(job_id="p_part", kind="plex_delete", title="PartFilm", created_at=clock.now)
-    mgr2.enqueue_deferred_cross_seed(
-        parent=parent,
-        offline_dls=["DL_A", "DL_B"],
-        src_path=str(part_file),
-        stat_info=(st_p.st_dev, st_p.st_ino, st_p.st_size),
-        anchor=("PartFilm", 4096, "PartFilm/PartFilm.mkv"),
-        h_hash="pa1",
-    )
+    # 3. 摘掉 H&R 后最终收尾完成
+    qb_off.torrents[0]["tags"] = ""
     clock.advance(601.0)
-    mgr2.process_due_jobs()
-    # DL_A 已移种，但 part_file 落在仍离线的 DL_B 目录根内 -> 纳入 blocked_paths，文件完好保住 DL_B 的 H&R！
-    assert ("pa1", False) in dl_a.removed_hashes
-    assert part_file.exists(), "部分离线时落在 still_off 根目录内的文件绝不可提前删除"
-    xjob = store2.get_job("xseed:p_part")
-    assert xjob is not None and xjob.payload["offline_downloaders"] == ["DL_B"]
-
-    # DL_B 上线且去掉 H&R 后 -> 彻底移除 DL_B 种子与 part_file
-    dl_b.online = True
-    dl_b.torrents[0]["tags"] = ""
-    clock.advance(601.0)
-    mgr2.process_due_jobs()
-    assert ("pb1", False) in dl_b.removed_hashes
-    assert not part_file.exists()
-    assert store2.get_job("xseed:p_part") is None
-
-    # 3. still_off 含从未记录目录根的下载器 -> 同样暂缓删源
-    dir_nv = dl_root / "never_seen_case" / "NVFilm"
-    dir_nv.mkdir(parents=True)
-    nv_file = dir_nv / "NVFilm.mkv"
-    nv_file.write_bytes(b"N" * 4096)
-    st_nv = os.lstat(nv_file)
-    dl_on3 = FakeDownloaderClient(
-        torrents=[{"hash": "nv1", "name": "NVFilm", "size": 4096, "save_path": str(dl_root / "never_seen_case"), "content_path": str(dir_nv), "completion_on": 1700000000, "amount_left": 0, "state": "uploading", "tags": ""}],
-        files_by_hash={"nv1": [{"id": 0, "name": "NVFilm/NVFilm.mkv", "size": 4096, "priority": 1}]},
-        online=True,
-    )
-    dl_nv_off = FakeDownloaderClient(torrents=[], files_by_hash={}, online=False)
-    helper3 = FakeDownloaderHelper({
-        "DL_On3": ("qbittorrent", dl_on3, True),
-        "DL_Never": ("qbittorrent", dl_nv_off, True),
-    })
-    mgr3, store3, _ = _make_cleanup(
-        tmp_path, dl_helper=helper3,
-        remove_torrents_fn=lambda **kw: dl_on3.delete_torrents(delete_file=kw["delete_file"], ids=kw["hashs"]),
-        clock=clock,
-    )
-    mgr3.enqueue_deferred_cross_seed(
-        parent=PendingJob(job_id="p_nv", kind="plex_delete", title="NVFilm", created_at=clock.now),
-        offline_dls=["DL_On3", "DL_Never"],
-        src_path=str(nv_file),
-        stat_info=(st_nv.st_dev, st_nv.st_ino, st_nv.st_size),
-        anchor=("NVFilm", 4096, "NVFilm/NVFilm.mkv"),
-        h_hash="nv1",
-    )
-    clock.advance(601.0)
-    mgr3.process_due_jobs()
-    assert nv_file.exists(), "still_off 含从未记录目录根的离线下载器时必须暂缓删源"
-    # DL_Never 恢复上线且没有该种子 -> 之前暂缓的 deferred_paths 最终安全清理不泄漏
-    dl_nv_off.online = True
-    clock.advance(601.0)
-    mgr3.process_due_jobs()
-    assert not nv_file.exists()
-    assert store3.get_job("xseed:p_nv") is None
+    mgr.process_due_jobs()
+    assert not shared_file.exists()
+    assert ("arr_shared", False) in qb_on.removed_hashes
+    assert ("arr_off_hr", False) in qb_off.removed_hashes
+    assert store.get_job(job.job_id) is None

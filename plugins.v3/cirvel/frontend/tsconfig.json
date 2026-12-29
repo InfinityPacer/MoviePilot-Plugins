@@ -15,6 +15,9 @@
     "baseUrl": ".",
     "paths": {
       "@/*": ["src/*"],
+      "@tests/*": ["../../../tests/v3/cirvel/frontend/*"],
+      "@vue/test-utils": ["node_modules/@vue/test-utils"],
+      "vitest": ["node_modules/vitest"],
       "vue": ["node_modules/vue"],
       "vuetify": ["node_modules/vuetify"],
       "vuetify/components": ["node_modules/vuetify/lib/components/index.d.mts"],
@@ -22,5 +25,11 @@
     },
     "types": ["node", "vite/client"]
   },
-  "include": ["src/**/*.ts", "src/**/*.d.ts", "src/**/*.vue", "test/**/*.ts", "vite.config.ts"]
+  "include": [
+    "src/**/*.ts",
+    "src/**/*.d.ts",
+    "src/**/*.vue",
+    "../../../tests/v3/cirvel/frontend/**/*.ts",
+    "vite.config.ts"
+  ]
 }

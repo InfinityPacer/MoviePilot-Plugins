@@ -161,13 +161,7 @@ function mapCleanupActivity(act: RecentCleanupActivity, nowMs: number, useCache:
     })),
     ...act.kept_notes
       .map(n => n.trim())
-      .filter(
-        n =>
-          n &&
-          (act.kept_torrents.length > 0 ||
-            (!summary.includes(n) &&
-              !(act.kind === 'release_local' && n.includes('保持原样') && summary.includes('播放记录')))),
-      )
+      .filter(n => n && (act.kept_torrents.length > 0 || !summary.includes(n)))
       .map(label => ({ kind: 'kept' as const, label })),
   ]
 

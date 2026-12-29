@@ -27,9 +27,8 @@ const bridge = useHostBridge(props)
 const panelRef = ref<InstanceType<typeof StatusPanel> | null>(null)
 const miniSnapshot = computed(() => panelRef.value?.snapshot ?? createEmptyStatusViewModel())
 
-function handleOpenFullPage() {
-  emit('close')
-  void bridge.openAppPage('main')
+async function handleOpenFullPage() {
+  if (await bridge.openAppPage('main')) emit('close')
 }
 </script>
 

@@ -22,7 +22,6 @@ MediaTypeKind = Literal["movie", "tv"]
 PendingJobKind = Literal[
     "plex_delete",
     "history_source_cleanup",
-    "deferred_cross_seed",
     "cloud_delete",
     "cloud_strm_remove",
     "keep_strm_finish",
@@ -173,6 +172,7 @@ class RecentCleanupActivity(BaseModel):
     removed_dirs: list[str] = Field(default_factory=list)
     deleted_history_count: int = Field(default=0, ge=0)
     deleted_history_ids: list[int] = Field(default_factory=list)
+    removed_plex_versions: int = Field(default=0, ge=0)
     freed_bytes: int = Field(default=0, ge=0)
     completed_at: float
 

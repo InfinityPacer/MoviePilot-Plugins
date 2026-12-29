@@ -57,7 +57,12 @@ const { hasHostHeaderTab, syncHeaderTab } = useHostDynamicHeaderTab({
       icon: 'mdi-book-open-page-variant-outline',
       variant: 'text',
       action: () =>
-        typeof window !== 'undefined' && window.open('https://cirvel.tidewren.com', '_blank', 'noopener,noreferrer'),
+        typeof window !== 'undefined' &&
+        window.open(
+          'https://cirvel.tidewren.com/guide/integrations/#integrations-moviepilot',
+          '_blank',
+          'noopener,noreferrer',
+        ),
     },
   ],
   onSelectTab: next => switchTab(next as AppTab),
@@ -133,7 +138,7 @@ onMounted(() => void loadPluginConfig())
         </VBtn>
         <VBtn
           color="default"
-          href="https://cirvel.tidewren.com"
+          href="https://cirvel.tidewren.com/guide/integrations/#integrations-moviepilot"
           rel="noopener noreferrer"
           size="small"
           target="_blank"
@@ -225,13 +230,13 @@ onMounted(() => void loadPluginConfig())
 @media (width <= 960px) {
   .cv-app-page__full,
   .cv-app-page__settings {
-    padding-block-end: 6.5rem;
+    padding-block-end: calc(6.5rem + env(safe-area-inset-bottom, 0px));
   }
 }
 @media (width <= 600px) {
   .cv-app-page__full,
   .cv-app-page__settings {
-    padding: 0.125rem 0.125rem 6.5rem;
+    padding: 0.125rem 0.125rem calc(6.5rem + env(safe-area-inset-bottom, 0px));
   }
   .cv-app-lower {
     padding-block-start: 1.25rem;

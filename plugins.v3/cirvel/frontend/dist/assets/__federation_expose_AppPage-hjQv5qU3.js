@@ -1,8 +1,8 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
-import { S as SettingsPanel, C as CirvelSaveBar } from './SettingsPanel-qxw6flDl.js';
-import { c as createEmptyStatusViewModel, C as CirvelStage } from './useCirvelState-Dvwzo-OO.js';
-import { S as StatusPanel } from './StatusPanel-CrSihe1r.js';
-import { u as useHostBridge, c as createCirvelApi, _ as _export_sfc } from './layout-Cd7WCD32.js';
+import { S as SettingsPanel, C as CirvelSaveBar } from './SettingsPanel-C5pg6pMx.js';
+import { c as createEmptyStatusViewModel, C as CirvelStage } from './useCirvelState-BUYnP-tL.js';
+import { S as StatusPanel } from './StatusPanel-Cfq5Ee26.js';
+import { u as useHostBridge, c as createCirvelApi, _ as _export_sfc } from './layout-CQin94hf.js';
 
 const {inject,onActivated,onBeforeMount,onDeactivated,onUnmounted,watch} = await importShared('vue');
 
@@ -110,7 +110,11 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
           title: "Cirvel 教程",
           icon: "mdi-book-open-page-variant-outline",
           variant: "text",
-          action: () => typeof window !== "undefined" && window.open("https://cirvel.tidewren.com", "_blank", "noopener,noreferrer")
+          action: () => typeof window !== "undefined" && window.open(
+            "https://cirvel.tidewren.com/guide/integrations/#integrations-moviepilot",
+            "_blank",
+            "noopener,noreferrer"
+          )
         }
       ],
       onSelectTab: (next) => switchTab(next)
@@ -208,7 +212,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
             }, 8, ["loading"])) : _createCommentVNode("", true),
             _createVNode(_component_VBtn, {
               color: "default",
-              href: "https://cirvel.tidewren.com",
+              href: "https://cirvel.tidewren.com/guide/integrations/#integrations-moviepilot",
               rel: "noopener noreferrer",
               size: "small",
               target: "_blank",
@@ -289,6 +293,6 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
   }
 });
 
-const AppPage = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-5f070349"]]);
+const AppPage = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-49ab46e5"]]);
 
 export { AppPage as default };

@@ -143,9 +143,31 @@ def test_three_tier_image_fallback_deferred_cleanup_and_non_duplicate_labels(tmp
         {"Extra": {"art_path": "/library/metadata/1/art/100", "card": {"kind": "deleted", "title": "Home Video 2", "rows": [], "quotes": []}}},
         endpoint=ep,
     )
-    remaining = list(tmp_path.glob("cirvel-notify-*.jpg"))
+    remaining = [p for p in tmp_path.glob("cirvel-notify-*") if p.suffix in {".jpg", ".png"}]
     assert len(remaining) == 32
     assert Path(str(sent[-1]["image"])).exists()
+
+    # 回归 P-BE5：PNG 魔数写 .png、HTML 畸形头拒写、清理覆盖 .jpg 与 .png
+    notifier3.deliver_card(
+        "media.deleted",
+        {"Extra": {"card": {"kind": "deleted", "title": "PNG Art", "rows": [], "quotes": []}}},
+        thumb_bytes=b"\x89PNG\r\n\x1a\nFAKEPNG",
+    )
+    png_path = Path(str(sent[-1]["image"]))
+    assert sent[-1]["native_image"] is True and png_path.suffix == ".png" and png_path.exists()
+
+    notifier3.deliver_card(
+        "media.deleted",
+        {"Extra": {"card": {"kind": "deleted", "title": "Bad HTML", "rows": [], "quotes": []}}},
+        thumb_bytes=b"<html><body>502 Bad Gateway</body></html>",
+    )
+    assert sent[-1]["native_image"] is False and sent[-1]["image"] is None
+
+    old_png = tmp_path / "cirvel-notify-old24h.png"
+    old_png.write_bytes(b"\x89PNG\r\n\x1a\nOLD")
+    os.utime(old_png, (old_ts, old_ts))
+    assert notifier3.cleanup_temp_images() >= 1
+    assert not old_png.exists() and png_path.exists()
 
 
 def test_obtain_image_from_guids_uses_media_type_not_card_action(tmp_path: Path) -> None:
@@ -295,6 +317,76 @@ def test_transfer_refresh_point_verify_no_full_scan(tmp_path: Path) -> None:
     clock.advance(301.0)
     tr.process_due_verifies()
     assert tr.get_status().attention_items == []
+
+
+def test_transfer_refresh_timer_always_picks_earliest_deadline(tmp_path: Path) -> None:
+    """回归 P-BE2：enqueue_target / process_due_refreshes / process_due_verifies 调度一律取全队列最早到期剩余秒数。"""
+    dir_a = tmp_path / "movies" / "Alpha (2020)"
+    dir_b = tmp_path / "movies" / "Beta (2021)"
+    dir_a.mkdir(parents=True)
+    dir_b.mkdir(parents=True)
+    vid_a = dir_a / "Alpha.mkv"
+    vid_b = dir_b / "Beta.mkv"
+    vid_a.write_bytes(b"A" * 512)
+    vid_b.write_bytes(b"B" * 512)
+
+    clock = FakeClock(1000.0)
+    sched_calls: list[tuple[str, float]] = []
+    scanning = [True]
+
+    def handler(method: str, host: str, path: str, headers: dict, query: dict, body: Any):
+        if path == "/library/sections/1/refresh":
+            return 200, {}
+        if path == "/library/sections":
+            return 200, {"MediaContainer": {"Directory": [{"key": "1", "refreshing": scanning[0]}]}}
+        if path == "/activities":
+            return 200, {"MediaContainer": {"Activity": []}}
+        return 200, {"MediaContainer": {"totalSize": 0, "Metadata": []}}
+
+    api, _ = make_test_plex_api(handler, include_headers=True, ms_oper_factory=lambda: SimpleNamespace(exists=lambda **kw: None))
+    data: dict[str, Any] = {}
+    store = StateStore(get_data=data.get, save_data=data.__setitem__, clock=clock)
+    srv = PlexServerStatus(
+        name="MainPlex",
+        host="http://plex:32400",
+        server_id="s1",
+        libraries=[PlexLibraryInfo(id="1", title="Movies", type="movie", locations=[str(tmp_path / "movies")])],
+        libraries_synced_at=1.0,
+    )
+    ep = PlexServerEndpoint("MainPlex", "http://plex:32400", "TOK")
+    tr = TransferRefresh(
+        plex_api=api,
+        store=store,
+        servers_provider=lambda: ([srv], {"MainPlex": ep}),
+        roots_provider=lambda: (str(tmp_path / "movies"),),
+        schedule_once=lambda jid, _fn, _n, delay: sched_calls.append((jid, delay)) or True,
+        clock=clock,
+        debounce_seconds=5.0,
+        verify_delay_seconds=300.0,
+    )
+
+    t_a = parse_transfer_complete({"transferinfo": {"success": True, "target_item": {"path": str(vid_a), "storage": "local", "type": "file"}}, "mediainfo": {"type": MediaType.MOVIE, "title": "Alpha", "year": 2020}})
+    t_b = parse_transfer_complete({"transferinfo": {"success": True, "target_item": {"path": str(vid_b), "storage": "local", "type": "file"}}, "mediainfo": {"type": MediaType.MOVIE, "title": "Beta", "year": 2021}})
+
+    # 1. t=1000 入队 A（ready_at=1005），t=1004 入队 B（ready_at=1009）-> 必须按最早到期的 A 约 1.0s，绝不用 B 覆盖成 5.0s
+    tr.enqueue_target(t_a)
+    assert sched_calls[-1] == ("transfer_refresh_due", 5.0)
+    clock.advance(4.0)
+    tr.enqueue_target(t_b)
+    assert sched_calls[-1] == ("transfer_refresh_due", 1.0)
+
+    # 2. t=1005 A 刷新进入核对（check_at=1305）；t=1290 B 刷新进入核对（check_at=1590）-> 核对定时器取 15.0s 而非 300.0s
+    clock.advance(1.0)  # t=1005
+    tr.process_due_refreshes()
+    assert sched_calls[-1] == ("transfer_verify_due", 300.0)
+    clock.advance(285.0)  # t=1290
+    tr.process_due_refreshes()
+    assert sched_calls[-1] == ("transfer_verify_due", 15.0)
+
+    # 3. t=1305 A 因 Plex 仍在扫描顺延至 1605，但 B 将在 1590 到期 -> 下次核对延迟取 285.0s（B）而非 300.0s（A）
+    clock.advance(15.0)  # t=1305
+    tr.process_due_verifies()
+    assert sched_calls[-1] == ("transfer_verify_due", 285.0)
 
 
 def test_subscribe_backfill_and_plexmatch_narrow_backfill(tmp_path: Path) -> None:

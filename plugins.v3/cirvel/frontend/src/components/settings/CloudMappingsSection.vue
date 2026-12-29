@@ -166,8 +166,11 @@ async function loadCandidates(force = false) {
 watch(
   () => props.mappings,
   next => {
-    if (cloudMappingsSignature(next) === cloudMappingsSignature(toInputs(rows.value))) return
+    const nextSig = cloudMappingsSignature(next)
+    if (nextSig === cloudMappingsSignature(toInputs(rows.value))) return
     rows.value = next.map(makeRow)
+    previews.value = null
+    checkedSig.value = nextSig === props.baselineSig ? props.baselineSig : ''
     for (const r of rows.value) {
       if (r.plexPrefix) void loadPlexSubdirs(r)
       if (r.storage) void loadCloudDirs(r, r.cloudPrefix || '/')
@@ -334,6 +337,13 @@ const SAMPLE_MSG: Record<string, string> = {
   is_dir: '对应位置是文件夹不是视频，不会自动删。',
 }
 const sampleMsg = (s: CloudMappingPreviewItem) => SAMPLE_MSG[s.status] ?? ensureSentencePeriod(s.message)
+
+function resetPreview() {
+  previews.value = null
+  checkedSig.value = props.baselineSig
+}
+
+defineExpose({ resetPreview })
 </script>
 
 <template>

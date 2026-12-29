@@ -5,10 +5,10 @@
   "type": "module",
   "scripts": {
     "build": "vite build",
-    "format": "prettier --config .prettierrc.json --ignore-path .prettierignore . --write",
-    "format:check": "prettier --config .prettierrc.json --ignore-path .prettierignore . --check",
-    "lint": "eslint --config eslint.config.js eslint.config.js src test vite.config.ts --max-warnings=0",
-    "lint:fix": "eslint --config eslint.config.js eslint.config.js src test vite.config.ts --fix",
+    "format": "prettier --config .prettierrc.json --ignore-path .prettierignore . ../../../tests/v3/cirvel/frontend --write",
+    "format:check": "prettier --config .prettierrc.json --ignore-path .prettierignore . ../../../tests/v3/cirvel/frontend --check",
+    "lint": "cd ../../.. && eslint --config plugins.v3/cirvel/frontend/eslint.config.js plugins.v3/cirvel/frontend/eslint.config.js plugins.v3/cirvel/frontend/src plugins.v3/cirvel/frontend/vite.config.ts tests/v3/cirvel/frontend --max-warnings=0",
+    "lint:fix": "cd ../../.. && eslint --config plugins.v3/cirvel/frontend/eslint.config.js plugins.v3/cirvel/frontend/eslint.config.js plugins.v3/cirvel/frontend/src plugins.v3/cirvel/frontend/vite.config.ts tests/v3/cirvel/frontend --fix",
     "test": "vitest run",
     "test:watch": "vitest",
     "typecheck": "vue-tsc --noEmit"

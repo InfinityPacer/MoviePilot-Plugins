@@ -257,18 +257,13 @@ class TorrentIndex:
         self._by_size = self._by_content = self._save_fb = None
         self._inode_by_dev.clear()
 
-    def check_record_downloader(
-        self, rec_dl: Optional[str], *, block_disabled: bool = False
-    ) -> tuple[Optional[str], list[str]]:
-        if rec_dl:
-            if block_disabled and rec_dl in self.disabled_downloaders:
-                return f"下载器「{rec_dl}」已停用，请重新启用或移除配置后再试", []
-            if rec_dl in self.enabled_configs and rec_dl in self.unavailable_downloaders:
-                return self.unavailable_downloaders[rec_dl], []
-            return None, sorted(d for d in self.unavailable_downloaders if d != rec_dl)
-        if self.enabled_configs and len(self.unavailable_downloaders) == len(self.enabled_configs):
-            return "已启用的下载器当前都连不上，恢复后会自动继续", []
-        return None, sorted(self.unavailable_downloaders)
+    def offline_error(self, rec_dl: Optional[str] = None, *, block_disabled: bool = False) -> Optional[str]:
+        if block_disabled and rec_dl and rec_dl in self.disabled_downloaders:
+            return f"下载器「{rec_dl}」已停用，请重新启用或移除配置后再试"
+        if self.unavailable_downloaders:
+            names = "、".join(sorted(self.unavailable_downloaders))
+            return f"下载器（{names}）当前离线，恢复上线后自动继续"
+        return None
 
     def _ensure_indexes(self) -> None:
         if self._by_size is not None:
@@ -312,15 +307,11 @@ class TorrentIndex:
         self._inode_by_dev[file_dev] = idx
         return idx
 
-    def by_total_size(self, total_size: int, *, downloaders: Optional[frozenset[str]] = None) -> list[TorrentSnapshot]:
+    def by_total_size(self, total_size: int) -> list[TorrentSnapshot]:
         self._ensure_indexes()
-        return [
-            t for t in (self._by_size or {}).get(total_size, ()) if downloaders is None or t.downloader in downloaders
-        ]
+        return list((self._by_size or {}).get(total_size, ()))
 
-    def candidates_for_paths(
-        self, paths: Sequence[str], *, downloaders: Optional[frozenset[str]] = None
-    ) -> list[TorrentSnapshot]:
+    def candidates_for_paths(self, paths: Sequence[str]) -> list[TorrentSnapshot]:
         self._ensure_indexes()
         if not (norm_paths := [p for raw in paths if (p := normalize_posix_path(raw))]):
             return []
@@ -328,7 +319,7 @@ class TorrentIndex:
 
         def add_all(ts: Sequence[TorrentSnapshot]) -> None:
             for t in ts:
-                if (downloaders is None or t.downloader in downloaders) and (k := (t.downloader, t.hash)) not in seen:
+                if (k := (t.downloader, t.hash)) not in seen:
                     seen.add(k)
                     hits.append(t)
 
@@ -351,14 +342,10 @@ class TorrentIndex:
         return hits
 
     def find_hardlink_matches(
-        self, *, file_size: int, file_dev: int, file_ino: int, downloaders: Optional[frozenset[str]] = None
+        self, *, file_size: int, file_dev: int, file_ino: int
     ) -> list[tuple[TorrentSnapshot, TorrentFileEntry]]:
         idx = self._ensure_inode_index(file_dev)
-        return [
-            (t, f)
-            for t, f in idx.get((file_dev, file_ino), ())
-            if t.total_size >= file_size and (downloaders is None or t.downloader in downloaders)
-        ]
+        return [(t, f) for t, f in idx.get((file_dev, file_ino), ()) if t.total_size >= file_size]
 
     def find_torrent(self, downloader: str, torrent_hash: str) -> Optional[TorrentSnapshot]:
         target = torrent_hash.strip().lower()
@@ -437,11 +424,9 @@ class DownloaderClient:
         *,
         helper_factory: Callable[[], DownloaderHelper] = DownloaderHelper,
         remove_torrents_fn: Optional[Callable[..., bool]] = None,
-        on_roots_observed: Optional[Callable[[str, Sequence[str]], None]] = None,
     ) -> None:
         self._helper_factory = helper_factory
         self._remove_torrents_fn = remove_torrents_fn
-        self._on_roots_observed = on_roots_observed
 
     def _require_active(self, name: str, svc: Optional[ServiceInfo]) -> ServiceInfo:
         if svc is None or svc.instance is None:
@@ -455,7 +440,7 @@ class DownloaderClient:
                 raise DownloaderQueryError(f"下载器「{name}」当前未连接")
         return svc
 
-    def inspect_all(self, *, only_downloaders: Optional[frozenset[str]] = None) -> TorrentIndex:
+    def inspect_all(self) -> TorrentIndex:
         try:
             helper = self._helper_factory()
             all_cfgs, running = helper.get_configs(include_disabled=True), helper.get_services()
@@ -464,8 +449,6 @@ class DownloaderClient:
         enabled = {n: c for n, c in all_cfgs.items() if c.enabled}
         services, by_dl, unavail = {}, {}, {}
         for name in sorted(enabled):
-            if only_downloaders is not None and name not in only_downloaders:
-                continue
             try:
                 svc = self._require_active(name, running.get(name))
                 res = svc.instance.get_torrents()
@@ -474,8 +457,6 @@ class DownloaderClient:
                 dt = str(svc.type or enabled[name].type or "").strip().lower()
                 parsed = [s for it in (res[0] or ()) if (s := _parse_torrent(name, dt, svc, it)) is not None]
                 services[name], by_dl[name] = svc, parsed
-                if self._on_roots_observed:
-                    self._on_roots_observed(name, [t.mapped_save_path for t in parsed if t.mapped_save_path])
             except DownloaderQueryError as exc:
                 unavail[name] = str(exc)
             except Exception as exc:  # noqa: BLE001
@@ -536,14 +517,9 @@ class DownloaderClient:
             raise DownloaderQueryError(f"下载器「{downloader}」设置文件不下载失败") from exc
 
     def remove_torrent_keep_data(self, downloader: str, torrent_hash: str) -> bool:
-        if self._remove_torrents_fn is not None:
-            try:
-                return bool(self._remove_torrents_fn(hashs=torrent_hash, delete_file=False, downloader=downloader))
-            except Exception as exc:  # noqa: BLE001
-                raise DownloaderQueryError(f"从下载器「{downloader}」移除种子失败") from exc
-        client, _ = self._get_client(downloader)
+        if self._remove_torrents_fn is None:
+            raise DownloaderQueryError(f"从下载器「{downloader}」移除种子失败")
         try:
-            with downloader_task_locks.hold([torrent_hash]):
-                return bool(client.delete_torrents(delete_file=False, ids=torrent_hash))
+            return bool(self._remove_torrents_fn(hashs=torrent_hash, delete_file=False, downloader=downloader))
         except Exception as exc:  # noqa: BLE001
             raise DownloaderQueryError(f"从下载器「{downloader}」移除种子失败") from exc

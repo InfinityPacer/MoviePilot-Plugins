@@ -1,5 +1,5 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
-import { C as CirvelMark, a as CirvelWordmark, _ as _export_sfc } from './layout-Cd7WCD32.js';
+import { C as CirvelMark, a as CirvelWordmark, _ as _export_sfc } from './layout-CQin94hf.js';
 
 const {defineComponent:_defineComponent} = await importShared('vue');
 
@@ -49,7 +49,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
               _createElementVNode("div", _hoisted_5, [
                 _createVNode(_component_VBtn, {
                   color: "default",
-                  href: "https://cirvel.tidewren.com",
+                  href: "https://cirvel.tidewren.com/guide/integrations/#integrations-moviepilot",
                   rel: "noopener noreferrer",
                   size: "small",
                   target: "_blank",
@@ -69,7 +69,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                 _createVNode(_component_VBtn, {
                   "aria-label": "打开 Cirvel 教程",
                   color: "default",
-                  href: "https://cirvel.tidewren.com",
+                  href: "https://cirvel.tidewren.com/guide/integrations/#integrations-moviepilot",
                   rel: "noopener noreferrer",
                   icon: "",
                   size: "small",
@@ -138,6 +138,6 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
   }
 });
 
-const DialogHeader = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-80375aed"]]);
+const DialogHeader = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-ed334446"]]);
 
 export { DialogHeader as D };

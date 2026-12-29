@@ -6,8 +6,11 @@ import tseslint from 'typescript-eslint'
 import { defineConfig, globalIgnores } from 'eslint/config'
 
 const managedFiles = ['**/*.{js,mjs,cjs,jsx,ts,tsx,mts,cts}', '**/*.vue']
-const browserFiles = ['src/**/*.{js,mjs,cjs,jsx,ts,tsx,mts,cts,vue}', 'test/**/*.{js,mjs,cjs,jsx,ts,tsx,mts,cts,vue}']
-const nodeFiles = ['*.config.{js,mjs,cjs,ts,mts,cts}']
+const browserFiles = [
+  'plugins.v3/cirvel/frontend/src/**/*.{js,mjs,cjs,jsx,ts,tsx,mts,cts,vue}',
+  'tests/v3/cirvel/frontend/**/*.{js,mjs,cjs,jsx,ts,tsx,mts,cts,vue}',
+]
+const nodeFiles = ['plugins.v3/cirvel/frontend/*.config.{js,mjs,cjs,ts,mts,cts}']
 
 const browserGlobalNames = new Set(Object.keys(globals.browser))
 const nodeOnlyGlobalRestrictions = Object.keys(globals.node)
@@ -50,7 +53,7 @@ const vueConfigs = pluginVue.configs['flat/essential'].map(config => ({
 }))
 
 export default defineConfig([
-  globalIgnores(['**/node_modules/**', '**/dist/**', '**/coverage/**', '**/*.d.ts']),
+  globalIgnores(['**/node_modules/**', '**/dist/**', '**/coverage/**', '**/.worktrees/**', '**/*.d.ts']),
   {
     ...js.configs.recommended,
     files: managedFiles,
