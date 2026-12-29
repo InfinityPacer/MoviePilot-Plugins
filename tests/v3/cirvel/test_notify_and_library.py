@@ -227,6 +227,32 @@ def test_obtain_image_from_guids_uses_media_type_not_card_action(tmp_path: Path)
     assert notifier.deliver_card("media.play", movie_play) is True
     assert calls[-1] == {"mediaid": 157336, "mtype": MediaType.MOVIE, "image_type": MediaImageType.Backdrop}
 
+    # 7. send_release_summary 无海报或非白名单海报时复用 guids + media_type 走 obtain_specific_image 补图
+    assert notifier.send_release_summary(
+        titles=["NoHistMovie"],
+        file_count=1,
+        freed_bytes=4096,
+        server_name="MainPlex",
+        poster="http://local.lan/not-whitelisted.jpg",
+        guids=["tmdb://603"],
+        media_type="movie",
+    ) is True
+    assert calls[-1] == {"mediaid": 603, "mtype": MediaType.MOVIE, "image_type": MediaImageType.Backdrop}
+    assert sent[-1]["image"] == "https://image.tmdb.org/t/p/w1280/movie-603.jpg"
+    assert sent[-1]["native_image"] is False
+
+    assert notifier.send_release_summary(
+        titles=["NoHistShow"],
+        file_count=3,
+        freed_bytes=8192,
+        server_name="MainPlex",
+        poster=None,
+        guids=["tmdb://83867"],
+        media_type="tv",
+    ) is True
+    assert calls[-1] == {"mediaid": 83867, "mtype": MediaType.TV, "image_type": MediaImageType.Backdrop}
+    assert sent[-1]["image"] == "https://image.tmdb.org/t/p/w1280/tv-83867.jpg"
+
 
 def test_transfer_refresh_point_verify_no_full_scan(tmp_path: Path) -> None:
     """整理后局部刷新仅查最近变动页与 find_work_items 点查，不整库翻页。"""

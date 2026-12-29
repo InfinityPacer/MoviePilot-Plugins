@@ -150,7 +150,7 @@ def fetch_transfers_by_hash(download_hash: str) -> list[TransferRow]:
 
 
 def build_split_library_rows_stmt(server_name: str) -> Any:
-    """单条 SQL 查出同一服务器内跨至少两个已同步库且共享外部编号的 MediaServerItem 窄列。"""
+    """单条 SQL 查出同一服务器内共享外部编号且至少存在两条不同已同步条目的 MediaServerItem 窄列。"""
     srv = (server_name or "").strip()
     if not srv:
         raise ValueError("empty server_name")
@@ -160,6 +160,8 @@ def build_split_library_rows_stmt(server_name: str) -> Any:
             _MSI.c.server == srv,
             _MSI.c.library.is_not(None),
             _MSI.c.library != "",
+            _MSI.c.item_id.is_not(None),
+            _MSI.c.item_id != "",
             _MSI.c.media_source.is_not(None),
             _MSI.c.media_source != "",
             _MSI.c.media_id.is_not(None),
@@ -167,7 +169,7 @@ def build_split_library_rows_stmt(server_name: str) -> Any:
             _MSI.c.item_type.in_(_SPLIT_ITEM_TYPES),
         )
         .group_by(_MSI.c.media_source, _MSI.c.media_id, _MSI.c.item_type)
-        .having(func.count(func.distinct(_MSI.c.library)) >= 2)
+        .having(func.count(func.distinct(_MSI.c.item_id)) >= 2)
         .subquery("dup")
     )
     return (
@@ -184,13 +186,15 @@ def build_split_library_rows_stmt(server_name: str) -> Any:
             _MSI.c.server == srv,
             _MSI.c.library.is_not(None),
             _MSI.c.library != "",
+            _MSI.c.item_id.is_not(None),
+            _MSI.c.item_id != "",
         )
         .order_by(_MSI.c.id.asc())
     )
 
 
 def fetch_split_library_rows(server_name: str) -> list[MediaServerSyncRow]:
-    """在单次事务单条 SQL 内返回同一服务器跨至少两个已同步库且共享外部编号的 MediaServerItem 记录。"""
+    """在单次事务单条 SQL 内返回同一服务器共享外部编号且至少存在两条不同已同步条目的 MediaServerItem 记录。"""
     srv = (server_name or "").strip()
     if not srv:
         return []

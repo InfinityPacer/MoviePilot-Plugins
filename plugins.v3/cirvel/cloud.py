@@ -333,13 +333,12 @@ class CloudCleaner:
                 library_id=lib.id,
                 library_title=lib.title,
                 library_type=lib.type,
-                path=n,
+                path=loc,
             )
             for s in servers
             for lib in s.libraries
             if lib.type in SUPPORTED_SECTION_TYPES
             for loc in lib.locations
-            if (n := normalize_posix_path(loc)) and not is_vlib_path(n)
         ]
         plex_subdirs, plex_error = [], None
         if plex_section_id and plex_parent and (np := normalize_posix_path(plex_parent)) and not is_vlib_path(np):
@@ -481,10 +480,7 @@ class CloudCleaner:
                 if lib.type not in SUPPORTED_SECTION_TYPES or len(samples) >= req.sample_limit:
                     continue
                 overlaps = any(
-                    (nl := normalize_posix_path(loc))
-                    and not is_vlib_path(nl)
-                    and (is_relative_to(pp, nl) or is_relative_to(nl, pp))
-                    for loc in lib.locations
+                    is_relative_to(pp, loc) or is_relative_to(loc, pp) for loc in lib.locations
                 )
                 if not overlaps:
                     continue
