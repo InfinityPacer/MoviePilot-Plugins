@@ -84,6 +84,7 @@ const releaseConfirmedMinDays = ref<number | null>(null)
 const releaseConfirmedIncludeUnseeded = ref(false)
 const keptLocalCount = ref(0)
 const pendingReleaseKeepCount = ref(0)
+const cloudSectionRef = ref<InstanceType<typeof CloudMappingsSection> | null>(null)
 const releaseSectionRef = ref<InstanceType<typeof ReleaseLocalSection> | null>(null)
 
 const cardVariant = computed(() => (props.nestedInDialog ? 'flat' : 'elevated'))
@@ -289,6 +290,7 @@ async function commitSave(): Promise<boolean> {
 
 function discardChanges() {
   Object.assign(draft, cloneConfigDraft(baseline.value))
+  cloudSectionRef.value?.resetPreview()
   releaseSectionRef.value?.clearPendingKeep()
   saveError.value = null
 }
@@ -465,6 +467,7 @@ defineExpose({
               description="在 MoviePilot 整理历史里删网盘文件时，同步移除 Plex 里对应的 STRM，不碰网盘视频。"
             />
             <CloudMappingsSection
+              ref="cloudSectionRef"
               :visible="showCloudDirMapping"
               :mappings="draft.cloudMappings"
               :baseline-sig="baselineMappingsSig"

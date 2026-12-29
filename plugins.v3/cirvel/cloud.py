@@ -607,7 +607,8 @@ class CloudCleaner:
             str(data.get("title") or "").strip() or PurePosixPath(dest).stem,
             parse_positive_int(data.get("year")),
         )
-        ep_m = _EP_NUM_RE.search(str(data.get("episodes") or ""))
+        ep_nums = list(dict.fromkeys(int(n) for n in _EP_NUM_RE.findall(str(data.get("episodes") or "")) if int(n) > 0))
+        single_ep = ep_nums[0] if len(ep_nums) == 1 else None
         raw_src = str(data.get("media_source") or "").strip() or None
         raw_mid = str(data.get("media_id") or "").strip() or None
         season = (
@@ -630,7 +631,7 @@ class CloudCleaner:
                 "media_source": raw_src,
                 "media_id": raw_mid,
                 "season": season,
-                "episode": int(ep_m.group(0)) if ep_m else None,
+                "episode": single_ep,
                 "poster": str(data.get("image") or "").strip() or None,
             },
         )
@@ -794,7 +795,7 @@ class CloudCleaner:
         kinds: tuple[Literal["movie", "show"], ...] = (
             ("show",) if mtype == "tv" else (("movie",) if mtype == "movie" else ("movie", "show"))
         )
-        removed_any, note, peer_checked, has_peer_video = False, "已从 Plex 移除 STRM 版本", False, False
+        removed_count, note, peer_checked, has_peer_video = 0, "已从 Plex 移除 STRM 版本", False, False
         for srv in servers:
             if not (smaps := [m for m in mappings if not m.server_id or m.server_id == srv.server_id]):
                 continue
@@ -864,7 +865,7 @@ class CloudCleaner:
                         location=part.part_file,
                     )
                 if out == "deleted":
-                    removed_any = True
+                    removed_count += 1
                     others = [pt for pt in item.parts if pt.media_id != part.media_id]
                     kept = (["本地版本"] if any(not pt.is_strm for pt in others) else []) + (
                         [f"其余 {sum(1 for pt in others if pt.is_strm)} 个 STRM 版本"]
@@ -873,8 +874,8 @@ class CloudCleaner:
                     )
                     note = f"已从 Plex 移除 STRM 版本，保留{'与'.join(kept)}" if kept else "已从 Plex 移除 STRM 版本"
         self._store.remove_job(job.job_id)
-        if removed_any:
-            self._record_act(job, kept_notes=[note])
+        if removed_count:
+            self._record_act(job, kept_notes=[note], removed_plex_versions=removed_count)
         return True
 
     def process_job(self, job: PendingJob) -> bool:
@@ -893,37 +894,15 @@ class CloudCleaner:
                 return self._run_reverse(job)
             return False
         except CloudSyncError as exc:
-            if not exc.retryable:
-                self._store.remove_job(job.job_id)
-                self._store.add_attention(
-                    AttentionItem(
-                        item_id=f"block:{job.job_id}",
-                        title=job.title or job.job_id,
-                        year=job.year,
-                        category=exc.category,
-                        reason=str(exc),
-                        location=exc.location or job.location,
-                        size=job.size,
-                        retryable=False,
-                        created_at=float(self._clock()),
-                    )
-                )
-                return True
-            att = job.attempts + 1
-            delay = 0.0 if exc.manual_retry_only else _BACKOFF[min(att - 1, len(_BACKOFF) - 1)]
-            self._store.put_job(
-                job.model_copy(
-                    update={
-                        "attempts": att,
-                        "category": exc.category,
-                        "last_reason": str(exc),
-                        "location": exc.location or job.location,
-                        "manual_retry_only": exc.manual_retry_only,
-                        "retry_after": 0.0 if exc.manual_retry_only else float(self._clock()) + delay,
-                    }
-                )
+            return self._store.fail_job(
+                job,
+                reason=str(exc),
+                category=exc.category,
+                retryable=exc.retryable,
+                backoff=_BACKOFF,
+                manual_retry_only=exc.manual_retry_only,
+                location=exc.location,
             )
-            return False
 
     def process_due_jobs(self) -> None:
         with self._exec_lock:
@@ -938,6 +917,7 @@ class CloudCleaner:
         *,
         deleted_files: Sequence[CleanupFileRecord] = (),
         kept_notes: Sequence[str] = (),
+        removed_plex_versions: int = 0,
     ) -> None:
         now = float(self._clock())
         title, year = split_title_year(str(job.payload.get("media_title") or job.title or job.job_id), job.year)
@@ -954,6 +934,7 @@ class CloudCleaner:
             summary="",
             deleted_files=files,
             kept_notes=[n for n in kept_notes if n],
+            removed_plex_versions=removed_plex_versions,
             freed_bytes=sum(f.freed_size for f in files),
             completed_at=now,
         )

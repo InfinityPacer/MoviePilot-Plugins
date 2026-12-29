@@ -44,16 +44,17 @@ export function formatMaskedKey(raw: string, revealed: boolean): string {
 
 export function parseProtectedTags(value: unknown): string[] {
   const rawList = Array.isArray(value)
-    ? value.flatMap(item => String(item).split(/[,，\n]/))
+    ? value.flatMap(item => String(item).split(/[,，;；\r\n]+/))
     : typeof value === 'string'
-      ? value.split(/[,，\n]/)
+      ? value.split(/[,，;；\r\n]+/)
       : ['H&R']
   const seen = new Set<string>()
   const result: string[] = []
   for (const part of rawList) {
     const trimmed = part.trim()
-    if (!trimmed || seen.has(trimmed)) continue
-    seen.add(trimmed)
+    const key = trimmed.toLowerCase()
+    if (!trimmed || seen.has(key)) continue
+    seen.add(key)
     result.push(trimmed)
   }
   return result
@@ -63,9 +64,10 @@ export function protectedTagsSignature(value: unknown): string {
   return parseProtectedTags(value).join(',')
 }
 
-export function normalizeSeedDays(value: unknown): number {
+export function normalizeSeedDays(value: unknown, fallback = 7): number {
+  if (value === null || value === undefined || (typeof value === 'string' && value.trim() === '')) return fallback
   const parsed = Number(value)
-  if (!Number.isFinite(parsed) || parsed < 0) return 7
+  if (!Number.isFinite(parsed) || parsed < 0) return fallback
   return Math.min(365, Math.round(parsed))
 }
 

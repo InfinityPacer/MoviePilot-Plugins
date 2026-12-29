@@ -244,7 +244,7 @@ class TransferRefresh:
                 ex.mp_files.update(target.mp_files)
                 ex.media_kind, ex.tmdb_id = ex.media_kind or target.media_kind, ex.tmdb_id or target.tmdb_id
                 ex.ready_at = min(ex.first_at + self._max_debounce, now + self._debounce)
-            delay = max(0.0, self._refreshes[target.mp_dir].ready_at - now)
+            delay = min(max(0.0, v.ready_at - now) for v in self._refreshes.values())
         self._schedule_once(JOB_ID_REFRESH_DUE, self.process_due_refreshes, "整理后刷新 Plex", delay)
         return True
 
@@ -391,7 +391,11 @@ class TransferRefresh:
                         ev.check_at = now + self._verify_delay
                 sched_verify = True
         if sched_verify:
-            self._schedule_once(JOB_ID_VERIFY_DUE, self.process_due_verifies, "核对 Plex 入库结果", self._verify_delay)
+            now_after = float(self._clock())
+            with self._lock:
+                nxt_v = min((max(0.0, v.check_at - now_after) for v in self._verifies.values()), default=None)
+            if nxt_v is not None:
+                self._schedule_once(JOB_ID_VERIFY_DUE, self.process_due_verifies, "核对 Plex 入库结果", nxt_v)
 
     def process_due_verifies(self) -> None:
         if not self.enabled:
@@ -406,7 +410,6 @@ class TransferRefresh:
             return
         servers, endpoints = self._servers_provider()
         srv_map = {s.name: s for s in servers}
-        deferred = False
         for item in due:
             if item.file_pairs:
                 item.file_pairs = {mp: pf for mp, pf in item.file_pairs.items() if os.path.lexists(mp)}
@@ -441,7 +444,6 @@ class TransferRefresh:
                     item.check_at = now + self._verify_delay
                     with self._lock:
                         self._verifies[(item.server_name, item.section_id, item.plex_dir)] = item
-                    deferred = True
                     continue
             except PlexClientError:
                 pass
@@ -474,13 +476,11 @@ class TransferRefresh:
                         created_at=now,
                     )
                 )
-        if deferred or nxt is not None:
-            self._schedule_once(
-                JOB_ID_VERIFY_DUE,
-                self.process_due_verifies,
-                "核对 Plex 入库结果",
-                self._verify_delay if deferred else (nxt or self._verify_delay),
-            )
+        now_after = float(self._clock())
+        with self._lock:
+            nxt_v = min((max(0.0, v.check_at - now_after) for v in self._verifies.values()), default=None)
+        if nxt_v is not None:
+            self._schedule_once(JOB_ID_VERIFY_DUE, self.process_due_verifies, "核对 Plex 入库结果", nxt_v)
 
     @staticmethod
     def _is_verified(item: _PendingVerify, parts: Sequence[PlexPartInfo]) -> bool:

@@ -9,6 +9,8 @@ on:
       - 'plugins.v2/subscribeassistantenhanced/frontend/**'
       - 'plugins.v3/subscribeassistantenhanced/frontend/**'
       - 'tests/v3/subscribeassistantenhanced/frontend/**'
+      - 'plugins.v3/cirvel/frontend/**'
+      - 'tests/v3/cirvel/frontend/**'
 
 permissions:
   contents: read
@@ -19,11 +21,16 @@ concurrency:
 
 jobs:
   format:
+    name: Format (${{ matrix.plugin }})
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        plugin: [subscribeassistantenhanced, cirvel]
     defaults:
       run:
-        working-directory: plugins.v3/subscribeassistantenhanced/frontend
+        working-directory: plugins.v3/${{ matrix.plugin }}/frontend
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -33,7 +40,7 @@ jobs:
         with:
           node-version: '24'
           cache: yarn
-          cache-dependency-path: plugins.v3/subscribeassistantenhanced/frontend/yarn.lock
+          cache-dependency-path: plugins.v3/${{ matrix.plugin }}/frontend/yarn.lock
 
       - name: Install dependencies
         run: yarn --frozen-lockfile
@@ -42,11 +49,16 @@ jobs:
         run: yarn format:check
 
   lint:
+    name: Lint (${{ matrix.plugin }})
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        plugin: [subscribeassistantenhanced, cirvel]
     defaults:
       run:
-        working-directory: plugins.v3/subscribeassistantenhanced/frontend
+        working-directory: plugins.v3/${{ matrix.plugin }}/frontend
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -56,7 +68,7 @@ jobs:
         with:
           node-version: '24'
           cache: yarn
-          cache-dependency-path: plugins.v3/subscribeassistantenhanced/frontend/yarn.lock
+          cache-dependency-path: plugins.v3/${{ matrix.plugin }}/frontend/yarn.lock
 
       - name: Install dependencies
         run: yarn --frozen-lockfile
@@ -65,11 +77,20 @@ jobs:
         run: yarn lint
 
   unit-tests:
+    name: Unit Tests (${{ matrix.plugin }})
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - plugin: subscribeassistantenhanced
+            test_cmd: yarn test:coverage
+          - plugin: cirvel
+            test_cmd: yarn test
     defaults:
       run:
-        working-directory: plugins.v3/subscribeassistantenhanced/frontend
+        working-directory: plugins.v3/${{ matrix.plugin }}/frontend
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -79,7 +100,7 @@ jobs:
         with:
           node-version: '24'
           cache: yarn
-          cache-dependency-path: plugins.v3/subscribeassistantenhanced/frontend/yarn.lock
+          cache-dependency-path: plugins.v3/${{ matrix.plugin }}/frontend/yarn.lock
 
       - name: Install dependencies
         run: yarn --frozen-lockfile
@@ -87,20 +108,26 @@ jobs:
       - name: Typecheck
         run: yarn typecheck
 
-      - name: Unit tests with coverage
-        run: yarn test:coverage
+      - name: Unit tests
+        run: ${{ matrix.test_cmd }}
 
   distributable:
-    name: Distributable (${{ matrix.generation }})
+    name: Distributable (${{ matrix.plugin }} ${{ matrix.generation }})
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        generation: [v2, v3]
+        include:
+          - plugin: subscribeassistantenhanced
+            generation: v2
+          - plugin: subscribeassistantenhanced
+            generation: v3
+          - plugin: cirvel
+            generation: v3
     defaults:
       run:
-        working-directory: plugins.${{ matrix.generation }}/subscribeassistantenhanced/frontend
+        working-directory: plugins.${{ matrix.generation }}/${{ matrix.plugin }}/frontend
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -110,7 +137,7 @@ jobs:
         with:
           node-version: '24'
           cache: yarn
-          cache-dependency-path: plugins.${{ matrix.generation }}/subscribeassistantenhanced/frontend/yarn.lock
+          cache-dependency-path: plugins.${{ matrix.generation }}/${{ matrix.plugin }}/frontend/yarn.lock
 
       - name: Install dependencies
         run: yarn --frozen-lockfile

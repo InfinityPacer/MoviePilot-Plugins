@@ -1,11 +1,11 @@
 
-.cv-dialog-head[data-v-80375aed] {
+.cv-dialog-head[data-v-ed334446] {
   position: sticky;
   inset-block-start: 0;
   z-index: 10;
   background: rgb(var(--v-theme-surface));
 }
-.cv-dialog-head__inner[data-v-80375aed] {
+.cv-dialog-head__inner[data-v-ed334446] {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -15,30 +15,30 @@
   margin-inline: auto;
   padding-inline: 1.5rem;
 }
-.cv-dialog-close-btn[data-v-80375aed] {
+.cv-dialog-close-btn[data-v-ed334446] {
   position: static;
 }
-.cv-docs-link[data-v-80375aed] {
+.cv-docs-link[data-v-ed334446] {
   opacity: 0.72;
 }
-.cv-docs-link[data-v-80375aed]:hover {
+.cv-docs-link[data-v-ed334446]:hover {
   opacity: 1;
 }
-.cv-show-xs[data-v-80375aed] {
+.cv-show-xs[data-v-ed334446] {
   display: none;
 }
 @container (width <= 600px) {
-.cv-dialog-head__inner[data-v-80375aed] {
+.cv-dialog-head__inner[data-v-ed334446] {
     padding-inline: 0.75rem;
 }
-.cv-compact-btn[data-v-80375aed] {
+.cv-compact-btn[data-v-ed334446] {
     min-inline-size: auto;
     padding-inline: 0.55rem;
 }
-.cv-hide-xs[data-v-80375aed] {
+.cv-hide-xs[data-v-ed334446] {
     display: none;
 }
-.cv-show-xs[data-v-80375aed] {
+.cv-show-xs[data-v-ed334446] {
     display: inline-flex;
 }
 }

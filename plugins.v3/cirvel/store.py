@@ -26,6 +26,7 @@ from app.sdk.logging import logger
 from app.sdk.string import StringUtils
 
 from .schemas import (
+    AttentionCategory,
     AttentionItem,
     CirvelConnectionStatus,
     CirvelStatsStatus,
@@ -456,6 +457,7 @@ def _merge_activities(a: RecentCleanupActivity, b: RecentCleanupActivity) -> Rec
         removed_dirs=dirs,
         deleted_history_count=len(hids),
         deleted_history_ids=hids,
+        removed_plex_versions=a.removed_plex_versions + b.removed_plex_versions,
         freed_bytes=sum(f.freed_size for f in files.values()),
         completed_at=max(a.completed_at, b.completed_at),
     )
@@ -487,7 +489,6 @@ class StateStore:
         self._lock = threading.RLock()
         self._conn: dict[str, Any] = {"last_message_at": None, "last_server_uuid": None, "last_server_name": None}
         self._seen_hooks: dict[tuple[str, str], None] = {}
-        self._dl_roots: dict[str, list[str]] = {}
         self._keep_dirs: dict[str, dict[str, Any]] = {}
         self._jobs: dict[str, PendingJob] = {}
         self._att: dict[str, AttentionItem] = {}
@@ -535,16 +536,6 @@ class StateStore:
             for p in (rt.get("seen_hooks") or ())[-MAX_SEEN_HOOKS:]
             if isinstance(p, (list, tuple)) and len(p) == 2 and all(isinstance(x, str) and x for x in p)
         }
-        raw_roots = rt.get("downloader_roots")
-        self._dl_roots = (
-            {
-                dl: sorted({n for p in ps if isinstance(p, str) and (n := normalize_posix_path(p))})
-                for dl, ps in raw_roots.items()
-                if isinstance(dl, str) and isinstance(ps, list)
-            }
-            if isinstance(raw_roots, dict)
-            else {}
-        )
         self._keep_dirs = {
             md: {**e, "mp_dir": md}
             for e in (rt.get("keep_strm_dirs") or ())
@@ -618,7 +609,6 @@ class StateStore:
             payload = {
                 "connection": dict(self._conn),
                 "seen_hooks": [[u, e] for u, e in list(self._seen_hooks)[-MAX_SEEN_HOOKS:]],
-                "downloader_roots": {k: list(v) for k, v in self._dl_roots.items()},
                 "keep_strm_dirs": list(self._keep_dirs.values()),
                 "pending_jobs": {k: v.model_dump(mode="json") for k, v in self._jobs.items()},
                 "attention_items": {k: v.model_dump(mode="json") for k, v in self._att.items()},
@@ -704,26 +694,6 @@ class StateStore:
         """原子登记并持久化去重标记；已存在返回 False，首次落盘返回 True，失败回滚并抛错。"""
         return self.put_jobs((), seen_hook=(suid, eid))
 
-    def record_downloader_roots(self, dl: str, roots: Sequence[str]) -> None:
-        with self._lock:
-            merged = sorted(set(self._dl_roots.get(dl) or ()) | {n for r in roots if (n := normalize_posix_path(r))})
-            if self._dl_roots.get(dl) == merged and dl in self._dl_roots:
-                return
-            self._dl_roots[dl] = merged
-        self._save_rt_after(lambda: None, ignore_error=True)
-
-    def has_seen_downloader(self, dl: str) -> bool:
-        with self._lock:
-            return dl in self._dl_roots
-
-    def downloader_roots_for(self, dl: str) -> tuple[str, ...]:
-        with self._lock:
-            return tuple(self._dl_roots.get(dl) or ())
-
-    def all_downloader_roots(self) -> tuple[str, ...]:
-        with self._lock:
-            return tuple(sorted({p for ps in self._dl_roots.values() for p in ps}))
-
     def list_keep_strm_dirs(self) -> list[dict[str, Any]]:
         with self._lock:
             return [dict(v) for v in self._keep_dirs.values()]
@@ -794,6 +764,56 @@ class StateStore:
             self.save_runtime_state()
         return job
 
+    def fail_job(
+        self,
+        job: PendingJob,
+        *,
+        reason: str,
+        category: AttentionCategory,
+        retryable: bool,
+        backoff: Sequence[float],
+        retry_delay: Optional[float] = None,
+        manual_retry_only: bool = False,
+        location: Optional[str] = None,
+        size: Optional[int] = None,
+    ) -> bool:
+        """统一处理任务失败：不可重试转入提醒并移出队列（返回 True），可重试按退避重新入队（返回 False）。"""
+        now = float(self._clock())
+        loc = location or job.location
+        sz = size if size is not None else job.size
+        if not retryable:
+            self.remove_job(job.job_id)
+            self.add_attention(
+                AttentionItem(
+                    item_id=f"block:{job.job_id}",
+                    title=job.title or job.job_id,
+                    year=job.year,
+                    category=category,
+                    reason=reason,
+                    location=loc,
+                    size=sz,
+                    retryable=False,
+                    created_at=now,
+                )
+            )
+            return True
+        att = job.attempts + 1
+        delay = 0.0 if manual_retry_only else float(retry_delay or backoff[min(att - 1, len(backoff) - 1)])
+        self.put_job(
+            job.model_copy(
+                update={
+                    "attempts": att,
+                    "category": category,
+                    "last_reason": reason,
+                    "location": loc,
+                    "size": sz,
+                    "manual_retry_only": manual_retry_only,
+                    "retry_after": 0.0 if manual_retry_only else now + delay,
+                }
+            )
+        )
+        return False
+
     @staticmethod
     def _same_job_group(target: PendingJob, candidate: PendingJob) -> bool:
         return bool(
@@ -843,7 +863,10 @@ class StateStore:
 
     def clear_attention(self, *item_ids: str) -> bool:
         with self._lock:
-            removed = any(self._att.pop(i, None) is not None for i in item_ids)
+            removed = False
+            for item_id in item_ids:
+                if self._att.pop(item_id, None) is not None:
+                    removed = True
         if removed:
             self.save_runtime_state()
         return removed
@@ -928,7 +951,7 @@ class StateStore:
                         or a.kept_torrents
                         or a.removed_dirs
                         or a.deleted_history_count
-                        or any("已从 Plex 移除 STRM 版本" in n for n in a.kept_notes)
+                        or a.removed_plex_versions
                     )
 
                 cd = int(_eff(final) and not (existing and _eff(existing)))

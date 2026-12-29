@@ -447,21 +447,3 @@ def delete_transfer_record(
             for fp in local_paths:
                 d_oper.delete_file_by_fullpath(FileURI(storage="local", path=fp).uri)
     return True
-
-
-def delete_local_transfer_record(
-    history_id: int,
-    *,
-    src_paths: Sequence[str] = (),
-    transfer_oper_factory: Any = TransferHistoryOper,
-    download_oper_factory: Any = DownloadHistoryOper,
-) -> bool:
-    """内部删表清理本地整理记录，不触发 HistoryDeleted，不触碰网盘记录。"""
-    return delete_transfer_record(
-        history_id,
-        allow_cloud=False,
-        delete_download_files=True,
-        src_paths=src_paths,
-        transfer_oper_factory=transfer_oper_factory,
-        download_oper_factory=download_oper_factory,
-    )

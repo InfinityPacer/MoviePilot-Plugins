@@ -869,3 +869,58 @@ def test_moviepilot_hook_v1_fixture_contract(tmp_path: Path) -> None:
     plugin.init_plugin({"enabled": False, "plugin_key": key})
     assert asyncio.run(_asgi_post_hook(app, samples["media_play"], key=key)).status_code == hook_spec["plugin_behavior"]["plugin_disabled_or_uninstalled"]
     plugin.stop_service()
+
+
+def test_clear_attention_removes_all_ids_and_status_timeout_never_blocks_loop() -> None:
+    """
+    回归 D1 & P-BE1：
+    1. StateStore.clear_attention 必须清除传入的全部提醒 ID，不得被 any() 短路只删第一个；
+    2. api_cirvel_status 后台强刷超时后只读内存缓存，不得在事件循环线程同步调 _get_servers 阻塞。
+    """
+    from app.plugins.cirvel import schemas as cirvel_schemas
+
+    data: dict[str, Any] = {}
+    store = StateStore(get_data=data.get, save_data=data.__setitem__, clock=FakeClock())
+    for iid in ("att-1", "att-2", "att-3"):
+        store.add_attention(
+            cirvel_schemas.AttentionItem(item_id=iid, title=iid, reason=iid, created_at=100.0)
+        )
+    assert store.clear_attention("att-1", "att-2", "att-3") is True
+    assert store.list_attention() == []
+
+    # P-BE1：强刷阻塞超时时仅返回缓存，绝不二次同步发 HTTP 阻塞事件循环
+    started = threading.Event()
+    release = threading.Event()
+    calls: list[bool] = []
+
+    plugin, _, _, _ = make_plugin(lambda *a: (200, {}), ms_helper_factory=_ms_helper)
+    key = "p" * 48
+    plugin.init_plugin({"enabled": True, "plugin_key": key})
+    orig_get = plugin._get_servers
+
+    def _slow_get(*, force_refresh: bool = False):
+        calls.append(force_refresh)
+        if force_refresh:
+            started.set()
+            release.wait(timeout=5.0)
+            return [], {}
+        return [], {}
+
+    plugin._get_servers = _slow_get  # type: ignore[method-assign]
+    try:
+        async def _call_and_release():
+            try:
+                return await plugin.api_cirvel_status(_json_request({"server_uuid": "uuid-slow"}, key=key))
+            finally:
+                release.set()
+
+        with patch("app.plugins.cirvel._STATUS_REFRESH_TIMEOUT", 0.05):
+            resp = asyncio.run(_call_and_release())
+        assert resp.status_code == 200
+        assert json.loads(resp.body)["server_known"] is False
+        # 仅发生过 1 次初始非强刷 + 1 次后台强刷，绝没有超时后的第 3 次同步调用
+        assert calls == [False, True]
+    finally:
+        release.set()
+        plugin._get_servers = orig_get  # type: ignore[method-assign]
+        plugin.stop_service()

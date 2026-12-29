@@ -458,3 +458,42 @@ def test_virtual_libraries_excluded_and_guid_matching_contracts() -> None:
     assert guids_compatible(("imdb://tt1",), ("tvdb://10005",)) is True
     assert guids_compatible(("tvdb://10005",), ("tvdb://10006",)) is False
     assert guids_compatible(("tmdb://100", "tvdb://10005"), ("tmdb://100", "tvdb://10006")) is False
+
+
+def test_find_work_items_raises_on_partial_or_total_library_error() -> None:
+    """回归 D3：候选库请求抛 PlexClientError 且该库未命中时，不得静默伪装成空或残缺结果。"""
+    def handler(method: str, host: str, path: str, headers: dict, query: dict, body: Any):
+        if path == "/library/sections/1/all" and query.get("guid") == "tmdb://157336":
+            return 200, {"MediaContainer": {"totalSize": 1, "Metadata": [{
+                "ratingKey": "10", "title": "Interstellar", "year": 2014,
+                "Guid": [{"id": "tmdb://157336"}],
+                "Media": [{"id": 1, "Part": [{"id": 100, "file": "/local/Interstellar.mkv"}]}],
+            }]}}
+        if path == "/library/sections/2/all":
+            return 500, {"error": "internal"}
+        return 200, {"MediaContainer": {"totalSize": 0, "Metadata": []}}
+
+    api, _ = make_test_plex_api(handler, include_headers=True, ms_oper_factory=lambda: SimpleNamespace(exists=lambda **kw: None))
+    ep = PlexServerEndpoint("MainPlex", "http://plex:32400", "TOK")
+    srv_two = PlexServerStatus(
+        name="MainPlex",
+        host="http://plex:32400",
+        server_id="s1",
+        libraries=[
+            PlexLibraryInfo(id="1", title="Local", type="movie", locations=["/local"]),
+            PlexLibraryInfo(id="2", title="STRM", type="movie", locations=["/strm"]),
+        ],
+    )
+    from app.plugins.cirvel.plex_api import PlexClientError
+
+    with pytest.raises(PlexClientError):
+        api.find_work_items(ep, srv_two, media_type="movie", title="Interstellar", year=2014, media_source="themoviedb", media_id="157336")
+
+    srv_one_err = PlexServerStatus(
+        name="MainPlex",
+        host="http://plex:32400",
+        server_id="s1",
+        libraries=[PlexLibraryInfo(id="2", title="STRM", type="movie", locations=["/strm"])],
+    )
+    with pytest.raises(PlexClientError):
+        api.find_work_items(ep, srv_one_err, media_type="movie", title="Interstellar", year=2014)

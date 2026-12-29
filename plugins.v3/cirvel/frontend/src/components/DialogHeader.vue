@@ -32,7 +32,7 @@ const emit = defineEmits<{ refresh: []; switch: []; close: [] }>()
         <div class="d-flex align-center ga-1 flex-shrink-0">
           <VBtn
             color="default"
-            href="https://cirvel.tidewren.com"
+            href="https://cirvel.tidewren.com/guide/integrations/#integrations-moviepilot"
             rel="noopener noreferrer"
             size="small"
             target="_blank"
@@ -44,7 +44,7 @@ const emit = defineEmits<{ refresh: []; switch: []; close: [] }>()
           <VBtn
             aria-label="打开 Cirvel 教程"
             color="default"
-            href="https://cirvel.tidewren.com"
+            href="https://cirvel.tidewren.com/guide/integrations/#integrations-moviepilot"
             rel="noopener noreferrer"
             icon
             size="small"

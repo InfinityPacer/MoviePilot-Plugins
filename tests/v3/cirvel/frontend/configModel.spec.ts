@@ -94,19 +94,24 @@ describe('configModel', () => {
     expect(payload.cloud_mappings).toHaveLength(1)
   })
 
-  it('clamps seed days and handles zero / negative / overflow boundaries', () => {
+  it('clamps seed days and handles empty / zero / negative / overflow boundaries', () => {
     expect(normalizeSeedDays(0)).toBe(0)
+    expect(normalizeSeedDays('0')).toBe(0)
+    expect(normalizeSeedDays('')).toBe(7)
+    expect(normalizeSeedDays('   ', 14)).toBe(14)
+    expect(normalizeSeedDays(null, 14)).toBe(14)
     expect(normalizeSeedDays(-5)).toBe(7)
     expect(normalizeSeedDays('invalid')).toBe(7)
     expect(normalizeSeedDays(999)).toBe(365)
     expect(normalizeSeedDays(12.6)).toBe(13)
   })
 
-  it('parses protected tags cleanly from strings and arrays', () => {
+  it('parses protected tags with semicolons/CR and case-insensitive deduplication preserving first casing', () => {
     expect(parseProtectedTags('')).toEqual([])
-    expect(parseProtectedTags(['H&R, 保种', '保种', '  keep  '])).toEqual(['H&R', '保种', 'keep'])
+    expect(parseProtectedTags('H&R; h&r；保种\r\nKeep, KEEP')).toEqual(['H&R', '保种', 'Keep'])
+    expect(parseProtectedTags(['H&R, 保种', 'h&r', '  keep  '])).toEqual(['H&R', '保种', 'keep'])
     expect(parseProtectedTags(undefined)).toEqual(['H&R'])
-    expect(protectedTagsSignature(['H&R', ' 保种 ', 'H&R'])).toBe('H&R,保种')
+    expect(protectedTagsSignature(['H&R', ' 保种 ', 'h&r'])).toBe('H&R,保种')
     expect(protectedTagsSignature([])).toBe('')
   })
 

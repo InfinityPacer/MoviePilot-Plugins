@@ -125,11 +125,9 @@ def _make_release_stack(
         store=store,
         downloaders=dl,
         delete_sync=ds,
-        servers_provider=lambda: sp()[0],
         roots_provider=lambda: (*download_roots, *media_roots),
         media_roots_provider=lambda: media_roots,
         exclude_words_provider=lambda: (),
-        schedule_once=lambda *a: True,
         clock=clock,
     )
     sched = sched_log if sched_log is not None else []
@@ -142,7 +140,6 @@ def _make_release_stack(
         servers_provider=sp,
         media_roots_provider=lambda: media_roots,
         download_roots_provider=lambda: download_roots,
-        exclude_words_provider=lambda: (),
         schedule_once=lambda j, f, n, d: sched.append((j, f, n, d)) or True,
         clock=clock,
     )
@@ -1224,16 +1221,7 @@ def test_plex_delete_403_400_and_post_delete_failure_never_clean_sources(tmp_pat
     vf_att = next(a for a in plugin.get_status().linked_cleanup.attention_items if a.item_id.startswith("release_verify_failed:"))
     assert vf_att.category == "manual_check" and vf_att.retryable is False
 
-    # 4. 200 删盘但 STRM 丢失 -> 绝不清源，归类为 manual_check
-    mode[0] = "strm_gone"
-    plugin._release.reset_cooldown()
-    plugin._release.run_cycle(trigger="manual")
-    assert not dst.exists() and src.exists() and qb.removed_hashes == [] and fetch_transfer_by_id(hid) is not None
-    vf_strm = next(a for a in plugin.get_status().linked_cleanup.attention_items if a.item_id.startswith("release_verify_failed:"))
-    assert vf_strm.category == "manual_check" and vf_strm.retryable is False
-
-    # 5. 恢复文件与 STRM，正常 200 删后通过验证 -> 完成清源与删种
-    os.link(src, dst)
+    # 4. 正常 200 删后经本地 check_path_gone 确认文件消失 -> 完成清源与删种
     mode[0] = "ok"
     plugin._release.reset_cooldown()
     plugin._release.run_cycle(trigger="manual")
@@ -1317,7 +1305,6 @@ def test_season_pack_wash_upgrade_rtorrent_cross_closure_multi_ep_and_io_guard(t
     (unrel_dir / "unrel.mkv").write_bytes(b"Z" * 1024)
 
     ep2_dbl_has_strm = [False]
-    playing_xs = [True]
     checked_strms: list[int] = []
     deleted_rks: set[str] = set()
 
@@ -1355,8 +1342,6 @@ def test_season_pack_wash_upgrade_rtorrent_cross_closure_multi_ep_and_io_guard(t
         ]
 
     def handler(method: str, host: str, path: str, headers: dict, query: dict, body: Any):
-        if path == "/status/sessions":
-            return 200, {"MediaContainer": {"Metadata": ([{"ratingKey": "511"}] if playing_xs[0] else [])}}
         if path == "/library/all" and query.get("duplicate") == "1":
             items = [m for m in (_movies() if query.get("type") == "1" else _eps()) if len(m["Media"]) >= 2]
             return 200, {"MediaContainer": {"size": len(items), "totalSize": len(items), "offset": 0, "Metadata": items}}
@@ -1450,20 +1435,19 @@ def test_season_pack_wash_upgrade_rtorrent_cross_closure_multi_ep_and_io_guard(t
     assert [g.title for g in rel.get_preview(min_seeding_days=7, protected_tags="H&R,KeepDraft").groups] == ["CrossMovie"]
     assert cleanup.protected_tags == ["H&R"]
 
-    # 3. 执行：CrossMovie 在播避让 -> TwoShow E02 释放；UpFilm/DoubleEp 保留
+    # 3. 执行：不拦截在播 -> CrossMovie（坏链回退 5113）与 TwoShow E02 均释放；UpFilm/DoubleEp 保留
     rel.confirm_release(min_seeding_days=7, include_unseeded=False)
     rel.run_cycle(trigger="manual")
-    assert xs_dst.exists() and up_dst.exists() and dbl_d.exists()
+    assert 5112 in checked_strms and 5113 in checked_strms
+    assert not xs_dst.exists() and not xs_src.exists() and rt.removed_hashes == [("rt_xs", False)]
     assert not e2_d.exists() and not e2_s.exists()
+    assert up_dst.exists() and dbl_d.exists()
 
-    # 4. 停止播放 + 补上 DoubleEp E02 STRM + library.new 清冷却 -> CrossMovie 坏链回退 5113 释放，DoubleEp 双集核验后释放
-    playing_xs[0] = False
+    # 4. 补上 DoubleEp E02 STRM + library.new 清冷却 -> DoubleEp 双集核验后释放
     ep2_dbl_has_strm[0] = True
     rel.notify_library_new({})
     rel.run_cycle(trigger="scheduled")
-    assert 5112 in checked_strms and 5113 in checked_strms
     assert 5142 in checked_strms and 5144 in checked_strms
-    assert not xs_dst.exists() and not xs_src.exists() and rt.removed_hashes == [("rt_xs", False)]
     assert not dbl_d.exists() and not dbl_s.exists()
     assert up_dst.exists() and up_src.exists()
     assert unrel_hits == []
@@ -1572,13 +1556,15 @@ def test_401_admin_self_heal_403_429_unsafe_and_release_only_deferred_cross_seed
     })
     asyncio.run(plugin.api_release_confirm(ReleaseConfirmRequest(min_seeding_days=7, include_unseeded=False)))
 
-    # 同目录根离线 -> 阻断
-    plugin._store.record_downloader_roots("QB_Off", [str(tmp_path / "downloads" / "on")])
+    # 方案 A：QB_Off 离线 -> 跳过本轮释放，预览明确提示离线下载器名称
+    plugin._release.build_preview_snapshot(7)
+    prev_off = plugin._release.get_preview(min_seeding_days=7)
+    assert prev_off.groups == [] and any("QB_Off" in n for n in prev_off.skipped_notes)
     plugin._release.run_cycle(trigger="manual")
-    assert dst.exists()
+    assert dst.exists() and src_on.exists() and src_off.exists()
 
-    # 改为无关目录根 -> 依次验证 401 -> 403 -> 429 -> unsafe -> 自愈释放并登记 release_local 离线补清
-    plugin._store._dl_roots["QB_Off"] = [str(tmp_path / "downloads" / "off")]
+    # QB_Off 恢复上线 -> 依次验证 401 -> 403 -> 429 -> unsafe -> 自愈释放并一次清净双下载器与异目录硬链接
+    qb_off.online = True
     plugin._release.reset_cooldown()
     plugin._release.run_cycle(trigger="manual")
     assert any(a.item_id == "release_admin_required" and a.category == "admin_required" for a in plugin.get_status().linked_cleanup.attention_items)
@@ -1603,20 +1589,12 @@ def test_401_admin_self_heal_403_429_unsafe_and_release_only_deferred_cross_seed
     check_mode[0] = "ok"
     plugin._release.reset_cooldown()
     plugin._release.run_cycle(trigger="manual")
-    assert not dst.exists() and not src_on.exists() and qb_on.removed_hashes == [("heal1", False)]
+    assert not dst.exists() and not src_on.exists() and not src_off.exists()
+    assert qb_on.removed_hashes == [("heal1", False)] and qb_off.removed_hashes == [("heal_xs", False)]
     remaining_att_ids = {a.item_id for a in plugin.get_status().linked_cleanup.attention_items}
     assert "release_admin_required" not in remaining_att_ids
     assert "release_unclaimed" not in remaining_att_ids
     assert not any(i.startswith(("release_unsafe:", "release_verify_failed:")) for i in remaining_att_ids)
-    xseeds = plugin._store.list_jobs(kinds=frozenset({"deferred_cross_seed"}))
-    assert len(xseeds) == 1 and xseeds[0].payload.get("source") == "release_local"
-
-    # QB_Off 恢复上线后，即便 linked_cleanup_enabled=False 也自动补清离线辅种与异目录硬链接
-    qb_off.online = True
-    clock.advance(601.0)
-    plugin._cleanup.process_due_jobs()
-    assert qb_off.removed_hashes == [("heal_xs", False)] and not src_off.exists()
-    assert plugin._store.list_jobs(kinds=frozenset({"deferred_cross_seed"})) == []
     plugin.stop_service()
 
 
@@ -1743,9 +1721,9 @@ def test_preview_error_pagination_cooldown_cap_circular_resume_and_library_new_w
     restored, _ = rel.restore_kept(["movie:themoviedb:40058"])
     assert restored == 1 and rel._preview.state == "idle"
 
-    # 2. 50 组单轮上限 + 环形续跑：前 50 个坏 STRM 冷却后，下一轮立即释放后排 54..58
+    # 2. 50 组单轮上限 + 冷却表跳排：前 50 个坏 STRM 冷却后，下一轮立即释放后排 54..58
     rel.run_cycle(trigger="scheduled")
-    assert rel._resume_after_gid is not None and len(rel._cooldown_until) == 50
+    assert len(rel._cooldown_until) == 50
     assert all(dest_files[i].exists() for i in range(54, 59))
 
     rel.run_cycle(trigger="scheduled")
@@ -2001,7 +1979,6 @@ def test_direct_same_path_seeding_nlink1_tvdb_enum_live_pre_delete_guards_and_42
 
     deleted_rks: set[str] = set()
     mid_flight_action: list[str] = ["none"]
-    playing_now = [False]
     triggers_seen: list[str] = []
     check_429 = [False]
     dup_calls = [0]
@@ -2019,24 +1996,16 @@ def test_direct_same_path_seeding_nlink1_tvdb_enum_live_pre_delete_guards_and_42
         ]
 
     def handler(method: str, host: str, path: str, headers: dict, query: dict, body: Any):
-        if path == "/status/sessions":
-            return 200, {"MediaContainer": {"Metadata": ([{"ratingKey": "20"}] if playing_now[0] else [])}}
         if path == "/library/all" and query.get("duplicate") == "1" and query.get("type") == "1":
             dup_calls[0] += 1
             items = [m for m in _movies() if len(m["Media"]) >= 2]
             return 200, {"MediaContainer": {"size": len(items), "totalSize": len(items), "offset": 0, "Metadata": items}}
-        if path == "/library/sections/1/all" and query.get("id"):
-            want = set(query["id"].split(","))
-            items = [m for m in _movies() if m["ratingKey"] in want]
-            return 200, {"MediaContainer": {"totalSize": len(items), "Metadata": items}}
         if path == "/cirvel/api/v1/strm/check":
             triggers_seen.append(body["trigger"])
             if check_429[0]:
                 return 429, {"error": "rate_limited", "message": "额度已满"}, {"Retry-After": "1800"}
             act = mid_flight_action[0]
-            if act == "start_playing":
-                playing_now[0] = True
-            elif act == "keep":
+            if act == "keep":
                 store.update_release_state(lambda s: s["kept_unit_keys"].append("movie:tvdb:778899"))
             elif act == "disable":
                 rel.configure(enabled=False, min_seeding_days=7, include_unseeded=True)
@@ -2076,20 +2045,13 @@ def test_direct_same_path_seeding_nlink1_tvdb_enum_live_pre_delete_guards_and_42
     rel.configure(enabled=True, min_seeding_days=7, include_unseeded=True)
     rel.confirm_release(min_seeding_days=7, include_unseeded=True)
 
-    # 1. DirectSeed（nlink==1，无历史，带 H&R）必须认领为做种受保护，绝不当无种删除；TvdbWork 核验中开播拦截
-    mid_flight_action[0] = "start_playing"
+    # 1. DirectSeed（nlink==1，无历史，带 H&R）必须认领为做种受保护，绝不当无种删除；核验期间用户新增保留 -> 删前拦截
+    mid_flight_action[0] = "keep"
     rel.run_cycle(trigger="manual")
     assert direct_file.exists() and tvdb_dst.exists() and tvdb_src.exists()
-
-    # 2. 核验期间用户新增保留 -> 删前拦截
-    playing_now[0] = False
-    mid_flight_action[0] = "keep"
-    rel.reset_cooldown()
-    rel.run_cycle(trigger="manual")
-    assert tvdb_dst.exists() and tvdb_src.exists()
     rel.restore_kept(["movie:tvdb:778899"])
 
-    # 3. 核验期间用户关闭释放 -> 立即终止整轮，绝不删除
+    # 2. 核验期间用户关闭释放 -> 立即终止整轮，绝不删除
     mid_flight_action[0] = "disable"
     rel.run_cycle(trigger="manual")
     assert tvdb_dst.exists() and tvdb_src.exists()
@@ -2320,52 +2282,88 @@ def test_cross_seed_deferred_and_cleanup_enforce_seeding_downloading_pack_vanish
         "linked_cleanup_enabled": True, "release_local_enabled": True,
         "release_local_min_days": 14, "delete_notify_enabled": True,
     })
-    plugin._store.record_downloader_roots("QB_Off", [str(tmp_path / "downloads" / "off")])
     asyncio.run(plugin.api_release_confirm(ReleaseConfirmRequest(min_seeding_days=14, include_unseeded=False)))
 
-    # 1. 首轮：VanishMovie 因中途种子消失被删前门禁拦截；其余 3 组清理 QB_On 并落盘延迟辅种；无历史通知触发二级补图
+    # 1. 方案 A：QB_Off 离线时整轮跳过，任何本地版和源都不动
+    vanish_during_check[0] = False
     plugin._release.run_cycle(trigger="manual")
-    assert v_dst.exists() and v_src.exists(), "中途消失种子不得视作仍获授权"
-    assert not m_dst.exists() and not m_src_on.exists() and m_src_off.exists()
-    assert not p_dst.exists() and not p_src_on.exists() and p_src_off.exists()
-    assert all(not f.exists() for f in s_dsts) and all(not f.exists() for f in s_on_files) and all(f.exists() for f in s_off_files)
+    assert m_dst.exists() and p_dst.exists() and v_dst.exists() and all(f.exists() for f in s_dsts)
+
+    # 2. QB_Off 恢复上线：
+    #    - TwoSeason（双下载器 2 集全覆盖且均满 14 天）一次整包清理；
+    #    - CollectionPack（QB_Off 合集包缺 OtherMovie）整包保留不拆种；
+    #    - XSeedMovie（QB_Off 辅种正在下载中）整组暂缓；
+    #    - VanishMovie 核验期间种子消失 -> 清源阶段识别种子已不在，绝不误删无主源文件 v_src；
+    #    - 无整理历史的通知携带外部编号复用二级补图。
+    qb_off.online = True
+    vanish_during_check[0] = True
+    plugin._release.run_cycle(trigger="manual")
+    assert v_src.exists(), "清源阶段关联种子消失不得误删下载源文件"
+    assert m_dst.exists() and m_src_on.exists() and m_src_off.exists()
+    assert p_dst.exists() and p_src_on.exists() and p_src_off.exists() and p_other_off.exists()
+    assert all(not f.exists() for f in s_dsts)
+    assert all(not f.exists() for f in s_on_files) and all(not f.exists() for f in s_off_files)
+    assert ("s_on", False) in qb_on.removed_hashes and ("s_off", False) in qb_off.removed_hashes
+    assert qb_off.unwanted_calls == []
     assert len(sent_msgs) == 1 and sent_msgs[0]["image"] == "https://image.tmdb.org/t/p/w1280/rel.jpg"
     assert len(obtain_calls) == 1
 
-    # 2. 即使 linked_cleanup_enabled=True，停用 release_local 时自动释放的延迟辅种任务不得执行（权限分离）
-    qb_off.online = True
-    plugin._release.configure(enabled=False, min_seeding_days=14, release_flag=False)
-    clock.advance(601.0)
-    plugin._cleanup.process_due_jobs()
-    assert qb_off.removed_hashes == [] and m_src_off.exists() and p_src_off.exists() and all(f.exists() for f in s_off_files)
-
-    # 3. 恢复 release_local 启用并确认：
-    #    - TwoSeasonOff（2 集全覆盖且满 20 天）整包清理；
-    #    - CollectionPack（缺 OtherMovie）整包保留不拆种，转 manual_check 提醒；
-    #    - XSeedMovie.XS（正在下载中）保留等待
-    plugin._release.configure(enabled=True, min_seeding_days=14, release_flag=True)
-    plugin._release.confirm_release(min_seeding_days=14, include_unseeded=False)
-    plugin._cleanup.process_due_jobs()
-    assert qb_off.removed_hashes == [("s_off", False)]
-    assert all(not f.exists() for f in s_off_files)
-    assert p_src_off.exists() and p_other_off.exists() and qb_off.unwanted_calls == []
-    assert any(a.category == "manual_check" and "整包保留" in a.reason for a in plugin._store.list_attention())
-    assert m_src_off.exists() and ("m_off", False) not in qb_off.removed_hashes
-
-    # 4. XSeedMovie.XS 下完但仅做种 1 天（未满 14 天）-> 仍保留；推进 14 天做满 -> 自动补清辅种与硬链接
+    # 3. XSeedMovie.XS 下完但仅做种 1 天（未满 14 天）-> 仍保留；推进 14 天做满 -> 一次性释放并清理双下载器
     qb_off.torrents[0]["amount_left"] = 0
     qb_off.torrents[0]["state"] = "uploading"
     clock.advance(601.0)
-    plugin._cleanup.process_due_jobs()
-    assert m_src_off.exists() and ("m_off", False) not in qb_off.removed_hashes
+    plugin._release.reset_cooldown()
+    plugin._release.run_cycle(trigger="manual")
+    assert m_dst.exists() and m_src_off.exists() and ("m_off", False) not in qb_off.removed_hashes
 
     clock.advance(14 * 86400.0)
-    plugin._cleanup.process_due_jobs()
-    assert not m_src_off.exists() and ("m_off", False) in qb_off.removed_hashes
+    plugin._release.reset_cooldown()
+    plugin._release.run_cycle(trigger="manual")
+    assert not m_dst.exists() and not m_src_on.exists() and not m_src_off.exists()
+    assert ("m_on", False) in qb_on.removed_hashes and ("m_off", False) in qb_off.removed_hashes
 
-    # 5. 删后清源阶段种子消失（cleanup_release_sources）：绝不误删无主源文件
+    # 4. 删后清源阶段：已进清源的 release_cleanup 遇下载器离线暂停，且即便中途关闭释放开关，恢复上线后仍能安全收尾（铁律 3 ②）
     from app.plugins.cirvel.schemas import PendingJob
 
+    dl_fin = tmp_path / "downloads" / "on" / "FinishAfterDisable"
+    dl_fin.mkdir(parents=True)
+    fin_src = dl_fin / "FinishAfterDisable.mkv"
+    fin_src.write_bytes(b"F" * 4096)
+    st_fin = os.lstat(fin_src)
+    qb_on.torrents.append({
+        "hash": "fin_h", "name": "FinishAfterDisable", "size": 4096,
+        "save_path": str(tmp_path / "downloads" / "on"), "content_path": str(dl_fin),
+        "completion_on": int(clock.now - 20 * 86400), "amount_left": 0, "state": "uploading", "tags": "",
+    })
+    qb_on.files_by_hash["fin_h"] = [{"id": 0, "name": "FinishAfterDisable/FinishAfterDisable.mkv", "size": 4096, "priority": 1}]
+    fin_job = PendingJob(
+        job_id="release_cleanup_finish_after_disable", kind="release_cleanup", title="FinishAfterDisable",
+        created_at=clock.now, retry_after=clock.now - 1.0,
+        payload={
+            "group_id": "fin_after_disable", "server_id": "mid-xs", "server_name": "MainPlex", "plex_deleted": True,
+            "media_freed_bytes": 4096, "fallback_transfer_ts": 0.0, "guids": ["tmdb://88777"],
+            "covered_paths": [str(fin_src)],
+            "files": [{"title": "FinishAfterDisable", "unit_key": "movie:themoviedb:88777", "local_mp_path": str(tmp_path / "media" / "FinishAfterDisable.mkv"), "local_size": 4096, "local_dev": st_fin.st_dev, "section_id": "1", "section_type": "movie", "rating_key": "77", "media_id": 71, "local_part_id": 701, "local_plex_path": str(tmp_path / "media" / "FinishAfterDisable.mkv"), "strm_section_id": "1", "strm_rating_key": "77", "strm_part_id": 702, "strm_path": "/strm/FinishAfterDisable.strm", "history_id": None}],
+            "source_specs": [{"src_path": str(fin_src), "downloader": "QB_On", "download_hash": "fin_h", "src_size": 4096, "local_size": 4096, "src_dev": st_fin.st_dev, "src_ino": st_fin.st_ino}],
+            "torrent_refs": [["QB_On", "fin_h"]],
+        },
+    )
+    plugin._store.put_job(fin_job)
+    qb_off.online = False
+    plugin._release.process_due_jobs()
+    paused_fin = plugin._store.get_job("release_cleanup_finish_after_disable")
+    assert paused_fin is not None and paused_fin.category == "downloader_offline"
+    assert "QB_Off" in (paused_fin.last_reason or "") and fin_src.exists()
+
+    # 中途关闭释放开关后下载器恢复上线 -> 仍在清源阶段的任务照常收尾清净
+    plugin._release.configure(enabled=False, min_seeding_days=14, release_flag=False)
+    qb_off.online = True
+    clock.advance(601.0)
+    plugin._release.process_due_jobs()
+    assert not fin_src.exists() and ("fin_h", False) in qb_on.removed_hashes
+    assert plugin._store.get_job("release_cleanup_finish_after_disable") is None
+
+    # 5. 删后清源阶段种子消失（cleanup_release_sources）：绝不误删无主源文件
     st_v = os.lstat(v_src)
     orphan_job = PendingJob(
         job_id="release_cleanup_orphan", kind="release_cleanup", title="VanishMovie", created_at=clock.now,
@@ -2382,20 +2380,7 @@ def test_cross_seed_deferred_and_cleanup_enforce_seeding_downloading_pack_vanish
     assert plugin._release.process_cleanup_job("release_cleanup_orphan") is True
     assert v_src.exists(), "清源阶段关联种子消失不得误删下载源文件"
 
-    # 6. 延迟辅种上线时辅种已消失：绝不凭空删除异目录硬链接文件
-    vanish_xseed_job = PendingJob(
-        job_id="xseed:release_cleanup_vanished", kind="deferred_cross_seed", title="VanishMovie",
-        created_at=clock.now, retry_after=clock.now - 1.0,
-        payload={
-            "source": "release_local", "offline_downloaders": ["QB_Off"], "min_seeding_days": 14,
-            "items": [{"src_path": str(v_src), "src_dev": st_v.st_dev, "src_ino": st_v.st_ino, "src_size": 3000, "anchor": None, "history_hash": None}],
-        },
-    )
-    plugin._store.put_job(vanish_xseed_job)
-    plugin._cleanup.process_due_jobs()
-    assert v_src.exists() and plugin._store.get_job("xseed:release_cleanup_vanished") is None
-
-    # 7. 在线清源阶段新发现未满天数/缺部分整包辅种：拒绝清源与删种，按重试/manual_check 分类保留
+    # 6. 在线清源阶段新发现未满天数/缺部分整包辅种：拒绝清源与删种，按重试/manual_check 分类保留
     dl_on_c = tmp_path / "downloads" / "on" / "LateCross"
     dl_on_c.mkdir(parents=True)
     lc_src = dl_on_c / "LateCross.mkv"
@@ -2456,3 +2441,110 @@ def test_cross_seed_deferred_and_cleanup_enforce_seeding_downloading_pack_vanish
     assert len(sent_msgs) == 1 and "已释放 2 部本地影视" in sent_msgs[0]["title"]
     assert sent_msgs[0]["image"] == "https://image.tmdb.org/t/p/w1280/rel.jpg"
     plugin.stop_service()
+
+
+def test_d2_remote_unmounted_cross_seed_with_cov_fids_on_first_run_and_manual_retry(tmp_path: Path) -> None:
+    """回归 D2：远端未挂载路径辅种通过 mpaths 与持久化 cov_fids，首轮释放与半途中断手动续删均正常通过整包校验。"""
+    clock = FakeClock(1766700000.0)
+    old_date = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(clock.now - 10 * 86400))
+
+    dl_local = tmp_path / "downloads" / "RemotePack"
+    m_show = tmp_path / "media" / "RemoteShow" / "Season 01"
+    dl_local.mkdir(parents=True)
+    m_show.mkdir(parents=True)
+    srcs, dsts = [], []
+    for i in (1, 2):
+        sf, df = dl_local / f"S01E0{i}.mkv", m_show / f"S01E0{i}.mkv"
+        sf.write_bytes(b"R" * 2048)
+        os.link(sf, df)
+        st = os.lstat(sf)
+        srcs.append(sf)
+        dsts.append(df)
+        insert_transfer_row(
+            src=str(sf), dest=str(df), dest_storage="local", type="电视剧",
+            title="RemoteShow", year="2024", media_source="themoviedb", media_id="74001",
+            seasons="S01", episodes=f"E0{i}", date=old_date,
+            src_fileitem={"size": st.st_size, "fileid": f"{st.st_dev}:{st.st_ino}"},
+            downloader="QB_Local", download_hash="rem_loc",
+        )
+
+    ep2_fail = [True]
+    deleted_rks: set[str] = set()
+
+    def _eps() -> list[dict[str, Any]]:
+        out = []
+        for i in (1, 2):
+            rk = str(70 + i)
+            ml = [{"id": 80 + i, "Part": [{"id": 800 + i, "size": 84, "file": f"/strm/RemoteShow/S01E0{i}.strm"}]}]
+            if rk not in deleted_rks:
+                ml.insert(0, {"id": 70 + i, "Part": [{"id": 700 + i, "size": 2048, "file": str(dsts[i - 1])}]})
+            out.append({
+                "ratingKey": rk, "grandparentRatingKey": "70", "grandparentTitle": "RemoteShow",
+                "title": f"Ep{i}", "type": "episode", "librarySectionID": 2, "parentIndex": 1, "index": i,
+                "Guid": [{"id": f"tmdb://{74010 + i}"}], "Media": ml,
+            })
+        return out
+
+    def handler(method: str, host: str, path: str, headers: dict, query: dict, body: Any):
+        if path == "/library/all" and query.get("duplicate") == "1" and query.get("type") == "4":
+            items = [e for e in _eps() if len(e["Media"]) >= 2]
+            return 200, {"MediaContainer": {"size": len(items), "totalSize": len(items), "offset": 0, "Metadata": items}}
+        if path == "/cirvel/api/v1/strm/check":
+            return 200, {"status": "usable", "size": 2048}
+        if method == "DELETE":
+            rk = path.strip("/").split("/")[2]
+            if rk == "72" and ep2_fail[0]:
+                return 400, {"error": "bad_request"}
+            deleted_rks.add(rk)
+            dsts[int(rk) - 71].unlink(missing_ok=True)
+            return 200, ""
+        return 200, {"MediaContainer": {"totalSize": 0, "Metadata": []}}
+
+    # QB_Remote 指向本机未挂载的远端路径 /unmounted_remote/RemotePack，os.lstat 必然不存在
+    qb_local = FakeDownloaderClient(
+        torrents=[{"hash": "rem_loc", "name": "RemotePack", "size": 4096, "save_path": str(tmp_path / "downloads"), "content_path": str(dl_local), "completion_on": int(clock.now - 10 * 86400), "amount_left": 0, "state": "uploading", "tags": ""}],
+        files_by_hash={"rem_loc": [
+            {"id": 0, "name": "RemotePack/S01E01.mkv", "size": 2048, "priority": 1},
+            {"id": 1, "name": "RemotePack/S01E02.mkv", "size": 2048, "priority": 1},
+        ]},
+    )
+    qb_remote = FakeDownloaderClient(
+        torrents=[{"hash": "rem_xseed", "name": "RemotePack", "size": 4096, "save_path": "/unmounted_remote", "content_path": "/unmounted_remote/RemotePack", "completion_on": int(clock.now - 10 * 86400), "amount_left": 0, "state": "uploading", "tags": ""}],
+        files_by_hash={"rem_xseed": [
+            {"id": 10, "name": "RemotePack/S01E01.mkv", "size": 2048, "priority": 1},
+            {"id": 11, "name": "RemotePack/S01E02.mkv", "size": 2048, "priority": 1},
+        ]},
+    )
+    srv = PlexServerStatus(
+        name="MainPlex", host="http://plex:32400", server_id="s1",
+        libraries=[PlexLibraryInfo(id="2", title="TV", type="show", locations=[str(tmp_path / "media"), "/strm"])],
+        libraries_synced_at=1.0,
+    )
+    ep = PlexServerEndpoint("MainPlex", "http://plex:32400", "TOK")
+    rel, _, store, _, _, _, _ = _make_release_stack(
+        handler=handler,
+        dl_entries={"QB_Local": ("qbittorrent", qb_local, True), "QB_Remote": ("qbittorrent", qb_remote, True)},
+        srv_list=[srv],
+        endpoints={"MainPlex": ep},
+        media_roots=(str(tmp_path / "media"),),
+        download_roots=(str(tmp_path / "downloads"),),
+        clock=clock,
+    )
+    rel.configure(enabled=True, min_seeding_days=7, include_unseeded=False)
+    rel.confirm_release(min_seeding_days=7, include_unseeded=False)
+
+    # 1. 首轮：Ep1 成功、Ep2 400 中断 -> 任务持久化包含远端辅种的 cov_fids 与 covered_paths
+    rel.run_cycle(trigger="manual")
+    jobs = store.list_jobs(kinds=frozenset({"release_cleanup"}))
+    assert len(jobs) == 1
+    assert ["QB_Remote", "rem_xseed", [10, 11]] in jobs[0].payload["cov_fids"]
+    assert "/unmounted_remote/RemotePack/S01E01.mkv" in jobs[0].payload["covered_paths"]
+    assert not dsts[0].exists() and dsts[1].exists()
+
+    # 2. 解除 400 后手动续删 -> 经 cov_fids + covered_paths 通过删前门禁并整包清掉本地与远端辅种
+    ep2_fail[0] = False
+    assert rel.process_cleanup_job(jobs[0].job_id, allow_resume_plex_delete=True) is True
+    assert not dsts[1].exists() and all(not s.exists() for s in srcs)
+    assert ("rem_loc", False) in qb_local.removed_hashes
+    assert ("rem_xseed", False) in qb_remote.removed_hashes
+    assert store.get_job(jobs[0].job_id) is None

@@ -28,13 +28,14 @@ function formatMaskedKey(raw, revealed) {
   return `${raw.slice(0, 8)}••••••${raw.slice(-4)}`;
 }
 function parseProtectedTags(value) {
-  const rawList = Array.isArray(value) ? value.flatMap((item) => String(item).split(/[,，\n]/)) : typeof value === "string" ? value.split(/[,，\n]/) : ["H&R"];
+  const rawList = Array.isArray(value) ? value.flatMap((item) => String(item).split(/[,，;；\r\n]+/)) : typeof value === "string" ? value.split(/[,，;；\r\n]+/) : ["H&R"];
   const seen = /* @__PURE__ */ new Set();
   const result = [];
   for (const part of rawList) {
     const trimmed = part.trim();
-    if (!trimmed || seen.has(trimmed)) continue;
-    seen.add(trimmed);
+    const key = trimmed.toLowerCase();
+    if (!trimmed || seen.has(key)) continue;
+    seen.add(key);
     result.push(trimmed);
   }
   return result;
@@ -42,9 +43,10 @@ function parseProtectedTags(value) {
 function protectedTagsSignature(value) {
   return parseProtectedTags(value).join(",");
 }
-function normalizeSeedDays(value) {
+function normalizeSeedDays(value, fallback = 7) {
+  if (value === null || value === void 0 || typeof value === "string" && value.trim() === "") return fallback;
   const parsed = Number(value);
-  if (!Number.isFinite(parsed) || parsed < 0) return 7;
+  if (!Number.isFinite(parsed) || parsed < 0) return fallback;
   return Math.min(365, Math.round(parsed));
 }
 function normalizeCloudMappings(value) {

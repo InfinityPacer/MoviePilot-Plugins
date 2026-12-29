@@ -3,7 +3,7 @@
 
 复用宿主 MediaServerHelper 读取配置、令牌、身份与物理媒体库清单（排除 Cirvel 虚拟库），
 单点 _request 合并 X-Plex-Token，仅提供作品点查、/library/all 按编号批读（电影/剧根/单集）、
-duplicate=1 电影/单集多版本筛选分页、局部刷新、/activities、/status/sessions、
+duplicate=1 电影/单集多版本筛选分页、局部刷新、/activities、
 带 X-Cirvel-Skip-Hook: 1 的 DELETE、单页抽样（Start: 0, Size: 200）
 与 POST /cirvel/api/v1/strm/check，严禁无条件整库分页。
 """
@@ -440,27 +440,6 @@ class PlexApi:
             is not None
         ]
 
-    def fetch_active_sessions(self, ep: PlexServerEndpoint) -> tuple[frozenset[str], frozenset[str]]:
-        resp = self._request(ep, "get", "/status/sessions")
-        if resp.status_code != 200:
-            raise self._http_error(resp, "读取播放会话")
-        meta = (self._json_dict(resp).get("MediaContainer") or {}).get("Metadata") or []
-        keys: set[str] = set()
-        files: set[str] = set()
-        for it in meta if isinstance(meta, list) else ():
-            if not isinstance(it, dict):
-                continue
-            for k in ("ratingKey", "parentRatingKey", "grandparentRatingKey"):
-                if v := str(it.get(k) or "").strip():
-                    keys.add(v)
-            for m in it.get("Media") if isinstance(it.get("Media"), list) else ():
-                if not isinstance(m, dict):
-                    continue
-                for p in m.get("Part") if isinstance(m.get("Part"), list) else ():
-                    if isinstance(p, dict) and (pf := normalize_posix_path(str(p.get("file") or ""))):
-                        files.add(pf)
-        return frozenset(keys), frozenset(files)
-
     def _query_metadata_once(
         self,
         ep: PlexServerEndpoint,
@@ -809,9 +788,11 @@ class PlexApi:
                     matched_any = True
             return matched_any
 
+        last_err: Optional[PlexClientError] = None
         with self._http_scope(use_session=True) as http:
             for lib in cand_libs:
                 lib_hit = False
+                lib_err: Optional[PlexClientError] = None
                 if wanted:
                     for g in wanted:
                         q_guid: dict[str, Any] = {
@@ -823,10 +804,12 @@ class PlexApi:
                         }
                         try:
                             _, raw_meta = self._query_section_once(ep, lib.id, q_guid, "作品点查", http)
-                        except PlexClientError:
+                        except PlexClientError as exc:
+                            lib_err = exc
                             continue
                         if _consume_raw(lib, raw_meta):
                             lib_hit = True
+                            lib_err = None
                             break
                 if lib_hit:
                     continue
@@ -842,10 +825,16 @@ class PlexApi:
                         q_term["year"] = year
                     try:
                         _, raw_meta = self._query_section_once(ep, lib.id, q_term, "作品点查", http)
-                    except PlexClientError:
+                    except PlexClientError as exc:
+                        lib_err = exc
                         continue
                     if _consume_raw(lib, raw_meta):
+                        lib_err = None
                         break
+                if lib_err is not None:
+                    last_err = lib_err
+        if last_err is not None:
+            raise last_err
         return list(found.values())
 
     def fetch_section_recent_parts(
