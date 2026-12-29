@@ -104,28 +104,48 @@ onBeforeUnmount(() => typeof window !== 'undefined' && window.removeEventListene
           class="d-inline-flex align-center ga-1"
           :class="{ 'cv-hide-xs': variant === 'stage' }"
         >
-          <VBtn
-            aria-label="向左浏览新片"
-            :color="variant === 'inline' ? 'default' : undefined"
-            icon
-            size="x-small"
-            :variant="variant === 'inline' ? 'tonal' : 'outlined'"
-            :class="{ 'cv-stage-nav': variant === 'stage' }"
-            :disabled="!canScrollLeft"
-            @click="scrollTrack(-1)"
-            ><VIcon icon="mdi-chevron-left" size="18"
-          /></VBtn>
-          <VBtn
-            aria-label="向右浏览新片"
-            :color="variant === 'inline' ? 'default' : undefined"
-            icon
-            size="x-small"
-            :variant="variant === 'inline' ? 'tonal' : 'outlined'"
-            :class="{ 'cv-stage-nav': variant === 'stage' }"
-            :disabled="!canScrollRight"
-            @click="scrollTrack(1)"
-            ><VIcon icon="mdi-chevron-right" size="18"
-          /></VBtn>
+          <template v-if="variant === 'stage'">
+            <button
+              type="button"
+              aria-label="向左浏览新片"
+              class="cv-stage-nav"
+              :disabled="!canScrollLeft"
+              @click="scrollTrack(-1)"
+            >
+              <VIcon icon="mdi-chevron-left" size="18" aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              aria-label="向右浏览新片"
+              class="cv-stage-nav"
+              :disabled="!canScrollRight"
+              @click="scrollTrack(1)"
+            >
+              <VIcon icon="mdi-chevron-right" size="18" aria-hidden="true" />
+            </button>
+          </template>
+          <template v-else>
+            <VBtn
+              aria-label="向左浏览新片"
+              color="default"
+              icon
+              size="x-small"
+              variant="tonal"
+              :disabled="!canScrollLeft"
+              @click="scrollTrack(-1)"
+              ><VIcon icon="mdi-chevron-left" size="18"
+            /></VBtn>
+            <VBtn
+              aria-label="向右浏览新片"
+              color="default"
+              icon
+              size="x-small"
+              variant="tonal"
+              :disabled="!canScrollRight"
+              @click="scrollTrack(1)"
+              ><VIcon icon="mdi-chevron-right" size="18"
+            /></VBtn>
+          </template>
         </div>
       </div>
 
@@ -199,9 +219,36 @@ onBeforeUnmount(() => typeof window !== 'undefined' && window.removeEventListene
   text-shadow: 0 1px 10px rgba(0, 0, 0, 0.5);
 }
 .cv-stage-nav {
-  border-color: rgba(255, 255, 255, 0.24);
+  display: inline-grid;
+  place-items: center;
+  appearance: none;
+  inline-size: 1.75rem;
+  block-size: 1.75rem;
+  padding: 0;
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  border-radius: 999px;
   background: rgba(11, 15, 19, 0.86);
   color: #ffffff;
+  cursor: pointer;
+  transition:
+    background-color 160ms ease,
+    border-color 160ms ease,
+    opacity 160ms ease;
+}
+.cv-stage-nav :deep(.v-icon) {
+  color: currentColor;
+}
+.cv-stage-nav:hover:not(:disabled) {
+  border-color: rgba(255, 255, 255, 0.4);
+  background: rgba(22, 30, 38, 0.94);
+}
+.cv-stage-nav:focus-visible {
+  outline: 2px solid rgba(127, 214, 200, 0.85);
+  outline-offset: 2px;
+}
+.cv-stage-nav:disabled {
+  opacity: 0.36;
+  cursor: default;
 }
 .cv-solo-bar {
   display: flex;
@@ -407,7 +454,8 @@ onBeforeUnmount(() => typeof window !== 'undefined' && window.removeEventListene
 }
 @media (prefers-reduced-motion: reduce) {
   .cv-card--interactive,
-  .cv-card__img {
+  .cv-card__img,
+  .cv-stage-nav {
     transition: none;
   }
 }

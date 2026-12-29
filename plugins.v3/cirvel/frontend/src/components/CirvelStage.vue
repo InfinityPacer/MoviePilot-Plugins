@@ -248,7 +248,7 @@ const visibleLines = computed(() => (props.error && props.compact ? [headline.va
             </span>
             <template v-if="showConnDetails && !enabled && showSettingsEntry">
               <span class="cv-sep" aria-hidden="true">·</span>
-              <VBtn size="x-small" variant="text" class="cv-conn-btn" @click.stop="emit('openSettings')">去设置</VBtn>
+              <button type="button" class="cv-conn-btn" @click.stop="emit('openSettings')">去设置</button>
             </template>
             <template v-else-if="showConnDetails && enabled && connected && serverName">
               <span class="cv-sep" aria-hidden="true">·</span>
@@ -260,17 +260,16 @@ const visibleLines = computed(() => (props.error && props.compact ? [headline.va
             </template>
           </div>
 
-          <VBtn
+          <button
             v-if="compact"
-            size="x-small"
-            variant="outlined"
-            class="cv-open-btn"
+            type="button"
+            class="cv-stage-btn cv-open-btn"
             aria-label="打开 Cirvel 整页"
             @click="emit('open')"
           >
             <span class="cv-open-label">{{ openLabel }}</span>
-            <VIcon icon="mdi-chevron-right" size="15" end />
-          </VBtn>
+            <VIcon icon="mdi-chevron-right" size="15" aria-hidden="true" />
+          </button>
         </div>
       </header>
 
@@ -304,55 +303,53 @@ const visibleLines = computed(() => (props.error && props.compact ? [headline.va
           <p class="cv-stage__subline cv-num">{{ subline }}</p>
 
           <div v-if="error && allowRefresh" class="d-flex flex-wrap align-center ga-3 cv-meta-row">
-            <VBtn
-              rounded="pill"
-              :size="compact ? 'x-small' : 'small'"
-              variant="outlined"
-              class="cv-pill cv-pill--tide"
-              :loading="refreshing"
+            <button
+              type="button"
+              class="cv-stage-btn cv-pill cv-pill--tide"
+              :class="{ 'cv-pill--sm': compact }"
+              :disabled="refreshing"
+              :aria-busy="refreshing || undefined"
               @click.stop="emit('refresh')"
             >
-              <VIcon icon="mdi-refresh" size="15" start />{{ compact ? '重试' : '重新加载' }}
-            </VBtn>
+              <VIcon icon="mdi-refresh" size="15" :class="{ 'cv-spin': refreshing }" aria-hidden="true" />
+              <span>{{ compact ? '重试' : '重新加载' }}</span>
+            </button>
           </div>
 
           <div
             v-else-if="!compact && connected && pendingDecisionCount > 0"
             class="d-flex flex-wrap align-center ga-3 cv-meta-row"
           >
-            <VBtn rounded="pill" size="small" variant="outlined" class="cv-pill" @click="emit('jumpToPending')">
-              <span class="cv-dot cv-dot--disabled me-2" aria-hidden="true" />
+            <button type="button" class="cv-stage-btn cv-pill" @click="emit('jumpToPending')">
+              <span class="cv-dot cv-dot--disabled" aria-hidden="true" />
               <span class="cv-num">{{ pendingDecisionCount }} 件事等你决定</span>
-              <VIcon icon="mdi-arrow-down" size="15" end />
-            </VBtn>
+              <VIcon icon="mdi-arrow-down" size="15" aria-hidden="true" />
+            </button>
           </div>
 
           <div
             v-else-if="compact && (!hidePendingPill || !connected)"
             class="d-flex flex-wrap align-center ga-2 cv-meta-row"
           >
-            <VBtn
+            <button
               v-if="!hidePendingPill && connected && pendingDecisionCount > 0"
-              rounded="pill"
-              size="x-small"
-              variant="outlined"
-              class="cv-pill"
+              type="button"
+              class="cv-stage-btn cv-pill cv-pill--sm"
               @click.stop="emit('open')"
             >
-              <span class="cv-dot cv-dot--disabled me-1" aria-hidden="true" />
+              <span class="cv-dot cv-dot--disabled" aria-hidden="true" />
               <span class="cv-num">{{ pendingDecisionCount }} 件事等你决定</span>
-              <VIcon icon="mdi-chevron-right" size="15" end />
-            </VBtn>
-            <VBtn
+              <VIcon icon="mdi-chevron-right" size="15" aria-hidden="true" />
+            </button>
+            <button
               v-else-if="!connected"
-              rounded="pill"
-              size="x-small"
-              variant="outlined"
-              class="cv-pill cv-pill--tide"
+              type="button"
+              class="cv-stage-btn cv-pill cv-pill--sm cv-pill--tide"
               @click.stop="emit('open')"
             >
-              查看连接步骤<VIcon icon="mdi-chevron-right" size="15" end />
-            </VBtn>
+              <span>查看连接步骤</span>
+              <VIcon icon="mdi-chevron-right" size="15" aria-hidden="true" />
+            </button>
             <span v-else-if="latestArrival" class="d-inline-flex align-center ga-1 cv-latest">
               <VIcon icon="mdi-filmstrip" size="13" />
               <span class="text-truncate">最新入库 · {{ latestArrival.title }}</span>
@@ -566,16 +563,85 @@ const visibleLines = computed(() => (props.error && props.compact ? [headline.va
   color: rgba(235, 242, 242, 0.8);
 }
 .cv-conn-btn {
-  min-inline-size: auto;
-  block-size: auto;
-  padding: 0 0.2rem;
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  appearance: none;
+  margin: 0;
+  padding: 0.05rem 0.32rem;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
   color: #7fd6c8;
+  font-family: inherit;
+  font-size: inherit;
   font-weight: 600;
+  line-height: inherit;
+  cursor: pointer;
+  transition:
+    background-color 160ms var(--cv-stage-ease),
+    color 160ms var(--cv-stage-ease);
+}
+.cv-conn-btn:hover {
+  background: rgba(127, 214, 200, 0.14);
+  color: #a6e9de;
+}
+.cv-conn-btn:focus-visible {
+  outline: 2px solid rgba(127, 214, 200, 0.85);
+  outline-offset: 2px;
+}
+
+/* 舞台按钮使用原生 button 隔离宿主 Vuetify .text-primary 与 .v-theme--glass 覆写，确保四套主题下深色舞台对比度一致。 */
+.cv-stage-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.3rem;
+  flex: 0 0 auto;
+  appearance: none;
+  margin: 0;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  background: rgba(11, 15, 19, 0.78);
+  color: #ffffff;
+  font-family: inherit;
+  font-weight: 500;
+  line-height: 1.2;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+  transition:
+    background-color 160ms var(--cv-stage-ease),
+    border-color 160ms var(--cv-stage-ease),
+    color 160ms var(--cv-stage-ease),
+    opacity 160ms var(--cv-stage-ease);
+}
+.cv-stage-btn :deep(.v-icon) {
+  color: currentColor;
+}
+.cv-stage-btn:hover:not(:disabled) {
+  border-color: rgba(255, 255, 255, 0.34);
+  background: rgba(18, 25, 31, 0.88);
+  color: #ffffff;
+}
+.cv-stage-btn:active:not(:disabled) {
+  background: rgba(24, 33, 41, 0.94);
+}
+.cv-stage-btn:focus-visible {
+  outline: 2px solid rgba(127, 214, 200, 0.85);
+  outline-offset: 2px;
+}
+.cv-stage-btn:disabled {
+  opacity: 0.68;
+  cursor: progress;
 }
 .cv-open-btn {
-  border-color: rgba(255, 255, 255, 0.16);
-  background: rgba(11, 15, 19, 0.78);
-  color: rgba(242, 247, 247, 0.94);
+  min-block-size: 1.55rem;
+  padding: 0.2rem 0.45rem 0.2rem 0.62rem;
+  gap: 0.18rem;
+  border-radius: 0.45rem;
+  color: #f2f7f7;
+  font-size: 0.75rem;
 }
 
 .cv-stage__main {
@@ -662,14 +728,41 @@ const visibleLines = computed(() => (props.error && props.compact ? [headline.va
   margin-block-start: 0.45rem;
 }
 .cv-pill {
-  border-color: rgba(255, 255, 255, 0.18);
+  min-block-size: 1.85rem;
+  padding: 0.3rem 0.78rem;
+  gap: 0.42rem;
+  border-radius: 999px;
+  border-color: rgba(255, 255, 255, 0.2);
   background: rgba(11, 15, 19, 0.78);
   color: #ffffff;
+  font-size: 0.8125rem;
+}
+.cv-pill--sm {
+  min-block-size: 1.55rem;
+  padding: 0.2rem 0.6rem;
+  gap: 0.3rem;
+  font-size: 0.75rem;
 }
 .cv-pill--tide {
   border-color: rgba(127, 214, 200, 0.48);
   background: rgba(18, 38, 38, 0.88);
   color: #7fd6c8;
+}
+.cv-pill--tide:hover:not(:disabled) {
+  border-color: rgba(127, 214, 200, 0.72);
+  background: rgba(24, 52, 52, 0.94);
+  color: #9de4d8;
+}
+.cv-pill--tide:active:not(:disabled) {
+  background: rgba(29, 62, 62, 0.96);
+}
+.cv-spin {
+  animation: cv-spin 0.9s linear infinite;
+}
+@keyframes cv-spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 .cv-latest {
   max-inline-size: 100%;
@@ -698,6 +791,9 @@ const visibleLines = computed(() => (props.error && props.compact ? [headline.va
 @container (width <= 280px) {
   .cv-open-label {
     display: none;
+  }
+  .cv-open-btn {
+    padding-inline: 0.35rem;
   }
 }
 
@@ -765,9 +861,14 @@ const visibleLines = computed(() => (props.error && props.compact ? [headline.va
     transform: none;
     transition: none;
   }
+  .cv-stage-btn,
+  .cv-conn-btn,
   .cv-fade-enter-active,
   .cv-fade-leave-active {
     transition: none;
+  }
+  .cv-spin {
+    animation: none;
   }
 }
 </style>

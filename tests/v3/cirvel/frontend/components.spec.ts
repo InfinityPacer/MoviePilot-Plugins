@@ -10,6 +10,7 @@ import CirvelStage from '@/components/CirvelStage.vue'
 import Config from '@/components/Config.vue'
 import Dashboard from '@/components/Dashboard.vue'
 import DialogHeader from '@/components/DialogHeader.vue'
+import NewArrivalsStrip from '@/components/NewArrivalsStrip.vue'
 import Page from '@/components/Page.vue'
 import SettingsPanel from '@/components/SettingsPanel.vue'
 import StatusPanel from '@/components/StatusPanel.vue'
@@ -1365,5 +1366,153 @@ describe('Cirvel components integration', () => {
     ;(settings.vm as unknown as { discardChanges: () => void }).discardChanges()
     await flushPromises()
     expect(settings.text()).not.toContain('试算结果')
+  })
+
+  it('renders dark stage action buttons as native buttons isolated from Vuetify theme overrides', async () => {
+    const baseStats = { weekAddedTitles: 2, weekFreedBytes: 1024 ** 3, totalFreedBytes: 2 * 1024 ** 3 }
+
+    // 1. 紧凑已连接舞台：右上「进入」与底部「N 件事等你决定」均为原生按钮且无 v-btn / text-primary
+    const compactConnected = mount(CirvelStage, {
+      props: {
+        compact: true,
+        connected: true,
+        serverName: 'LabPlex',
+        stats: baseStats,
+        newArrivals: [],
+        pendingDecisionCount: 3,
+      },
+      global: { plugins: [makeVuetify()] },
+    })
+    const openBtn = compactConnected.find('button.cv-open-btn')
+    const pendingBtn = compactConnected.find('button.cv-pill')
+    expect(openBtn.exists()).toBe(true)
+    expect(openBtn.attributes('type')).toBe('button')
+    expect(openBtn.classes()).not.toContain('v-btn')
+    expect(openBtn.classes()).not.toContain('text-primary')
+    expect(pendingBtn.exists()).toBe(true)
+    expect(pendingBtn.attributes('type')).toBe('button')
+    expect(pendingBtn.classes()).not.toContain('v-btn')
+    expect(pendingBtn.classes()).not.toContain('text-primary')
+    await openBtn.trigger('click')
+    await pendingBtn.trigger('click')
+    expect(compactConnected.emitted('open')).toHaveLength(2)
+
+    // 2. 紧凑未连接与停用态：「查看连接步骤」与「去设置」均不带 v-btn / text-primary
+    const compactDisconnected = mount(CirvelStage, {
+      props: {
+        compact: true,
+        enabled: false,
+        showBrand: false,
+        connected: false,
+        stats: baseStats,
+        newArrivals: [],
+        pendingDecisionCount: 0,
+      },
+      global: { plugins: [makeVuetify()] },
+    })
+    const connBtn = compactDisconnected.find('button.cv-conn-btn')
+    const guideBtn = compactDisconnected.find('button.cv-pill--tide')
+    expect(connBtn.exists()).toBe(true)
+    expect(connBtn.classes()).not.toContain('v-btn')
+    expect(guideBtn.exists()).toBe(true)
+    expect(guideBtn.classes()).not.toContain('v-btn')
+    await connBtn.trigger('click')
+    expect(compactDisconnected.emitted('openSettings')).toHaveLength(1)
+
+    // 3. 错误重试按钮：支持刷新中禁用并触发 refresh，全页待决策按钮触发 jumpToPending
+    const errorStage = mount(CirvelStage, {
+      props: {
+        compact: false,
+        connected: false,
+        error: true,
+        errorMessage: '网络超时',
+        refreshing: false,
+        stats: baseStats,
+        newArrivals: [],
+        pendingDecisionCount: 0,
+      },
+      global: { plugins: [makeVuetify()] },
+    })
+    const retryBtn = errorStage.find('button.cv-pill--tide')
+    expect(retryBtn.exists()).toBe(true)
+    expect(retryBtn.classes()).not.toContain('v-btn')
+    await retryBtn.trigger('click')
+    expect(errorStage.emitted('refresh')).toHaveLength(1)
+    await errorStage.setProps({ refreshing: true })
+    expect(retryBtn.attributes('disabled')).toBeDefined()
+
+    const fullPending = mount(CirvelStage, {
+      props: {
+        compact: false,
+        connected: true,
+        stats: baseStats,
+        newArrivals: [],
+        pendingDecisionCount: 2,
+      },
+      global: { plugins: [makeVuetify()] },
+    })
+    const fullPendingBtn = fullPending.find('button.cv-pill')
+    expect(fullPendingBtn.exists()).toBe(true)
+    expect(fullPendingBtn.classes()).not.toContain('v-btn')
+    await fullPendingBtn.trigger('click')
+    expect(fullPending.emitted('jumpToPending')).toHaveLength(1)
+
+    // 4. 全页未连接舞台（含 OnboardingGuide 与 PluginKeyBox tone="stage"）：舞台子树零 .v-btn
+    const fullOnboarding = mount(CirvelStage, {
+      props: {
+        compact: false,
+        connected: false,
+        pluginKey: buildSamplePluginKey(1),
+        stats: baseStats,
+        newArrivals: [],
+        pendingDecisionCount: 0,
+      },
+      global: { plugins: [makeVuetify()] },
+    })
+    expect(fullOnboarding.findAll('.cv-stage .v-btn')).toHaveLength(0)
+    const revealBtn = fullOnboarding.find('button.cv-btn-ghost')
+    const copyBtn = fullOnboarding.find('button.cv-btn-tide')
+    const onboardBtn = fullOnboarding.find('button.cv-onboard-btn')
+    expect(revealBtn.exists()).toBe(true)
+    expect(copyBtn.exists()).toBe(true)
+    expect(onboardBtn.exists()).toBe(true)
+    for (const b of [revealBtn, copyBtn, onboardBtn]) {
+      expect(b.attributes('type')).toBe('button')
+      expect(b.classes()).not.toContain('v-btn')
+      expect(b.classes()).not.toContain('text-primary')
+    }
+    await revealBtn.trigger('click')
+    expect(revealBtn.text()).toContain('隐藏')
+    await onboardBtn.trigger('click')
+    expect(fullOnboarding.emitted('openSettings')).toHaveLength(1)
+
+    // 5. NewArrivalsStrip variant="stage" 翻页按钮在可滚动时同样渲染为原生按钮，零 .v-btn
+    const stripItems = Array.from({ length: 4 }, (_, idx) => ({
+      id: `ing:${idx}`,
+      title: `新片 ${idx}`,
+      year: 2025,
+      mediaType: 'movie' as const,
+      specLabel: '4K',
+      timeLabel: '刚刚',
+      completedAt: 1_735_300_000 + idx,
+    }))
+    const stageStrip = mount(NewArrivalsStrip, {
+      props: { items: stripItems, variant: 'stage', interactive: true },
+      global: { plugins: [makeVuetify()] },
+    })
+    const trackEl = stageStrip.find('.cv-track').element as HTMLElement
+    Object.defineProperty(trackEl, 'scrollWidth', { value: 1200, configurable: true })
+    Object.defineProperty(trackEl, 'clientWidth', { value: 400, configurable: true })
+    Object.defineProperty(trackEl, 'scrollLeft', { value: 0, writable: true, configurable: true })
+    await stageStrip.find('.cv-track').trigger('scroll')
+    await flushPromises()
+    const navBtns = stageStrip.findAll('button.cv-stage-nav')
+    expect(navBtns).toHaveLength(2)
+    expect(stageStrip.findAll('.v-btn')).toHaveLength(0)
+    for (const b of navBtns) {
+      expect(b.attributes('type')).toBe('button')
+      expect(b.classes()).not.toContain('v-btn')
+      expect(b.classes()).not.toContain('text-primary')
+    }
   })
 })

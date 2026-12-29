@@ -1,8 +1,8 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
-import { S as SettingsPanel, C as CirvelSaveBar } from './SettingsPanel-C5pg6pMx.js';
-import { c as createEmptyStatusViewModel, C as CirvelStage } from './useCirvelState-BUYnP-tL.js';
-import { S as StatusPanel } from './StatusPanel-Cfq5Ee26.js';
-import { u as useHostBridge, c as createCirvelApi, _ as _export_sfc } from './layout-CQin94hf.js';
+import { S as SettingsPanel, C as CirvelSaveBar } from './SettingsPanel-CX9YJhZj.js';
+import { c as createEmptyStatusViewModel, C as CirvelStage } from './useCirvelState-Bnk0Ao5G.js';
+import { S as StatusPanel } from './StatusPanel-Ns29jdyu.js';
+import { u as useHostBridge, c as createCirvelApi, _ as _export_sfc } from './layout-DxD7NfLz.js';
 
 const {inject,onActivated,onBeforeMount,onDeactivated,onUnmounted,watch} = await importShared('vue');
 

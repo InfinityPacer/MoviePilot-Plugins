@@ -1,5 +1,5 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
-import { _ as _export_sfc, l as cloudMappingsSignature, e as ensureSentencePeriod, f as formatBytes, p as protectedTagsSignature, m as normalizeSeedDays, n as notifyCirvelStatusChanged, u as useHostBridge, c as createCirvelApi, o as normalizeConfigDraft, q as countConfigDiffs, t as cloneConfigDraft, P as PluginKeyBox, v as parseProtectedTags, w as serializeConfigPayload } from './layout-CQin94hf.js';
+import { _ as _export_sfc, l as cloudMappingsSignature, e as ensureSentencePeriod, f as formatBytes, p as protectedTagsSignature, m as normalizeSeedDays, n as notifyCirvelStatusChanged, u as useHostBridge, c as createCirvelApi, o as normalizeConfigDraft, q as countConfigDiffs, t as cloneConfigDraft, P as PluginKeyBox, v as parseProtectedTags, w as serializeConfigPayload } from './layout-DxD7NfLz.js';
 import { s as splitBreakablePath } from './pendingMeta-JkHdbab1.js';
 
 const {defineComponent:_defineComponent$6} = await importShared('vue');

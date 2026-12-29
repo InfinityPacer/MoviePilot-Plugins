@@ -59,28 +59,26 @@ async function handleCopy() {
     <div class="cv-keybox" :class="`cv-keybox--${tone}`">
       <code class="cv-mono cv-keybox__val">{{ displayKey }}</code>
       <div class="cv-keybox__actions">
-        <VBtn
-          v-if="pluginKey"
-          :color="tone === 'stage' ? undefined : 'default'"
-          size="small"
-          :variant="tone === 'stage' ? 'outlined' : 'text'"
-          :class="{ 'cv-btn-ghost': tone === 'stage' }"
-          @click="revealed = !revealed"
-        >
-          <VIcon :icon="revealed ? 'mdi-eye-off-outline' : 'mdi-eye-outline'" size="15" start />{{
-            revealed ? '隐藏' : '显示'
-          }}
-        </VBtn>
-        <VBtn
-          :color="tone === 'stage' ? undefined : 'primary'"
-          size="small"
-          :variant="tone === 'stage' ? 'outlined' : 'tonal'"
-          :class="{ 'cv-btn-tide': tone === 'stage' }"
-          :disabled="!pluginKey"
-          @click="handleCopy"
-        >
-          <VIcon :icon="copied ? 'mdi-check' : 'mdi-content-copy'" size="14" start />{{ copied ? '已复制' : '复制' }}
-        </VBtn>
+        <template v-if="tone === 'stage'">
+          <button v-if="pluginKey" type="button" class="cv-stage-key-btn cv-btn-ghost" @click="revealed = !revealed">
+            <VIcon :icon="revealed ? 'mdi-eye-off-outline' : 'mdi-eye-outline'" size="15" aria-hidden="true" />
+            <span>{{ revealed ? '隐藏' : '显示' }}</span>
+          </button>
+          <button type="button" class="cv-stage-key-btn cv-btn-tide" :disabled="!pluginKey" @click="handleCopy">
+            <VIcon :icon="copied ? 'mdi-check' : 'mdi-content-copy'" size="14" aria-hidden="true" />
+            <span>{{ copied ? '已复制' : '复制' }}</span>
+          </button>
+        </template>
+        <template v-else>
+          <VBtn v-if="pluginKey" color="default" size="small" variant="text" @click="revealed = !revealed">
+            <VIcon :icon="revealed ? 'mdi-eye-off-outline' : 'mdi-eye-outline'" size="15" start />{{
+              revealed ? '隐藏' : '显示'
+            }}
+          </VBtn>
+          <VBtn color="primary" size="small" variant="tonal" :disabled="!pluginKey" @click="handleCopy">
+            <VIcon :icon="copied ? 'mdi-check' : 'mdi-content-copy'" size="14" start />{{ copied ? '已复制' : '复制' }}
+          </VBtn>
+        </template>
         <VBtn
           v-if="canRotate"
           color="default"
@@ -144,20 +142,67 @@ async function handleCopy() {
 .cv-keybox--stage .cv-keybox__actions {
   justify-content: flex-end;
 }
-.cv-btn-ghost {
-  border-color: rgba(255, 255, 255, 0.16);
-  background: rgba(255, 255, 255, 0.06);
-  color: rgba(235, 242, 242, 0.92);
+.cv-stage-key-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.3rem;
+  appearance: none;
+  margin: 0;
+  min-block-size: 1.75rem;
+  padding: 0.25rem 0.65rem;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  border-radius: 0.45rem;
+  background: rgba(11, 15, 19, 0.78);
+  color: #f2f7f7;
+  font-family: inherit;
+  font-size: 0.8125rem;
+  font-weight: 500;
+  line-height: 1.2;
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+  transition:
+    background-color 160ms ease,
+    border-color 160ms ease,
+    color 160ms ease,
+    opacity 160ms ease;
+}
+.cv-stage-key-btn :deep(.v-icon) {
+  color: currentColor;
+}
+.cv-stage-key-btn:focus-visible {
+  outline: 2px solid rgba(127, 214, 200, 0.85);
+  outline-offset: 2px;
+}
+.cv-stage-key-btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+.cv-btn-ghost:hover:not(:disabled) {
+  border-color: rgba(255, 255, 255, 0.34);
+  background: rgba(20, 27, 34, 0.9);
+  color: #ffffff;
 }
 .cv-btn-tide {
-  border-color: rgba(127, 214, 200, 0.44);
-  background: rgba(127, 214, 200, 0.16);
+  border-color: rgba(127, 214, 200, 0.48);
+  background: rgba(18, 38, 38, 0.88);
   color: #7fd6c8;
+}
+.cv-btn-tide:hover:not(:disabled) {
+  border-color: rgba(127, 214, 200, 0.72);
+  background: rgba(24, 52, 52, 0.94);
+  color: #9de4d8;
 }
 @container (width <= 600px) {
   .cv-keybox--surface .cv-keybox__actions {
     inline-size: 100%;
     justify-content: flex-end;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .cv-stage-key-btn {
+    transition: none;
   }
 }
 </style>
