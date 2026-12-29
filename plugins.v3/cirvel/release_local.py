@@ -2,7 +2,7 @@
 以媒体库为中心的「释放本地（只留 STRM）」。
 
 - 单一媒体库候选流服务于预览与执行：
-  同条目通过真实 PMS 的 duplicate=1（type=1 电影 / type=4 单集）筛选分页；
+  同条目通过 Cirvel 只读游标接口 GET /cirvel/api/v1/strm/duplicates（media_type=movie|show）拉取；
   分库读取同一服务器内 MoviePilot 已同步且在至少两个库共享外部编号的 MediaServerItem，
   归一化 item_id（兼容数字与 /library/metadata/<id>(/children)）并按编号点查，剧集仅查共同季集；
 - 下载器与整理记录仅用于认领种子与源归属，整理记录清空后仍可凭本地硬链接 (dev, ino) 识别关联种子；
@@ -34,7 +34,6 @@ from .cleanup import LocalCleanup
 from .history import (
     TransferRow,
     dedup_latest_by_dest,
-    fetch_mediaserver_identities_by_keys,
     fetch_split_library_rows,
     fetch_transfers_by_guids,
     fetch_transfers_by_hash,
@@ -194,7 +193,6 @@ class _StrmTarget:
     strm_section_id: str
     strm_rating_key: str
     strm_part_id: int
-    strm_path: str
 
 
 @dataclass(slots=True)
@@ -750,15 +748,33 @@ class ReleaseLocal:
         with self._lock:
             self._cooldown_until.clear()
 
+    def _record_release_config_attention(self, code: str, reason: str, now: float) -> None:
+        cat = "admin_required" if code == "admin_required" else "manual_check"
+        self._store.add_attention(
+            AttentionItem(
+                item_id=f"release_{code}",
+                title="释放本地需要检查 Plex 配置",
+                category=cat,
+                reason=reason,
+                retryable=True,
+                created_at=now,
+            )
+        )
+
     def _collect_media_candidates(
         self,
         servers: Sequence[PlexServerStatus],
         endpoints: Mapping[str, PlexServerEndpoint],
         *,
         notes: list[str],
+        now: Optional[float] = None,
+        record_attention: bool = False,
     ) -> list[_MediaCandidate]:
-        """构造单一媒体库候选流：同条目 duplicate=1 (type 1/4) + 分库 MediaServerItem 共同编号点查。"""
+        """构造单一媒体库候选流：同条目 Cirvel /cirvel/api/v1/strm/duplicates + 分库 MediaServerItem 共同编号点查。"""
         merged: dict[tuple[str, str, str, int, int], _MediaCandidate] = {}
+        eff_now = float(self._clock()) if now is None else float(now)
+        had_dup_ok = False
+        had_config_error = False
 
         def _merge(
             srv: PlexServerStatus,
@@ -822,27 +838,26 @@ class ReleaseLocal:
             movie_sec_ids = {lib.id for lib in srv.libraries if lib.type == "movie"}
             show_sec_ids = {lib.id for lib in srv.libraries if lib.type == "show"}
 
-            # 入口 A：同条目多版本（真实 PMS duplicate=1，type=1 电影 / type=4 单集）
+            # 入口 A：同条目多版本（Cirvel 只读游标接口 /cirvel/api/v1/strm/duplicates）
+            server_blocked = False
             for mtype, allowed_secs in (("movie", movie_sec_ids), ("show", show_sec_ids)):
                 if not allowed_secs:
                     continue
                 try:
-                    dup_items = self._plex_api.fetch_duplicate_items(
+                    dup_items = self._plex_api.fetch_strm_duplicates(
                         ep,
                         media_type=mtype,  # type: ignore[arg-type]
                     )
                 except PlexClientError as exc:
                     notes.append(f"Plex「{srv.name}」读取多版本条目失败：{exc}")
+                    if exc.attention_code is not None:
+                        had_config_error = True
+                        server_blocked = True
+                        if record_attention:
+                            self._record_release_config_attention(exc.attention_code, str(exc), eff_now)
+                        break
                     continue
-                gp_identities: dict[str, tuple[str, str]] = {}
-                if mtype == "show":
-                    gp_keys = [
-                        it.grandparent_rating_key
-                        for it in dup_items
-                        if it.section_id in allowed_secs and it.grandparent_rating_key
-                    ]
-                    if gp_keys:
-                        gp_identities = fetch_mediaserver_identities_by_keys(srv.name, gp_keys)
+                had_dup_ok = True
                 for item in dup_items:
                     if item.section_id not in allowed_secs:
                         continue
@@ -855,22 +870,26 @@ class ReleaseLocal:
                         and p.media_part_count == 1
                     ]
                     strms = [
-                        _StrmTarget(item.section_id, item.rating_key, p.part_id, p.part_file)
+                        _StrmTarget(item.section_id, item.rating_key, p.part_id)
                         for p in item.parts
                         if p.is_strm and p.part_id is not None and p.media_part_count == 1
                     ]
                     if not local_parts or not strms:
                         continue
-                    gp_id = gp_identities.get(item.grandparent_rating_key) if item.grandparent_rating_key else None
+                    id_guids = item.show_guids if mtype == "show" else item.guids
+                    live_src, live_mid = _identity_from_guids(id_guids)
                     for lp in local_parts:
                         _merge(
                             srv,
                             item,
                             lp,
                             strms,
-                            media_source=gp_id[0] if gp_id else None,
-                            media_id_str=gp_id[1] if gp_id else None,
+                            media_source=live_src,
+                            media_id_str=live_mid,
                         )
+
+            if server_blocked:
+                continue
 
             # 入口 B：分库候选（同一服务器 MP 已同步至少两个库且共享外部编号的 MediaServerItem）
             if len(movie_sec_ids) >= 2 or len(show_sec_ids) >= 2:
@@ -882,6 +901,9 @@ class ReleaseLocal:
                     merge_fn=_merge,
                     notes=notes,
                 )
+
+        if record_attention and had_dup_ok and not had_config_error:
+            self._store.clear_attention(*_RELEASE_CONFIG_ATTENTIONS)
 
         return list(merged.values())
 
@@ -1017,14 +1039,14 @@ class ReleaseLocal:
             return
         for l_item, lp in local_pairs:
             other = [
-                _StrmTarget(s_it.section_id, s_it.rating_key, sp.part_id, sp.part_file)
+                _StrmTarget(s_it.section_id, s_it.rating_key, sp.part_id)
                 for s_it, sp in strm_pairs
                 if sp.part_id is not None and ReleaseLocal._items_confirmed_same_entry(l_item, s_it)
             ]
             if not other:
                 continue
             same = [
-                _StrmTarget(s_it.section_id, s_it.rating_key, sp.part_id, sp.part_file)
+                _StrmTarget(s_it.section_id, s_it.rating_key, sp.part_id)
                 for s_it, sp in strm_pairs
                 if sp.part_id is not None
                 and s_it.section_id == l_item.section_id
@@ -1301,9 +1323,16 @@ class ReleaseLocal:
         now: float,
         kept: set[str],
         notes: list[str],
+        record_attention: bool = False,
     ) -> list[_ReleaseGroup]:
         """收集统一媒体库候选流、解析本地路径、认领归属并按共享种子/本地文件合并分组。"""
-        raw_candidates = self._collect_media_candidates(servers, endpoints, notes=notes)
+        raw_candidates = self._collect_media_candidates(
+            servers,
+            endpoints,
+            notes=notes,
+            now=now,
+            record_attention=record_attention,
+        )
         if not raw_candidates:
             return []
         srv_by_name = {s.name: s for s in servers}
@@ -1567,6 +1596,7 @@ class ReleaseLocal:
                 now=now,
                 kept=kept,
                 notes=notes,
+                record_attention=True,
             )
             if not groups:
                 return
@@ -1748,17 +1778,7 @@ class ReleaseLocal:
                         )
                     return "stop_all"
                 if res.status in {"admin_required", "unsupported_server", "unclaimed", "secure_required"}:
-                    cat = "admin_required" if res.status == "admin_required" else "manual_check"
-                    self._store.add_attention(
-                        AttentionItem(
-                            item_id=f"release_{res.status}",
-                            title="释放本地需要检查 Plex 配置",
-                            category=cat,
-                            reason=res.message,
-                            retryable=True,
-                            created_at=now,
-                        )
-                    )
+                    self._record_release_config_attention(res.status, res.message, now)
                     _defer(f"{res.message}，已保留剩余文件、下载源和种子", location=lpath, skip_cooldown=True)
                     return "stop_all"
                 if res.status == "unsafe":
@@ -1794,7 +1814,9 @@ class ReleaseLocal:
             fspec["local_size"] = local_size
             fspec["local_dev"] = int(live_st.st_dev)
             fspec["local_ino"] = int(live_st.st_ino)
-            fspec.update(chosen)
+            for k in ("strm_section_id", "strm_rating_key", "strm_part_id"):
+                if k in chosen:
+                    fspec[k] = chosen[k]
             fspec.pop("strm_candidates", None)
 
         # 阶段 2：慢核验之后、实际删除前的实时门禁（首次仅核本地状态，手动续删重查下载器与种子）
@@ -2015,7 +2037,6 @@ class ReleaseLocal:
                             "strm_section_id": s.strm_section_id,
                             "strm_rating_key": s.strm_rating_key,
                             "strm_part_id": s.strm_part_id,
-                            "strm_path": s.strm_path,
                         }
                         for s in cand.strm_targets
                     ],
@@ -2045,11 +2066,7 @@ class ReleaseLocal:
                 "source_specs": list(group.source_specs),
                 "covered_paths": sorted(group.source_paths),
                 "torrent_refs": [[t.downloader, t.hash] for t in group.torrents],
-                "cov_fids": [
-                    [dl, th, sorted(ids)]
-                    for (dl, th), ids in sorted(group.cov_fids.items())
-                    if ids
-                ],
+                "cov_fids": [[dl, th, sorted(ids)] for (dl, th), ids in sorted(group.cov_fids.items()) if ids],
                 "fallback_transfer_ts": group.fallback_transfer_ts,
                 "plex_deleted": False,
             },

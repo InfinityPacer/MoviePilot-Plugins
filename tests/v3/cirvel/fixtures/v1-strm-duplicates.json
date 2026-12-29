@@ -1,0 +1,140 @@
+{
+  "schema": 1,
+  "description": "Cirvel 对外只读接口 GET /cirvel/api/v1/strm/duplicates 跨仓契约样例（Cirvel 与 MoviePilot 插件双仓同源校验）。",
+  "endpoint": {
+    "method": "GET",
+    "path": "/cirvel/api/v1/strm/duplicates",
+    "internal_path": "/analysis/strm-duplicates",
+    "cache_control": "no-store",
+    "response_limit_bytes": 4194304,
+    "timeouts_secs": {
+      "backend_budget": 30,
+      "proxy": 35,
+      "plugin": 40,
+      "snapshot_building_retry_after": 5
+    },
+    "auth": {
+      "header": "X-Plex-Token",
+      "query_ignored": true,
+      "cookie_ignored": true,
+      "stripped_before_socket": ["X-Plex-Token", "Cookie"],
+      "non_admin_status": 401,
+      "non_admin_error": "admin_required"
+    }
+  },
+  "media_types": ["movie", "show"],
+  "limits": {
+    "default": 500,
+    "min": 1,
+    "max": 500
+  },
+  "queries": {
+    "default_movie": {
+      "media_type": "movie"
+    },
+    "paged_show": {
+      "media_type": "show",
+      "after_id": 1200,
+      "limit": 200
+    },
+    "invalid": [
+      {},
+      { "media_type": "episode" },
+      { "media_type": "movie", "after_id": -1 },
+      { "media_type": "movie", "limit": 0 },
+      { "media_type": "movie", "limit": 501 },
+      { "media_type": "movie", "extra": "unknown" }
+    ]
+  },
+  "responses": {
+    "empty": {
+      "media_type": "movie",
+      "items": [],
+      "next_after_id": null
+    },
+    "movie_page": {
+      "media_type": "movie",
+      "items": [
+        {
+          "section_id": 1,
+          "rating_key": 1001,
+          "title": "潮汐之间",
+          "show_title": null,
+          "year": 2024,
+          "season": null,
+          "episode": null,
+          "grandparent_rating_key": null,
+          "guids": ["imdb://tt0816692", "tmdb://157336"],
+          "show_guids": [],
+          "local_parts": [
+            {
+              "media_id": 5001,
+              "part_id": 9001,
+              "file": "/media/movies/潮汐之间 (2024)/潮汐之间.mkv",
+              "size": 4831838208
+            }
+          ],
+          "strm_parts": [
+            {
+              "media_id": 5002,
+              "part_id": 9002
+            }
+          ]
+        }
+      ],
+      "next_after_id": 1001
+    },
+    "show_page": {
+      "media_type": "show",
+      "items": [
+        {
+          "section_id": 2,
+          "rating_key": 2005,
+          "title": "第一集",
+          "show_title": "风声之外",
+          "year": 2023,
+          "season": 1,
+          "episode": 1,
+          "grandparent_rating_key": 2000,
+          "guids": ["tmdb://900101"],
+          "show_guids": ["imdb://tt1234567", "tmdb://1396", "tvdb://81189"],
+          "local_parts": [
+            {
+              "media_id": 6001,
+              "part_id": 9101,
+              "file": "/media/tv/风声之外/Season 01/S01E01.mkv",
+              "size": 2147483648
+            }
+          ],
+          "strm_parts": [
+            {
+              "media_id": 6002,
+              "part_id": 9102
+            }
+          ]
+        }
+      ],
+      "next_after_id": null
+    }
+  },
+  "errors": {
+    "400": ["invalid_request"],
+    "401": ["admin_required", "admin_unverified", "plex_config_unreadable"],
+    "403": ["unclaimed", "secure_required"],
+    "404": ["not_found"],
+    "405": ["method_not_allowed"],
+    "500": ["internal"],
+    "503": {
+      "retry_after_on": ["snapshot_building"],
+      "codes": [
+        "snapshot_building",
+        "plex_schema_unsupported",
+        "plex_db_unavailable",
+        "runtime_unavailable",
+        "plex_unavailable",
+        "env_limited"
+      ]
+    },
+    "504": ["upstream_timeout"]
+  }
+}
