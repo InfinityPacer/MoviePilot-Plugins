@@ -256,6 +256,10 @@ class Cirvel(_PluginBase):
         )
         self._plexmatch = PlexMatch(store=self._store, clock=self._clock)
 
+    def _run_once_callback(self, callback: Callable[[], Any]) -> Any:
+        # 宿主通过绑定方法的 __self__ 判断保存设置时保留任务、重载插件时移除旧任务。
+        return callback()
+
     def _schedule_once(self, job_id: str, func: Callable[[], Any], name: str, delay_seconds: float = 0.0) -> bool:
         if self._schedule_once_override is not None:
             return bool(self._schedule_once_override(job_id, func, name, delay_seconds))
@@ -264,7 +268,8 @@ class Cirvel(_PluginBase):
                 add_plugin_once_job(
                     plugin_id=self.__class__.__name__,
                     job_id=job_id,
-                    func=func,
+                    func=self._run_once_callback,
+                    func_kwargs={"callback": func},
                     name=name,
                     delay_seconds=max(0.0, float(delay_seconds)),
                 )
