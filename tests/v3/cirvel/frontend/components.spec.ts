@@ -1667,4 +1667,96 @@ describe('Cirvel components integration', () => {
     await flushPromises()
     expect(post).toHaveBeenCalledWith('plugin/Cirvel/plexmatch/backfill', {}, expect.anything())
   })
+
+  it('omits empty stage subline element when connected with no weekly stats and keeps compact widget server name', async () => {
+    const GIB = 1024 ** 3
+    const idleStats = { weekAddedTitles: 0, weekFreedBytes: 0, totalFreedBytes: 0 }
+    const totalOnlyStats = { weekAddedTitles: 0, weekFreedBytes: 0, totalFreedBytes: 32 * GIB }
+
+    // 1. 整页视图无本周统计（空态与仅累计腾出态）：不渲染空 .cv-stage__subline 元素且不出现「近 7 天」
+    for (const stats of [idleStats, totalOnlyStats]) {
+      const fullStage = mount(CirvelStage, {
+        props: {
+          compact: false,
+          showBrand: false,
+          connected: true,
+          serverName: 'LabPlex',
+          stats,
+          newArrivals: [],
+          pendingDecisionCount: 0,
+        },
+        global: { plugins: [makeVuetify()] },
+      })
+      await flushPromises()
+      expect(fullStage.find('.cv-stage__subline').exists()).toBe(false)
+      expect(fullStage.text()).toContain('媒体库一切就绪')
+      expect(fullStage.text()).not.toContain('近 7 天')
+    }
+
+    // 2. 弹窗紧凑视图（顶栏已展示 serverName）：无本周统计时不渲染空副行，也不重复 serverName
+    const dialogStage = mount(CirvelStage, {
+      props: {
+        compact: true,
+        showBrand: false,
+        connected: true,
+        serverName: 'LabPlex',
+        stats: idleStats,
+        newArrivals: [],
+        pendingDecisionCount: 0,
+      },
+      global: { plugins: [makeVuetify()] },
+    })
+    await flushPromises()
+    expect(dialogStage.find('.cv-conn-server').text()).toBe('LabPlex')
+    expect(dialogStage.find('.cv-stage__subline').exists()).toBe(false)
+    expect(dialogStage.text()).not.toContain('近 7 天')
+
+    // 3. 仪表盘紧凑视图（顶栏展示品牌不展示 serverName）：有 serverName 时仅展示 serverName，无 serverName 时不渲染副行元素
+    const widgetWithServer = mount(CirvelStage, {
+      props: {
+        compact: true,
+        showBrand: true,
+        connected: true,
+        serverName: 'LabPlex',
+        stats: totalOnlyStats,
+        newArrivals: [],
+        pendingDecisionCount: 0,
+      },
+      global: { plugins: [makeVuetify()] },
+    })
+    await flushPromises()
+    expect(widgetWithServer.find('.cv-stage__subline').text()).toBe('LabPlex')
+    expect(widgetWithServer.text()).not.toContain('近 7 天')
+
+    const widgetWithoutServer = mount(CirvelStage, {
+      props: {
+        compact: true,
+        showBrand: true,
+        connected: true,
+        stats: idleStats,
+        newArrivals: [],
+        pendingDecisionCount: 0,
+      },
+      global: { plugins: [makeVuetify()] },
+    })
+    await flushPromises()
+    expect(widgetWithoutServer.find('.cv-stage__subline').exists()).toBe(false)
+    expect(widgetWithoutServer.text()).not.toContain('近 7 天')
+
+    // 4. 有本周统计时正常展示近 7 天副行
+    const activeStage = mount(CirvelStage, {
+      props: {
+        compact: false,
+        showBrand: false,
+        connected: true,
+        serverName: 'LabPlex',
+        stats: { weekAddedTitles: 2, weekFreedBytes: 10 * GIB, totalFreedBytes: 42 * GIB },
+        newArrivals: [],
+        pendingDecisionCount: 0,
+      },
+      global: { plugins: [makeVuetify()] },
+    })
+    await flushPromises()
+    expect(activeStage.find('.cv-stage__subline').text()).toBe('近 7 天 · 累计已腾出 42 GB')
+  })
 })

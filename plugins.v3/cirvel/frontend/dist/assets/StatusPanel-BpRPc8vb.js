@@ -1,6 +1,6 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
 import { _ as _export_sfc, u as useHostBridge, e as ensureSentencePeriod } from './layout-CdS80q6d.js';
-import { u as useCirvelStatus, O as OnboardingGuide, N as NewArrivalsStrip } from './useCirvelState-DnYDDMpc.js';
+import { u as useCirvelStatus, O as OnboardingGuide, N as NewArrivalsStrip } from './useCirvelState-CeJ5Bhn3.js';
 import { g as getPendingRenderSpec, s as splitBreakablePath, c as clampTitleBeforeYear } from './pendingMeta-JkHdbab1.js';
 
 const {defineComponent:_defineComponent$2} = await importShared('vue');

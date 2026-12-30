@@ -167,6 +167,7 @@ def _ms_helper(server_id: str = "uuid-main"):
 
 
 def test_lifecycle_two_plugindata_keys_single_cleanup_service_and_cold_start_guard() -> None:
+    assert Cirvel.plugin_order == 5
     plugin, _, store, sched = make_plugin(lambda *a: (200, {}), ms_helper_factory=_ms_helper)
     plugin.init_plugin({"enabled": True, "plugin_key": "a" * 48, "cloud_strm_remove_enabled": True, "delete_notify_enabled": True})
 
