@@ -156,7 +156,7 @@ class Cirvel(_PluginBase):
     plugin_name = "Cirvel"
     plugin_desc = "删片联动清理、释放本地空间、入库同步与通知"
     plugin_icon = "https://raw.githubusercontent.com/InfinityPacer/MoviePilot-Plugins/main/icons/cirvel.png"
-    plugin_version = "0.1.1"
+    plugin_version = "0.1.2"
     plugin_author = "InfinityPacer"
     author_url = "https://github.com/InfinityPacer"
     plugin_config_prefix = "cirvel_"
