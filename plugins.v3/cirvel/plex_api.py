@@ -29,7 +29,16 @@ from app.sdk.network import RequestUtils
 from app.sdk.services import MediaServerHelper
 
 from .schemas import PlexLibraryInfo, PlexServerStatus
-from .store import is_relative_to, is_vlib_path, normalize_host, normalize_posix_path, path_parts
+from .store import (
+    SEASON_DIR_RE,
+    fold_name,
+    is_relative_to,
+    is_vlib_path,
+    normalize_host,
+    normalize_posix_path,
+    path_parts,
+    split_title_year,
+)
 
 SUPPORTED_SECTION_TYPES: dict[str, int] = {"movie": 1, "show": 4}
 _EXTERNAL_GUID_SCHEMES = frozenset({"tmdb", "imdb", "tvdb"})
@@ -42,6 +51,39 @@ _EX_FD = (
 _METADATA_KEY_RE = re.compile(r"^(?:/library/metadata/)?(\d+)(?:/children)?/?$")
 _ART_META_PATH_RE = re.compile(r"^/library/metadata/[1-9]\d*/(?:art|thumb|poster|banner)(?:/\d+)?$")
 _MAX_ART_BYTES = 2 * 1024 * 1024
+_WORK_AUX_SUBDIR_RE = re.compile(
+    r"^(?:season\s*\d+|s\d{1,3}|specials?|sps?|ova|oad|特别篇|第\s*[零一二三四五六七八九十百\d]+\s*季"
+    r"|bdmv|stream|video_ts|cd\s*\d+|dis[ck]\s*\d+|dvd\s*\d+|part\s*\d+"
+    r"|extras?|featurettes?|behind\s+the\s+scenes|samples?)$",
+    re.IGNORECASE,
+)
+_WORK_YEAR_FOLDER_RE = re.compile(r"(?:^|[.\s_\-\(\[（])(?:19|20)\d{2}(?:$|[.\s_\-\)\]）])")
+
+
+def _is_work_aux_dir(name: str) -> bool:
+    s = (name or "").strip()
+    return bool(s and (SEASON_DIR_RE.match(s) or _WORK_AUX_SUBDIR_RE.match(s)))
+
+
+def _matches_work_folder_name(folder_name: str, folded_titles: set[str]) -> bool:
+    """判断候选子目录名本身是否为单部作品目录（带年份目录或与作品标题匹配）。"""
+    if not folder_name:
+        return False
+    if _WORK_YEAR_FOLDER_RE.search(folder_name):
+        return True
+    if not folded_titles:
+        return False
+    stem, _ = split_title_year(folder_name)
+    if not (folded := fold_name(stem)):
+        return False
+    return any(
+        wt
+        and (
+            folded == wt
+            or folded.startswith((f"{wt}.", f"{wt} ", f"{wt}_", f"{wt}-", f"{wt}(", f"{wt}（", f"{wt}[", f"{wt}【"))
+        )
+        for wt in folded_titles
+    )
 
 
 def _is_safe_plex_art_path(cleaned: str) -> bool:
@@ -1121,18 +1163,49 @@ class PlexApi:
     def sample_section_strm_subdirs(
         self, ep: PlexServerEndpoint, section_id: str, section_type: str, *, parent: str
     ) -> list[str]:
+        """单页抽样父目录下的分类级 STRM 子目录，排除单部电影/剧集目录及季、光盘与花絮子目录。"""
         if not (norm := normalize_posix_path(parent)) or is_vlib_path(norm):
             return []
         plen = len(path_parts(norm))
-        subdirs = {
-            "/" + "/".join(segs[: plen + 1])
-            for it in self._sample_single_page(ep, section_id, section_type)
-            for p in it.parts
-            if p.is_strm
-            and is_relative_to(p.plex_dir, norm, strict=True)
-            and len(segs := path_parts(p.plex_dir)) >= plen + 1
-        }
-        return sorted(subdirs)
+        works_by_cand: dict[str, set[str]] = {}
+        titles_by_cand: dict[str, set[str]] = {}
+        deeper_by_cand: set[str] = set()
+        for it in self._sample_single_page(ep, section_id, section_type):
+            if section_type == "show":
+                raw_title = (it.show_title or "").strip()
+                wkey = (
+                    f"g:{it.grandparent_rating_key}"
+                    if it.grandparent_rating_key
+                    else (f"s:{fold_name(raw_title)}" if raw_title else f"r:{it.rating_key}")
+                )
+            else:
+                raw_title = (it.title or "").strip()
+                wkey = f"m:{fold_name(raw_title)}:{it.year or ''}" if raw_title else f"r:{it.rating_key}"
+            ftitle = fold_name(raw_title) if raw_title else ""
+            for p in it.parts:
+                if not (p.is_strm and is_relative_to(p.plex_dir, norm, strict=True)):
+                    continue
+                if len(segs := path_parts(p.plex_dir)) < plen + 1:
+                    continue
+                cand_name = segs[plen]
+                if _is_work_aux_dir(cand_name):
+                    continue
+                cand = "/" + "/".join(segs[: plen + 1])
+                works_by_cand.setdefault(cand, set()).add(wkey)
+                if ftitle:
+                    titles_by_cand.setdefault(cand, set()).add(ftitle)
+                rem = segs[plen + 1 :]
+                if rem and not _is_work_aux_dir(rem[0]):
+                    deeper_by_cand.add(cand)
+        return sorted(
+            cand
+            for cand, works in works_by_cand.items()
+            if len(works) >= 2
+            or (
+                cand in deeper_by_cand
+                and not _matches_work_folder_name(PurePosixPath(cand).name, titles_by_cand.get(cand, set()))
+            )
+        )
 
     def refresh_section_path(self, ep: PlexServerEndpoint, section_id: str, plex_dir: str) -> None:
         resp = self._request(

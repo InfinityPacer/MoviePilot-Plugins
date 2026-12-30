@@ -32,7 +32,8 @@ function resolveServerRow(snapshot: CirvelStatusViewModel): { label: string; ton
 
   const hasError = servers.some(s => s.hasError)
   const totalLibs = servers.reduce((sum, s) => sum + s.libraryCount, 0)
-  const primaryName = connection.serverName || servers[0]?.name
+  const primaryName = (connection.serverName || servers[0]?.name || '').trim()
+  const isGenericPlex = primaryName.toLowerCase() === 'plex'
   const libSuffix = totalLibs > 0 ? ` · ${totalLibs} 个媒体库` : ''
 
   if (servers.length > 1 && primaryName) {
@@ -43,11 +44,11 @@ function resolveServerRow(snapshot: CirvelStatusViewModel): { label: string; ton
   }
   if (primaryName) {
     return {
-      label: `${primaryName}${libSuffix}`,
+      label: isGenericPlex && totalLibs <= 0 ? '已接入 Plex' : `${primaryName}${libSuffix}`,
       tone: hasError ? 'error' : 'success',
     }
   }
-  return { label: 'Cirvel 已就绪', tone: hasError ? 'error' : 'success' }
+  return { label: `Cirvel 已就绪${libSuffix}`, tone: hasError ? 'error' : 'success' }
 }
 
 function resolveIngestRow(snapshot: CirvelStatusViewModel): OverviewCapabilityRow {

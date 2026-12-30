@@ -508,3 +508,12 @@ def test_strict_temp_image_magic_and_stateless_obtain_poster_url(tmp_path: Path)
     assert notifier.obtain_poster_url(["imdb://tt999"], "movie") is None
     assert notifier.obtain_poster_url(["tmdb://500"], "movie") is None
     assert notifier.obtain_poster_url(["tmdb://403"], "movie") is None
+
+    # obtain_backdrop_url 仅请求横版 Backdrop 且严守白名单公网 HTTPS 域名
+    card_movie = {"kind": "movie", "title": "Dune"}
+    assert notifier.obtain_backdrop_url(
+        {"Extra": {"guids": ["tmdb://693134"], "card": card_movie}}, card_movie
+    ) == "https://image.tmdb.org/t/p/w500/movie-693134.jpg"
+    assert calls[-1] == {"mediaid": 693134, "mtype": MediaType.MOVIE, "image_type": MediaImageType.Backdrop}
+    assert notifier.obtain_backdrop_url({"Extra": {"guids": ["imdb://tt1"]}}, card_movie) is None
+    assert notifier.obtain_backdrop_url({"Extra": {"guids": ["tmdb://403"]}}, card_movie) is None

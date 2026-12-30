@@ -192,6 +192,207 @@ def test_sample_strm_single_page_only_and_delete_skip_hook_header() -> None:
     assert api.delete_media_version(ep, "1", 1) == "deleted"
 
 
+def test_sample_section_strm_subdirs_excludes_work_and_aux_leaf_dirs() -> None:
+    """子目录候选保留多作品分类目录与单作品上层分类目录，排除单片/单剧目录及季、光盘与花絮目录。"""
+    movie_meta = [
+        {
+            "ratingKey": "101",
+            "title": "93国际列车大劫案：莫斯科行动",
+            "year": 2023,
+            "Media": [
+                {
+                    "id": 1,
+                    "Part": [
+                        {
+                            "id": 1,
+                            "file": "/Volumes/data/mp/media/电影/华语电影/93国际列车大劫案.2023/93国际列车.strm",
+                        }
+                    ],
+                }
+            ],
+        },
+        {
+            "ratingKey": "102",
+            "title": "9413",
+            "year": 1998,
+            "Media": [
+                {
+                    "id": 2,
+                    "Part": [{"id": 2, "file": "/Volumes/data/mp/media/电影/华语电影/9413.1998.1080p/9413.strm"}],
+                }
+            ],
+        },
+        {
+            "ratingKey": "103",
+            "title": "A计划",
+            "year": 1983,
+            "Media": [
+                {
+                    "id": 3,
+                    "Part": [{"id": 3, "file": "/Volumes/data/mp/media/电影/华语电影/A计划.1983/A计划.1080p.strm"}],
+                },
+                {
+                    "id": 4,
+                    "Part": [{"id": 4, "file": "/Volumes/data/mp/media/电影/华语电影/A计划.1983/A计划.4K.strm"}],
+                },
+            ],
+        },
+        {
+            "ratingKey": "104",
+            "title": "A计划续集",
+            "year": 1987,
+            "Media": [
+                {
+                    "id": 5,
+                    "Part": [
+                        {
+                            "id": 5,
+                            "file": "/Volumes/data/mp/media/电影/华语电影/A计划续集 (1987)/BDMV/STREAM/00001.strm",
+                        }
+                    ],
+                }
+            ],
+        },
+        {
+            "ratingKey": "105",
+            "title": "千与千寻",
+            "year": 2001,
+            "Media": [
+                {
+                    "id": 6,
+                    "Part": [
+                        {"id": 6, "file": "/Volumes/data/mp/media/电影/动画电影/千与千寻 (2001)/千与千寻.strm"}
+                    ],
+                }
+            ],
+        },
+        {
+            "ratingKey": "106",
+            "title": "短片甲",
+            "year": 2022,
+            "Media": [
+                {"id": 7, "Part": [{"id": 7, "file": "/Volumes/data/mp/media/电影/平铺短片/短片甲.strm"}]}
+            ],
+        },
+        {
+            "ratingKey": "107",
+            "title": "短片乙",
+            "year": 2024,
+            "Media": [
+                {"id": 8, "Part": [{"id": 8, "file": "/Volumes/data/mp/media/电影/平铺短片/短片乙.strm"}]}
+            ],
+        },
+    ]
+    tv_meta = [
+        {
+            "ratingKey": "201",
+            "grandparentRatingKey": "200",
+            "grandparentTitle": "漫长的季节",
+            "title": "第 1 集",
+            "parentIndex": 1,
+            "index": 1,
+            "Media": [
+                {
+                    "id": 21,
+                    "Part": [
+                        {
+                            "id": 21,
+                            "file": "/Volumes/data/mp/media/电视剧/国产剧/漫长的季节 (2023)/Season 01/S01E01.strm",
+                        }
+                    ],
+                }
+            ],
+        },
+        {
+            "ratingKey": "202",
+            "grandparentRatingKey": "200",
+            "grandparentTitle": "漫长的季节",
+            "title": "第 2 集",
+            "parentIndex": 1,
+            "index": 2,
+            "Media": [
+                {
+                    "id": 22,
+                    "Part": [
+                        {
+                            "id": 22,
+                            "file": "/Volumes/data/mp/media/电视剧/国产剧/漫长的季节 (2023)/Season 01/S01E02.strm",
+                        }
+                    ],
+                }
+            ],
+        },
+        {
+            "ratingKey": "205",
+            "grandparentRatingKey": "204",
+            "grandparentTitle": "繁花",
+            "title": "第 1 集",
+            "parentIndex": 1,
+            "index": 1,
+            "Media": [
+                {
+                    "id": 25,
+                    "Part": [{"id": 25, "file": "/Volumes/data/mp/media/电视剧/国产剧/繁花 (2023)/S01E01.strm"}],
+                }
+            ],
+        },
+        {
+            "ratingKey": "301",
+            "grandparentRatingKey": "300",
+            "grandparentTitle": "葬送的芙莉莲",
+            "title": "第 1 集",
+            "parentIndex": 1,
+            "index": 1,
+            "Media": [
+                {
+                    "id": 31,
+                    "Part": [
+                        {
+                            "id": 31,
+                            "file": "/Volumes/data/mp/media/电视剧/动漫/葬送的芙莉莲 (2023)/Season 01/S01E01.strm",
+                        }
+                    ],
+                }
+            ],
+        },
+    ]
+
+    def handler(method: str, host: str, path: str, headers: dict, query: dict, body: Any):
+        if path == "/library/sections/1/all":
+            return 200, {"MediaContainer": {"totalSize": len(movie_meta), "Metadata": movie_meta}}
+        if path == "/library/sections/2/all":
+            return 200, {"MediaContainer": {"totalSize": len(tv_meta), "Metadata": tv_meta}}
+        raise AssertionError(f"意外请求：{method} {path}")
+
+    api, _ = make_test_plex_api(handler, include_headers=True)
+    ep = PlexServerEndpoint("MainPlex", "http://plex:32400", "TOK")
+
+    # 电影总目录下可继续选到分类子目录（含仅 1 部电影的分类与平铺多片分类）
+    assert api.sample_section_strm_subdirs(ep, "1", "movie", parent="/Volumes/data/mp/media/电影") == [
+        "/Volumes/data/mp/media/电影/动画电影",
+        "/Volumes/data/mp/media/电影/华语电影",
+        "/Volumes/data/mp/media/电影/平铺短片",
+    ]
+    # 进入分类目录后不再把单片目录或 BDMV 子目录列为候选
+    assert api.sample_section_strm_subdirs(ep, "1", "movie", parent="/Volumes/data/mp/media/电影/华语电影") == []
+    assert api.sample_section_strm_subdirs(ep, "1", "movie", parent="/Volumes/data/mp/media/电影/动画电影") == []
+    assert api.sample_section_strm_subdirs(ep, "1", "movie", parent="/Volumes/data/mp/media/电影/平铺短片") == []
+
+    # 剧集总目录下可继续选到分类目录，进入分类或单剧目录后不再列出单剧目录或 Season 01
+    assert api.sample_section_strm_subdirs(ep, "2", "show", parent="/Volumes/data/mp/media/电视剧") == [
+        "/Volumes/data/mp/media/电视剧/动漫",
+        "/Volumes/data/mp/media/电视剧/国产剧",
+    ]
+    assert api.sample_section_strm_subdirs(ep, "2", "show", parent="/Volumes/data/mp/media/电视剧/国产剧") == []
+    assert api.sample_section_strm_subdirs(ep, "2", "show", parent="/Volumes/data/mp/media/电视剧/动漫") == []
+    assert (
+        api.sample_section_strm_subdirs(
+            ep, "2", "show", parent="/Volumes/data/mp/media/电视剧/国产剧/漫长的季节 (2023)"
+        )
+        == []
+    )
+
+
 def test_v1_strm_check_contract_fixture() -> None:
     """对照 W2-A 同源契约样例 tests/v3/cirvel/fixtures/v1-strm-check.json 逐项校验 check_strm。"""
     fixture = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))

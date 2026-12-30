@@ -1335,7 +1335,7 @@ describe('Cirvel components integration', () => {
     expect(realStage.find('.cv-stage__backdrop').classes()).toContain('cv-stage__backdrop--fallback')
     expect(realStage.find('.cv-stage__emblem').exists()).toBe(false)
 
-    // 3. 弹窗 Page 与小组件 Dashboard 共享无剧照兜底且不伪造入库
+    // 3. 弹窗 Page 维持无剧照兜底舞台；首页小组件 Dashboard 采用联动状态卡片布局且不伪造新片提示或剧照背景
     const noPosterStatus = buildMockStatusData('normal')
     noPosterStatus.recent_activities = (noPosterStatus.recent_activities ?? []).filter(a => a.kind !== 'library_new')
     const { api } = createFakeHostApi(async (url: string) => {
@@ -1356,8 +1356,8 @@ describe('Cirvel components integration', () => {
 
     expect(pageDialog.find('.cv-stage__backdrop--fallback').exists()).toBe(true)
     expect(pageDialog.find('.cv-stage__emblem').exists()).toBe(false)
-    expect(widget.find('.cv-stage__backdrop--fallback').exists()).toBe(true)
-    expect(widget.find('.cv-stage__emblem').exists()).toBe(false)
+    expect(widget.find('.cv-cinema-image--fallback').exists()).toBe(true)
+    expect(widget.text()).not.toContain('有新片会出现在这里')
     expect(widget.text()).not.toContain('最新入库')
   })
 
@@ -1692,7 +1692,7 @@ describe('Cirvel components integration', () => {
     )
     expect(pushMock).toHaveBeenCalledWith({ path: '/plugins' })
 
-    // 2. Dashboard 在 sidebar_nav_enabled=false 时隐藏右上「进入」按钮且点击不跳转，为 true 时正常展示并跳转
+    // 2. Dashboard 不渲染冗余「进入」按钮，sidebar_nav_enabled=false 时整卡不可点击，为 true 时整卡点击跳转全页
     const dashPush = vi.fn(async () => undefined)
     const statusHidden = buildMockStatusData('normal')
     statusHidden.sidebar_nav_enabled = false
@@ -1711,8 +1711,8 @@ describe('Cirvel components integration', () => {
     })
     await flushPromises()
     expect(dashHidden.find('button.cv-open-btn').exists()).toBe(false)
-    expect(dashHidden.find('.cv-stage__main').attributes('role')).toBeUndefined()
-    await dashHidden.find('.cv-stage__main').trigger('click')
+    expect(dashHidden.find('.cv-dashboard-card').attributes('role')).toBeUndefined()
+    await dashHidden.find('.cv-dashboard-card').trigger('click')
     expect(dashPush).not.toHaveBeenCalled()
 
     const statusShown = buildMockStatusData('normal')
@@ -1731,10 +1731,9 @@ describe('Cirvel components integration', () => {
       global: { plugins: [makeVuetify()] },
     })
     await flushPromises()
-    const enterBtn = dashShown.find('button.cv-open-btn')
-    expect(enterBtn.exists()).toBe(true)
-    expect(enterBtn.text()).toContain('进入')
-    await enterBtn.trigger('click')
+    expect(dashShown.find('button.cv-open-btn').exists()).toBe(false)
+    expect(dashShown.find('.cv-dashboard-card').attributes('role')).toBe('link')
+    await dashShown.find('.cv-dashboard-card').trigger('click')
     await flushPromises()
     expect(dashPush).toHaveBeenCalledWith({ path: '/plugin-app/Cirvel/main' })
   })
@@ -2199,5 +2198,155 @@ describe('Cirvel components integration', () => {
     expect((wrapper.find('#cv-delete-cloud').element as HTMLInputElement).checked).toBe(true)
     expect((wrapper.find('#cv-remove-cloud-strm').element as HTMLInputElement).checked).toBe(true)
     expect((wrapper.find('#cv-notify-library').element as HTMLInputElement).checked).toBe(true)
+  })
+
+  it('renders clean Dashboard operational summary without bare Plex or fake arrivals, and collapses mass cloud leaf directories in CloudMappingsSection', async () => {
+    // 1. 刚连接无活动无统计且服务器名为默认 Plex 时，展示四项能力矩阵与媒体库数，不出现孤立 Plex、进入按钮或新片文案
+    const freshStatus = buildMockStatusData('normal')
+    freshStatus.connection = {
+      connected: true,
+      last_message_at: Math.floor(Date.now() / 1000) - 30,
+      last_server_name: 'Plex',
+      plugin_key: buildSamplePluginKey(0),
+    }
+    freshStatus.stats = {
+      week_added_titles: 0,
+      week_freed_bytes: 0,
+      week_cleaned_count: 0,
+      total_freed_bytes: 0,
+      total_cleaned_count: 0,
+    }
+    freshStatus.kept_local_count = 0
+    freshStatus.release_local = {
+      enabled: false,
+      confirmed: false,
+      confirmed_min_days: null,
+      min_seeding_days: 7,
+      include_unseeded: false,
+      kept_local_count: 0,
+      kept_items: [],
+    }
+    freshStatus.servers = [
+      {
+        name: 'Plex',
+        host: 'http://127.0.0.1:32400',
+        server_id: 'srv-1',
+        error: null,
+        libraries: [
+          { id: '1', title: '华语电影', type: 'movie' },
+          { id: '2', title: '外语电影', type: 'movie' },
+        ],
+        libraries_error: null,
+      },
+    ]
+    freshStatus.attention_items = []
+    freshStatus.recent_activities = []
+    freshStatus.linked_cleanup = { enabled: false, protected_tags: ['H&R'], attention_items: [], recent_activities: [] }
+    freshStatus.subscribe_backfill = { enabled: true, recent_activities: [] }
+    freshStatus.transfer_refresh = { enabled: true, pending_count: 0, attention_items: [] }
+    freshStatus.plexmatch = { enabled: false, attention_items: [] }
+    freshStatus.cloud_delete = { enabled: true, strm_remove_enabled: false, mappings: [] }
+    freshStatus.ingest_notify = { enabled: true, play_enabled: true, delete_enabled: false, alert_enabled: false }
+
+    const { api: dashApi } = createFakeHostApi(async url => {
+      if (url.endsWith('/status')) return { success: true, message: '', data: freshStatus }
+      if (url === 'system/global') return { success: true, message: '', data: { GLOBAL_IMAGE_CACHE: false } }
+      return { success: true, message: '', data: null }
+    })
+    const dash = mount(Dashboard, {
+      props: { api: dashApi, allowRefresh: false },
+      global: { plugins: [makeVuetify()] },
+    })
+    await flushPromises()
+    expect(dash.text()).toContain('Cirvel 联动已就绪')
+    expect(dash.text()).toContain('Plex · 2 个媒体库')
+    expect(dash.text()).not.toContain('有新片会出现在这里')
+    expect(dash.text()).not.toContain('进入')
+    expect(dash.find('.cv-cinema-pill--brand').exists()).toBe(true)
+    expect(dash.find('.cv-cinema-pill--status').classes()).toContain('cv-cinema-pill--pinned')
+
+    const activeData = buildMockStatusData('normal')
+    const { api: activeApi } = createFakeHostApi(async url => {
+      if (url.endsWith('/status')) return { success: true, message: '', data: activeData }
+      if (url === 'system/global') return { success: true, message: '', data: { GLOBAL_IMAGE_CACHE: false } }
+      return { success: true, message: '', data: null }
+    })
+    const cinemaSlides = mount(Dashboard, {
+      props: { api: activeApi, allowRefresh: false },
+      global: { plugins: [makeVuetify()] },
+    })
+    await flushPromises()
+    expect(cinemaSlides.find('.cv-cinema-pill--brand').exists()).toBe(true)
+    expect(cinemaSlides.find('.cv-cinema-pill--status').classes()).not.toContain('cv-cinema-pill--pinned')
+    expect(cinemaSlides.findAll('button.cv-cinema-page').length).toBeGreaterThan(1)
+    await cinemaSlides.findAll('button.cv-cinema-page')[1].trigger('click')
+    await flushPromises()
+    expect(cinemaSlides.findAll('button.cv-cinema-page')[1].classes()).toContain('is-active')
+
+    // 2. 网盘目录对应：深层路径保留末段目录名并渲染完整可折行路径；网盘分类下成批影片目录默认折叠
+    const movieLeafDirs = [
+      { path: '/媒体/电影/华语电影/93国际列车.2023' },
+      { path: '/媒体/电影/华语电影/9413.1998' },
+      { path: '/媒体/电影/华语电影/97家有喜事 (1997)' },
+      { path: '/媒体/电影/华语电影/A计划.1983' },
+      { path: '/媒体/电影/华语电影/A计划续集 (1987)' },
+      { path: '/媒体/电影/华语电影/B+侦探.2011' },
+    ]
+    const { api: settingsApi } = createFakeHostApi(async url => {
+      if (url.endsWith('/status')) return { success: true, message: '', data: freshStatus }
+      if (url.endsWith('/downloaders')) return { success: true, message: '', data: buildMockDownloaders() }
+      if (url.includes('/cloud-mappings/candidates')) {
+        return {
+          success: true,
+          message: '',
+          data: {
+            plex_roots: [
+              {
+                server_name: 'Plex',
+                server_id: 'srv-1',
+                library_id: '1',
+                library_title: '电影',
+                path: '/Volumes/data/mp/media/电影',
+              },
+            ],
+            plex_subdirs: [],
+            plex_error: null,
+            storages: [{ id: 'u115', name: '115网盘' }],
+            cloud_dirs: movieLeafDirs,
+            cloud_error: null,
+          },
+        }
+      }
+      return { success: true, message: '', data: null }
+    })
+
+    const settings = mount(SettingsPanel, {
+      props: {
+        api: settingsApi,
+        initialConfig: {
+          enabled: true,
+          plugin_key: buildSamplePluginKey(0),
+          cloud_delete_enabled: true,
+          cloud_mappings: [
+            {
+              plex_prefix: '/Volumes/data/mp/media/电影/华语电影',
+              storage: 'u115',
+              cloud_prefix: '/媒体/电影/华语电影',
+              server_id: 'srv-1',
+            },
+          ],
+        },
+      },
+      global: { plugins: [makeVuetify()] },
+    })
+    await flushPromises()
+
+    expect(settings.text()).toContain('/Volumes/…/电影/华语电影')
+    expect(settings.find('.cv-dir-selection').attributes('title')).toBe('/Volumes/data/mp/media/电影/华语电影')
+    const expandBtn = settings.findAll('button').find(b => b.text().includes('展开 6 个下级目录'))
+    expect(expandBtn).toBeDefined()
+    await expandBtn!.trigger('click')
+    await flushPromises()
+    expect(settings.findAll('button').some(b => b.text().includes('展开 6 个下级目录'))).toBe(false)
   })
 })

@@ -247,4 +247,53 @@ describe('statusMapper', () => {
     const alert = vm.activities.find(a => a.kind === 'server_alert')
     expect(alert?.outcomeTag).toEqual({ label: '运行提醒', tone: 'warning' })
   })
+
+  it('deduplicates newArrivals across dual local/STRM library_new events for the same work and inherits missing backdrop', () => {
+    const status = buildEmptyStatusData()
+    status.connection.connected = true
+    status.recent_activities = [
+      {
+        activity_id: 'ingest:strm-lib',
+        kind: 'library_new',
+        title: '封神第一部：朝歌风云',
+        year: 2023,
+        media_type: 'movie',
+        poster: null,
+        backdrop: null,
+        item_count: 1,
+        summary: '已入库（4K · STRM）',
+        deleted_files: [],
+        removed_torrents: [],
+        kept_torrents: [],
+        kept_notes: [],
+        removed_dirs: [],
+        deleted_history_count: 0,
+        freed_bytes: 0,
+        completed_at: fixedNowSec - 60,
+      },
+      {
+        activity_id: 'ingest:local-lib',
+        kind: 'library_new',
+        title: '封神第一部：朝歌风云',
+        year: 2023,
+        media_type: 'movie',
+        poster: null,
+        backdrop: 'https://image.tmdb.org/t/p/w500/fengshen.jpg',
+        item_count: 1,
+        summary: '已入库（4K · HDR10）',
+        deleted_files: [],
+        removed_torrents: [],
+        kept_torrents: [],
+        kept_notes: [],
+        removed_dirs: [],
+        deleted_history_count: 0,
+        freed_bytes: 0,
+        completed_at: fixedNowSec - 180,
+      },
+    ]
+    const vm = mapCirvelStatusToViewModel(status, fixedNowMs)
+    expect(vm.newArrivals).toHaveLength(1)
+    expect(vm.newArrivals[0].id).toBe('ingest:strm-lib')
+    expect(vm.newArrivals[0].stageBackdropUrl).toBe('https://image.tmdb.org/t/p/w1280/fengshen.jpg')
+  })
 })

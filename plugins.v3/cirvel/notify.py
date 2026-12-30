@@ -493,6 +493,25 @@ class Notifier:
         except Exception:  # noqa: BLE001
             return None
 
+    def obtain_backdrop_url(self, payload: Mapping[str, Any], card: Mapping[str, Any]) -> Optional[str]:
+        """入库记录缺少公网 image_url 时，按 TMDB 编号补取一张白名单公网横版剧照。"""
+        if self._obtain_img is None:
+            return None
+        extra = payload.get("Extra") if isinstance(payload.get("Extra"), Mapping) else {}
+        meta = payload.get("Metadata") if isinstance(payload.get("Metadata"), Mapping) else {}
+        tmdb_id = parse_plex_guids(extra.get("guids"))[0] or parse_plex_guids(meta.get("Guid"))[0]
+        if tmdb_id is None:
+            return None
+        mtype = self._resolve_media_type(payload, card)
+        try:
+            return _check_url(
+                self._obtain_img(mediaid=tmdb_id, mtype=mtype, image_type=MediaImageType.Backdrop),
+                whitelist_only=True,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"Cirvel 补取入库横版剧照失败：{exc}")
+            return None
+
     def _obtain_from_guids(self, payload: Mapping[str, Any], card: Mapping[str, Any]) -> Optional[str]:
         if self._obtain_img is None:
             return None

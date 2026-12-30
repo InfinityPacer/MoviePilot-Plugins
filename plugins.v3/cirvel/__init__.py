@@ -530,7 +530,7 @@ class Cirvel(_PluginBase):
         return (
             None
             if not self.get_state()
-            else ({"cols": 12, "sm": 6, "md": 4}, {"title": "Cirvel", "refresh": 60, "rows": 14, "border": False}, [])
+            else ({"cols": 12, "sm": 12, "md": 8}, {"title": "Cirvel", "refresh": 60, "rows": 17, "border": False}, [])
         )
 
     def get_form(self) -> Tuple[Optional[List[Dict[str, Any]]], Dict[str, Any]]:
@@ -768,6 +768,9 @@ class Cirvel(_PluginBase):
                         extra=extra,
                         year=parse_optional_int(meta.get("year")),
                     )
+                    if act.backdrop is None and str(card.get("kind") or "").strip().lower() != "summary":
+                        if fallback_bd := await asyncio.to_thread(self._notifier.obtain_backdrop_url, payload, card):
+                            act = act.model_copy(update={"backdrop": fallback_bd})
                     await asyncio.to_thread(self._store.add_recent, act)
                     should_deliver = self._notifier.ingest_enabled
             elif event_type == "server.alert":
