@@ -8,6 +8,9 @@ on:
       - 'package.json'
       - 'package.v2.json'
       - 'package.v3.json'
+      - 'plugins/**'
+      - 'plugins.v2/**'
+      - 'plugins.v3/**'
   workflow_dispatch:
 
 permissions:
@@ -110,11 +113,16 @@ jobs:
                 continue
               fi
 
-              # 同名插件可能跨代维护独立版本线；已有当前版本 tag 时用它判断该代目录是否变化。
+              # 同名插件可能跨代维护独立版本线；已有当前版本 tag 时用它判断该代目录是否变化，且严禁覆写已发布 tag。
+              tag_exists=0
               if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
                 prev_tag="$tag"
+                tag_exists=1
               else
                 prev_tag="$(git tag --list "${plugin_id}_v*" --sort=-version:refname | head -n 1 || true)"
+              fi
+              if gh release view "$tag" >/dev/null 2>&1; then
+                tag_exists=1
               fi
 
               changed=1
@@ -133,19 +141,15 @@ jobs:
                 continue
               fi
 
+              if [ "$tag_exists" -eq 1 ]; then
+                echo "Refusing to overwrite existing release/tag $tag with changes in $plugin_dir; bump plugin version instead." >&2
+                exit 1
+              fi
+
               echo "Packing $plugin_id from $plugin_dir -> $asset"
               build_frontend "$plugin_dir"
               rm -f "$asset"
               (cd "$(dirname "$plugin_dir")" && zip -r "$GITHUB_WORKSPACE/$asset" "$(basename "$plugin_dir")" -x "*/__pycache__/*" -x "*.pyc" -x "*/node_modules/*") >/dev/null
-
-              # Re-running a version replaces the release asset for that plugin.
-              if gh release view "$tag" >/dev/null 2>&1; then
-                echo "Release $tag exists, deleting..."
-                gh release delete "$tag" -y
-                git push origin :refs/tags/"$tag" || true
-              fi
-
-              git tag -d "$tag" >/dev/null 2>&1 || true
 
               echo "Creating release $tag"
               gh release create "$tag" "$asset" --title "$tag" --notes "$release_notes" --latest --target "$GITHUB_SHA"
