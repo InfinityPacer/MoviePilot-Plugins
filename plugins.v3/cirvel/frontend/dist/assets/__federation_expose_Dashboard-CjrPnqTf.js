@@ -1,5 +1,5 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
-import { b as buildOverviewSummary, u as useCirvelStatus, f as fallbackStageStillUrl } from './useCirvelState-Rx79e_ws.js';
+import { b as buildOverviewSummary, u as useCirvelStatus, f as fallbackStageStillUrl } from './useCirvelState-B25M2bFI.js';
 import { f as formatLastMessageText, b as formatBytes, u as useHostBridge, C as CirvelMark, a as CirvelWordmark, e as ensureSentencePeriod, _ as _export_sfc } from './layout-Dj0EERx9.js';
 
 function resolveDashboardBadge(snapshot, activeDecisionCount, isError) {

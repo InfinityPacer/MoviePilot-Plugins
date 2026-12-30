@@ -70,6 +70,7 @@ const DETAIL_ICONS: Record<ActivityDetailEntry['kind'], string> = {
   subscribe: 'mdi-playlist-check',
   summary: 'mdi-check-circle-outline',
   kept: 'mdi-shield-check-outline',
+  note: 'mdi-information-outline',
 }
 
 const display = useDisplay()
@@ -205,8 +206,11 @@ function selectFilter(next: ActivityFilterId) {
 function detailBlocks(item: ActivityViewItem) {
   const out: Array<{ heading: string; entries: ActivityDetailEntry[]; kept: boolean }> = []
   if (item.removed.length) out.push({ heading: item.detailHeading || '已清理', entries: item.removed, kept: false })
-  if (item.kept.length)
-    out.push({ heading: item.removed.length === 0 ? '未清理原因' : '已保留与原因', entries: item.kept, kept: true })
+  if (item.kept.length) {
+    const heading =
+      item.removed.length === 0 ? '未清理原因' : item.kept.some(e => e.kind === 'kept') ? '已保留与原因' : '其他说明'
+    out.push({ heading, entries: item.kept, kept: true })
+  }
   return out
 }
 
@@ -612,18 +616,21 @@ defineExpose({ refresh: triggerRefresh, refreshing, snapshot, activeDecisionCoun
                               <ul class="d-flex flex-column ga-2 cv-list-reset">
                                 <li v-for="(detail, eIdx) in block.entries" :key="eIdx" class="d-flex align-start ga-2">
                                   <VIcon
-                                    :icon="block.kept ? 'mdi-shield-check-outline' : DETAIL_ICONS[detail.kind]"
-                                    :color="block.kept ? 'success' : undefined"
+                                    :icon="DETAIL_ICONS[detail.kind]"
                                     size="15"
-                                    class="mt-1 flex-shrink-0"
-                                    :class="{ 'text-medium-emphasis': !block.kept }"
+                                    class="mt-1 flex-shrink-0 text-medium-emphasis"
                                   />
                                   <div class="flex-grow-1 cv-min-0 cv-break-word">
                                     <div
                                       :class="!block.kept && isPathDetail(detail.kind) ? 'cv-mono cv-meta' : 'cv-desc'"
                                     >
                                       <template
-                                        v-if="block.kept || isPathDetail(detail.kind) || detail.kind === 'torrent'"
+                                        v-if="
+                                          detail.kind === 'note' ||
+                                          detail.kind === 'kept' ||
+                                          isPathDetail(detail.kind) ||
+                                          detail.kind === 'torrent'
+                                        "
                                       >
                                         <template v-for="(part, pIdx) in splitBreakablePath(detail.label)" :key="pIdx"
                                           >{{ part }}<wbr

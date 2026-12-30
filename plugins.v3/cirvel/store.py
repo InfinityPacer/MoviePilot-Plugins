@@ -51,7 +51,12 @@ _HIST_MERGE_WIN = 300.0
 _VLIB_PREFIX = "/cirvel/vlib"
 _TAG_SPLIT_RE = re.compile(r"[,，;；\r\n]+")
 _TRAILING_YEAR_RE = re.compile(r"\s*[\(（](\d{4})[\)）]\s*$")
-_UNMATCHED_NOTE_RE = re.compile(r"^(?:共 (\d+) 个文件)?没有找到对应的整理记录，未改动源文件和种子$")
+_UNMATCHED_NOTE_RE = re.compile(r"^(?:共 (\d+) 个文件)?没有找到对应的整理记录，未改动(?:本地)?源文件和种子$")
+_CLOUD_MISSING_NOTE_RE = re.compile(
+    r"^(?:共 (\d+) 个文件)?在「(.+?)」目录「(.+?)」下未找到对应视频文件，"
+    r"未改动网盘文件（请核对网盘目录对应）$"
+)
+_LEGACY_CLOUD_MISSING_NOTE = "网盘文件已不存在"
 SEASON_DIR_RE = re.compile(r"^(?:season\s*\d+|s\d{1,2}|specials|sps|特别篇|第\s*\d+\s*季)$", re.IGNORECASE)
 EPISODE_FILE_RE = re.compile(r"(?:^|[\s._\-\(\[])S\d{1,2}\s*E\d{1,3}(?:$|[\s._\-\)\]])|第\s*\d+\s*集", re.IGNORECASE)
 
@@ -445,14 +450,31 @@ def _activity_has_effect(act: RecentCleanupActivity) -> bool:
     )
 
 
+def _is_cloud_missing_note(note: str) -> bool:
+    return note == _LEGACY_CLOUD_MISSING_NOTE or bool(_CLOUD_MISSING_NOTE_RE.match(note))
+
+
 def activity_summary(act: RecentCleanupActivity) -> str:
     notes = [n.strip() for n in act.kept_notes if n and n.strip()]
-    if not _activity_has_effect(act) and len(notes) >= 2:
+    if not _activity_has_effect(act) and notes:
+        has_cloud_missing = any(_is_cloud_missing_note(n) for n in notes)
         has_unmapped_cloud = any("不在已配置的网盘目录对应范围内" in n for n in notes)
         has_unmatched_hist = any(_UNMATCHED_NOTE_RE.match(n) for n in notes)
-        if has_unmapped_cloud and has_unmatched_hist and len(notes) == 2:
-            return "未匹配到关联目录或整理记录，未改动网盘、源文件与种子"
-        return f"已完成核对，未改动文件与种子（共 {len(notes)} 项说明）"
+        has_other = any(
+            not _is_cloud_missing_note(n)
+            and "不在已配置的网盘目录对应范围内" not in n
+            and not _UNMATCHED_NOTE_RE.match(n)
+            for n in notes
+        )
+        if not has_other:
+            if has_cloud_missing and not has_unmapped_cloud and not has_unmatched_hist:
+                return "网盘对应目录下未找到视频文件，未改动网盘"
+            if has_cloud_missing and has_unmatched_hist and not has_unmapped_cloud:
+                return "网盘对应目录下未找到视频文件，且无整理记录，未改动网盘、本地源文件与种子"
+            if has_unmapped_cloud and has_unmatched_hist and not has_cloud_missing:
+                return "未匹配到关联目录或整理记录，未改动网盘、本地源文件与种子"
+        if len(notes) >= 2:
+            return f"已完成核对，未改动文件与种子（共 {len(notes)} 项说明）"
     reasons = list(dict.fromkeys(t.reason for t in act.kept_torrents if t.reason))
     if act.kept_torrents and reasons:
         kept_txt = f"保留 {len(act.kept_torrents)} 个种子（{'，'.join(reasons)}）"
@@ -467,12 +489,14 @@ def activity_summary(act: RecentCleanupActivity) -> str:
         if act.deleted_history_count > 1
         else ("清理整理记录" if act.deleted_history_count == 1 else "")
     )
-    summary_notes = [
-        n
-        for n in notes
-        if not (cc > 0 and n == "按目录对应清理网盘文件")
-        and not (cc > 0 and lc == 0 and _UNMATCHED_NOTE_RE.match(n))
-    ]
+    summary_notes = list(
+        dict.fromkeys(
+            "网盘对应目录下未找到视频文件" if _is_cloud_missing_note(n) else n
+            for n in notes
+            if not (cc > 0 and n == "按目录对应清理网盘文件")
+            and not (cc > 0 and lc == 0 and _UNMATCHED_NOTE_RE.match(n))
+        )
+    )
     parts = [
         p
         for p in (
@@ -499,17 +523,28 @@ def _merge_activities(a: RecentCleanupActivity, b: RecentCleanupActivity) -> Rec
     }
     hids = list(dict.fromkeys([*a.deleted_history_ids, *b.deleted_history_ids]))
     dirs = list(dict.fromkeys([*a.removed_dirs, *b.removed_dirs]))
-    unmatched, notes = 0, []
+    unmatched = 0
+    cloud_missing_counts: dict[tuple[str, str], int] = {}
+    notes: list[str] = []
     for n in (*a.kept_notes, *b.kept_notes):
         if m := _UNMATCHED_NOTE_RE.match(n):
             unmatched += int(m.group(1) or "1")
+        elif cm := _CLOUD_MISSING_NOTE_RE.match(n):
+            key = (cm.group(2), cm.group(3))
+            cloud_missing_counts[key] = cloud_missing_counts.get(key, 0) + int(cm.group(1) or "1")
         elif n and n not in notes:
             notes.append(n)
+    for (storage_lbl, cloud_dir), cnt in cloud_missing_counts.items():
+        prefix = "" if cnt == 1 else f"共 {cnt} 个文件"
+        notes.append(
+            f"{prefix}在「{storage_lbl}」目录「{cloud_dir}」下未找到对应视频文件，"
+            "未改动网盘文件（请核对网盘目录对应）"
+        )
     if unmatched:
         notes.append(
-            "没有找到对应的整理记录，未改动源文件和种子"
+            "没有找到对应的整理记录，未改动本地源文件和种子"
             if unmatched == 1
-            else f"共 {unmatched} 个文件没有找到对应的整理记录，未改动源文件和种子"
+            else f"共 {unmatched} 个文件没有找到对应的整理记录，未改动本地源文件和种子"
         )
     keys = list(dict.fromkeys([*a.counted_item_keys, *b.counted_item_keys]))
     merged = RecentCleanupActivity(

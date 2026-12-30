@@ -218,14 +218,14 @@ describe('statusMapper', () => {
     expect(vm.capabilities.cloudStrmRemoveEnabled).toBe(true)
     expect(vm.releaseLocal.keptItems).toHaveLength(2)
 
-    // 多条跳过原因的未删项必须全部保留在 kept 列表供展开阅读，且标签为「未删跳过」
+    // 多条跳过原因的未删项必须全部保留在 kept 列表供展开阅读，说明条目为 kind: 'note'，标签为「未删跳过」
     const skipped = vm.activities.find(a => a.id === 'clean:evt-1002b')
     expect(skipped).toBeDefined()
     expect(skipped?.outcomeTag).toEqual({ label: '未删跳过', tone: 'neutral' })
     expect(skipped?.kept).toHaveLength(2)
-    expect(skipped?.kept.map(k => k.label)).toEqual([
-      '源文件仍被其他硬链接引用，已跳过删除',
-      '关联种子带有保护标签「H&R」，已保留做种',
+    expect(skipped?.kept.map(k => ({ kind: k.kind, label: k.label }))).toEqual([
+      { kind: 'note', label: '源文件仍被其他硬链接引用，已跳过删除' },
+      { kind: 'note', label: '关联种子带有保护标签「H&R」，已保留做种' },
     ])
 
     const cleaned = vm.activities.find(a => a.id === 'clean:evt-1002')
@@ -295,5 +295,81 @@ describe('statusMapper', () => {
     expect(vm.newArrivals).toHaveLength(1)
     expect(vm.newArrivals[0].id).toBe('ingest:strm-lib')
     expect(vm.newArrivals[0].stageBackdropUrl).toBe('https://image.tmdb.org/t/p/w1280/fengshen.jpg')
+  })
+
+  it('distinguishes kept_torrents as kind kept and kept_notes as kind note, retaining path notes when summary is concise', () => {
+    const status = buildEmptyStatusData()
+    status.connection.connected = true
+    status.servers = [{ name: '客厅 Plex' }]
+    status.recent_activities = [
+      {
+        activity_id: 'req:kept-and-note',
+        kind: 'plex_delete',
+        title: '双轨测试',
+        year: 2025,
+        media_type: 'tv',
+        poster: null,
+        item_count: 2,
+        summary: '删除 1 个本地文件，保留 1 个种子（还剩 S01E02.mkv），网盘对应目录下未找到视频文件',
+        deleted_files: [
+          {
+            name: 'S01E01.mkv',
+            path: '/downloads/Show/S01E01.mkv',
+            storage: 'local',
+            size: 1024,
+            freed_size: 1024,
+          },
+        ],
+        removed_torrents: [],
+        kept_torrents: [{ name: 'Show.S01', downloader: 'qBittorrent', hash: 'h1', reason: '还剩 S01E02.mkv' }],
+        kept_notes: [
+          '在「115网盘」目录「/cloud/tv/Show/Season 01」下未找到对应视频文件，未改动网盘文件（请核对网盘目录对应）',
+        ],
+        removed_dirs: [],
+        deleted_history_count: 0,
+        freed_bytes: 1024,
+        completed_at: fixedNowSec - 60,
+      },
+      {
+        activity_id: 'req:single-cloud-miss',
+        kind: 'cloud_delete',
+        title: '单条网盘未命中',
+        year: 2024,
+        media_type: 'movie',
+        poster: null,
+        item_count: 1,
+        summary: '网盘对应目录下未找到视频文件，未改动网盘',
+        deleted_files: [],
+        removed_torrents: [],
+        kept_torrents: [],
+        kept_notes: [
+          '在「115网盘」目录「/cloud/movies/Film (2024)」下未找到对应视频文件，未改动网盘文件（请核对网盘目录对应）',
+        ],
+        removed_dirs: [],
+        deleted_history_count: 0,
+        freed_bytes: 0,
+        completed_at: fixedNowSec - 120,
+      },
+    ]
+
+    const vm = mapCirvelStatusToViewModel(status, fixedNowMs)
+    const mixed = vm.activities.find(a => a.id === 'req:kept-and-note')!
+    expect(mixed.kept).toEqual([
+      { kind: 'kept', label: 'Show.S01（qBittorrent）', reason: '还剩 S01E02.mkv' },
+      {
+        kind: 'note',
+        label:
+          '在「115网盘」目录「/cloud/tv/Show/Season 01」下未找到对应视频文件，未改动网盘文件（请核对网盘目录对应）',
+      },
+    ])
+
+    const singleMiss = vm.activities.find(a => a.id === 'req:single-cloud-miss')!
+    expect(singleMiss.kept).toEqual([
+      {
+        kind: 'note',
+        label:
+          '在「115网盘」目录「/cloud/movies/Film (2024)」下未找到对应视频文件，未改动网盘文件（请核对网盘目录对应）',
+      },
+    ])
   })
 })

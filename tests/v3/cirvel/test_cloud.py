@@ -438,3 +438,38 @@ def test_reverse_strm_remove_multi_episode_and_plex_error_retry_and_structured_s
     recent = store.list_recent()
     assert recent and recent[0].removed_plex_versions == 2
     assert store.get_stats().week_cleaned_count == 1
+
+
+def test_forward_delete_cloud_missing_records_storage_parent_dir_and_short_summary() -> None:
+    """正向删网盘未找到对应视频文件时，在详情记录存储显示名与网盘父目录，外层摘要输出不含长路径的短句。"""
+    api, _ = make_test_plex_api(lambda *a: (200, {}))
+    chain = _FakeCloudChain({})
+    storage = CloudStorage(chain_factory=lambda: chain, helper_factory=_FakeStorageHelper)
+    clock = FakeClock()
+    data: dict[str, Any] = {}
+    store = StateStore(get_data=data.get, save_data=data.__setitem__, clock=clock)
+    mgr = CloudCleaner(store=store, plex_api=api, servers_provider=lambda: ([], {}), storage=storage, clock=clock)
+    mgr.configure(
+        delete_enabled=True,
+        strm_remove_enabled=False,
+        raw_mappings=[{"plex_prefix": "/strm/movies", "storage": "115", "cloud_prefix": "/cloud/movies"}],
+    )
+
+    ev = IntegrationEvent(
+        event_id="cloud-miss-1",
+        type="media.deleted",
+        time=int(clock.now),
+        item=IntegrationEventItem(type="movie", title="GhostFilm", year=2024, guids=["tmdb://99100"]),
+        deleted_parts=[IntegrationEventPart(path="/strm/movies/GhostFilm (2024)/GhostFilm.strm", kind="strm")],
+    )
+    for j in mgr.build_forward_delete_jobs("id:s1", ev):
+        store.put_job(j)
+    mgr.process_due_jobs()
+
+    recent = store.list_recent()
+    assert len(recent) == 1
+    assert recent[0].summary == "网盘对应目录下未找到视频文件，未改动网盘"
+    assert "/cloud/movies" not in recent[0].summary
+    assert recent[0].kept_notes == [
+        "在「115网盘」目录「/cloud/movies/GhostFilm (2024)」下未找到对应视频文件，未改动网盘文件（请核对网盘目录对应）"
+    ]

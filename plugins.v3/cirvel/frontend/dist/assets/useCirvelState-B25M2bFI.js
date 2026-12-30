@@ -259,7 +259,7 @@ function mapCleanupActivity(act, nowMs, useCache, storageNames) {
       reason: t.reason ?? void 0
     })),
     // 多条跳过原因时全部保留，确保类似多条件未删项可展开逐条阅读。
-    ...cleanedNotes.filter((n) => act.kept_torrents.length > 0 || cleanedNotes.length > 1 || !summary.includes(n)).map((label) => ({ kind: "kept", label }))
+    ...cleanedNotes.filter((n) => act.kept_torrents.length > 0 || cleanedNotes.length > 1 || !summary.includes(n)).map((label) => ({ kind: "note", label }))
   ];
   const { title, year } = normalizeTitle(act.title, act.year);
   const poster = formatProxiedMediaUrl(act.poster, "poster", useCache);

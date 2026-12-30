@@ -48,12 +48,29 @@ def test_three_tier_image_fallback_deferred_cleanup_and_non_duplicate_labels(tmp
     assert safe_whitelisted_image_url("https://image.tmdb.org/t/p/w1280/ok.jpg") is not None
 
     ntypes = build_plugin_notification_types()
-    assert {"ingest_library", "ingest_summary", "media_play", "media_deleted", "server_alert"} <= {t.type for t in ntypes}
+    by_type = {t.type: t for t in ntypes}
+    assert {"ingest_library", "ingest_summary", "media_play", "media_deleted", "server_alert"} <= set(by_type)
     # 全部样本通知字段均无重名标签，且含 subtitle 的样本其首段块承载副标题
     for nt in ntypes:
         assert nt.sample is not None and nt.sample.content is not None
         labels = [f.label for f in nt.sample.content.fields]
         assert len(labels) == len(set(labels)), f"{nt.type} 出现重复字段标签：{labels}"
+    # 核对更新后的播放、删除、故障预览样本
+    play_sample_content = by_type[NOTICE_TYPE_PLAY].sample.content
+    assert play_sample_content is not None
+    assert [(f.label, f.value) for f in play_sample_content.fields] == [
+        ("设备", "Apple TV · Infuse"),
+        ("位置", "上海"),
+        ("播放", "1080p 原画 · 网盘直连"),
+    ]
+    del_sample = by_type[NOTICE_TYPE_DELETE].sample
+    assert del_sample is not None and del_sample.content is not None
+    assert del_sample.title == "张三移除了《星际穿越》的本地版本"
+    assert del_sample.content.fields == []
+    assert del_sample.content.blocks[0].text == "媒体库里还有 STRM 版本"
+    alert_sample = by_type["server_alert"].sample
+    assert alert_sample is not None and alert_sample.content is not None
+    assert "后台每小时请求上限" in alert_sample.content.blocks[1].text
 
     play_prep = card_to_notification(
         {
@@ -63,7 +80,7 @@ def test_three_tier_image_fallback_deferred_cleanup_and_non_duplicate_labels(tmp
             "rows": [
                 {"label": "设备", "value": "Apple TV · Infuse"},
                 {"label": "位置", "value": "上海"},
-                {"label": "播放", "value": "直接播放 · 4K"},
+                {"label": "播放", "value": "1080p 原画 · 网盘直连"},
             ],
             "quotes": [],
             "footer": "PLEX",
@@ -76,11 +93,20 @@ def test_three_tier_image_fallback_deferred_cleanup_and_non_duplicate_labels(tmp
     # 仅 Telegram rich_html 保留 <footer>PLEX</footer>，其余渠道（企业微信/飞书/Markdown/纯文本）均去掉末尾服务器名
     from app.schemas.notification import NotificationTextFormat
 
-    assert "<footer>PLEX</footer>" in play_prep.content.render(NotificationTextFormat.RICH_HTML)
-    assert "PLEX" not in play_prep.content.render(NotificationTextFormat.MARKDOWN)
-    assert "PLEX" not in play_prep.content.render(NotificationTextFormat.CARD_MARKDOWN)
-    assert "PLEX" not in play_prep.content.render(NotificationTextFormat.MRKDWN)
-    assert "PLEX" not in play_prep.content.plain_text()
+    rich_html = play_prep.content.render(NotificationTextFormat.RICH_HTML)
+    assert "<footer>PLEX</footer>" in rich_html
+    assert rich_html.index("从第 15 分钟接着看") < rich_html.index("<table")
+    for fmt in (
+        NotificationTextFormat.MARKDOWN,
+        NotificationTextFormat.CARD_MARKDOWN,
+        NotificationTextFormat.MRKDWN,
+    ):
+        rendered = play_prep.content.render(fmt)
+        assert "PLEX" not in rendered
+        assert rendered.index("从第 15 分钟接着看") < rendered.index("设备")
+    plain = play_prep.content.plain_text()
+    assert "PLEX" not in plain
+    assert plain.index("从第 15 分钟接着看") < plain.index("设备：Apple TV · Infuse")
     assert play_prep.content.footer == "PLEX"
     assert play_prep.plain_text.startswith("从第 15 分钟接着看\n\n设备：Apple TV · Infuse")
     assert "PLEX" not in play_prep.plain_text
@@ -88,19 +114,16 @@ def test_three_tier_image_fallback_deferred_cleanup_and_non_duplicate_labels(tmp
     del_prep = card_to_notification(
         {
             "kind": "deleted",
-            "title": "影片已删除",
-            "subtitle": "已删除《星际穿越》",
-            "rows": [
-                {"label": "删除", "value": "本地版本"},
-                {"label": "保留", "value": "STRM 版本"},
-            ],
+            "title": "张三移除了《星际穿越》的本地版本",
+            "subtitle": "媒体库里还有 STRM 版本",
+            "rows": [],
             "quotes": [],
         },
         notice_type=NOTICE_TYPE_DELETE,
     )
     assert del_prep is not None
-    assert [f.label for f in del_prep.content.fields] == ["删除", "保留"]
-    assert del_prep.content.blocks[0].title is None and del_prep.content.blocks[0].text == "已删除《星际穿越》"
+    assert del_prep.content.fields == []
+    assert del_prep.content.blocks[0].title is None and del_prep.content.blocks[0].text == "媒体库里还有 STRM 版本"
 
     sent: list[dict[str, Any]] = []
     api, _ = make_test_plex_api(lambda *a: (200, b"\xff\xd8\xffARTBYTES"), include_headers=True)
@@ -517,3 +540,140 @@ def test_strict_temp_image_magic_and_stateless_obtain_poster_url(tmp_path: Path)
     assert calls[-1] == {"mediaid": 693134, "mtype": MediaType.MOVIE, "image_type": MediaImageType.Backdrop}
     assert notifier.obtain_backdrop_url({"Extra": {"guids": ["imdb://tt1"]}}, card_movie) is None
     assert notifier.obtain_backdrop_url({"Extra": {"guids": ["tmdb://403"]}}, card_movie) is None
+
+
+def test_lead_subtitle_ordering_quotes_collapsed_and_host_template_compat() -> None:
+    """
+    1. 有 subtitle 且有 fields 与 quotes 时，rich_html / markdown / card_markdown / mrkdwn / plain_text
+       均保持 副标题 -> 字段表格 -> 折叠引用块 顺序，且 quotes 保持 collapsed=True；
+    2. 无 subtitle（has_lead=False）且存在无标题 quote 与 fields 时，quote 不得被误提到字段之前；
+    3. dataclasses.replace 与宿主 plugin_notice_variables 完整保留 blocks/fields 与 has_lead。
+    """
+    from dataclasses import replace
+
+    from app.application.messaging.template.plugin import plugin_notice_variables
+    from app.schemas.message import Message
+    from app.schemas.notification import NotificationTextFormat
+
+    movie_prep = card_to_notification(
+        {
+            "kind": "movie",
+            "title": "星际穿越 (2014)",
+            "subtitle": "新增科幻电影 · 评分 8.5 · 2 小时 49 分",
+            "rows": [
+                {"label": "画质", "value": "4K · 杜比视界 · HEVC"},
+                {"label": "音轨", "value": "国语 · 英语 Atmos"},
+            ],
+            "quotes": [{"lines": ["近未来的地球已不适合耕种。"], "expandable": False}],
+            "footer": "客厅 Plex",
+        },
+        notice_type="ingest_library",
+    )
+    assert movie_prep is not None
+    assert getattr(movie_prep.content, "has_lead") is True
+    assert movie_prep.content.blocks[0].text == "新增科幻电影 · 评分 8.5 · 2 小时 49 分"
+    assert movie_prep.content.blocks[0].collapsed is False
+    assert movie_prep.content.blocks[1].text == "近未来的地球已不适合耕种。"
+    assert movie_prep.content.blocks[1].collapsed is True
+
+    # rich_html：<h3>标题</h3><p>副标题</p><table...>字段</table><blockquote expandable>简介</blockquote><footer>页脚</footer>
+    html = movie_prep.content.render(NotificationTextFormat.RICH_HTML)
+    assert html.startswith("<h3>星际穿越 (2014)</h3><p>新增科幻电影 · 评分 8.5 · 2 小时 49 分</p><table")
+    assert html.index("<p>新增科幻电影") < html.index("<table") < html.index("<blockquote expandable>近未来的地球")
+    assert html.endswith("<footer>客厅 Plex</footer>")
+
+    # markdown / card_markdown / mrkdwn / plain_text：副标题在字段前、简介在字段后、无页脚
+    for fmt in (
+        NotificationTextFormat.MARKDOWN,
+        NotificationTextFormat.CARD_MARKDOWN,
+        NotificationTextFormat.MRKDWN,
+    ):
+        rendered = movie_prep.content.render(fmt)
+        assert rendered.index("新增科幻电影") < rendered.index("画质") < rendered.index("近未来的地球")
+        assert "客厅 Plex" not in rendered
+    plain = movie_prep.content.plain_text()
+    assert plain.index("新增科幻电影") < plain.index("画质：4K") < plain.index("近未来的地球")
+    assert "客厅 Plex" not in plain
+
+    # 宿主自定义模板变量与 dataclasses.replace 兼容
+    replaced = replace(movie_prep.content, title="自定义标题")
+    assert getattr(replaced, "has_lead") is True
+    assert replaced.render(NotificationTextFormat.RICH_HTML).startswith("<h3>自定义标题</h3><p>新增科幻电影")
+    msg = Message(title=movie_prep.title, text=movie_prep.plain_text, rich_content=movie_prep.content)
+    notice_vars = plugin_notice_variables(msg)
+    assert notice_vars["blocks"][0]["text"] == "新增科幻电影 · 评分 8.5 · 2 小时 49 分"
+    assert notice_vars["blocks"][1]["collapsed"] is True
+    assert [f["label"] for f in notice_vars["fields"]] == ["画质", "音轨"]
+
+    # has_lead=False：无 subtitle 但有无标题 quote 与 fields 时，字段必须在 quote 之前
+    no_sub_prep = card_to_notification(
+        {
+            "kind": "movie",
+            "title": "无副标题卡片",
+            "rows": [{"label": "画质", "value": "1080P"}],
+            "quotes": [{"lines": ["这是一段无标题引用"], "expandable": False}],
+            "footer": "客厅 Plex",
+        },
+        notice_type="ingest_library",
+    )
+    assert no_sub_prep is not None
+    assert getattr(no_sub_prep.content, "has_lead") is False
+    assert len(no_sub_prep.content.blocks) == 1 and no_sub_prep.content.blocks[0].collapsed is True
+    no_sub_html = no_sub_prep.content.render(NotificationTextFormat.RICH_HTML)
+    assert no_sub_html.index("<table") < no_sub_html.index("<blockquote expandable>这是一段无标题引用")
+    no_sub_md = no_sub_prep.content.render(NotificationTextFormat.MARKDOWN)
+    assert no_sub_md.index("画质") < no_sub_md.index("这是一段无标题引用")
+    no_sub_plain = no_sub_prep.content.plain_text()
+    assert no_sub_plain.index("画质：1080P") < no_sub_plain.index("这是一段无标题引用")
+
+
+def test_send_release_summary_four_states_without_rows(tmp_path: Path) -> None:
+    """释放本地汇总通知不输出 rows 表格，覆盖单部（单/多文件）、多部（含超 5 部截断）、0 字节硬链接与空片名四态。"""
+    sent: list[dict[str, Any]] = []
+    notifier = Notifier(post_message_fn=lambda **kw: sent.append(kw), temp_dir_provider=lambda: tmp_path)
+    notifier.configure(ingest=False, play=False, delete=True, alert=False)
+
+    # 1. 单部 1 文件且腾出空间
+    assert notifier.send_release_summary(titles=["星际穿越"], file_count=1, freed_bytes=2 * 1024**3, server_name="客厅 Plex") is True
+    msg1 = sent[-1]
+    assert msg1["title"] == "《星际穿越》已释放本地空间"
+    assert msg1["rich_content"].fields == []
+    assert [b.text for b in msg1["rich_content"].blocks] == ["移除本地文件，腾出 2 GB，媒体库仍可播放 STRM 版本"]
+
+    # 2. 单部多文件（如整季剧集）且腾出空间
+    assert notifier.send_release_summary(titles=["神探夏洛克"], file_count=6, freed_bytes=12 * 1024**3, server_name="客厅 Plex") is True
+    msg2 = sent[-1]
+    assert msg2["title"] == "《神探夏洛克》已释放本地空间"
+    assert msg2["rich_content"].fields == []
+    assert [b.text for b in msg2["rich_content"].blocks] == ["移除 6 个本地文件，腾出 12 GB，媒体库仍可播放 STRM 版本"]
+
+    # 3. 多部（超过 5 部列前 5 部 + 「 等」）
+    titles6 = ["片一", "片二", "片三", "片四", "片五", "片六"]
+    assert notifier.send_release_summary(titles=titles6, file_count=8, freed_bytes=30 * 1024**3, server_name="客厅 Plex") is True
+    msg3 = sent[-1]
+    assert msg3["title"] == "已释放 6 部影视的本地空间"
+    assert msg3["rich_content"].fields == []
+    assert msg3["rich_content"].blocks[0].text == "共移除 8 个本地文件，腾出 30 GB，媒体库仍可播放 STRM 版本"
+    assert msg3["rich_content"].blocks[1].text == "片一 · 片二 · 片三 · 片四 · 片五 等"
+    assert msg3["rich_content"].blocks[1].collapsed is True
+
+    # 4. 0 字节硬链接（单部 / 多部 / 空片名）
+    assert notifier.send_release_summary(titles=["硬链电影"], file_count=1, freed_bytes=0) is True
+    assert sent[-1]["title"] == "《硬链电影》已移除本地版本"
+    assert sent[-1]["rich_content"].fields == []
+    assert sent[-1]["rich_content"].blocks[0].text == "文件还有其他硬链接，暂未腾出空间，媒体库仍可播放 STRM 版本"
+
+    assert notifier.send_release_summary(titles=["片甲", "片乙"], file_count=2, freed_bytes=0) is True
+    assert sent[-1]["title"] == "已移除 2 部影视的本地版本"
+    assert sent[-1]["rich_content"].blocks[0].text == "文件还有其他硬链接，暂未腾出空间，媒体库仍可播放 STRM 版本"
+    assert sent[-1]["rich_content"].blocks[1].text == "片甲 · 片乙"
+
+    assert notifier.send_release_summary(titles=["  ", ""], file_count=3, freed_bytes=0) is True
+    assert sent[-1]["title"] == "已移除 3 个本地文件"
+    assert sent[-1]["rich_content"].blocks[0].text == "文件还有其他硬链接，暂未腾出空间，媒体库仍可播放 STRM 版本"
+
+    # 5. 空片名且腾出空间
+    assert notifier.send_release_summary(titles=[], file_count=2, freed_bytes=1024**3) is True
+    assert sent[-1]["title"] == "已释放 2 个本地文件"
+    assert sent[-1]["rich_content"].fields == []
+    assert [b.text for b in sent[-1]["rich_content"].blocks] == ["腾出 1 GB，媒体库仍可播放 STRM 版本"]

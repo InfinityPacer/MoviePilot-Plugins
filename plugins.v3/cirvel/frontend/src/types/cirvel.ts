@@ -295,7 +295,7 @@ export interface PendingViewItem {
 }
 
 export interface ActivityDetailEntry {
-  kind: 'file' | 'cloud' | 'torrent' | 'history' | 'dir' | 'kept' | 'summary' | 'subscribe'
+  kind: 'file' | 'cloud' | 'torrent' | 'history' | 'dir' | 'kept' | 'note' | 'summary' | 'subscribe'
   label: string
   meta?: string
   reason?: string

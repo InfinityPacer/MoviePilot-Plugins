@@ -244,8 +244,8 @@
           "type": "movie",
           "ratingKey": "700",
           "key": "/library/metadata/700",
-          "title": "影片已删除",
-          "summary": "张三删除了《星际穿越》",
+          "title": "张三移除了《星际穿越》的本地版本",
+          "summary": "媒体库里还有 STRM 版本",
           "Guid": [
             { "id": "imdb://tt0816692" },
             { "id": "tmdb://157336" }
@@ -262,12 +262,9 @@
           "card": {
             "kind": "deleted",
             "image_url": "https://image.tmdb.org/t/p/w1280/xJHokMbljvjADYdit5fK5VQsXEG.jpg",
-            "title": "影片已删除",
-            "subtitle": "张三删除了《星际穿越》",
-            "rows": [
-              { "label": "删除", "value": "本地" },
-              { "label": "保留", "value": "STRM" }
-            ],
+            "title": "张三移除了《星际穿越》的本地版本",
+            "subtitle": "媒体库里还有 STRM 版本",
+            "rows": [],
             "quotes": [],
             "footer": "Home Plex"
           }
