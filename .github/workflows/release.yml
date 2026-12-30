@@ -121,7 +121,7 @@ jobs:
               else
                 prev_tag="$(git tag --list "${plugin_id}_v*" --sort=-version:refname | head -n 1 || true)"
               fi
-              if gh release view "$tag" >/dev/null 2>&1; then
+              if [ "$tag_exists" -eq 0 ] && gh release view "$tag" >/dev/null 2>&1; then
                 tag_exists=1
               fi
 
