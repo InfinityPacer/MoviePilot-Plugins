@@ -729,8 +729,16 @@ class CloudCleaner:
         t_storage = mapping.storage
         t_item = self._resolve_by_mapping(mapping, sp, video_exts=vexts)
         if t_item is None:
+            storage_lbl = self.resolve_storage_label(t_storage, mapping.storage_name)
+            cloud_dir = normalize_posix_path(PurePosixPath(mapped_full).parent.as_posix()) or "/"
             self._store.remove_job(job.job_id)
-            self._record_act(job, kept_notes=["网盘文件已不存在"])
+            self._record_act(
+                job,
+                kept_notes=[
+                    f"在「{storage_lbl}」目录「{cloud_dir}」下未找到对应视频文件，"
+                    "未改动网盘文件（请核对网盘目录对应）"
+                ],
+            )
             return True
         nt = normalize_posix_path(t_item.path or "")
         asz = parse_optional_int(t_item.size)

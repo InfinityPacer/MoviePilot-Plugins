@@ -92,7 +92,7 @@ _SPECS: tuple[tuple[str, str, str, dict[str, Any]], ...] = (
             "rows": [
                 {"label": "设备", "value": "Apple TV · Infuse"},
                 {"label": "位置", "value": "上海"},
-                {"label": "播放", "value": "直接播放 · 4K"},
+                {"label": "播放", "value": "1080p 原画 · 网盘直连"},
             ],
             "quotes": [],
             "footer": "客厅 Plex",
@@ -105,12 +105,9 @@ _SPECS: tuple[tuple[str, str, str, dict[str, Any]], ...] = (
         {
             "kind": "deleted",
             "image_url": _SAMPLE_IMG,
-            "title": "影片已删除",
-            "subtitle": "已删除《星际穿越》",
-            "rows": [
-                {"label": "删除", "value": "本地版本"},
-                {"label": "保留", "value": "STRM 版本"},
-            ],
+            "title": "张三移除了《星际穿越》的本地版本",
+            "subtitle": "媒体库里还有 STRM 版本",
+            "rows": [],
             "quotes": [],
             "footer": "客厅 Plex",
         },
@@ -124,7 +121,14 @@ _SPECS: tuple[tuple[str, str, str, dict[str, Any]], ...] = (
             "title": "网盘暂时拒绝访问",
             "subtitle": "后台读取暂停到 18:30，播放不受影响",
             "rows": [],
-            "quotes": [{"lines": ["短时间内请求太多时会这样，一般会自己恢复。"], "expandable": False}],
+            "quotes": [
+                {
+                    "lines": [
+                        "短时间内请求太多时会这样，一般会自己恢复。反复出现时，可在 Cirvel 设置中调低「后台每小时请求上限」。"
+                    ],
+                    "expandable": False,
+                }
+            ],
             "footer": "客厅 Plex",
         },
     ),
@@ -186,20 +190,43 @@ def _notice_route(event_type: str, card: Mapping[str, Any]) -> Optional[str]:
 
 @dataclass
 class _TelegramOnlyFooterContent(NotificationContent):
-    """仅在 Telegram rich_html 输出 <footer> 服务器名，其余渠道渲染与纯文本均省略末尾服务器名。"""
+    """仅在 Telegram rich_html 输出 <footer> 服务器名，并在含副标题导语时将其排在字段表格之前。"""
+
+    has_lead: bool = False
 
     def render(self, text_format: Any) -> str:
         fmt_val = getattr(text_format, "value", text_format)
+        eff_footer = self.footer if fmt_val == "rich_html" else None
+        if self.has_lead and self.blocks and self.fields:
+            head = NotificationContent(title=self.title, blocks=[self.blocks[0]]).render(text_format)
+            tail = NotificationContent(
+                title=None,
+                fields=self.fields,
+                blocks=self.blocks[1:],
+                links=self.links,
+                footer=eff_footer,
+            ).render(text_format)
+            if fmt_val == "rich_html":
+                return f"{head}{tail}"
+            return "\n\n".join(part for part in (head, tail) if part)
         base = NotificationContent(
             title=self.title,
             blocks=self.blocks,
             fields=self.fields,
             links=self.links,
-            footer=self.footer if fmt_val == "rich_html" else None,
+            footer=eff_footer,
         )
         return base.render(text_format)
 
     def plain_text(self) -> str:
+        if self.has_lead and self.blocks and self.fields:
+            head = NotificationContent(blocks=[self.blocks[0]]).plain_text()
+            tail = NotificationContent(
+                fields=self.fields,
+                blocks=self.blocks[1:],
+                links=self.links,
+            ).plain_text()
+            return "\n\n".join(part for part in (head, tail) if part)
         base = NotificationContent(
             title=self.title,
             blocks=self.blocks,
@@ -255,8 +282,10 @@ def card_to_notification(
     # quotes 统一启用折叠引用块，避免在宿主 Telegram 富文本中退化为裸段落与副标题粘连。
     blocks: list[NotificationBlock] = []
     subtitle = str(card.get("subtitle") or "").strip()
+    has_lead = False
     if subtitle:
         blocks.append(NotificationBlock(title=None, text=subtitle))
+        has_lead = True
     quote_chunks: list[str] = []
     for q in card.get("quotes") if isinstance(card.get("quotes"), list) else ():
         if not isinstance(q, Mapping):
@@ -279,7 +308,7 @@ def card_to_notification(
         title,
         plain_text,
         safe_whitelisted_image_url(card.get("image_url")),
-        _TelegramOnlyFooterContent(title=title, fields=fields, blocks=blocks, footer=footer),
+        _TelegramOnlyFooterContent(title=title, fields=fields, blocks=blocks, footer=footer, has_lead=has_lead),
     )
 
 
@@ -593,20 +622,46 @@ class Notifier:
     ) -> bool:
         if not self.delete_enabled or file_count <= 0:
             return False
+        clean_titles = [t.strip() for t in titles if t and t.strip()]
+        if freed_bytes > 0:
+            freed_txt = format_size(freed_bytes)
+            if len(clean_titles) == 1:
+                title = f"《{clean_titles[0]}》已释放本地空间"
+                if file_count > 1:
+                    subtitle = f"移除 {file_count} 个本地文件，腾出 {freed_txt}，媒体库仍可播放 STRM 版本"
+                else:
+                    subtitle = f"移除本地文件，腾出 {freed_txt}，媒体库仍可播放 STRM 版本"
+            elif len(clean_titles) > 1:
+                title = f"已释放 {len(clean_titles)} 部影视的本地空间"
+                subtitle = f"共移除 {file_count} 个本地文件，腾出 {freed_txt}，媒体库仍可播放 STRM 版本"
+            else:
+                title = f"已释放 {file_count} 个本地文件"
+                subtitle = f"腾出 {freed_txt}，媒体库仍可播放 STRM 版本"
+        else:
+            if len(clean_titles) == 1:
+                title = f"《{clean_titles[0]}》已移除本地版本"
+            elif len(clean_titles) > 1:
+                title = f"已移除 {len(clean_titles)} 部影视的本地版本"
+            else:
+                title = f"已移除 {file_count} 个本地文件"
+            subtitle = "文件还有其他硬链接，暂未腾出空间，媒体库仍可播放 STRM 版本"
+        quotes = (
+            [
+                {
+                    "lines": [" · ".join(clean_titles[:5]) + (" 等" if len(clean_titles) > 5 else "")],
+                    "expandable": False,
+                }
+            ]
+            if len(clean_titles) > 1
+            else []
+        )
         card = {
             "kind": "deleted",
             "image_url": poster,
-            "title": titles[0] if len(titles) == 1 else f"已释放 {len(titles)} 部本地影视",
-            "subtitle": f"释放 {file_count} 个本地文件，腾出 {format_size(freed_bytes)}",
-            "rows": [
-                {"label": "释放", "value": f"{file_count} 个本地文件 · {format_size(freed_bytes)}"},
-                {"label": "保留", "value": "网盘 STRM 版本"},
-            ],
-            "quotes": (
-                [{"lines": [" · ".join(titles[:5]) + (" 等" if len(titles) > 5 else "")], "expandable": False}]
-                if len(titles) > 1
-                else []
-            ),
+            "title": title,
+            "subtitle": subtitle,
+            "rows": [],
+            "quotes": quotes,
             "footer": server_name or "Cirvel",
         }
         extra: dict[str, Any] = {"card": card}

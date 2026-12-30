@@ -1173,7 +1173,7 @@ class LocalCleanup:
             self._store.remove_job(job.job_id)
             if not ((not is_local) and paired_deleted_local):
                 self._record_act(
-                    job, now=now, kind="plex_delete", kept_notes=["没有找到对应的整理记录，未改动源文件和种子"]
+                    job, now=now, kind="plex_delete", kept_notes=["没有找到对应的整理记录，未改动本地源文件和种子"]
                 )
             return True
         allow_cloud_record = not is_local

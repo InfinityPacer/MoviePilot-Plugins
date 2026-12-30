@@ -191,7 +191,7 @@ function mapCleanupActivity(
     // 多条跳过原因时全部保留，确保类似多条件未删项可展开逐条阅读。
     ...cleanedNotes
       .filter(n => act.kept_torrents.length > 0 || cleanedNotes.length > 1 || !summary.includes(n))
-      .map(label => ({ kind: 'kept' as const, label })),
+      .map(label => ({ kind: 'note' as const, label })),
   ]
 
   const { title, year } = normalizeTitle(act.title, act.year)

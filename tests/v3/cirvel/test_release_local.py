@@ -2522,7 +2522,9 @@ def test_cross_seed_deferred_and_cleanup_enforce_seeding_downloading_pack_vanish
             )
         )
     plugin._release.process_due_jobs()
-    assert len(sent_msgs) == 1 and "已释放 2 部本地影视" in sent_msgs[0]["title"]
+    assert len(sent_msgs) == 1 and sent_msgs[0]["title"] == "已释放 2 部影视的本地空间"
+    assert sent_msgs[0]["rich_content"].fields == []
+    assert "媒体库仍可播放 STRM 版本" in sent_msgs[0]["rich_content"].blocks[0].text
     assert sent_msgs[0]["image"] == "https://image.tmdb.org/t/p/w1280/rel.jpg"
     plugin.stop_service()
 

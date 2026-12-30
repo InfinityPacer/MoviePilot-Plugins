@@ -94,7 +94,7 @@
           { "index": 3, "title": "致命游戏" }
         ],
         "quality": "1080P · H264",
-        "subtitles": ["简中", "英文"],
+        "subtitles": ["简中", "英语"],
         "size": 13529146982,
         "source": "strm",
         "summary": "现代伦敦的侦探故事。",
@@ -108,7 +108,7 @@
           "subtitle": "新增第 1 至 3 集",
           "rows": [
             { "label": "画质", "value": "1080p · H.264" },
-            { "label": "字幕", "value": "简体中文 · 英文" },
+            { "label": "字幕", "value": "简体中文 · 英语" },
             { "label": "文件", "value": "12.6 GB · STRM" }
           ],
           "quotes": [

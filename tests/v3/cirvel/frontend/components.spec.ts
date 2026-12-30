@@ -16,6 +16,7 @@ import SettingsPanel from '@/components/SettingsPanel.vue'
 import StatusPanel from '@/components/StatusPanel.vue'
 import type { HostPluginApi } from '@/types/cirvel'
 
+import { buildEmptyStatusData } from './fixtures/emptyScenarios'
 import {
   buildMockCloudCandidates,
   buildMockCloudPreview,
@@ -2348,5 +2349,132 @@ describe('Cirvel components integration', () => {
     await expandBtn!.trigger('click')
     await flushPromises()
     expect(settings.findAll('button').some(b => b.text().includes('展开 6 个下级目录'))).toBe(false)
+  })
+
+  it('renders neutral kept/note icons and distinct detail headings (未清理原因 / 已保留与原因 / 其他说明) in StatusPanel', async () => {
+    const nowSec = Math.floor(Date.now() / 1000)
+    const status = buildEmptyStatusData()
+    status.connection.connected = true
+    status.servers = [{ name: '客厅 Plex' }]
+    status.recent_activities = [
+      {
+        activity_id: 'act:uncleaned-only',
+        kind: 'cloud_delete',
+        title: '仅未清理原因',
+        year: 2025,
+        media_type: 'movie',
+        poster: null,
+        item_count: 1,
+        summary: '网盘对应目录下未找到视频文件，未改动网盘',
+        deleted_files: [],
+        removed_torrents: [],
+        kept_torrents: [],
+        kept_notes: [
+          '在「115网盘」目录「/cloud/movies/OnlyNote (2025)」下未找到对应视频文件，未改动网盘文件（请核对网盘目录对应）',
+        ],
+        removed_dirs: [],
+        deleted_history_count: 0,
+        freed_bytes: 0,
+        completed_at: nowSec - 60,
+      },
+      {
+        activity_id: 'act:removed-and-kept',
+        kind: 'plex_delete',
+        title: '已删且保留种子',
+        year: 2025,
+        media_type: 'tv',
+        poster: null,
+        item_count: 2,
+        summary: '删除 1 个本地文件，保留 1 个种子（还剩 S01E02.mkv），网盘对应目录下未找到视频文件',
+        deleted_files: [
+          { name: 'S01E01.mkv', path: '/downloads/Show/S01E01.mkv', storage: 'local', size: 1024, freed_size: 1024 },
+        ],
+        removed_torrents: [],
+        kept_torrents: [{ name: 'Show.S01', downloader: 'qBittorrent', hash: 'h1', reason: '还剩 S01E02.mkv' }],
+        kept_notes: [
+          '在「115网盘」目录「/cloud/tv/Show/Season 01」下未找到对应视频文件，未改动网盘文件（请核对网盘目录对应）',
+        ],
+        removed_dirs: [],
+        deleted_history_count: 0,
+        freed_bytes: 1024,
+        completed_at: nowSec - 120,
+      },
+      {
+        activity_id: 'act:removed-and-note-only',
+        kind: 'plex_delete',
+        title: '已删加其他说明',
+        year: 2024,
+        media_type: 'movie',
+        poster: null,
+        item_count: 1,
+        summary: '删除 1 个本地文件，网盘对应目录下未找到视频文件',
+        deleted_files: [
+          { name: 'Film.mkv', path: '/downloads/Film.mkv', storage: 'local', size: 2048, freed_size: 2048 },
+        ],
+        removed_torrents: [],
+        kept_torrents: [],
+        kept_notes: [
+          '在「115网盘」目录「/cloud/movies/Film (2024)」下未找到对应视频文件，未改动网盘文件（请核对网盘目录对应）',
+        ],
+        removed_dirs: [],
+        deleted_history_count: 0,
+        freed_bytes: 2048,
+        completed_at: nowSec - 180,
+      },
+    ]
+
+    const { api } = createFakeHostApi(async url => {
+      if (url.endsWith('/status')) return { success: true, message: '', data: status }
+      return { success: true, message: '', data: null }
+    })
+
+    const wrapper = mount(StatusPanel, {
+      props: { api, hideNewArrivals: true, hideOnboarding: true },
+      global: { plugins: [makeVuetify()] },
+    })
+    await flushPromises()
+
+    const rowButtons = wrapper.findAll('button.cv-activity-grid')
+    expect(rowButtons).toHaveLength(3)
+    for (const btn of rowButtons) {
+      await btn.trigger('click')
+    }
+    await flushPromises()
+
+    const details = wrapper.findAll('.cv-activity-detail')
+    expect(details).toHaveLength(3)
+
+    // 1. 仅 kept_notes（无 removed）-> 标题「未清理原因」，中性 info 图标，绝无绿色 success
+    const d0 = details[0]
+    expect(d0.findAll('.cv-group-title').map(el => el.text())).toEqual(['未清理原因'])
+    const d0Icons = d0.findAll('.v-icon')
+    expect(d0Icons).toHaveLength(1)
+    expect(d0Icons[0].classes()).toContain('mdi-information-outline')
+    expect(d0Icons[0].classes()).toContain('text-medium-emphasis')
+    expect(d0Icons[0].classes()).not.toContain('text-success')
+    expect(d0.findAll('wbr').length).toBeGreaterThan(0)
+
+    // 2. 有 removed + kept_torrents + kept_notes -> 标题「已保留与原因」，盾牌与 info 图标均为中性色无绿色
+    const d1 = details[1]
+    expect(d1.findAll('.cv-group-title').map(el => el.text())).toEqual(['已清理', '已保留与原因'])
+    const d1Lists = d1.findAll('ul')
+    const d1KeptIcons = d1Lists[1].findAll('.v-icon')
+    expect(d1KeptIcons).toHaveLength(2)
+    expect(d1KeptIcons[0].classes()).toContain('mdi-shield-check-outline')
+    expect(d1KeptIcons[0].classes()).toContain('text-medium-emphasis')
+    expect(d1KeptIcons[0].classes()).not.toContain('text-success')
+    expect(d1KeptIcons[1].classes()).toContain('mdi-information-outline')
+    expect(d1KeptIcons[1].classes()).toContain('text-medium-emphasis')
+    expect(d1KeptIcons[1].classes()).not.toContain('text-success')
+
+    // 3. 有 removed + 仅 kept_notes -> 标题「其他说明」，中性 info 图标无绿色
+    const d2 = details[2]
+    expect(d2.findAll('.cv-group-title').map(el => el.text())).toEqual(['已清理', '其他说明'])
+    const d2Lists = d2.findAll('ul')
+    const d2NoteIcons = d2Lists[1].findAll('.v-icon')
+    expect(d2NoteIcons).toHaveLength(1)
+    expect(d2NoteIcons[0].classes()).toContain('mdi-information-outline')
+    expect(d2NoteIcons[0].classes()).toContain('text-medium-emphasis')
+    expect(d2NoteIcons[0].classes()).not.toContain('text-success')
   })
 })

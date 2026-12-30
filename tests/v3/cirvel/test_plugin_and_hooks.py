@@ -813,10 +813,10 @@ def test_moviepilot_hook_v1_fixture_contract(tmp_path: Path) -> None:
     del_msg = sent_msgs[-1]
     del_card_spec = samples["media_deleted_card"]["Extra"]["card"]
     assert del_msg["notice_type"] == "media_deleted"
-    assert del_msg["title"] == del_card_spec["title"]
+    assert del_msg["title"] == del_card_spec["title"] == "张三移除了《星际穿越》的本地版本"
     assert del_msg["image"] == del_card_spec["image_url"] and del_msg["native_image"] is False
-    assert [(f.label, f.value) for f in del_msg["rich_content"].fields] == [("删除", "本地"), ("保留", "STRM")]
-    assert del_msg["rich_content"].blocks[0].text == del_card_spec["subtitle"]
+    assert del_msg["rich_content"].fields == []
+    assert del_msg["rich_content"].blocks[0].text == del_card_spec["subtitle"] == "媒体库里还有 STRM 版本"
     assert del_msg["rich_content"].footer == del_card_spec["footer"]
 
     # 4. media_play 样例：发播放通知并核对所有字段；去掉 image_url 时按剧集补图
@@ -1082,7 +1082,7 @@ def test_single_strm_delete_shared_item_count_and_concise_multi_note_summary() -
     assert solo.item_count == 1
     assert len(solo.counted_item_keys) == 1
     assert len(solo.kept_notes) == 2
-    assert solo.summary == "未匹配到关联目录或整理记录，未改动网盘、源文件与种子"
+    assert solo.summary == "未匹配到关联目录或整理记录，未改动网盘、本地源文件与种子"
     assert all(note not in solo.summary for note in solo.kept_notes)
 
     # 2. 同一请求删除 3 集不同 STRM -> 6 个子任务（3 plex_delete + 3 cloud_delete）合并为 item_count == 3
@@ -1116,27 +1116,108 @@ def test_single_strm_delete_shared_item_count_and_concise_multi_note_summary() -
     batch = batch_acts[0]
     assert batch.item_count == 3
     assert len(batch.counted_item_keys) == 3
-    assert batch.summary == "未匹配到关联目录或整理记录，未改动网盘、源文件与种子"
-    assert any("共 3 个文件没有找到对应的整理记录" in n for n in batch.kept_notes)
+    assert batch.summary == "未匹配到关联目录或整理记录，未改动网盘、本地源文件与种子"
+    assert any("共 3 个文件没有找到对应的整理记录，未改动本地源文件和种子" == n for n in batch.kept_notes)
     assert any("不在已配置的网盘目录对应范围内" in n for n in batch.kept_notes)
 
-    # 3. 通用双说明（非上述特定组合）与单说明行为分别验证
-    from app.plugins.cirvel.schemas import RecentCleanupActivity
+    # 2b. 整季 24 集命中网盘映射但网盘目录下未找到视频文件 + 无整理记录：同父目录自动合并计数为 1 条，外层摘要不含长路径
+    for ep in range(1, 25):
+        ep_payload = {
+            "event": "media.deleted",
+            "Server": {"title": "MainPlex", "uuid": "uuid-main"},
+            "Extra": {
+                "event_id": f"season-miss-{ep:02d}",
+                "request_id": "req-season-24ep-miss",
+                "time": 1766701150 + ep,
+                "item": {
+                    "type": "episode",
+                    "show_title": "SeasonMiss",
+                    "year": 2025,
+                    "season": 1,
+                    "episode": ep,
+                    "guids": [f"tmdb://702{ep:02d}"],
+                },
+                "deleted_parts": [
+                    {
+                        "path": f"/strm/mapped/SeasonMiss (2025)/Season 01/SeasonMiss.S01E{ep:02d}.strm",
+                        "kind": "strm",
+                        "size": 1024,
+                    },
+                ],
+                "remaining_parts": [],
+            },
+        }
+        assert asyncio.run(plugin.api_cirvel_hook(_multipart_request(ep_payload, key=key))).status_code == 200
+    plugin._run_pending_cleanup_now()
 
-    two_other = RecentCleanupActivity(
-        activity_id="req:other",
+    miss_acts = [a for a in plugin._store.list_recent() if a.activity_id == "req:id:uuid-main:req-season-24ep-miss"]
+    assert len(miss_acts) == 1
+    miss24 = miss_acts[0]
+    assert miss24.item_count == 24
+    assert miss24.summary == "网盘对应目录下未找到视频文件，且无整理记录，未改动网盘、本地源文件与种子"
+    assert "/cloud/mapped" not in miss24.summary
+    assert len(miss24.kept_notes) == 2
+    assert (
+        "共 24 个文件在「115网盘」目录「/cloud/mapped/SeasonMiss (2025)/Season 01」下未找到对应视频文件，"
+        "未改动网盘文件（请核对网盘目录对应）"
+    ) in miss24.kept_notes
+    assert "共 24 个文件没有找到对应的整理记录，未改动本地源文件和种子" in miss24.kept_notes
+
+    # 3. 历史旧句式兼容合并、仅网盘未命中、带实际清理效果短摘要、通用多说明与单说明分别验证
+    from app.plugins.cirvel.schemas import CleanupFileRecord, RecentCleanupActivity
+    from app.plugins.cirvel.store import _merge_activities
+
+    legacy_pair = RecentCleanupActivity(
+        activity_id="req:legacy",
         kind="plex_delete",
-        title="Other",
+        title="Legacy",
         summary="",
         kept_notes=["网盘文件已不存在", "没有找到对应的整理记录，未改动源文件和种子"],
         completed_at=1766701200.0,
     )
+    assert activity_summary(legacy_pair) == "网盘对应目录下未找到视频文件，且无整理记录，未改动网盘、本地源文件与种子"
+
+    legacy_single = legacy_pair.model_copy(update={"kept_notes": ["网盘文件已不存在"]})
+    assert activity_summary(legacy_single) == "网盘对应目录下未找到视频文件，未改动网盘"
+
+    multi_dir_miss = legacy_pair.model_copy(
+        update={
+            "kept_notes": [
+                "在「115网盘」目录「/cloud/tv/Show/Season 01」下未找到对应视频文件，未改动网盘文件（请核对网盘目录对应）",
+                "在「115网盘」目录「/cloud/tv/Show/Season 02」下未找到对应视频文件，未改动网盘文件（请核对网盘目录对应）",
+            ]
+        }
+    )
+    assert activity_summary(multi_dir_miss) == "网盘对应目录下未找到视频文件，未改动网盘"
+
+    # 新旧无整理记录句式混合合并，计数相加并产出新句式
+    mixed_old = legacy_pair.model_copy(update={"kept_notes": ["没有找到对应的整理记录，未改动源文件和种子"]})
+    mixed_new = legacy_pair.model_copy(update={"kept_notes": ["共 2 个文件没有找到对应的整理记录，未改动本地源文件和种子"]})
+    merged_hist = _merge_activities(mixed_old, mixed_new)
+    assert merged_hist.kept_notes == ["共 3 个文件没有找到对应的整理记录，未改动本地源文件和种子"]
+
+    # 有实际本地清理效果时，带长路径的网盘未命中在摘要中替换为短句，详情保留原路径
+    with_local_del = legacy_pair.model_copy(
+        update={
+            "deleted_files": [
+                CleanupFileRecord(name="Film.mkv", path="/downloads/Film.mkv", storage="local", size=100, freed_size=100)
+            ],
+            "kept_notes": [
+                "在「115网盘」目录「/cloud/movies/Very/Long/Path」下未找到对应视频文件，未改动网盘文件（请核对网盘目录对应）"
+            ],
+        }
+    )
+    with_local_summary = activity_summary(with_local_del)
+    assert with_local_summary == "删除 1 个本地文件，网盘对应目录下未找到视频文件"
+    assert "/cloud/movies/Very/Long/Path" not in with_local_summary
+
+    two_other = legacy_pair.model_copy(update={"kept_notes": ["另一个版本还在用这份网盘文件", "已重新整理，未删除"]})
     two_summary = activity_summary(two_other)
     assert two_summary == "已完成核对，未改动文件与种子（共 2 项说明）"
     assert all(note not in two_summary for note in two_other.kept_notes)
 
-    single_note = two_other.model_copy(update={"kept_notes": ["网盘文件已不存在"]})
-    assert activity_summary(single_note) == "网盘文件已不存在"
+    single_other = legacy_pair.model_copy(update={"kept_notes": ["另一个版本还在用这份网盘文件"]})
+    assert activity_summary(single_other) == "另一个版本还在用这份网盘文件"
 
     # 4. 已无整理记录时在 Plex 删唯一 STRM 且命中网盘映射：保留 TMDB 海报（含路径 {tmdb-xxx} 回退）、展示网盘名而非 storage-uuid、摘要不啰嗦
     from app.schemas.file import FileItem
@@ -1206,7 +1287,7 @@ def test_single_strm_delete_shared_item_count_and_concise_multi_note_summary() -
     assert len(fastx.deleted_files) == 1
     assert fastx.deleted_files[0].storage == "OpenList网盘"
     assert fastx.summary == "删除 1 个网盘文件"
-    assert fastx.kept_notes == ["没有找到对应的整理记录，未改动源文件和种子"]
+    assert fastx.kept_notes == ["没有找到对应的整理记录，未改动本地源文件和种子"]
 
     # 5. get_form 返回当前已生效的保存配置（非默认全关）；且 post_message 清除默认 MP_DOMAIN 详情链接以不渲染「查看详情」
     _, form_model = plugin2.get_form()

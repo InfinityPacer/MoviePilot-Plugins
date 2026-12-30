@@ -1,5 +1,5 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
-import { f as fallbackStageStillUrl, b as buildOverviewSummary, u as useCirvelStatus } from './useCirvelState-Rx79e_ws.js';
+import { f as fallbackStageStillUrl, b as buildOverviewSummary, u as useCirvelStatus } from './useCirvelState-B25M2bFI.js';
 import { _ as _export_sfc, e as ensureSentencePeriod, b as formatBytes, k as splitBytesValue, l as formatTrimmedNumber, f as formatLastMessageText, C as CirvelMark, a as CirvelWordmark, u as useHostBridge } from './layout-Dj0EERx9.js';
 import { P as PluginKeyBox, g as getPendingRenderSpec, s as splitBreakablePath, h as clampTitleBeforeYear } from './pendingMeta-Bz5m-s8J.js';
 
@@ -1651,7 +1651,8 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
       dir: "mdi-folder-remove-outline",
       subscribe: "mdi-playlist-check",
       summary: "mdi-check-circle-outline",
-      kept: "mdi-shield-check-outline"
+      kept: "mdi-shield-check-outline",
+      note: "mdi-information-outline"
     };
     const display = useDisplay();
     const isNarrow = computed(() => display.smAndDown.value);
@@ -1764,8 +1765,10 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
     function detailBlocks(item) {
       const out = [];
       if (item.removed.length) out.push({ heading: item.detailHeading || "已清理", entries: item.removed, kept: false });
-      if (item.kept.length)
-        out.push({ heading: item.removed.length === 0 ? "未清理原因" : "已保留与原因", entries: item.kept, kept: true });
+      if (item.kept.length) {
+        const heading = item.removed.length === 0 ? "未清理原因" : item.kept.some((e) => e.kind === "kept") ? "已保留与原因" : "其他说明";
+        out.push({ heading, entries: item.kept, kept: true });
+      }
       return out;
     }
     function toggleEntry(entry) {
@@ -2292,16 +2295,15 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                                                   class: "d-flex align-start ga-2"
                                                 }, [
                                                   _createVNode(_component_VIcon, {
-                                                    icon: block.kept ? "mdi-shield-check-outline" : DETAIL_ICONS[detail.kind],
-                                                    color: block.kept ? "success" : void 0,
+                                                    icon: DETAIL_ICONS[detail.kind],
                                                     size: "15",
-                                                    class: _normalizeClass(["mt-1 flex-shrink-0", { "text-medium-emphasis": !block.kept }])
-                                                  }, null, 8, ["icon", "color", "class"]),
+                                                    class: "mt-1 flex-shrink-0 text-medium-emphasis"
+                                                  }, null, 8, ["icon"]),
                                                   _createElementVNode("div", _hoisted_71, [
                                                     _createElementVNode("div", {
                                                       class: _normalizeClass(!block.kept && isPathDetail(detail.kind) ? "cv-mono cv-meta" : "cv-desc")
                                                     }, [
-                                                      block.kept || isPathDetail(detail.kind) || detail.kind === "torrent" ? (_openBlock(true), _createElementBlock(_Fragment, { key: 0 }, _renderList(_unref(splitBreakablePath)(detail.label), (part, pIdx) => {
+                                                      detail.kind === "note" || detail.kind === "kept" || isPathDetail(detail.kind) || detail.kind === "torrent" ? (_openBlock(true), _createElementBlock(_Fragment, { key: 0 }, _renderList(_unref(splitBreakablePath)(detail.label), (part, pIdx) => {
                                                         return _openBlock(), _createElementBlock(_Fragment, { key: pIdx }, [
                                                           _createTextVNode(_toDisplayString(part), 1),
                                                           _cache[16] || (_cache[16] = _createElementVNode("wbr", null, null, -1))
@@ -2390,6 +2392,6 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
   }
 });
 
-const StatusPanel = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-ca62814d"]]);
+const StatusPanel = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-a197ed84"]]);
 
 export { CirvelStage as C, StatusPanel as S };
