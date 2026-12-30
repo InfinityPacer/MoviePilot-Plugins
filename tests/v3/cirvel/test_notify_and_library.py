@@ -66,12 +66,24 @@ def test_three_tier_image_fallback_deferred_cleanup_and_non_duplicate_labels(tmp
                 {"label": "播放", "value": "直接播放 · 4K"},
             ],
             "quotes": [],
+            "footer": "PLEX",
         },
         notice_type=NOTICE_TYPE_PLAY,
     )
     assert play_prep is not None
     assert [f.label for f in play_prep.content.fields] == ["设备", "位置", "播放"]
     assert play_prep.content.blocks[0].title is None and play_prep.content.blocks[0].text == "从第 15 分钟接着看"
+    # 仅 Telegram rich_html 保留 <footer>PLEX</footer>，其余渠道（企业微信/飞书/Markdown/纯文本）均去掉末尾服务器名
+    from app.schemas.notification import NotificationTextFormat
+
+    assert "<footer>PLEX</footer>" in play_prep.content.render(NotificationTextFormat.RICH_HTML)
+    assert "PLEX" not in play_prep.content.render(NotificationTextFormat.MARKDOWN)
+    assert "PLEX" not in play_prep.content.render(NotificationTextFormat.CARD_MARKDOWN)
+    assert "PLEX" not in play_prep.content.render(NotificationTextFormat.MRKDWN)
+    assert "PLEX" not in play_prep.content.plain_text()
+    assert play_prep.content.footer == "PLEX"
+    assert play_prep.plain_text.startswith("从第 15 分钟接着看\n\n设备：Apple TV · Infuse")
+    assert "PLEX" not in play_prep.plain_text
 
     del_prep = card_to_notification(
         {
@@ -417,6 +429,9 @@ def test_subscribe_backfill_and_plexmatch_narrow_backfill(tmp_path: Path) -> Non
     assert sb.backfill_subscriptions(None) is True
     assert backfilled == [[1, 2]]
     assert store.is_subscribe_backfill_done() is True
+    sub_acts = store.list_subscribe_activities()
+    assert len(sub_acts) == 1
+    assert sub_acts[0].summary == "订阅进度漏记了 Plex 已有的第 1 至 2 集，已补标为已下载"
 
     tv_root = tmp_path / "tv"
     show_a = tv_root / "Sherlock (2010)" / "Season 01"

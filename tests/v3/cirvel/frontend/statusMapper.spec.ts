@@ -206,4 +206,45 @@ describe('statusMapper', () => {
     disabled.sidebar_nav_enabled = false
     expect(mapCirvelStatusToViewModel(disabled, fixedNowMs).sidebarNavEnabled).toBe(false)
   })
+
+  it('preserves multi-note kept_notes, derives semantic outcome tags, and maps overview capabilities and kept_items', () => {
+    const status = buildMockStatusData('many-pending', fixedNowSec)
+    const vm = mapCirvelStatusToViewModel(status, fixedNowMs)
+
+    expect(vm.servers).toEqual([{ name: '客厅 Plex', libraryCount: 4, hasError: false }])
+    expect(vm.stats.totalCleanedCount).toBe(28)
+    expect(vm.capabilities.transferRefreshEnabled).toBe(true)
+    expect(vm.capabilities.cloudDeleteEnabled).toBe(true)
+    expect(vm.capabilities.cloudStrmRemoveEnabled).toBe(true)
+    expect(vm.releaseLocal.keptItems).toHaveLength(2)
+
+    // 多条跳过原因的未删项必须全部保留在 kept 列表供展开阅读，且标签为「未删跳过」
+    const skipped = vm.activities.find(a => a.id === 'clean:evt-1002b')
+    expect(skipped).toBeDefined()
+    expect(skipped?.outcomeTag).toEqual({ label: '未删跳过', tone: 'neutral' })
+    expect(skipped?.kept).toHaveLength(2)
+    expect(skipped?.kept.map(k => k.label)).toEqual([
+      '源文件仍被其他硬链接引用，已跳过删除',
+      '关联种子带有保护标签「H&R」，已保留做种',
+    ])
+
+    const cleaned = vm.activities.find(a => a.id === 'clean:evt-1002')
+    expect(cleaned?.outcomeTag).toEqual({ label: '联动清理', tone: 'primary' })
+    const released = vm.activities.find(a => a.id === 'release:job-1003')
+    expect(released?.outcomeTag).toEqual({ label: '已释放', tone: 'success' })
+    const sub = vm.activities.find(a => a.kind === 'subscribe_backfill')
+    expect(sub?.outcomeTag).toEqual({ label: '同步订阅进度', tone: 'info' })
+    expect(sub?.detailHeading).toBe('已标为订阅已下载')
+    expect(sub?.summary).toBe('订阅进度漏记了 Plex 已有的第 1 至 6 集，已补标为已下载')
+    expect(sub?.removed).toEqual([
+      {
+        kind: 'subscribe',
+        label: '第 1、2、3、4、5、6 集已补入这张订阅的「已下载」进度',
+        meta: '共 6 集',
+        reason: '手动下载、后建订阅或外部入库的剧集不会自动记入订阅进度，补标后刷新订阅不再重复下载',
+      },
+    ])
+    const alert = vm.activities.find(a => a.kind === 'server_alert')
+    expect(alert?.outcomeTag).toEqual({ label: '运行提醒', tone: 'warning' })
+  })
 })

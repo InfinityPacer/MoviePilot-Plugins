@@ -1,15 +1,15 @@
 
-.cv-dialog-config[data-v-d95cba78] {
+.cv-dialog-config[data-v-db8ba9b9] {
   container-type: inline-size;
   min-inline-size: 0;
 }
-.cv-dialog-body[data-v-d95cba78] {
+.cv-dialog-body[data-v-db8ba9b9] {
   max-inline-size: 64rem;
   margin-inline: auto;
   padding: 1.25rem 1.5rem 3.75rem;
 }
 @container (width <= 600px) {
-.cv-dialog-body[data-v-d95cba78] {
+.cv-dialog-body[data-v-db8ba9b9] {
     padding-inline: 0.75rem;
 }
 }

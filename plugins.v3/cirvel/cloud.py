@@ -51,6 +51,7 @@ from .store import (
     StateStore,
     activity_summary,
     as_mapping,
+    extract_guids_with_path_fallback,
     fold_name,
     fold_parts,
     has_valid_size,
@@ -59,6 +60,7 @@ from .store import (
     is_record_newer_than,
     is_relative_to,
     is_vlib_path,
+    job_counted_item_key,
     normalize_posix_path,
     parent_dir,
     parse_optional_int,
@@ -174,12 +176,14 @@ class CloudCleaner:
         plex_api: PlexApi,
         servers_provider: Callable[[], tuple[list[PlexServerStatus], dict[str, PlexServerEndpoint]]],
         storage: Optional[CloudStorage] = None,
+        poster_resolver: Optional[Callable[[Sequence[str], Literal["movie", "tv"]], Optional[str]]] = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self._store = store
         self._plex_api = plex_api
         self._servers_provider = servers_provider
         self._storage = storage or CloudStorage()
+        self._poster_resolver = poster_resolver
         self._clock = clock
         self._lock = threading.RLock()
         self._exec_lock = threading.Lock()
@@ -256,6 +260,17 @@ class CloudCleaner:
             return "local"
         info = self._storage.get_storage_info(raw)
         return info.id if info is not None else raw
+
+    def resolve_storage_label(self, storage_ref: Optional[str], preferred_name: Optional[str] = None) -> str:
+        pref = str(preferred_name or "").strip()
+        if pref and not is_local_storage(pref) and not pref.startswith("storage-"):
+            return pref
+        raw = str(storage_ref or "").strip()
+        if raw and (info := self._storage.get_storage_info(raw)) is not None:
+            name = str(info.name or "").strip()
+            if name and not is_local_storage(name):
+                return name
+        return pref if (pref and not is_local_storage(pref)) else (raw or "cloud")
 
     def match_mapping(self, strm_path: str, *, server_id: Optional[str] = None) -> Optional[CloudPathMapping]:
         norm = normalize_posix_path(strm_path)
@@ -713,7 +728,6 @@ class CloudCleaner:
                     return True
         t_storage = mapping.storage
         t_item = self._resolve_by_mapping(mapping, sp, video_exts=vexts)
-        note = "按目录对应清理网盘文件"
         if t_item is None:
             self._store.remove_job(job.job_id)
             self._record_act(job, kept_notes=["网盘文件已不存在"])
@@ -746,11 +760,11 @@ class CloudCleaner:
         del_rec = CleanupFileRecord(
             name=t_item.name or PurePosixPath(nt).name,
             path=nt,
-            storage=t_storage,
+            storage=self.resolve_storage_label(t_storage, mapping.storage_name),
             size=asz,
             freed_size=asz or 0,
         )
-        self._record_act(job, deleted_files=[del_rec], kept_notes=[note])
+        self._record_act(job, deleted_files=[del_rec])
         return True
 
     def _has_same_stem_cloud_video(self, storage: str, cloud_path: str, *, video_exts: frozenset[str]) -> bool:
@@ -922,15 +936,25 @@ class CloudCleaner:
         now = float(self._clock())
         title, year = split_title_year(str(job.payload.get("media_title") or job.title or job.job_id), job.year)
         files = list(deleted_files)
+        poster = str(job.payload.get("poster") or "").strip() or None
+        if not poster and self._poster_resolver is not None and job.media_type in {"movie", "tv"}:
+            c_guids = extract_guids_with_path_fallback(
+                job.payload.get("guids"),
+                str(job.payload.get("part_path") or ""),
+                str(job.payload.get("cloud_path") or ""),
+                *(f.path for f in files),
+            )
+            if c_guids:
+                poster = self._poster_resolver(c_guids, job.media_type)
         act = RecentCleanupActivity(
             activity_id=job.group_key or f"cloud:{job.job_id}:{int(now * 1000)}",
             kind="cloud_delete",
             title=title,
             year=year,
             media_type=job.media_type,
-            poster=job.payload.get("poster"),
+            poster=poster,
             item_count=1,
-            counted_item_keys=[f"job:{job.job_id}"],
+            counted_item_keys=[job_counted_item_key(job)],
             summary="",
             deleted_files=files,
             kept_notes=[n for n in kept_notes if n],

@@ -292,6 +292,22 @@ class ReleasePreviewData(BaseModel):
     skipped_notes: list[str] = Field(default_factory=list)
 
 
+class ReleaseKeptItem(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    title: str = ""
+    year: Optional[int] = None
+    media_type: Optional[MediaTypeKind] = None
+    item_count: int = Field(default=1, ge=1)
+    estimated_freed_bytes: int = Field(default=0, ge=0)
+    unit_keys: list[str] = Field(min_length=1)
+
+
+class ReleaseKeepLocalRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    items: list[ReleaseKeptItem] = Field(default_factory=list)
+    unit_keys: list[str] = Field(default_factory=list)
+
+
 class ReleaseConfirmRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
     min_seeding_days: int = Field(ge=0, le=365)
@@ -310,6 +326,7 @@ class ReleaseLocalStatus(BaseModel):
     min_seeding_days: int = Field(default=7, ge=0, le=365)
     include_unseeded: bool = False
     kept_local_count: int = Field(default=0, ge=0)
+    kept_items: list[ReleaseKeptItem] = Field(default_factory=list)
     active_jobs: list[PendingJob] = Field(default_factory=list)
 
 

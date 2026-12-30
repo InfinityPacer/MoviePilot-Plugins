@@ -122,6 +122,24 @@ function buildMockRecentActivities(base: number): RecentCleanupActivity[] {
       completed_at: base - 2400,
     },
     {
+      activity_id: 'clean:evt-1002b',
+      kind: 'plex_delete',
+      title: 'RC AllSwitch',
+      year: 2025,
+      media_type: 'movie',
+      poster: null,
+      item_count: 1,
+      summary: '源文件已保留，未清理任何本地文件或种子',
+      deleted_files: [],
+      removed_torrents: [],
+      kept_torrents: [],
+      kept_notes: ['源文件仍被其他硬链接引用，已跳过删除', '关联种子带有保护标签「H&R」，已保留做种'],
+      removed_dirs: [],
+      deleted_history_count: 0,
+      freed_bytes: 0,
+      completed_at: base - 3200,
+    },
+    {
       activity_id: 'release:job-1003',
       kind: 'release_local',
       title: '静默轨道',
@@ -219,6 +237,36 @@ function buildMockRecentActivities(base: number): RecentCleanupActivity[] {
 function buildMockSubscribeActivities(base: number): SubscribeBackfillActivity[] {
   return [
     {
+      activity_id: 'sub:301',
+      kind: 'subscribe_backfill',
+      title: '星海漫游 · 第 1 季',
+      year: 2025,
+      poster: posterBright,
+      episodes: [1, 2, 3, 4, 5, 6],
+      summary: '已有第 1 至 6 集，不再重复下载',
+      completed_at: base - 4200,
+    },
+    {
+      activity_id: 'sub:302',
+      kind: 'subscribe_backfill',
+      title: '潮汐纪年 · 第 2 季',
+      year: 2024,
+      poster: posterDark,
+      episodes: [1, 2, 3, 4, 5, 6, 7, 8],
+      summary: '已有第 1 至 8 集，不再重复下载',
+      completed_at: base - 4240,
+    },
+    {
+      activity_id: 'sub:303',
+      kind: 'subscribe_backfill',
+      title: '云端守望 · 第 1 季',
+      year: 2025,
+      poster: posterBusy,
+      episodes: [1, 2, 3, 4],
+      summary: '已有第 1 至 4 集，不再重复下载',
+      completed_at: base - 4290,
+    },
+    {
       activity_id: 'sub:201',
       kind: 'subscribe_backfill',
       title: '旧年风物 第 1 季',
@@ -295,10 +343,52 @@ export function buildMockStatusData(
       last_server_name: '客厅 Plex',
       plugin_key: key,
     },
-    servers: [{ name: '客厅 Plex', error: null, libraries_error: null }],
+    servers: [
+      {
+        name: '客厅 Plex',
+        error: null,
+        libraries_error: null,
+        libraries: [
+          { id: '1', title: '电影', type: 'movie' },
+          { id: '2', title: '剧集', type: 'show' },
+          { id: '3', title: '4K 影院', type: 'movie' },
+          { id: '4', title: '动画', type: 'show' },
+        ],
+      },
+    ],
     attention_items: scenario === 'many-pending' ? attentions : [],
     recent_activities: [...buildMockRecentActivities(nowSec), ...buildMockSubscribeActivities(nowSec)],
     kept_local_count: 2,
+    linked_cleanup: {
+      enabled: true,
+      protected_tags: ['H&R'],
+      attention_items: [],
+      recent_activities: [],
+    },
+    cloud_delete: {
+      enabled: true,
+      strm_remove_enabled: true,
+      mappings: buildMockCloudMappings(),
+    },
+    transfer_refresh: {
+      enabled: true,
+      pending_count: 0,
+      attention_items: [],
+    },
+    subscribe_backfill: {
+      enabled: true,
+      recent_activities: [],
+    },
+    plexmatch: {
+      enabled: true,
+      attention_items: [],
+    },
+    ingest_notify: {
+      enabled: true,
+      play_enabled: false,
+      delete_enabled: true,
+      alert_enabled: true,
+    },
     release_local: {
       enabled: scenario === 'many-pending',
       confirmed: false,
@@ -306,11 +396,31 @@ export function buildMockStatusData(
       min_seeding_days: 7,
       include_unseeded: false,
       kept_local_count: 2,
+      kept_items: [
+        {
+          title: '深海信号',
+          year: 2024,
+          media_type: 'movie',
+          item_count: 1,
+          estimated_freed_bytes: Math.round(38.2 * GIB),
+          unit_keys: ['movie:tmdb:890001'],
+        },
+        {
+          title: '极昼观测站 第 1 季',
+          year: 2025,
+          media_type: 'tv',
+          item_count: 6,
+          estimated_freed_bytes: Math.round(44.6 * GIB),
+          unit_keys: Array.from({ length: 6 }, (_, i) => `tv:tmdb:890002:S01:E${String(i + 1).padStart(2, '0')}`),
+        },
+      ],
     },
     stats: {
       week_added_titles: 12,
       week_freed_bytes: Math.round(286 * GIB),
+      week_cleaned_count: 5,
       total_freed_bytes: Math.round(1.28 * 1024 * GIB),
+      total_cleaned_count: 28,
     },
   }
 }
@@ -386,6 +496,7 @@ export function buildMockReleasePreview(minDays = 7, includeUnseeded = false): R
       estimated_freed_bytes: Math.round(31.4 * GIB),
       seeding_days: 14,
       torrent_names: ['Silent.Orbit.2025'],
+      files: ['/media/local/静默轨道 (2025)/Silent.Orbit.2025.2160p.mkv'],
     },
     {
       group_id: 'tv:tmdb:890103:s1',
@@ -397,6 +508,7 @@ export function buildMockReleasePreview(minDays = 7, includeUnseeded = false): R
       estimated_freed_bytes: Math.round(16.2 * GIB),
       seeding_days: 9,
       torrent_names: ['Harbor.Beacon.S01'],
+      files: ['/media/local/港口信号灯 (2025)/Season 01/Harbor.Beacon.S01E01.mkv'],
     },
   ]
   if (includeUnseeded) {

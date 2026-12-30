@@ -51,6 +51,7 @@ from .store import (
     as_mapping,
     check_path_gone,
     extract_fileitem_meta,
+    extract_guids_with_path_fallback,
     file_folder_tail,
     fold_name,
     format_season_label,
@@ -60,6 +61,7 @@ from .store import (
     is_record_newer_than,
     is_relative_to,
     is_video_path,
+    job_counted_item_key,
     media_stem,
     normalize_posix_path,
     parse_optional_int,
@@ -331,6 +333,7 @@ class LocalCleanup:
         roots_provider: Callable[[], tuple[str, ...]],
         media_roots_provider: Callable[[], tuple[str, ...]],
         exclude_words_provider: Callable[[], Sequence[str]],
+        poster_resolver: Optional[Callable[[Sequence[str], Literal["movie", "tv"]], Optional[str]]] = None,
         clock: Callable[[], float] = time.time,
         delete_history_fn: Callable[..., bool] = delete_transfer_record,
     ) -> None:
@@ -340,6 +343,7 @@ class LocalCleanup:
         self._roots_provider = roots_provider
         self._media_roots_provider = media_roots_provider
         self._exclude_words_provider = exclude_words_provider
+        self._poster_resolver = poster_resolver
         self._clock = clock
         self._delete_history_fn = delete_history_fn
         self._lock = threading.RLock()
@@ -1367,15 +1371,25 @@ class LocalCleanup:
         title, year = split_title_year(str(job.payload.get("media_title") or job.title or job.job_id), job.year)
         hids = list(dict.fromkeys(deleted_history_ids))
         files = list(deleted_files)
+        resolved_poster = poster or (str(job.payload.get("poster") or "").strip() or None)
+        if not resolved_poster and self._poster_resolver is not None and job.media_type in {"movie", "tv"}:
+            c_guids = extract_guids_with_path_fallback(
+                job.payload.get("guids"),
+                str(job.payload.get("part_path") or ""),
+                str(job.payload.get("history_src") or ""),
+                *(f.path for f in files),
+            )
+            if c_guids:
+                resolved_poster = self._poster_resolver(c_guids, job.media_type)
         act = RecentCleanupActivity(
             activity_id=job.group_key or f"done:{job.job_id}:{int(now * 1000)}",
             kind=kind,  # type: ignore[arg-type]
             title=title,
             year=year,
             media_type=job.media_type,
-            poster=poster,
+            poster=resolved_poster,
             item_count=1,
-            counted_item_keys=[f"job:{job.job_id}"],
+            counted_item_keys=[job_counted_item_key(job)],
             summary="",
             deleted_files=files,
             removed_torrents=list(removed_torrents),

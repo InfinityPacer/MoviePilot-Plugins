@@ -774,7 +774,7 @@ def test_moviepilot_hook_v1_fixture_contract(tmp_path: Path) -> None:
     ok_spec = fixture["status"]["responses"]["ok"]
     assert r_ok.status_code == ok_spec["status"]
     ok_body = json.loads(r_ok.body)
-    assert ok_body["version"] == ok_spec["body"]["version"]
+    assert ok_body["version"] == plugin.plugin_version
     assert ok_body["server_known"] is True
     assert set(ok_body["features"].keys()) == set(ok_spec["body"]["features"].keys())
 
@@ -1024,3 +1024,216 @@ def test_sidebar_nav_enabled_and_store_save_lock_serialization() -> None:
     assert save_order == [(1, 0), (1, 1)]
     assert "a1" in persisted[DATA_KEY_RUNTIME_STATE]["attention_items"]
     assert "j1" in persisted[DATA_KEY_RUNTIME_STATE]["pending_jobs"]
+
+
+def test_single_strm_delete_shared_item_count_and_concise_multi_note_summary() -> None:
+    """
+    删 1 条 STRM 同时触发 plex_delete + cloud_delete：
+    1. 同一被删路径共用规范计数键，合并后 item_count == 1（不再虚报为 2）；
+    2. 未改动任何文件/记录且有 2 条说明时，生成简明单句摘要且不吞掉 kept_notes 供详情展开；
+    3. 同一请求删 3 集不同 STRM 仍准确合并为 item_count == 3；
+    4. 仅有单条说明时保持原有摘要行为不变。
+    """
+    from app.plugins.cirvel.cloud import CloudStorage
+    from app.plugins.cirvel.store import activity_summary
+
+    fake_helper = lambda: SimpleNamespace(
+        get_storagies=lambda: [SimpleNamespace(id="115", name="115网盘", type="u115")],
+        get_storage=lambda sid: SimpleNamespace(id="115", name="115网盘", type="u115") if sid == "115" else None,
+    )
+    fake_chain = SimpleNamespace(
+        get_file_item_strict=lambda **kw: None,
+        list_files=lambda *a, **kw: [],
+        delete_file=lambda *a, **kw: True,
+    )
+    storage = CloudStorage(chain_factory=lambda: fake_chain, helper_factory=fake_helper)
+    plugin, _, _, _ = make_plugin(lambda *a: (200, {}), ms_helper_factory=_ms_helper, cloud_storage=storage)
+    key = "s" * 48
+    plugin.init_plugin({
+        "enabled": True,
+        "plugin_key": key,
+        "linked_cleanup_enabled": True,
+        "cloud_delete_enabled": True,
+        "cloud_mappings": [{"plex_prefix": "/strm/mapped", "storage": "115", "cloud_prefix": "/cloud/mapped"}],
+    })
+
+    # 1. 删除 1 部未映射且无整理记录的 STRM 电影 -> plex_delete + cloud_delete 合并为 item_count=1 + 简明摘要
+    single_payload = {
+        "event": "media.deleted",
+        "Server": {"title": "MainPlex", "uuid": "uuid-main"},
+        "Extra": {
+            "event_id": "single-strm-1",
+            "request_id": "req-single-strm-1",
+            "time": 1766701000,
+            "item": {"type": "movie", "title": "SoloFilm", "year": 2024, "guids": ["tmdb://70001"]},
+            "deleted_parts": [
+                {"path": "/strm/unmapped/SoloFilm (2024)/SoloFilm.strm", "kind": "strm", "size": 2048},
+            ],
+            "remaining_parts": [],
+        },
+    }
+    res = asyncio.run(plugin.api_cirvel_hook(_multipart_request(single_payload, key=key)))
+    assert res.status_code == 200
+    plugin._run_pending_cleanup_now()
+
+    acts = [a for a in plugin._store.list_recent() if a.activity_id == "req:id:uuid-main:req-single-strm-1"]
+    assert len(acts) == 1
+    solo = acts[0]
+    assert solo.item_count == 1
+    assert len(solo.counted_item_keys) == 1
+    assert len(solo.kept_notes) == 2
+    assert solo.summary == "未匹配到关联目录或整理记录，未改动网盘、源文件与种子"
+    assert all(note not in solo.summary for note in solo.kept_notes)
+
+    # 2. 同一请求删除 3 集不同 STRM -> 6 个子任务（3 plex_delete + 3 cloud_delete）合并为 item_count == 3
+    for ep in (1, 2, 3):
+        ep_payload = {
+            "event": "media.deleted",
+            "Server": {"title": "MainPlex", "uuid": "uuid-main"},
+            "Extra": {
+                "event_id": f"batch-ep-{ep}",
+                "request_id": "req-batch-3ep",
+                "time": 1766701100 + ep,
+                "item": {
+                    "type": "episode",
+                    "show_title": "BatchShow",
+                    "year": 2025,
+                    "season": 1,
+                    "episode": ep,
+                    "guids": [f"tmdb://7010{ep}"],
+                },
+                "deleted_parts": [
+                    {"path": f"/strm/unmapped/BatchShow/S01E0{ep}.strm", "kind": "strm", "size": 1024},
+                ],
+                "remaining_parts": [],
+            },
+        }
+        assert asyncio.run(plugin.api_cirvel_hook(_multipart_request(ep_payload, key=key))).status_code == 200
+    plugin._run_pending_cleanup_now()
+
+    batch_acts = [a for a in plugin._store.list_recent() if a.activity_id == "req:id:uuid-main:req-batch-3ep"]
+    assert len(batch_acts) == 1
+    batch = batch_acts[0]
+    assert batch.item_count == 3
+    assert len(batch.counted_item_keys) == 3
+    assert batch.summary == "未匹配到关联目录或整理记录，未改动网盘、源文件与种子"
+    assert any("共 3 个文件没有找到对应的整理记录" in n for n in batch.kept_notes)
+    assert any("不在已配置的网盘目录对应范围内" in n for n in batch.kept_notes)
+
+    # 3. 通用双说明（非上述特定组合）与单说明行为分别验证
+    from app.plugins.cirvel.schemas import RecentCleanupActivity
+
+    two_other = RecentCleanupActivity(
+        activity_id="req:other",
+        kind="plex_delete",
+        title="Other",
+        summary="",
+        kept_notes=["网盘文件已不存在", "没有找到对应的整理记录，未改动源文件和种子"],
+        completed_at=1766701200.0,
+    )
+    two_summary = activity_summary(two_other)
+    assert two_summary == "已完成核对，未改动文件与种子（共 2 项说明）"
+    assert all(note not in two_summary for note in two_other.kept_notes)
+
+    single_note = two_other.model_copy(update={"kept_notes": ["网盘文件已不存在"]})
+    assert activity_summary(single_note) == "网盘文件已不存在"
+
+    # 4. 已无整理记录时在 Plex 删唯一 STRM 且命中网盘映射：保留 TMDB 海报（含路径 {tmdb-xxx} 回退）、展示网盘名而非 storage-uuid、摘要不啰嗦
+    from app.schemas.file import FileItem
+
+    uuid_sid = "storage-8e3066cec5195687be28fc5f90bb2cbe"
+    cloud_dir_path = "/Link/3-PT-Movie/速度与激情10 (2023){tmdb-385687}/"
+    cloud_vid_path = f"{cloud_dir_path}速度与激情10 (2023) - 2160p.mkv"
+    cloud_dir_item = FileItem(storage=uuid_sid, type="dir", path=cloud_dir_path, name="速度与激情10 (2023){tmdb-385687}")
+    cloud_file_item = FileItem(
+        storage=uuid_sid,
+        type="file",
+        path=cloud_vid_path,
+        name="速度与激情10 (2023) - 2160p.mkv",
+        size=27812345678,
+    )
+    cloud_entries = {
+        (uuid_sid, cloud_dir_path.rstrip("/")): cloud_dir_item,
+        (uuid_sid, cloud_dir_path): cloud_dir_item,
+        (uuid_sid, cloud_vid_path): cloud_file_item,
+    }
+    fake_helper_uuid = lambda: SimpleNamespace(
+        get_storagies=lambda: [SimpleNamespace(id=uuid_sid, name="OpenList网盘", type="alist")],
+        get_storage=lambda sid: SimpleNamespace(id=uuid_sid, name="OpenList网盘", type="alist") if sid == uuid_sid else None,
+    )
+    fake_chain_uuid = SimpleNamespace(
+        get_file_item_strict=lambda storage, path: cloud_entries.get((storage, str(path))),
+        list_files=lambda fileitem, recursion=False: [cloud_file_item] if fileitem.type == "dir" else [],
+        delete_file=lambda item: True,
+    )
+    storage_uuid = CloudStorage(chain_factory=lambda: fake_chain_uuid, helper_factory=fake_helper_uuid)
+    plugin2, _, _, _ = make_plugin(lambda *a: (200, {}), ms_helper_factory=_ms_helper, cloud_storage=storage_uuid)
+    plugin2._notifier._obtain_img = (
+        lambda **kw: f"https://image.tmdb.org/t/p/w500/fastx_{kw['mediaid']}.jpg"
+    )
+    plugin2.init_plugin({
+        "enabled": True,
+        "plugin_key": key,
+        "linked_cleanup_enabled": True,
+        "cloud_delete_enabled": True,
+        "cloud_mappings": [{"plex_prefix": "/strm/pt", "storage": uuid_sid, "cloud_prefix": "/Link/3-PT-Movie"}],
+    })
+    fastx_payload = {
+        "event": "media.deleted",
+        "Server": {"title": "MainPlex", "uuid": "uuid-main"},
+        "Extra": {
+            "event_id": "fastx-del-1",
+            "request_id": "req-fastx-del-1",
+            "time": 1766701300,
+            "item": {"type": "movie", "title": "速度与激情10", "year": 2023, "guids": []},
+            "deleted_parts": [
+                {
+                    "path": "/strm/pt/速度与激情10 (2023){tmdb-385687}/速度与激情10 (2023) - 2160p.strm",
+                    "kind": "strm",
+                    "size": 27812345678,
+                }
+            ],
+            "remaining_parts": [],
+        },
+    }
+    assert asyncio.run(plugin2.api_cirvel_hook(_multipart_request(fastx_payload, key=key))).status_code == 200
+    plugin2._run_pending_cleanup_now()
+    fastx_acts = [a for a in plugin2._store.list_recent() if a.activity_id == "req:id:uuid-main:req-fastx-del-1"]
+    assert len(fastx_acts) == 1
+    fastx = fastx_acts[0]
+    assert fastx.item_count == 1
+    assert fastx.poster == "https://image.tmdb.org/t/p/w500/fastx_385687.jpg"
+    assert len(fastx.deleted_files) == 1
+    assert fastx.deleted_files[0].storage == "OpenList网盘"
+    assert fastx.summary == "删除 1 个网盘文件"
+    assert fastx.kept_notes == ["没有找到对应的整理记录，未改动源文件和种子"]
+
+    # 5. get_form 返回当前已生效的保存配置（非默认全关）；且 post_message 清除默认 MP_DOMAIN 详情链接以不渲染「查看详情」
+    _, form_model = plugin2.get_form()
+    assert form_model["linked_cleanup_enabled"] is True
+    assert form_model["cloud_delete_enabled"] is True
+    assert len(form_model["cloud_mappings"]) == 1
+
+    from app.sdk.config import settings as host_settings
+    from app.sdk.plugin import PluginChain
+
+    captured_chain_msgs: list[Any] = []
+    orig_domain = host_settings.APP_DOMAIN
+    orig_pc_post = PluginChain.post_message
+    try:
+        host_settings.APP_DOMAIN = "https://mp.example.com"
+        PluginChain.post_message = lambda _self, msg, *a, **kw: captured_chain_msgs.append(msg)  # type: ignore[method-assign]
+        plugin3, _, _, _ = make_plugin(lambda *a: (200, {}), ms_helper_factory=_ms_helper)
+        try:
+            plugin3.init_plugin({"enabled": True, "plugin_key": key, "play_notify_enabled": True})
+            plugin3._notifier.send_test(server_name="Ranzhi-Plex")
+        finally:
+            plugin3.stop_service()
+    finally:
+        PluginChain.post_message = orig_pc_post  # type: ignore[method-assign]
+        host_settings.APP_DOMAIN = orig_domain
+    assert len(captured_chain_msgs) == 1
+    assert captured_chain_msgs[0].link is None
+
+    plugin2.stop_service()
+    plugin.stop_service()

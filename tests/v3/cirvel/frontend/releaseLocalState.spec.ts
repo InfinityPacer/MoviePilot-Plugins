@@ -6,8 +6,10 @@ import {
   canKeepConfirmedOnSave,
   createEmptyPreviewSnapshot,
   executeReleaseConfirmFlow,
+  filterReleaseRows,
   isBuildingPreview,
   needsReleaseConfirmation,
+  removeGroupsFromPreview,
 } from '@/data/releaseLocalState'
 import type { ReleasePreviewBuildingResponse, ReleasePreviewReadyResponse } from '@/types/cirvel'
 
@@ -495,5 +497,76 @@ describe('releaseLocalState', () => {
     )
     expect(outcome.ok).toBe(true)
     expect(confirmRelease).toHaveBeenCalledTimes(1)
+  })
+
+  it('filters preview rows by title, year, torrent name, or file path and removes immediately kept groups cleanly', () => {
+    const snap = applyReadyPreview(
+      createEmptyPreviewSnapshot(),
+      {
+        state: 'ready',
+        min_seeding_days: 7,
+        include_unseeded: false,
+        total_groups: 3,
+        total_estimated_freed_bytes: 60_000,
+        groups: [
+          {
+            group_id: 'g1',
+            unit_keys: ['u1'],
+            title: '静默轨道',
+            year: 2025,
+            media_type: 'movie',
+            item_count: 1,
+            estimated_freed_bytes: 20_000,
+            seeding_days: 10,
+            torrent_names: ['Silent.Orbit.2025.REMUX'],
+            files: ['/media/movies/Silent.Orbit.mkv'],
+          },
+          {
+            group_id: 'g2',
+            unit_keys: ['u2'],
+            title: '冬日灯塔',
+            year: 2023,
+            media_type: 'movie',
+            item_count: 1,
+            estimated_freed_bytes: 15_000,
+            seeding_days: 9,
+            torrent_names: ['Winter.Lantern.2023'],
+            files: ['/media/movies/Winter.Lantern.2023.mkv'],
+          },
+        ],
+        seeding_groups: [
+          {
+            group_id: 's1',
+            unit_keys: ['s1-e1', 's1-e2'],
+            title: '北岸气象站 第 1 季',
+            year: 2024,
+            media_type: 'tv',
+            item_count: 2,
+            estimated_freed_bytes: 30_000,
+            seeding_days: 2,
+            torrent_names: ['North.Coast.S01'],
+          },
+        ],
+        next_cursor: 'page-2',
+      },
+      false,
+    )
+
+    const rows = buildReleasePreviewSelection(snap, []).rows
+    expect(filterReleaseRows(rows, '静默').map(r => r.group.group_id)).toEqual(['g1'])
+    expect(filterReleaseRows(rows, '2023').map(r => r.group.group_id)).toEqual(['g2'])
+    expect(filterReleaseRows(rows, 'north.coast').map(r => r.group.group_id)).toEqual(['s1'])
+    expect(filterReleaseRows(rows, 'Silent.Orbit.mkv').map(r => r.group.group_id)).toEqual(['g1'])
+    expect(filterReleaseRows(rows, '不存在的片名')).toHaveLength(0)
+
+    const afterKeepReady = removeGroupsFromPreview(snap, ['u1'])
+    expect(afterKeepReady.groups.map(g => g.group_id)).toEqual(['g2'])
+    expect(afterKeepReady.totalGroups).toBe(2)
+    expect(afterKeepReady.totalEstimatedFreedBytes).toBe(40_000)
+
+    const afterKeepSeeding = removeGroupsFromPreview(afterKeepReady, ['s1-e1', 's1-e2'])
+    expect(afterKeepSeeding.seedingGroups).toHaveLength(0)
+    expect(afterKeepSeeding.totalGroups).toBe(2)
+    expect(afterKeepSeeding.totalEstimatedFreedBytes).toBe(40_000)
   })
 })

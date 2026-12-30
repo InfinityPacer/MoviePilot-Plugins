@@ -1,32 +1,32 @@
 
-.cv-app-page[data-v-6c5a1dd0] {
+.cv-app-page[data-v-1d5050f1] {
   container-type: inline-size;
   min-inline-size: 0;
 }
-.cv-app-page__full[data-v-6c5a1dd0] {
+.cv-app-page__full[data-v-1d5050f1] {
   inline-size: 100%;
   padding: 0.25rem 0.5rem 2.5rem;
 }
-.cv-app-lower[data-v-6c5a1dd0] {
+.cv-app-lower[data-v-1d5050f1] {
   padding-block-start: 1.5rem;
 }
-.cv-app-page__settings[data-v-6c5a1dd0] {
-  max-inline-size: 62rem;
+.cv-app-page__settings[data-v-1d5050f1] {
+  max-inline-size: 64rem;
   margin-inline: auto;
   padding: 0.25rem 0.5rem 2.5rem;
 }
 @media (width <= 960px) {
-.cv-app-page__full[data-v-6c5a1dd0],
-  .cv-app-page__settings[data-v-6c5a1dd0] {
+.cv-app-page__full[data-v-1d5050f1],
+  .cv-app-page__settings[data-v-1d5050f1] {
     padding-block-end: calc(6.5rem + env(safe-area-inset-bottom, 0px));
 }
 }
 @media (width <= 600px) {
-.cv-app-page__full[data-v-6c5a1dd0],
-  .cv-app-page__settings[data-v-6c5a1dd0] {
+.cv-app-page__full[data-v-1d5050f1],
+  .cv-app-page__settings[data-v-1d5050f1] {
     padding: 0.125rem 0.125rem calc(6.5rem + env(safe-area-inset-bottom, 0px));
 }
-.cv-app-lower[data-v-6c5a1dd0] {
+.cv-app-lower[data-v-1d5050f1] {
     padding-block-start: 1.25rem;
 }
 }

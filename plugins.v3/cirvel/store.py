@@ -34,6 +34,7 @@ from .schemas import (
     PendingJob,
     PendingJobKind,
     RecentCleanupActivity,
+    ReleaseKeptItem,
     SubscribeBackfillActivity,
 )
 
@@ -175,7 +176,7 @@ def format_episode_ranges(episodes: Sequence[int]) -> str:
             ranges.append(f"{s}" if s == prev else f"{s} 至 {prev}")
             s = prev = e
     ranges.append(f"{s}" if s == prev else f"{s} 至 {prev}")
-    return f"已有第 {'、'.join(ranges)} 集，不再重复下载"
+    return f"订阅进度漏记了 Plex 已有的第 {'、'.join(ranges)} 集，已补标为已下载"
 
 
 def parse_protected_tags(raw: Any) -> list[str]:
@@ -224,6 +225,27 @@ def parse_plex_guids(raw_guids: Any) -> tuple[Optional[int], Optional[str], Opti
         elif low.startswith("tvdb://") and (v := c[7:].strip()):
             tvdb_id = v
     return tmdb_id, imdb_id, tvdb_id
+
+
+_PATH_TMDB_RE = re.compile(r"\{tmdb-(\d+)\}|\[tmdbid[=-](\d+)\]", re.IGNORECASE)
+
+
+def extract_guids_with_path_fallback(raw_guids: Any, *paths: Optional[str]) -> list[str]:
+    """提取事件携带的外部编号，缺失 TMDB 编号时从媒体路径中的 {tmdb-xxx} 标记回退补齐。"""
+    out: list[str] = []
+    if isinstance(raw_guids, Sequence) and not isinstance(raw_guids, (str, bytes)):
+        for e in raw_guids:
+            val = e.get("id") if isinstance(e, Mapping) else (e if isinstance(e, str) else "")
+            if isinstance(val, str) and (s := val.strip()) and s not in out:
+                out.append(s)
+    if parse_plex_guids(out)[0] is None:
+        for p in paths:
+            if p and (m := _PATH_TMDB_RE.search(str(p))):
+                tid = m.group(1) or m.group(2)
+                if tid and tid.isdigit() and int(tid) > 0:
+                    out.append(f"tmdb://{int(tid)}")
+                    break
+    return out
 
 
 def extract_fileitem_meta(fileitem: Any) -> tuple[Optional[int], Optional[int], Optional[int]]:
@@ -399,7 +421,38 @@ def _recent_days(now: float, days: int) -> set[str]:
     return {_day_key(now - i * 86400.0) for i in range(days)}
 
 
+def job_counted_item_key(job: PendingJob) -> str:
+    """为待办任务生成跨模块一致的去重计数键，同一被删文件在本地与网盘联动中只计一次。"""
+    p = job.payload
+    if part_path := normalize_posix_path(str(p.get("part_path") or "")):
+        return f"part:{part_path}"
+    if hist_src := normalize_posix_path(str(p.get("history_src") or "")):
+        return f"src:{hist_src}"
+    if cloud_path := normalize_posix_path(str(p.get("cloud_path") or "")):
+        storage = str(p.get("cloud_storage") or "").strip()
+        return f"cloud:{storage}:{cloud_path}" if storage else f"cloud:{cloud_path}"
+    return f"job:{job.job_id}"
+
+
+def _activity_has_effect(act: RecentCleanupActivity) -> bool:
+    return bool(
+        act.deleted_files
+        or act.removed_torrents
+        or act.kept_torrents
+        or act.removed_dirs
+        or act.deleted_history_count
+        or act.removed_plex_versions
+    )
+
+
 def activity_summary(act: RecentCleanupActivity) -> str:
+    notes = [n.strip() for n in act.kept_notes if n and n.strip()]
+    if not _activity_has_effect(act) and len(notes) >= 2:
+        has_unmapped_cloud = any("不在已配置的网盘目录对应范围内" in n for n in notes)
+        has_unmatched_hist = any(_UNMATCHED_NOTE_RE.match(n) for n in notes)
+        if has_unmapped_cloud and has_unmatched_hist and len(notes) == 2:
+            return "未匹配到关联目录或整理记录，未改动网盘、源文件与种子"
+        return f"已完成核对，未改动文件与种子（共 {len(notes)} 项说明）"
     reasons = list(dict.fromkeys(t.reason for t in act.kept_torrents if t.reason))
     if act.kept_torrents and reasons:
         kept_txt = f"保留 {len(act.kept_torrents)} 个种子（{'，'.join(reasons)}）"
@@ -414,6 +467,12 @@ def activity_summary(act: RecentCleanupActivity) -> str:
         if act.deleted_history_count > 1
         else ("清理整理记录" if act.deleted_history_count == 1 else "")
     )
+    summary_notes = [
+        n
+        for n in notes
+        if not (cc > 0 and n == "按目录对应清理网盘文件")
+        and not (cc > 0 and lc == 0 and _UNMATCHED_NOTE_RE.match(n))
+    ]
     parts = [
         p
         for p in (
@@ -423,7 +482,7 @@ def activity_summary(act: RecentCleanupActivity) -> str:
             kept_txt,
             f"清理 {len(act.removed_dirs)} 个空文件夹" if act.removed_dirs else "",
             hist_txt,
-            *act.kept_notes,
+            *summary_notes,
         )
         if p
     ]
@@ -484,6 +543,7 @@ def _default_release_state() -> dict[str, Any]:
         "confirmed_min_days": None,
         "confirmed_include_unseeded": False,
         "kept_unit_keys": [],
+        "kept_items": [],
     }
 
 
@@ -567,6 +627,27 @@ class StateStore:
         }
 
     @staticmethod
+    def _normalize_kept_items(raw: Any) -> list[dict[str, Any]]:
+        if not isinstance(raw, list):
+            return []
+        out: list[dict[str, Any]] = []
+        for entry in raw:
+            if not isinstance(entry, dict):
+                continue
+            raw_keys = entry.get("unit_keys")
+            if not isinstance(raw_keys, list):
+                continue
+            keys = list(dict.fromkeys(k.strip() for k in raw_keys if isinstance(k, str) and k.strip()))
+            if not keys:
+                continue
+            try:
+                item = ReleaseKeptItem.model_validate({**entry, "unit_keys": keys})
+            except Exception:  # noqa: BLE001
+                continue
+            out.append(item.model_dump(mode="json"))
+        return out
+
+    @staticmethod
     def _parse_release_state(src: Any) -> dict[str, Any]:
         rl = _default_release_state()
         if not isinstance(src, dict):
@@ -575,9 +656,11 @@ class StateStore:
         cmd = src.get("confirmed_min_days")
         rl["confirmed_min_days"] = int(cmd) if isinstance(cmd, int) and not isinstance(cmd, bool) and cmd >= 0 else None
         rl["confirmed_include_unseeded"] = bool(src.get("confirmed_include_unseeded", False))
-        rl["kept_unit_keys"] = list(
-            dict.fromkeys(str(k) for k in (src.get("kept_unit_keys") or ()) if isinstance(k, str) and k)
-        )
+        kept_items = StateStore._normalize_kept_items(src.get("kept_items"))
+        raw_keys = [k.strip() for k in (src.get("kept_unit_keys") or ()) if isinstance(k, str) and k.strip()]
+        item_keys = [k for it in kept_items for k in it["unit_keys"]]
+        rl["kept_unit_keys"] = list(dict.fromkeys([*raw_keys, *item_keys]))
+        rl["kept_items"] = kept_items
         return rl
 
     def _load_activity_locked(self, al: dict[str, Any], now: float) -> None:
@@ -617,6 +700,11 @@ class StateStore:
         return {
             **self._release,
             "kept_unit_keys": list(self._release["kept_unit_keys"]),
+            "kept_items": [
+                {**item, "unit_keys": list(item.get("unit_keys") or ())}
+                for item in (self._release.get("kept_items") or ())
+                if isinstance(item, dict)
+            ],
         }
 
     def _runtime_payload_locked(self) -> dict[str, Any]:
@@ -946,7 +1034,7 @@ class StateStore:
         return self._stats_daily.setdefault(_day_key(now), {"freed_bytes": 0, "cleaned_count": 0, "added_keys": []})
 
     def add_recent(self, activity: RecentCleanupActivity) -> None:
-        merge_req = activity.activity_id.startswith("req:")
+        merge_req = activity.activity_id.startswith(("req:", "ev:"))
         merge_win = activity.activity_id.startswith(("hash:", "win:"))
         with self._lock:
             if activity.activity_id.startswith(("ingest:", "alert:")) and any(
@@ -966,18 +1054,7 @@ class StateStore:
             self._recent = deque(kept[-MAX_LOG_ITEMS:], maxlen=MAX_LOG_ITEMS)
             if final.kind in {"plex_delete", "history_source_cleanup", "cloud_delete", "release_local"}:
                 fd = max(0, final.freed_bytes - (existing.freed_bytes if existing else 0))
-
-                def _eff(a: RecentCleanupActivity) -> bool:
-                    return bool(
-                        a.deleted_files
-                        or a.removed_torrents
-                        or a.kept_torrents
-                        or a.removed_dirs
-                        or a.deleted_history_count
-                        or a.removed_plex_versions
-                    )
-
-                cd = int(_eff(final) and not (existing and _eff(existing)))
+                cd = int(_activity_has_effect(final) and not (existing and _activity_has_effect(existing)))
                 if fd or cd:
                     b = self._bucket_locked(float(self._clock()))
                     b["freed_bytes"] += fd
