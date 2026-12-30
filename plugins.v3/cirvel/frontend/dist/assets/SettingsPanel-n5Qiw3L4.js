@@ -1,6 +1,6 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
-import { _ as _export_sfc, l as cloudMappingsSignature, e as ensureSentencePeriod, f as formatBytes, p as protectedTagsSignature, m as normalizeSeedDays, n as notifyCirvelStatusChanged, u as useHostBridge, c as createCirvelApi, o as normalizeConfigDraft, q as countConfigDiffs, t as cloneConfigDraft, P as PluginKeyBox, v as parseProtectedTags, w as serializeConfigPayload } from './layout-BTpiuOfD.js';
-import { s as splitBreakablePath } from './pendingMeta-JkHdbab1.js';
+import { _ as _export_sfc, e as ensureSentencePeriod, b as formatBytes, n as notifyCirvelStatusChanged, u as useHostBridge, c as createCirvelApi } from './layout-Dj0EERx9.js';
+import { c as cloudMappingsSignature, s as splitBreakablePath, p as protectedTagsSignature, n as normalizeSeedDays, a as normalizeConfigDraft, b as countConfigDiffs, d as cloneConfigDraft, P as PluginKeyBox, e as parseProtectedTags, f as serializeConfigPayload } from './pendingMeta-Bz5m-s8J.js';
 
 const {defineComponent:_defineComponent$6} = await importShared('vue');
 
@@ -120,7 +120,7 @@ const CirvelSaveBar = /* @__PURE__ */ _export_sfc(_sfc_main$6, [["__scopeId", "d
 
 const {defineComponent:_defineComponent$5} = await importShared('vue');
 
-const {resolveComponent:_resolveComponent$5,createVNode:_createVNode$5,createElementVNode:_createElementVNode$5,openBlock:_openBlock$5,createBlock:_createBlock$2,createCommentVNode:_createCommentVNode$5,unref:_unref$2,toDisplayString:_toDisplayString$5,createTextVNode:_createTextVNode$4,withCtx:_withCtx$4,createElementBlock:_createElementBlock$5,renderList:_renderList$3,Fragment:_Fragment$3,normalizeClass:_normalizeClass$5,vShow:_vShow$2,withDirectives:_withDirectives$2} = await importShared('vue');
+const {resolveComponent:_resolveComponent$5,createVNode:_createVNode$5,createElementVNode:_createElementVNode$5,openBlock:_openBlock$5,createBlock:_createBlock$2,createCommentVNode:_createCommentVNode$5,unref:_unref$2,toDisplayString:_toDisplayString$5,createTextVNode:_createTextVNode$4,withCtx:_withCtx$4,createElementBlock:_createElementBlock$5,renderList:_renderList$3,Fragment:_Fragment$3,mergeProps:_mergeProps,normalizeClass:_normalizeClass$5,vShow:_vShow$2,withDirectives:_withDirectives$2} = await importShared('vue');
 
 const _hoisted_1$5 = { class: "cv-setting-row cv-setting-row--stacked" };
 const _hoisted_2$5 = {
@@ -136,51 +136,79 @@ const _hoisted_4$5 = {
 const _hoisted_5$4 = { class: "cv-mapping-mobile-head" };
 const _hoisted_6$3 = { class: "cv-meta cv-num" };
 const _hoisted_7$3 = { class: "d-flex flex-column ga-1 cv-min-0" };
-const _hoisted_8$3 = { class: "cv-mapping-cloud-pair" };
-const _hoisted_9$3 = { class: "d-flex flex-column ga-1 cv-min-0" };
-const _hoisted_10$3 = { class: "d-flex flex-column ga-1 cv-min-0" };
+const _hoisted_8$3 = ["title"];
+const _hoisted_9$3 = ["title"];
+const _hoisted_10$3 = { class: "cv-dir-option__name" };
 const _hoisted_11$2 = {
+  key: 0,
+  class: "cv-dir-option__arrow",
+  "aria-hidden": "true"
+};
+const _hoisted_12$2 = {
+  key: 0,
+  class: "cv-dir-option__badge cv-no-shrink"
+};
+const _hoisted_13$2 = { class: "cv-mapping-cloud-pair" };
+const _hoisted_14$2 = { class: "d-flex flex-column ga-1 cv-min-0" };
+const _hoisted_15$2 = { class: "d-flex flex-column ga-1 cv-min-0" };
+const _hoisted_16$2 = ["title"];
+const _hoisted_17$2 = ["title"];
+const _hoisted_18$1 = { class: "cv-dir-option__name" };
+const _hoisted_19$1 = {
+  key: 0,
+  class: "cv-dir-option__arrow",
+  "aria-hidden": "true"
+};
+const _hoisted_20$1 = {
+  key: 0,
+  class: "cv-dir-option__badge cv-no-shrink"
+};
+const _hoisted_21$1 = {
+  key: 0,
+  class: "d-flex flex-wrap align-center ga-2 mt-1"
+};
+const _hoisted_22$1 = {
   key: 2,
   class: "cv-meta"
 };
-const _hoisted_12$2 = { class: "d-flex flex-wrap align-center ga-2" };
-const _hoisted_13$2 = {
+const _hoisted_23$1 = { class: "d-flex flex-wrap align-center ga-2" };
+const _hoisted_24$1 = {
   key: 1,
   class: "cv-meta"
 };
-const _hoisted_14$2 = {
+const _hoisted_25$1 = {
   key: 2,
   class: "cv-meta"
 };
-const _hoisted_15$2 = {
+const _hoisted_26$1 = {
   key: 0,
   class: "cv-subbox"
 };
-const _hoisted_16$2 = { class: "d-flex flex-column ga-3" };
-const _hoisted_17$2 = { class: "d-flex flex-wrap align-center justify-space-between ga-2" };
-const _hoisted_18$1 = { class: "cv-meta cv-mono" };
-const _hoisted_19$1 = {
+const _hoisted_27$1 = { class: "d-flex flex-column ga-3" };
+const _hoisted_28$1 = { class: "d-flex flex-wrap align-center justify-space-between ga-2" };
+const _hoisted_29$1 = { class: "cv-meta cv-mono" };
+const _hoisted_30$1 = {
   key: 1,
   class: "cv-desc mt-2"
 };
-const _hoisted_20$1 = {
+const _hoisted_31$1 = {
   key: 2,
   class: "cv-desc mt-2"
 };
-const _hoisted_21$1 = {
+const _hoisted_32$1 = {
   key: 3,
   class: "d-flex flex-column ga-3 mt-2 cv-list-reset"
 };
-const _hoisted_22$1 = { class: "d-flex align-center ga-2" };
-const _hoisted_23$1 = { class: "cv-desc" };
-const _hoisted_24$1 = {
+const _hoisted_33$1 = { class: "d-flex align-center ga-2" };
+const _hoisted_34$1 = { class: "cv-desc" };
+const _hoisted_35$1 = {
   key: 0,
   class: "cv-meta cv-num cv-no-shrink"
 };
-const _hoisted_25$1 = { class: "d-flex flex-column ga-1 mt-1" };
-const _hoisted_26$1 = { class: "cv-mono cv-meta" };
-const _hoisted_27$1 = { class: "cv-mono cv-meta" };
-const _hoisted_28$1 = { class: "cv-path-badge" };
+const _hoisted_36$1 = { class: "d-flex flex-column ga-1 mt-1" };
+const _hoisted_37$1 = { class: "cv-mono cv-meta" };
+const _hoisted_38$1 = { class: "cv-mono cv-meta" };
+const _hoisted_39$1 = { class: "cv-path-badge" };
 const {computed: computed$2,ref: ref$4,watch: watch$2} = await importShared('vue');
 const _sfc_main$5 = /* @__PURE__ */ _defineComponent$5({
   __name: "CloudMappingsSection",
@@ -193,6 +221,7 @@ const _sfc_main$5 = /* @__PURE__ */ _defineComponent$5({
   },
   emits: ["update:mappings", "validation-change"],
   setup(__props, { expose: __expose, emit: __emit }) {
+    const AUX_LEAF_DIR_RE = /^(?:season\s*\d+|s\d{1,3}|specials?|sps?|ova|oad|特别篇|bdmv|stream|video_ts|cd\s*\d+|dis[ck]\s*\d+|dvd\s*\d+|extras?)$/i;
     const props = __props;
     const emit = __emit;
     let rowSeq = 0;
@@ -216,11 +245,63 @@ const _sfc_main$5 = /* @__PURE__ */ _defineComponent$5({
       while (end > 0 && p[end - 1] === "/") end -= 1;
       return p.slice(0, end);
     }
+    function splitSegments(p) {
+      const clean = stripSlash(p);
+      if (!clean || clean === "/") return [];
+      return clean.split("/").filter(Boolean);
+    }
+    function pathBasename(p) {
+      const segs = splitSegments(p);
+      return segs.length > 0 ? segs[segs.length - 1] : "/（根目录）";
+    }
+    function formatCompactPath(p) {
+      const segs = splitSegments(p);
+      if (segs.length === 0) return "/（根目录）";
+      if (segs.length <= 4) return `/${segs.join("/")}`;
+      return `/${segs[0]}/…/${segs[segs.length - 2]}/${segs[segs.length - 1]}`;
+    }
     function parentPath(p) {
       const t = stripSlash(p);
       if (!t || t === "/") return null;
       const idx = t.lastIndexOf("/");
       return idx <= 0 ? "/" : t.slice(0, idx);
+    }
+    function ancestorChain(p) {
+      const out = [];
+      let cur = parentPath(p);
+      while (cur) {
+        out.push(cur);
+        if (cur === "/") break;
+        cur = parentPath(cur);
+      }
+      return out;
+    }
+    function hasReleaseYearToken(name) {
+      for (let i = 0; i <= name.length - 4; i += 1) {
+        const c0 = name.charCodeAt(i);
+        const c1 = name.charCodeAt(i + 1);
+        const c2 = name.charCodeAt(i + 2);
+        const c3 = name.charCodeAt(i + 3);
+        const is19Or20 = c0 === 49 && c1 === 57 || c0 === 50 && c1 === 48;
+        const isDigits = c2 >= 48 && c2 <= 57 && c3 >= 48 && c3 <= 57;
+        if (!is19Or20 || !isDigits) continue;
+        const prev = i > 0 ? name.charCodeAt(i - 1) : 0;
+        const next = i + 4 < name.length ? name.charCodeAt(i + 4) : 0;
+        const prevDigit = prev >= 48 && prev <= 57;
+        const nextDigit = next >= 48 && next <= 57;
+        if (!prevDigit && !nextDigit) return true;
+      }
+      return false;
+    }
+    function isMassMediaLeafList(subdirs) {
+      if (subdirs.length > 24) return true;
+      if (subdirs.length < 6) return false;
+      let leafLike = 0;
+      for (const dir of subdirs) {
+        const base = pathBasename(dir);
+        if (hasReleaseYearToken(base) || AUX_LEAF_DIR_RE.test(base)) leafLike += 1;
+      }
+      return leafLike * 2 >= subdirs.length;
     }
     const toInputs = (list) => list.map((r) => ({
       plex_prefix: r.plexPrefix.trim(),
@@ -248,6 +329,7 @@ const _sfc_main$5 = /* @__PURE__ */ _defineComponent$5({
         storage: item.storage,
         cloudPrefix: item.cloud_prefix,
         cloudSubdirs: [],
+        expandCloudLeafDirs: false,
         loadingCloud: false
       };
     }
@@ -373,28 +455,125 @@ const _sfc_main$5 = /* @__PURE__ */ _defineComponent$5({
     function plexOptions(row) {
       const seen = /* @__PURE__ */ new Set();
       const out = [];
-      const add = (value, title, front = false) => {
-        if (!value || seen.has(value)) return;
-        seen.add(value);
-        if (front) out.unshift({ title, value });
-        else out.push({ title, value });
-      };
-      for (const r of candidates.value.plex_roots) {
-        add(
-          encodePlex(r.server_id || r.server_name, r.path),
-          multiPlex.value ? `${r.server_name} · ${r.path}（${r.library_title}）` : `${r.path}（${r.library_title}）`
-        );
-      }
-      const serverName = rowRoot(row)?.server_name || "";
+      const curVal = plexValue(row);
+      const root = rowRoot(row);
+      const serverName = root?.server_name || "";
       const rk = row.serverId || serverName;
-      for (const sub of row.plexSubdirs)
-        add(encodePlex(rk, sub), multiPlex.value && serverName ? `${serverName} · ${sub}` : sub);
-      add(plexValue(row), multiPlex.value && serverName ? `${serverName} · ${row.plexPrefix}` : row.plexPrefix, true);
+      const pushOpt = (opt, front = false) => {
+        if (!opt.value || seen.has(opt.value)) return;
+        seen.add(opt.value);
+        if (front) out.unshift(opt);
+        else out.push(opt);
+      };
+      const groupedRoots = /* @__PURE__ */ new Map();
+      for (const r of candidates.value.plex_roots) {
+        const val = encodePlex(r.server_id || r.server_name, r.path);
+        const existing = groupedRoots.get(val);
+        if (existing) {
+          if (r.library_title && !existing.titles.includes(r.library_title)) existing.titles.push(r.library_title);
+        } else {
+          groupedRoots.set(val, {
+            server_name: r.server_name,
+            path: r.path,
+            titles: r.library_title ? [r.library_title] : [],
+            isStrmNamed: r.path.toLowerCase().includes("strm") || (r.library_title || "").toLowerCase().includes("strm")
+          });
+        }
+      }
+      const sortedRoots = [...groupedRoots.entries()].sort((a, b) => Number(b[1].isStrmNamed) - Number(a[1].isStrmNamed));
+      for (const [val, info] of sortedRoots) {
+        const srvPrefix2 = multiPlex.value ? `${info.server_name} · ` : "";
+        const compact = formatCompactPath(info.path);
+        const libLabel = info.titles.join(" / ");
+        const primaryTitle = info.titles.find((t) => t.toLowerCase().includes("strm")) || [...info.titles].sort((a, b) => a.length - b.length)[0] || "";
+        const compactBadge = info.titles.length > 1 ? `${primaryTitle} +${info.titles.length - 1}` : primaryTitle || "媒体库";
+        pushOpt({
+          value: val,
+          title: libLabel ? `${srvPrefix2}${info.path}（${libLabel}）` : `${srvPrefix2}${info.path}`,
+          label: `${srvPrefix2}${compact}`,
+          selectionLabel: `${srvPrefix2}${compact}`,
+          fullPath: info.path,
+          badge: compactBadge
+        });
+      }
+      if (row.plexPrefix) {
+        const srvPrefix2 = multiPlex.value && serverName ? `${serverName} · ` : "";
+        const compact = formatCompactPath(row.plexPrefix);
+        pushOpt(
+          {
+            value: curVal,
+            title: `${srvPrefix2}${row.plexPrefix}`,
+            label: `${srvPrefix2}${compact}`,
+            selectionLabel: `${srvPrefix2}${compact}`,
+            fullPath: row.plexPrefix,
+            badge: "当前已选"
+          },
+          true
+        );
+        if (root) {
+          for (const anc of ancestorChain(row.plexPrefix)) {
+            const rootNorm = stripSlash(root.path) || "/";
+            const ancNorm = stripSlash(anc) || "/";
+            if (ancNorm === rootNorm || !ancNorm.startsWith(`${rootNorm}/`)) break;
+            const ancCompact = formatCompactPath(anc);
+            pushOpt({
+              value: encodePlex(rk, anc),
+              title: `${srvPrefix2}${anc}`,
+              label: `${srvPrefix2}${ancCompact}`,
+              selectionLabel: `${srvPrefix2}${ancCompact}`,
+              fullPath: anc,
+              badge: "上级目录"
+            });
+          }
+        }
+      }
+      const srvPrefix = multiPlex.value && serverName ? `${serverName} · ` : "";
+      for (const sub of row.plexSubdirs) {
+        pushOpt({
+          value: encodePlex(rk, sub),
+          title: `${srvPrefix}${sub}`,
+          label: `${srvPrefix}${pathBasename(sub)}`,
+          selectionLabel: `${srvPrefix}${formatCompactPath(sub)}`,
+          fullPath: sub,
+          badge: "下级目录",
+          isChild: true
+        });
+      }
       return out;
     }
+    function shouldCollapseCloudSubdirs(row) {
+      return Boolean(
+        row.cloudPrefix && row.cloudPrefix !== "/" && !row.expandCloudLeafDirs && isMassMediaLeafList(row.cloudSubdirs)
+      );
+    }
     function cloudOptions(row) {
-      const paths = [row.cloudPrefix, "/", ...row.cloudSubdirs].filter(Boolean);
-      return [...new Set(paths)].map((p) => ({ title: p === "/" && p !== row.cloudPrefix ? "/（根目录）" : p, value: p }));
+      const seen = /* @__PURE__ */ new Set();
+      const out = [];
+      const pushPath = (p, kind) => {
+        if (!p || seen.has(p)) return;
+        seen.add(p);
+        const isRoot = p === "/";
+        const badge = kind === "current" ? "当前已选" : kind === "ancestor" ? "上级目录" : kind === "subdir" ? "下级目录" : isRoot ? "根目录" : void 0;
+        const compact = isRoot ? "/（根目录）" : formatCompactPath(p);
+        out.push({
+          value: p,
+          title: isRoot ? "/（根目录）" : p,
+          label: kind === "subdir" ? pathBasename(p) : compact,
+          selectionLabel: compact,
+          fullPath: isRoot ? "/" : p,
+          badge,
+          isChild: kind === "subdir"
+        });
+      };
+      if (row.cloudPrefix) pushPath(row.cloudPrefix, "current");
+      for (const anc of ancestorChain(row.cloudPrefix)) {
+        pushPath(anc, anc === "/" ? "root" : "ancestor");
+      }
+      pushPath("/", "root");
+      if (!shouldCollapseCloudSubdirs(row)) {
+        for (const sub of row.cloudSubdirs) pushPath(sub, "subdir");
+      }
+      return out;
     }
     function selectPlex(row, encoded) {
       const sep = encoded.indexOf("::");
@@ -409,11 +588,13 @@ const _sfc_main$5 = /* @__PURE__ */ _defineComponent$5({
       row.storage = storageId || "";
       row.cloudPrefix = row.storage ? "/" : "";
       row.cloudSubdirs = [];
+      row.expandCloudLeafDirs = false;
       if (row.storage) void loadCloudDirs(row, "/");
       emit("update:mappings", toInputs(rows.value));
     }
     function selectCloud(row, nextPath) {
       row.cloudPrefix = nextPath || "/";
+      row.expandCloudLeafDirs = false;
       void loadCloudDirs(row, row.cloudPrefix);
       emit("update:mappings", toInputs(rows.value));
     }
@@ -473,6 +654,7 @@ const _sfc_main$5 = /* @__PURE__ */ _defineComponent$5({
       const _component_VSkeletonLoader = _resolveComponent$5("VSkeletonLoader");
       const _component_VIcon = _resolveComponent$5("VIcon");
       const _component_VBtn = _resolveComponent$5("VBtn");
+      const _component_VListItem = _resolveComponent$5("VListItem");
       const _component_VSelect = _resolveComponent$5("VSelect");
       const _component_VChip = _resolveComponent$5("VChip");
       const _component_VExpandTransition = _resolveComponent$5("VExpandTransition");
@@ -538,7 +720,7 @@ const _sfc_main$5 = /* @__PURE__ */ _defineComponent$5({
                       _createElementVNode$5("div", _hoisted_7$3, [
                         _cache[3] || (_cache[3] = _createElementVNode$5("span", { class: "cv-field-label" }, "Plex STRM 目录", -1)),
                         _createVNode$5(_component_VSelect, {
-                          "model-value": plexValue(row),
+                          "model-value": plexValue(row) || null,
                           items: plexOptions(row),
                           loading: row.loadingPlex,
                           "item-title": "title",
@@ -548,10 +730,39 @@ const _sfc_main$5 = /* @__PURE__ */ _defineComponent$5({
                           density: "compact",
                           "hide-details": "",
                           "no-data-text": "未检测到 Plex 媒体库目录",
+                          "persistent-placeholder": "",
                           placeholder: "选择 Plex 的 STRM 目录",
                           variant: "outlined",
                           "onUpdate:modelValue": ($event) => selectPlex(row, String($event || ""))
-                        }, null, 8, ["model-value", "items", "loading", "onUpdate:modelValue"]),
+                        }, {
+                          selection: _withCtx$4(({ item }) => [
+                            _createElementVNode$5("span", {
+                              class: "cv-dir-selection text-truncate",
+                              title: item.raw.fullPath || item.title
+                            }, _toDisplayString$5(item.raw.selectionLabel || item.title), 9, _hoisted_8$3)
+                          ]),
+                          item: _withCtx$4(({ props: itemProps, item }) => [
+                            _createVNode$5(_component_VListItem, _mergeProps({ ref_for: true }, itemProps, {
+                              title: void 0,
+                              "aria-label": item.raw.fullPath
+                            }), {
+                              default: _withCtx$4(() => [
+                                _createElementVNode$5("div", {
+                                  class: "cv-dir-option__head",
+                                  title: item.raw.fullPath
+                                }, [
+                                  _createElementVNode$5("span", _hoisted_10$3, [
+                                    item.raw.isChild ? (_openBlock$5(), _createElementBlock$5("span", _hoisted_11$2, "↳")) : _createCommentVNode$5("", true),
+                                    _createTextVNode$4(" " + _toDisplayString$5(item.raw.label), 1)
+                                  ]),
+                                  item.raw.badge ? (_openBlock$5(), _createElementBlock$5("span", _hoisted_12$2, _toDisplayString$5(item.raw.badge), 1)) : _createCommentVNode$5("", true)
+                                ], 8, _hoisted_9$3)
+                              ]),
+                              _: 2
+                            }, 1040, ["aria-label"])
+                          ]),
+                          _: 1
+                        }, 8, ["model-value", "items", "loading", "onUpdate:modelValue"]),
                         canStepUpPlex(row) ? (_openBlock$5(), _createBlock$2(_component_VBtn, {
                           key: 0,
                           color: "default",
@@ -576,11 +787,11 @@ const _sfc_main$5 = /* @__PURE__ */ _defineComponent$5({
                         class: "cv-mapping-arrow text-medium-emphasis",
                         "aria-hidden": "true"
                       }),
-                      _createElementVNode$5("div", _hoisted_8$3, [
-                        _createElementVNode$5("div", _hoisted_9$3, [
+                      _createElementVNode$5("div", _hoisted_13$2, [
+                        _createElementVNode$5("div", _hoisted_14$2, [
                           _cache[4] || (_cache[4] = _createElementVNode$5("span", { class: "cv-field-label" }, "网盘存储", -1)),
                           _createVNode$5(_component_VSelect, {
-                            "model-value": row.storage,
+                            "model-value": row.storage || null,
                             items: candidates.value.storages,
                             "item-title": "name",
                             "item-value": "id",
@@ -589,15 +800,16 @@ const _sfc_main$5 = /* @__PURE__ */ _defineComponent$5({
                             density: "compact",
                             "hide-details": "",
                             "no-data-text": "未配置非本地网盘存储",
+                            "persistent-placeholder": "",
                             placeholder: "选择网盘存储",
                             variant: "outlined",
                             "onUpdate:modelValue": ($event) => selectStorage(row, String($event || ""))
                           }, null, 8, ["model-value", "items", "onUpdate:modelValue"])
                         ]),
-                        _createElementVNode$5("div", _hoisted_10$3, [
+                        _createElementVNode$5("div", _hoisted_15$2, [
                           _cache[6] || (_cache[6] = _createElementVNode$5("span", { class: "cv-field-label" }, "网盘对应目录", -1)),
                           _createVNode$5(_component_VSelect, {
-                            "model-value": row.cloudPrefix,
+                            "model-value": row.cloudPrefix || null,
                             items: cloudOptions(row),
                             disabled: !row.storage,
                             loading: row.loadingCloud,
@@ -608,24 +820,67 @@ const _sfc_main$5 = /* @__PURE__ */ _defineComponent$5({
                             density: "compact",
                             "hide-details": "",
                             "no-data-text": "该目录下没有子文件夹",
-                            placeholder: "选择网盘目录",
+                            "persistent-placeholder": "",
+                            placeholder: row.storage ? "选择网盘目录" : "请先选择网盘存储",
                             variant: "outlined",
                             "onUpdate:modelValue": ($event) => selectCloud(row, String($event || "/"))
-                          }, null, 8, ["model-value", "items", "disabled", "loading", "onUpdate:modelValue"]),
-                          row.cloudPrefix && row.cloudPrefix !== "/" ? (_openBlock$5(), _createBlock$2(_component_VBtn, {
-                            key: 0,
-                            color: "default",
-                            size: "x-small",
-                            variant: "tonal",
-                            "prepend-icon": "mdi-arrow-u-left-top",
-                            class: "align-self-start mt-1",
-                            onClick: ($event) => parentPath(row.cloudPrefix) && selectCloud(row, parentPath(row.cloudPrefix))
                           }, {
-                            default: _withCtx$4(() => [..._cache[5] || (_cache[5] = [
-                              _createTextVNode$4("返回上一级网盘目录", -1)
-                            ])]),
+                            selection: _withCtx$4(({ item }) => [
+                              _createElementVNode$5("span", {
+                                class: "cv-dir-selection text-truncate",
+                                title: item.raw.fullPath || item.title
+                              }, _toDisplayString$5(item.raw.selectionLabel || item.title), 9, _hoisted_16$2)
+                            ]),
+                            item: _withCtx$4(({ props: itemProps, item }) => [
+                              _createVNode$5(_component_VListItem, _mergeProps({ ref_for: true }, itemProps, {
+                                title: void 0,
+                                "aria-label": item.raw.fullPath
+                              }), {
+                                default: _withCtx$4(() => [
+                                  _createElementVNode$5("div", {
+                                    class: "cv-dir-option__head",
+                                    title: item.raw.fullPath
+                                  }, [
+                                    _createElementVNode$5("span", _hoisted_18$1, [
+                                      item.raw.isChild ? (_openBlock$5(), _createElementBlock$5("span", _hoisted_19$1, "↳")) : _createCommentVNode$5("", true),
+                                      _createTextVNode$4(" " + _toDisplayString$5(item.raw.label), 1)
+                                    ]),
+                                    item.raw.badge ? (_openBlock$5(), _createElementBlock$5("span", _hoisted_20$1, _toDisplayString$5(item.raw.badge), 1)) : _createCommentVNode$5("", true)
+                                  ], 8, _hoisted_17$2)
+                                ]),
+                                _: 2
+                              }, 1040, ["aria-label"])
+                            ]),
                             _: 1
-                          }, 8, ["onClick"])) : _createCommentVNode$5("", true)
+                          }, 8, ["model-value", "items", "disabled", "loading", "placeholder", "onUpdate:modelValue"]),
+                          row.cloudPrefix && row.cloudPrefix !== "/" || shouldCollapseCloudSubdirs(row) ? (_openBlock$5(), _createElementBlock$5("div", _hoisted_21$1, [
+                            row.cloudPrefix && row.cloudPrefix !== "/" ? (_openBlock$5(), _createBlock$2(_component_VBtn, {
+                              key: 0,
+                              color: "default",
+                              size: "x-small",
+                              variant: "tonal",
+                              "prepend-icon": "mdi-arrow-u-left-top",
+                              onClick: ($event) => parentPath(row.cloudPrefix) && selectCloud(row, parentPath(row.cloudPrefix))
+                            }, {
+                              default: _withCtx$4(() => [..._cache[5] || (_cache[5] = [
+                                _createTextVNode$4("返回上一级网盘目录", -1)
+                              ])]),
+                              _: 1
+                            }, 8, ["onClick"])) : _createCommentVNode$5("", true),
+                            shouldCollapseCloudSubdirs(row) ? (_openBlock$5(), _createBlock$2(_component_VBtn, {
+                              key: 1,
+                              color: "default",
+                              size: "x-small",
+                              variant: "text",
+                              class: "cv-num",
+                              onClick: ($event) => row.expandCloudLeafDirs = true
+                            }, {
+                              default: _withCtx$4(() => [
+                                _createTextVNode$4("展开 " + _toDisplayString$5(row.cloudSubdirs.length) + " 个下级目录", 1)
+                              ]),
+                              _: 2
+                            }, 1032, ["onClick"])) : _createCommentVNode$5("", true)
+                          ])) : _createCommentVNode$5("", true)
                         ])
                       ]),
                       _createVNode$5(_component_VBtn, {
@@ -647,8 +902,8 @@ const _sfc_main$5 = /* @__PURE__ */ _defineComponent$5({
                       }, 8, ["onClick"])
                     ]);
                   }), 128))
-                ])) : (_openBlock$5(), _createElementBlock$5("div", _hoisted_11$2, "还没有配置目录对应，请先点「添加对应」选择 Plex STRM 目录和对应的网盘目录。")),
-                _createElementVNode$5("div", _hoisted_12$2, [
+                ])) : (_openBlock$5(), _createElementBlock$5("div", _hoisted_22$1, "还没有配置目录对应，请先点「添加对应」选择 Plex STRM 目录和对应的网盘目录。")),
+                _createElementVNode$5("div", _hoisted_23$1, [
                   _createVNode$5(_component_VBtn, {
                     color: "default",
                     size: "small",
@@ -679,13 +934,13 @@ const _sfc_main$5 = /* @__PURE__ */ _defineComponent$5({
                     ]),
                     _: 1
                   }, 8, ["variant", "loading"])) : _createCommentVNode$5("", true),
-                  needsPreview.value ? (_openBlock$5(), _createElementBlock$5("span", _hoisted_13$2, "改动后先试算核对，看过结果再保存")) : previews.value ? (_openBlock$5(), _createElementBlock$5("span", _hoisted_14$2, "已试算，确认路径对得上即可保存")) : _createCommentVNode$5("", true)
+                  needsPreview.value ? (_openBlock$5(), _createElementBlock$5("span", _hoisted_24$1, "改动后先试算核对，看过结果再保存")) : previews.value ? (_openBlock$5(), _createElementBlock$5("span", _hoisted_25$1, "已试算，确认路径对得上即可保存")) : _createCommentVNode$5("", true)
                 ]),
                 _createVNode$5(_component_VExpandTransition, null, {
                   default: _withCtx$4(() => [
-                    previews.value && previews.value.length > 0 ? (_openBlock$5(), _createElementBlock$5("div", _hoisted_15$2, [
+                    previews.value && previews.value.length > 0 ? (_openBlock$5(), _createElementBlock$5("div", _hoisted_26$1, [
                       _cache[11] || (_cache[11] = _createElementVNode$5("div", { class: "cv-group-title mb-2" }, "试算结果", -1)),
-                      _createElementVNode$5("div", _hoisted_16$2, [
+                      _createElementVNode$5("div", _hoisted_27$1, [
                         (_openBlock$5(true), _createElementBlock$5(_Fragment$3, null, _renderList$3(previews.value, (group, gIdx) => {
                           return _openBlock$5(), _createElementBlock$5("div", {
                             key: `${group.plex_prefix}-${group.storage}-${group.cloud_prefix}`
@@ -694,8 +949,8 @@ const _sfc_main$5 = /* @__PURE__ */ _defineComponent$5({
                               key: 0,
                               class: "mb-3"
                             })) : _createCommentVNode$5("", true),
-                            _createElementVNode$5("div", _hoisted_17$2, [
-                              _createElementVNode$5("span", _hoisted_18$1, _toDisplayString$5(group.plex_prefix) + " → " + _toDisplayString$5(group.storage_name || group.storage) + " " + _toDisplayString$5(group.cloud_prefix), 1),
+                            _createElementVNode$5("div", _hoisted_28$1, [
+                              _createElementVNode$5("span", _hoisted_29$1, _toDisplayString$5(group.plex_prefix) + " → " + _toDisplayString$5(group.storage_name || group.storage) + " " + _toDisplayString$5(group.cloud_prefix), 1),
                               _createVNode$5(_component_VChip, {
                                 size: "x-small",
                                 variant: "tonal",
@@ -708,24 +963,24 @@ const _sfc_main$5 = /* @__PURE__ */ _defineComponent$5({
                                 _: 2
                               }, 1032, ["color"])
                             ]),
-                            group.plex_error ? (_openBlock$5(), _createElementBlock$5("div", _hoisted_19$1, _toDisplayString$5(_unref$2(ensureSentencePeriod)(group.plex_error)), 1)) : group.items.length === 0 ? (_openBlock$5(), _createElementBlock$5("div", _hoisted_20$1, " 这个 Plex 目录里暂时没有找到 STRM 文件，请确认选对了 STRM 目录。 ")) : (_openBlock$5(), _createElementBlock$5("ul", _hoisted_21$1, [
+                            group.plex_error ? (_openBlock$5(), _createElementBlock$5("div", _hoisted_30$1, _toDisplayString$5(_unref$2(ensureSentencePeriod)(group.plex_error)), 1)) : group.items.length === 0 ? (_openBlock$5(), _createElementBlock$5("div", _hoisted_31$1, " 这个 Plex 目录里暂时没有找到 STRM 文件，请确认选对了 STRM 目录。 ")) : (_openBlock$5(), _createElementBlock$5("ul", _hoisted_32$1, [
                               (_openBlock$5(true), _createElementBlock$5(_Fragment$3, null, _renderList$3(group.items, (sample, sIdx) => {
                                 return _openBlock$5(), _createElementBlock$5("li", {
                                   key: sIdx,
                                   class: _normalizeClass$5({ "cv-preview-item--sep": sIdx > 0 })
                                 }, [
-                                  _createElementVNode$5("div", _hoisted_22$1, [
+                                  _createElementVNode$5("div", _hoisted_33$1, [
                                     _createVNode$5(_component_VIcon, {
                                       icon: sample.status === "matched" ? "mdi-check-circle-outline" : sample.status === "missing" ? "mdi-minus-circle-outline" : "mdi-alert-circle-outline",
                                       color: sample.status === "matched" ? "success" : sample.status === "missing" ? "warning" : "error",
                                       size: "16",
                                       class: "cv-no-shrink"
                                     }, null, 8, ["icon", "color"]),
-                                    _createElementVNode$5("span", _hoisted_23$1, _toDisplayString$5(sampleMsg(sample)), 1),
-                                    sample.matched_size ? (_openBlock$5(), _createElementBlock$5("span", _hoisted_24$1, _toDisplayString$5(_unref$2(formatBytes)(sample.matched_size)), 1)) : _createCommentVNode$5("", true)
+                                    _createElementVNode$5("span", _hoisted_34$1, _toDisplayString$5(sampleMsg(sample)), 1),
+                                    sample.matched_size ? (_openBlock$5(), _createElementBlock$5("span", _hoisted_35$1, _toDisplayString$5(_unref$2(formatBytes)(sample.matched_size)), 1)) : _createCommentVNode$5("", true)
                                   ]),
-                                  _createElementVNode$5("div", _hoisted_25$1, [
-                                    _createElementVNode$5("div", _hoisted_26$1, [
+                                  _createElementVNode$5("div", _hoisted_36$1, [
+                                    _createElementVNode$5("div", _hoisted_37$1, [
                                       _cache[9] || (_cache[9] = _createElementVNode$5("span", { class: "cv-path-badge" }, "Plex", -1)),
                                       (_openBlock$5(true), _createElementBlock$5(_Fragment$3, null, _renderList$3(_unref$2(splitBreakablePath)(sample.plex_path), (p, i) => {
                                         return _openBlock$5(), _createElementBlock$5(_Fragment$3, { key: i }, [
@@ -734,8 +989,8 @@ const _sfc_main$5 = /* @__PURE__ */ _defineComponent$5({
                                         ], 64);
                                       }), 128))
                                     ]),
-                                    _createElementVNode$5("div", _hoisted_27$1, [
-                                      _createElementVNode$5("span", _hoisted_28$1, _toDisplayString$5(sample.status === "missing" ? "查找路径" : "网盘"), 1),
+                                    _createElementVNode$5("div", _hoisted_38$1, [
+                                      _createElementVNode$5("span", _hoisted_39$1, _toDisplayString$5(sample.status === "missing" ? "查找路径" : "网盘"), 1),
                                       (_openBlock$5(true), _createElementBlock$5(_Fragment$3, null, _renderList$3(_unref$2(splitBreakablePath)(sample.matched_path || sample.mapped_cloud_path), (p, i) => {
                                         return _openBlock$5(), _createElementBlock$5(_Fragment$3, { key: i }, [
                                           _createTextVNode$4(_toDisplayString$5(p), 1),
@@ -766,7 +1021,7 @@ const _sfc_main$5 = /* @__PURE__ */ _defineComponent$5({
   }
 });
 
-const CloudMappingsSection = /* @__PURE__ */ _export_sfc(_sfc_main$5, [["__scopeId", "data-v-0c19fdaa"]]);
+const CloudMappingsSection = /* @__PURE__ */ _export_sfc(_sfc_main$5, [["__scopeId", "data-v-a1cce614"]]);
 
 const {defineComponent:_defineComponent$4} = await importShared('vue');
 

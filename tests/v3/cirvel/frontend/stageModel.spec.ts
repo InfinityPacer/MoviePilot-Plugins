@@ -9,12 +9,13 @@ describe('stageModel', () => {
     const idleStats = { weekAddedTitles: 0, weekFreedBytes: 0, totalFreedBytes: 0 }
     expect(buildStageHeadline({ connected: true, stats: idleStats }).lines).toEqual([
       { prefix: '媒体库一切就绪' },
-      { prefix: '有新片会出现在这里' },
+      { prefix: '入库与删片会自动同步' },
     ])
     expect(buildStageSubline({ connected: true, stats: idleStats, serverName: 'LabPlex' })).toBe('')
     expect(buildStageSubline({ connected: true, stats: idleStats, compact: true, serverName: 'LabPlex' })).toBe(
       'LabPlex',
     )
+    expect(buildStageSubline({ connected: true, stats: idleStats, compact: true, serverName: 'Plex' })).toBe('')
     expect(buildStageSubline({ connected: true, stats: idleStats, compact: true, serverName: '   ' })).toBe('')
     expect(buildStageSubline({ connected: true, stats: idleStats, compact: true })).toBe('')
 

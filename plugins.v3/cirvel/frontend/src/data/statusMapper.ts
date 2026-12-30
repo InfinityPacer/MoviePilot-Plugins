@@ -364,28 +364,40 @@ export function mapCirvelStatusToViewModel(
     else cleanupRaw.push(entry)
   }
 
-  const newArrivals: NewArrivalItem[] = cleanupRaw
-    .filter(a => a.kind === 'library_new')
-    .map(a => {
-      const { title, year } = normalizeTitle(a.title, a.year)
-      const stageMedia = formatProxiedMediaUrl(a.backdrop, 'stage', useCache)
-      const cardMedia = formatProxiedMediaUrl(a.backdrop, 'card', useCache)
-      return {
-        id: a.activity_id,
-        title,
-        year,
-        mediaType: a.media_type ?? undefined,
-        specLabel: extractArrivalSpec(a.summary, a.media_type),
-        timeLabel: formatRelativeTime(a.completed_at, nowMs),
-        completedAt: a.completed_at,
-        stageBackdropUrl: stageMedia.primary,
-        stageBackdropFallbackUrl: stageMedia.fallback,
-        cardBackdropUrl: cardMedia.primary,
-        cardBackdropFallbackUrl: cardMedia.fallback,
-        itemCount: a.item_count > 1 ? a.item_count : undefined,
-      }
-    })
-    .sort((a, b) => b.completedAt - a.completedAt)
+  const sortedIngest = cleanupRaw.filter(a => a.kind === 'library_new').sort((a, b) => b.completed_at - a.completed_at)
+  const arrivalsByWork = new Map<string, { act: RecentCleanupActivity; backdrop: string | null }>()
+  for (const a of sortedIngest) {
+    const { title, year } = normalizeTitle(a.title, a.year)
+    const isSummaryBatch = a.item_count > 1 && !a.media_type
+    const workKey = isSummaryBatch
+      ? `sum:${a.activity_id}`
+      : `work:${a.media_type || ''}:${title.toLowerCase()}:${year ?? ''}`
+    const existing = arrivalsByWork.get(workKey)
+    if (!existing) {
+      arrivalsByWork.set(workKey, { act: a, backdrop: a.backdrop ?? null })
+    } else if (!existing.backdrop && a.backdrop) {
+      existing.backdrop = a.backdrop
+    }
+  }
+  const newArrivals: NewArrivalItem[] = [...arrivalsByWork.values()].map(({ act: a, backdrop }) => {
+    const { title, year } = normalizeTitle(a.title, a.year)
+    const stageMedia = formatProxiedMediaUrl(backdrop, 'stage', useCache)
+    const cardMedia = formatProxiedMediaUrl(backdrop, 'card', useCache)
+    return {
+      id: a.activity_id,
+      title,
+      year,
+      mediaType: a.media_type ?? undefined,
+      specLabel: extractArrivalSpec(a.summary, a.media_type),
+      timeLabel: formatRelativeTime(a.completed_at, nowMs),
+      completedAt: a.completed_at,
+      stageBackdropUrl: stageMedia.primary,
+      stageBackdropFallbackUrl: stageMedia.fallback,
+      cardBackdropUrl: cardMedia.primary,
+      cardBackdropFallbackUrl: cardMedia.fallback,
+      itemCount: a.item_count > 1 ? a.item_count : undefined,
+    }
+  })
 
   const storageNames = new Map<string, string>()
   for (const m of status.cloud_delete?.mappings ?? []) {

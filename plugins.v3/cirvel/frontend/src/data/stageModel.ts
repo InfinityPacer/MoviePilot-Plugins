@@ -60,7 +60,7 @@ export function buildStageHeadline(params: {
   if (totalFreedBytes > 0) {
     return { lines: [{ prefix: '媒体库一切就绪' }, { prefix: '累计腾出 ', accent: fmtBytes(totalFreedBytes) }] }
   }
-  return { lines: [{ prefix: '媒体库一切就绪' }, { prefix: '有新片会出现在这里' }] }
+  return { lines: [{ prefix: '媒体库一切就绪' }, { prefix: '入库与删片会自动同步' }] }
 }
 
 export function buildStageSubline(params: {
@@ -80,7 +80,8 @@ export function buildStageSubline(params: {
     return params.compact ? '复制插件密钥并在 Cirvel 完成连接' : '完成下面三步，Plex 里的入库与删片就会自动同步到这里。'
   }
   const { weekAddedTitles, weekFreedBytes, totalFreedBytes } = params.stats
-  const serverName = params.serverName?.trim() ?? ''
+  const rawServerName = params.serverName?.trim() ?? ''
+  const serverName = rawServerName.toLowerCase() === 'plex' ? '' : rawServerName
   // 仅当大标题展示近 7 天统计时副行才带「近 7 天」，且仅在累计释放大于本周释放时补充累计值以避免与大标题重复。
   if (weekAddedTitles <= 0 && weekFreedBytes <= 0) {
     return params.compact ? serverName : ''
