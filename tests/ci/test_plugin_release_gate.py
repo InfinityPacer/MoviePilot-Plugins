@@ -12,6 +12,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 CHECKER = REPO_ROOT / ".github/scripts/check_plugin_versions.py"
 PRE_PUSH = REPO_ROOT / ".githooks/pre-push"
 PR_WORKFLOW = REPO_ROOT / ".github/workflows/plugin-gate.yml"
+RELEASE_WORKFLOW = REPO_ROOT / ".github/workflows/release.yml"
 TEST_RUNNER = REPO_ROOT / "tests/run.py"
 
 
@@ -372,3 +373,69 @@ def test_full_test_runner_includes_v3_and_compatible_v2_tests() -> None:
 
     assert 'for generation in ("ci", "v3", "v2"):' in runner
     assert "compatible_v2_test_targets" in runner
+
+
+def _git_commit_all(repo: Path, message: str) -> None:
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-q",
+            "-m",
+            message,
+        ],
+        cwd=repo,
+        check=True,
+    )
+
+
+def test_checker_rejects_plugin_dir_changes_without_version_bump_after_release_tag(tmp_path: Path) -> None:
+    """相对已存在的 <Plugin>_v<ver> tag 修改插件目录（含前端产物）但未递增版本号时必须失败，递增后放行。"""
+    _write_fixture(tmp_path, package_version="0.1.1", source_version="0.1.1")
+    dist_entry = tmp_path / "plugins.v3/example/frontend/dist/assets/remoteEntry.js"
+    dist_entry.parent.mkdir(parents=True)
+    dist_entry.write_text("console.log('v1')\n", encoding="utf-8")
+
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    _git_commit_all(tmp_path, "feat(example): release 0.1.1")
+    subprocess.run(["git", "tag", "Example_v0.1.1"], cwd=tmp_path, check=True)
+
+    # 与 tag 完全一致时通过。
+    assert _run_checker(tmp_path).returncode == 0
+
+    # 修改前端产物或后端文件但未递增版本号时必须被门禁拦截。
+    dist_entry.write_text("console.log('v2-unbumped')\n", encoding="utf-8")
+    _git_commit_all(tmp_path, "fix(example): patch dist without bumping")
+    unbumped = _run_checker(tmp_path)
+    assert unbumped.returncode == 1
+    assert "Example_v0.1.1" in unbumped.stdout
+    assert "必须递增 version 与 plugin_version" in unbumped.stdout
+
+    # 同步递增 package.v3.json 与 __init__.py 版本号后通过。
+    pkg = json.loads((tmp_path / "package.v3.json").read_text(encoding="utf-8"))
+    pkg["Example"]["version"] = "0.1.2"
+    pkg["Example"]["history"]["v0.1.2"] = "修复并升版"
+    (tmp_path / "package.v3.json").write_text(json.dumps(pkg), encoding="utf-8")
+    (tmp_path / "plugins.v3/example/__init__.py").write_text(
+        'class Example:\n    plugin_version = "0.1.2"\n',
+        encoding="utf-8",
+    )
+    _git_commit_all(tmp_path, "chore(example): bump to 0.1.2")
+    bumped = _run_checker(tmp_path)
+    assert bumped.returncode == 0, bumped.stdout + bumped.stderr
+
+
+def test_release_workflow_forbids_overwriting_existing_tags() -> None:
+    """发布工作流必须监听插件目录变更并严禁静默删除重打已发布 tag。"""
+    workflow = RELEASE_WORKFLOW.read_text(encoding="utf-8")
+
+    assert "'plugins.v3/**'" in workflow
+    assert "gh release delete" not in workflow
+    assert "git push origin :refs/tags/" not in workflow
+    assert "Refusing to overwrite existing release/tag" in workflow
+
