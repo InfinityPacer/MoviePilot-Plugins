@@ -170,6 +170,10 @@ const isFallbackBackdrop = computed(() => !hasRealStageBackdrop.value)
 const connState = computed(() => resolveConnectionState(props.enabled, props.connected))
 const canOpen = computed(() => props.compact && Boolean(props.openLabel))
 const showConnDetails = computed(() => !props.compact || !props.showBrand)
+const normalizedServerName = computed(() => props.serverName?.trim() || undefined)
+const headerShowsServerName = computed(
+  () => showConnDetails.value && props.enabled && props.connected && Boolean(normalizedServerName.value),
+)
 const lastMsgText = computed(() => formatLastMessageText(props.lastMessageRelative))
 const headline = computed(() =>
   buildStageHeadline({
@@ -185,7 +189,7 @@ const subline = computed(() =>
     error: props.error,
     errorMessage: props.errorMessage,
     stats: props.stats,
-    serverName: props.serverName,
+    serverName: headerShowsServerName.value ? undefined : normalizedServerName.value,
     compact: props.compact,
   }),
 )
@@ -251,9 +255,9 @@ const visibleLines = computed(() => (props.error && props.compact ? [headline.va
               <span class="cv-sep" aria-hidden="true">·</span>
               <button type="button" class="cv-conn-btn" @click.stop="emit('openSettings')">去设置</button>
             </template>
-            <template v-else-if="showConnDetails && enabled && connected && serverName">
+            <template v-else-if="headerShowsServerName">
               <span class="cv-sep" aria-hidden="true">·</span>
-              <span class="cv-conn-server text-truncate" :title="serverName">{{ serverName }}</span>
+              <span class="cv-conn-server text-truncate" :title="normalizedServerName">{{ normalizedServerName }}</span>
             </template>
             <template v-if="showConnDetails && enabled && connected && lastMsgText">
               <span class="cv-sep cv-hide-sm" aria-hidden="true">·</span>
@@ -301,7 +305,7 @@ const visibleLines = computed(() => (props.error && props.compact ? [headline.va
             </template>
           </component>
 
-          <p class="cv-stage__subline cv-num">{{ subline }}</p>
+          <p v-if="subline" class="cv-stage__subline cv-num">{{ subline }}</p>
 
           <div v-if="error && allowRefresh" class="d-flex flex-wrap align-center ga-3 cv-meta-row">
             <button

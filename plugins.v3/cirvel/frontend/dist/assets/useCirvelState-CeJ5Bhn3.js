@@ -506,8 +506,15 @@ function buildStageSubline(params) {
   if (!params.connected) {
     return params.compact ? "复制插件密钥并在 Cirvel 完成连接" : "完成下面三步，Plex 里的入库与删片就会自动同步到这里。";
   }
-  if (params.stats.totalFreedBytes > 0) return `近 7 天 · 累计已腾出 ${formatBytes(params.stats.totalFreedBytes)}`;
-  return params.compact && params.serverName ? `近 7 天 · ${params.serverName}` : "近 7 天";
+  const { weekAddedTitles, weekFreedBytes, totalFreedBytes } = params.stats;
+  const serverName = params.serverName?.trim() ?? "";
+  if (weekAddedTitles <= 0 && weekFreedBytes <= 0) {
+    return params.compact ? serverName : "";
+  }
+  if (totalFreedBytes > 0 && totalFreedBytes > weekFreedBytes) {
+    return `近 7 天 · 累计已腾出 ${formatBytes(totalFreedBytes)}`;
+  }
+  return params.compact && serverName ? `近 7 天 · ${serverName}` : "近 7 天";
 }
 function resolveConnectionState(enabled, connected) {
   if (!enabled) return { label: "插件未启用", ariaLabel: "插件未启用", dotTone: "disabled" };
@@ -554,19 +561,22 @@ const _hoisted_18 = {
   key: 1,
   class: "cv-accent"
 };
-const _hoisted_19 = { class: "cv-stage__subline cv-num" };
-const _hoisted_20 = {
+const _hoisted_19 = {
   key: 1,
+  class: "cv-stage__subline cv-num"
+};
+const _hoisted_20 = {
+  key: 2,
   class: "d-flex flex-wrap align-center ga-3 cv-meta-row"
 };
 const _hoisted_21 = ["disabled", "aria-busy"];
 const _hoisted_22 = {
-  key: 2,
+  key: 3,
   class: "d-flex flex-wrap align-center ga-3 cv-meta-row"
 };
 const _hoisted_23 = { class: "cv-num" };
 const _hoisted_24 = {
-  key: 3,
+  key: 4,
   class: "d-flex flex-wrap align-center ga-2 cv-meta-row"
 };
 const _hoisted_25 = { class: "cv-num" };
@@ -715,6 +725,10 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
     const connState = computed$1(() => resolveConnectionState(props.enabled, props.connected));
     const canOpen = computed$1(() => props.compact && Boolean(props.openLabel));
     const showConnDetails = computed$1(() => !props.compact || !props.showBrand);
+    const normalizedServerName = computed$1(() => props.serverName?.trim() || void 0);
+    const headerShowsServerName = computed$1(
+      () => showConnDetails.value && props.enabled && props.connected && Boolean(normalizedServerName.value)
+    );
     const lastMsgText = computed$1(() => formatLastMessageText(props.lastMessageRelative));
     const headline = computed$1(
       () => buildStageHeadline({
@@ -730,7 +744,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
         error: props.error,
         errorMessage: props.errorMessage,
         stats: props.stats,
-        serverName: props.serverName,
+        serverName: headerShowsServerName.value ? void 0 : normalizedServerName.value,
         compact: props.compact
       })
     );
@@ -813,15 +827,15 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                     class: "cv-conn-btn",
                     onClick: _cache[1] || (_cache[1] = _withModifiers(($event) => emit("openSettings"), ["stop"]))
                   }, "去设置")
-                ], 64)) : showConnDetails.value && __props.enabled && __props.connected && __props.serverName ? (_openBlock(), _createElementBlock(_Fragment, { key: 1 }, [
+                ], 64)) : headerShowsServerName.value ? (_openBlock(), _createElementBlock(_Fragment, { key: 1 }, [
                   _cache[14] || (_cache[14] = _createElementVNode("span", {
                     class: "cv-sep",
                     "aria-hidden": "true"
                   }, "·", -1)),
                   _createElementVNode("span", {
                     class: "cv-conn-server text-truncate",
-                    title: __props.serverName
-                  }, _toDisplayString(__props.serverName), 9, _hoisted_10)
+                    title: normalizedServerName.value
+                  }, _toDisplayString(normalizedServerName.value), 9, _hoisted_10)
                 ], 64)) : _createCommentVNode("", true),
                 showConnDetails.value && __props.enabled && __props.connected && lastMsgText.value ? (_openBlock(), _createElementBlock(_Fragment, { key: 2 }, [
                   _cache[15] || (_cache[15] = _createElementVNode("span", {
@@ -887,7 +901,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                 ]),
                 _: 1
               })),
-              _createElementVNode("p", _hoisted_19, _toDisplayString(subline.value), 1),
+              subline.value ? (_openBlock(), _createElementBlock("p", _hoisted_19, _toDisplayString(subline.value), 1)) : _createCommentVNode("", true),
               __props.error && __props.allowRefresh ? (_openBlock(), _createElementBlock("div", _hoisted_20, [
                 _createElementVNode("button", {
                   type: "button",
@@ -989,7 +1003,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
   }
 });
 
-const CirvelStage = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-1168d7da"]]);
+const CirvelStage = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-20f3979e"]]);
 
 const WAITING_CATS = /* @__PURE__ */ new Set([
   "downloader_offline",

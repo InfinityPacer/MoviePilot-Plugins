@@ -159,7 +159,7 @@ class Cirvel(_PluginBase):
     plugin_author = "InfinityPacer"
     author_url = "https://github.com/InfinityPacer"
     plugin_config_prefix = "cirvel_"
-    plugin_order = 15
+    plugin_order = 5
     auth_level = 1
 
     def __init__(

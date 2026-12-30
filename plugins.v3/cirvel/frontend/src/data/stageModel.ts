@@ -79,8 +79,16 @@ export function buildStageSubline(params: {
   if (!params.connected) {
     return params.compact ? '复制插件密钥并在 Cirvel 完成连接' : '完成下面三步，Plex 里的入库与删片就会自动同步到这里。'
   }
-  if (params.stats.totalFreedBytes > 0) return `近 7 天 · 累计已腾出 ${formatBytes(params.stats.totalFreedBytes)}`
-  return params.compact && params.serverName ? `近 7 天 · ${params.serverName}` : '近 7 天'
+  const { weekAddedTitles, weekFreedBytes, totalFreedBytes } = params.stats
+  const serverName = params.serverName?.trim() ?? ''
+  // 仅当大标题展示近 7 天统计时副行才带「近 7 天」，且仅在累计释放大于本周释放时补充累计值以避免与大标题重复。
+  if (weekAddedTitles <= 0 && weekFreedBytes <= 0) {
+    return params.compact ? serverName : ''
+  }
+  if (totalFreedBytes > 0 && totalFreedBytes > weekFreedBytes) {
+    return `近 7 天 · 累计已腾出 ${formatBytes(totalFreedBytes)}`
+  }
+  return params.compact && serverName ? `近 7 天 · ${serverName}` : '近 7 天'
 }
 
 export function resolveConnectionState(
