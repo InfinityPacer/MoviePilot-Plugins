@@ -1,5 +1,5 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
-import { _ as _export_sfc, l as cloudMappingsSignature, e as ensureSentencePeriod, f as formatBytes, p as protectedTagsSignature, m as normalizeSeedDays, n as notifyCirvelStatusChanged, u as useHostBridge, c as createCirvelApi, o as normalizeConfigDraft, q as countConfigDiffs, t as cloneConfigDraft, P as PluginKeyBox, v as parseProtectedTags, w as serializeConfigPayload } from './layout-CdS80q6d.js';
+import { _ as _export_sfc, l as cloudMappingsSignature, e as ensureSentencePeriod, f as formatBytes, p as protectedTagsSignature, m as normalizeSeedDays, n as notifyCirvelStatusChanged, u as useHostBridge, c as createCirvelApi, o as normalizeConfigDraft, q as countConfigDiffs, t as cloneConfigDraft, P as PluginKeyBox, v as parseProtectedTags, w as serializeConfigPayload } from './layout-BTpiuOfD.js';
 import { s as splitBreakablePath } from './pendingMeta-JkHdbab1.js';
 
 const {defineComponent:_defineComponent$6} = await importShared('vue');
@@ -116,11 +116,11 @@ const _sfc_main$6 = /* @__PURE__ */ _defineComponent$6({
   }
 });
 
-const CirvelSaveBar = /* @__PURE__ */ _export_sfc(_sfc_main$6, [["__scopeId", "data-v-a7213b35"]]);
+const CirvelSaveBar = /* @__PURE__ */ _export_sfc(_sfc_main$6, [["__scopeId", "data-v-05f758ad"]]);
 
 const {defineComponent:_defineComponent$5} = await importShared('vue');
 
-const {resolveComponent:_resolveComponent$5,createVNode:_createVNode$5,createElementVNode:_createElementVNode$5,openBlock:_openBlock$5,createBlock:_createBlock$2,createCommentVNode:_createCommentVNode$5,unref:_unref$2,toDisplayString:_toDisplayString$5,createTextVNode:_createTextVNode$4,withCtx:_withCtx$4,createElementBlock:_createElementBlock$5,renderList:_renderList$2,Fragment:_Fragment$3,normalizeClass:_normalizeClass$5,vShow:_vShow$2,withDirectives:_withDirectives$2} = await importShared('vue');
+const {resolveComponent:_resolveComponent$5,createVNode:_createVNode$5,createElementVNode:_createElementVNode$5,openBlock:_openBlock$5,createBlock:_createBlock$2,createCommentVNode:_createCommentVNode$5,unref:_unref$2,toDisplayString:_toDisplayString$5,createTextVNode:_createTextVNode$4,withCtx:_withCtx$4,createElementBlock:_createElementBlock$5,renderList:_renderList$3,Fragment:_Fragment$3,normalizeClass:_normalizeClass$5,vShow:_vShow$2,withDirectives:_withDirectives$2} = await importShared('vue');
 
 const _hoisted_1$5 = { class: "cv-setting-row cv-setting-row--stacked" };
 const _hoisted_2$5 = {
@@ -511,7 +511,7 @@ const _sfc_main$5 = /* @__PURE__ */ _defineComponent$5({
                   }, 8, ["loading"])
                 ])) : _createCommentVNode$5("", true),
                 rows.value.length > 0 ? (_openBlock$5(), _createElementBlock$5("div", _hoisted_4$5, [
-                  (_openBlock$5(true), _createElementBlock$5(_Fragment$3, null, _renderList$2(rows.value, (row, rowIdx) => {
+                  (_openBlock$5(true), _createElementBlock$5(_Fragment$3, null, _renderList$3(rows.value, (row, rowIdx) => {
                     return _openBlock$5(), _createElementBlock$5("div", {
                       key: row.rowId,
                       class: "cv-mapping-row"
@@ -686,7 +686,7 @@ const _sfc_main$5 = /* @__PURE__ */ _defineComponent$5({
                     previews.value && previews.value.length > 0 ? (_openBlock$5(), _createElementBlock$5("div", _hoisted_15$2, [
                       _cache[11] || (_cache[11] = _createElementVNode$5("div", { class: "cv-group-title mb-2" }, "试算结果", -1)),
                       _createElementVNode$5("div", _hoisted_16$2, [
-                        (_openBlock$5(true), _createElementBlock$5(_Fragment$3, null, _renderList$2(previews.value, (group, gIdx) => {
+                        (_openBlock$5(true), _createElementBlock$5(_Fragment$3, null, _renderList$3(previews.value, (group, gIdx) => {
                           return _openBlock$5(), _createElementBlock$5("div", {
                             key: `${group.plex_prefix}-${group.storage}-${group.cloud_prefix}`
                           }, [
@@ -709,7 +709,7 @@ const _sfc_main$5 = /* @__PURE__ */ _defineComponent$5({
                               }, 1032, ["color"])
                             ]),
                             group.plex_error ? (_openBlock$5(), _createElementBlock$5("div", _hoisted_19$1, _toDisplayString$5(_unref$2(ensureSentencePeriod)(group.plex_error)), 1)) : group.items.length === 0 ? (_openBlock$5(), _createElementBlock$5("div", _hoisted_20$1, " 这个 Plex 目录里暂时没有找到 STRM 文件，请确认选对了 STRM 目录。 ")) : (_openBlock$5(), _createElementBlock$5("ul", _hoisted_21$1, [
-                              (_openBlock$5(true), _createElementBlock$5(_Fragment$3, null, _renderList$2(group.items, (sample, sIdx) => {
+                              (_openBlock$5(true), _createElementBlock$5(_Fragment$3, null, _renderList$3(group.items, (sample, sIdx) => {
                                 return _openBlock$5(), _createElementBlock$5("li", {
                                   key: sIdx,
                                   class: _normalizeClass$5({ "cv-preview-item--sep": sIdx > 0 })
@@ -727,7 +727,7 @@ const _sfc_main$5 = /* @__PURE__ */ _defineComponent$5({
                                   _createElementVNode$5("div", _hoisted_25$1, [
                                     _createElementVNode$5("div", _hoisted_26$1, [
                                       _cache[9] || (_cache[9] = _createElementVNode$5("span", { class: "cv-path-badge" }, "Plex", -1)),
-                                      (_openBlock$5(true), _createElementBlock$5(_Fragment$3, null, _renderList$2(_unref$2(splitBreakablePath)(sample.plex_path), (p, i) => {
+                                      (_openBlock$5(true), _createElementBlock$5(_Fragment$3, null, _renderList$3(_unref$2(splitBreakablePath)(sample.plex_path), (p, i) => {
                                         return _openBlock$5(), _createElementBlock$5(_Fragment$3, { key: i }, [
                                           _createTextVNode$4(_toDisplayString$5(p), 1),
                                           _cache[8] || (_cache[8] = _createElementVNode$5("wbr", null, null, -1))
@@ -736,7 +736,7 @@ const _sfc_main$5 = /* @__PURE__ */ _defineComponent$5({
                                     ]),
                                     _createElementVNode$5("div", _hoisted_27$1, [
                                       _createElementVNode$5("span", _hoisted_28$1, _toDisplayString$5(sample.status === "missing" ? "查找路径" : "网盘"), 1),
-                                      (_openBlock$5(true), _createElementBlock$5(_Fragment$3, null, _renderList$2(_unref$2(splitBreakablePath)(sample.matched_path || sample.mapped_cloud_path), (p, i) => {
+                                      (_openBlock$5(true), _createElementBlock$5(_Fragment$3, null, _renderList$3(_unref$2(splitBreakablePath)(sample.matched_path || sample.mapped_cloud_path), (p, i) => {
                                         return _openBlock$5(), _createElementBlock$5(_Fragment$3, { key: i }, [
                                           _createTextVNode$4(_toDisplayString$5(p), 1),
                                           _cache[10] || (_cache[10] = _createElementVNode$5("wbr", null, null, -1))
@@ -766,11 +766,11 @@ const _sfc_main$5 = /* @__PURE__ */ _defineComponent$5({
   }
 });
 
-const CloudMappingsSection = /* @__PURE__ */ _export_sfc(_sfc_main$5, [["__scopeId", "data-v-f285b8bf"]]);
+const CloudMappingsSection = /* @__PURE__ */ _export_sfc(_sfc_main$5, [["__scopeId", "data-v-0c19fdaa"]]);
 
 const {defineComponent:_defineComponent$4} = await importShared('vue');
 
-const {createElementVNode:_createElementVNode$4,resolveComponent:_resolveComponent$4,createVNode:_createVNode$4,withCtx:_withCtx$3,openBlock:_openBlock$4,createBlock:_createBlock$1,createCommentVNode:_createCommentVNode$4,createElementBlock:_createElementBlock$4,renderList:_renderList$1,Fragment:_Fragment$2,toDisplayString:_toDisplayString$4,createTextVNode:_createTextVNode$3,normalizeClass:_normalizeClass$4} = await importShared('vue');
+const {createElementVNode:_createElementVNode$4,resolveComponent:_resolveComponent$4,createVNode:_createVNode$4,withCtx:_withCtx$3,openBlock:_openBlock$4,createBlock:_createBlock$1,createCommentVNode:_createCommentVNode$4,createElementBlock:_createElementBlock$4,renderList:_renderList$2,Fragment:_Fragment$2,toDisplayString:_toDisplayString$4,createTextVNode:_createTextVNode$3,normalizeClass:_normalizeClass$4} = await importShared('vue');
 
 const _hoisted_1$4 = { class: "cv-setting-row cv-setting-row--stacked" };
 const _hoisted_2$4 = { class: "d-flex align-start justify-space-between ga-3" };
@@ -869,7 +869,7 @@ const _sfc_main$4 = /* @__PURE__ */ _defineComponent$4({
           key: 0,
           type: "list-item"
         })) : hasError.value ? (_openBlock$4(), _createElementBlock$4("div", _hoisted_3$4, "暂时读不到下载器状态。")) : loaded.value && downloaders.value.length === 0 ? (_openBlock$4(), _createElementBlock$4("div", _hoisted_4$4, "MoviePilot 里还没有启用下载器。")) : downloaders.value.length > 0 ? (_openBlock$4(), _createElementBlock$4("ul", _hoisted_5$3, [
-          (_openBlock$4(true), _createElementBlock$4(_Fragment$2, null, _renderList$1(downloaders.value, (dl) => {
+          (_openBlock$4(true), _createElementBlock$4(_Fragment$2, null, _renderList$2(downloaders.value, (dl) => {
             return _openBlock$4(), _createElementBlock$4("li", {
               key: dl.name,
               class: "cv-dl-item"
@@ -1206,6 +1206,44 @@ function buildReleasePreviewSelection(snapshot, keepUnitKeys) {
     effectiveReadyBytes
   };
 }
+function filterReleaseRows(rows, query) {
+  const q = query.trim().toLowerCase();
+  if (!q) return [...rows];
+  return rows.filter(({ group }) => {
+    if (group.title.toLowerCase().includes(q)) return true;
+    if (group.year !== null && group.year !== void 0 && String(group.year).includes(q)) return true;
+    if (group.torrent_names.some((name) => name.toLowerCase().includes(q))) return true;
+    if (group.files?.some((file) => file.toLowerCase().includes(q))) return true;
+    return false;
+  });
+}
+function removeGroupsFromPreview(snapshot, removedUnitKeys) {
+  const keySet = new Set(removedUnitKeys);
+  if (keySet.size === 0) return snapshot;
+  const matches = (group) => group.unit_keys.some((key) => keySet.has(key));
+  let removedReadyCount = 0;
+  let removedReadyBytes = 0;
+  const nextGroups = [];
+  for (const group of snapshot.groups) {
+    if (matches(group)) {
+      removedReadyCount += 1;
+      removedReadyBytes += group.estimated_freed_bytes;
+    } else {
+      nextGroups.push(group);
+    }
+  }
+  const nextSeeding = snapshot.seedingGroups.filter((group) => !matches(group));
+  const nextTotalGroups = Math.max(nextGroups.length, snapshot.totalGroups - removedReadyCount);
+  const loadedReadyBytes = nextGroups.reduce((sum, g) => sum + g.estimated_freed_bytes, 0);
+  const nextTotalBytes = Math.max(loadedReadyBytes, snapshot.totalEstimatedFreedBytes - removedReadyBytes);
+  return {
+    ...snapshot,
+    groups: nextGroups,
+    seedingGroups: nextSeeding,
+    totalGroups: nextTotalGroups,
+    totalEstimatedFreedBytes: nextTotalBytes
+  };
+}
 async function executeReleaseConfirmFlow(params, deps) {
   if (params.previewMinDays !== null && params.previewMinDays !== params.minSeedingDays) {
     return { ok: false, conflict: true, message: "最少做种天数已改动，请先刷新清单核对后再确认。" };
@@ -1242,7 +1280,7 @@ async function executeReleaseConfirmFlow(params, deps) {
 
 const {defineComponent:_defineComponent$1} = await importShared('vue');
 
-const {createElementVNode:_createElementVNode$1,createTextVNode:_createTextVNode$1,resolveComponent:_resolveComponent$1,withCtx:_withCtx$1,createVNode:_createVNode$1,openBlock:_openBlock$1,createElementBlock:_createElementBlock$1,createCommentVNode:_createCommentVNode$1,toDisplayString:_toDisplayString$1,createBlock:_createBlock,unref:_unref$1,normalizeClass:_normalizeClass$1,Fragment:_Fragment$1,vShow:_vShow$1,withDirectives:_withDirectives$1} = await importShared('vue');
+const {createElementVNode:_createElementVNode$1,createTextVNode:_createTextVNode$1,resolveComponent:_resolveComponent$1,withCtx:_withCtx$1,createVNode:_createVNode$1,openBlock:_openBlock$1,createElementBlock:_createElementBlock$1,createCommentVNode:_createCommentVNode$1,toDisplayString:_toDisplayString$1,createBlock:_createBlock,unref:_unref$1,renderList:_renderList$1,Fragment:_Fragment$1,normalizeClass:_normalizeClass$1,vShow:_vShow$1,withDirectives:_withDirectives$1} = await importShared('vue');
 
 const _hoisted_1$1 = { class: "cv-nested-block" };
 const _hoisted_2$1 = { class: "cv-nested-item cv-nested-item--split" };
@@ -1262,76 +1300,116 @@ const _hoisted_9$1 = { class: "cv-sub-title" };
 const _hoisted_10$1 = { class: "cv-desc mt-1" };
 const _hoisted_11$1 = {
   key: 0,
+  class: "d-flex flex-wrap align-center ga-2"
+};
+const _hoisted_12$1 = {
+  key: 0,
   class: "cv-stale-notice",
   role: "status"
 };
-const _hoisted_12$1 = { class: "flex-grow-1 cv-desc" };
-const _hoisted_13$1 = { class: "cv-subbox" };
-const _hoisted_14$1 = {
+const _hoisted_13$1 = { class: "flex-grow-1 cv-desc" };
+const _hoisted_14$1 = { class: "cv-subbox" };
+const _hoisted_15$1 = {
   key: 1,
   class: "d-flex flex-column ga-2"
 };
-const _hoisted_15$1 = { class: "cv-desc cv-num" };
-const _hoisted_16$1 = {
+const _hoisted_16$1 = { class: "cv-desc cv-num" };
+const _hoisted_17$1 = {
   key: 2,
   class: "d-flex flex-wrap align-center ga-2",
   role: "alert"
 };
-const _hoisted_17$1 = { class: "cv-desc" };
-const _hoisted_18 = { class: "cv-setting-row__copy" };
-const _hoisted_19 = { class: "cv-release-row__head" };
-const _hoisted_20 = { class: "cv-item-title cv-break-word" };
-const _hoisted_21 = {
+const _hoisted_18 = { class: "cv-desc" };
+const _hoisted_19 = {
+  key: 0,
+  class: "cv-release-search"
+};
+const _hoisted_20 = {
   key: 0,
   class: "cv-meta cv-num cv-no-shrink"
 };
-const _hoisted_22 = {
+const _hoisted_21 = {
+  key: 1,
+  class: "cv-release-list",
+  role: "list"
+};
+const _hoisted_22 = { class: "cv-setting-row__copy" };
+const _hoisted_23 = { class: "cv-release-row__head" };
+const _hoisted_24 = { class: "cv-item-title cv-break-word" };
+const _hoisted_25 = {
+  key: 0,
+  class: "cv-meta cv-num cv-no-shrink"
+};
+const _hoisted_26 = {
   key: 0,
   class: "cv-meta cv-num mt-1"
 };
-const _hoisted_23 = { class: "d-flex align-center ga-1 flex-shrink-0" };
-const _hoisted_24 = {
-  key: 1,
+const _hoisted_27 = { class: "d-flex align-center ga-1 flex-shrink-0" };
+const _hoisted_28 = {
+  key: 2,
+  class: "cv-search-empty"
+};
+const _hoisted_29 = {
+  key: 3,
   class: "cv-desc"
 };
-const _hoisted_25 = {
-  key: 2,
-  class: "pt-2 text-center"
-};
-const _hoisted_26 = {
-  key: 1,
-  class: "cv-meta cv-num"
-};
-const _hoisted_27 = {
-  key: 2,
-  class: "cv-meta cv-pretty"
-};
-const _hoisted_28 = { class: "d-flex flex-wrap align-center justify-space-between ga-2" };
-const _hoisted_29 = { class: "d-flex flex-wrap align-center ga-2" };
 const _hoisted_30 = {
-  key: 0,
-  class: "cv-action-hint"
+  key: 4,
+  class: "pt-2 text-center"
 };
 const _hoisted_31 = {
   key: 1,
+  class: "cv-meta cv-num"
+};
+const _hoisted_32 = {
+  key: 2,
+  class: "cv-meta cv-pretty"
+};
+const _hoisted_33 = { class: "d-flex flex-wrap align-center justify-space-between ga-2" };
+const _hoisted_34 = { class: "d-flex flex-wrap align-center ga-2" };
+const _hoisted_35 = {
+  key: 0,
+  class: "cv-action-hint"
+};
+const _hoisted_36 = {
+  key: 1,
   class: "cv-meta"
 };
-const _hoisted_32 = { class: "d-flex flex-wrap align-center ga-2" };
-const _hoisted_33 = {
+const _hoisted_37 = { class: "d-flex flex-wrap align-center ga-2" };
+const _hoisted_38 = {
   key: 1,
   class: "cv-nested-item d-flex flex-column ga-2"
 };
-const _hoisted_34 = {
+const _hoisted_39 = {
   key: 0,
   class: "d-flex flex-wrap align-center justify-space-between ga-2"
 };
-const _hoisted_35 = { class: "cv-desc" };
-const _hoisted_36 = {
+const _hoisted_40 = { class: "cv-desc" };
+const _hoisted_41 = {
   key: 1,
-  class: "d-flex flex-wrap align-center justify-space-between ga-2"
+  class: "d-flex flex-column ga-2"
 };
-const _hoisted_37 = { class: "cv-desc cv-num" };
+const _hoisted_42 = { class: "d-flex flex-wrap align-center justify-space-between ga-2" };
+const _hoisted_43 = { class: "cv-desc cv-num" };
+const _hoisted_44 = { class: "d-flex flex-wrap align-center ga-1 flex-shrink-0" };
+const _hoisted_45 = {
+  class: "cv-subbox cv-kept-list",
+  role: "list"
+};
+const _hoisted_46 = { class: "cv-setting-row__copy" };
+const _hoisted_47 = { class: "cv-release-row__head" };
+const _hoisted_48 = { class: "cv-item-title cv-break-word" };
+const _hoisted_49 = {
+  key: 0,
+  class: "cv-meta cv-num cv-no-shrink"
+};
+const _hoisted_50 = { class: "d-flex align-center ga-2 flex-shrink-0" };
+const _hoisted_51 = {
+  key: 0,
+  class: "cv-meta cv-num cv-no-shrink"
+};
 const {computed: computed$1,onBeforeUnmount,ref: ref$1,watch: watch$1} = await importShared('vue');
+const PREVIEW_PAGE_LIMIT = 500;
 const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
   __name: "ReleaseLocalSection",
   props: {
@@ -1343,6 +1421,7 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
     confirmedMinDays: {},
     confirmedIncludeUnseeded: { type: Boolean },
     keptLocalCount: {},
+    keptItems: { default: () => [] },
     runtimeActionsEnabled: { type: Boolean },
     runtimeActionBlockedReason: {},
     needsSaveBeforeConfirm: { type: Boolean },
@@ -1351,8 +1430,8 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
     confirmDialog: {},
     saveBeforeConfirm: {}
   },
-  emits: ["update:minDays", "update:includeUnseeded", "update:pending-keep-count", "confirmed", "kept-restored"],
-  setup(__props, { expose: __expose, emit: __emit }) {
+  emits: ["update:minDays", "update:includeUnseeded", "confirmed", "kept-changed"],
+  setup(__props, { emit: __emit }) {
     const props = __props;
     const emit = __emit;
     const preview = ref$1(createEmptyPreviewSnapshot());
@@ -1360,7 +1439,10 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
     const loadingMore = ref$1(false);
     const confirming = ref$1(false);
     const restoringKept = ref$1(false);
-    const keepLocalUnitKeys = ref$1([]);
+    const keepingGroupIds = ref$1([]);
+    const restoringItemKey = ref$1(null);
+    const searchQuery = ref$1("");
+    const keptListExpanded = ref$1(false);
     const manualChecklistOpen = ref$1(false);
     const minDaysInput = ref$1(String(props.minDays));
     let pollTimer;
@@ -1398,9 +1480,7 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
       })
     );
     const currentProtectedTagsSig = computed$1(() => protectedTagsSignature(props.protectedTags));
-    const checklistVisible = computed$1(
-      () => props.enabled && (requiresConfirm.value || manualChecklistOpen.value || keepLocalUnitKeys.value.length > 0)
-    );
+    const checklistVisible = computed$1(() => props.enabled && (requiresConfirm.value || manualChecklistOpen.value));
     const minDaysChanged = computed$1(
       () => preview.value.phase === "ready" && preview.value.minSeedingDays !== null && preview.value.minSeedingDays !== normalizeSeedDays(props.minDays)
     );
@@ -1417,9 +1497,21 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
       if (protectedTagsChanged.value) changed.push("保护标签");
       return changed.length > 0 ? `${changed.join("、")}已改动，请先刷新清单核对后再确认。` : null;
     });
-    const selection = computed$1(() => buildReleasePreviewSelection(preview.value, keepLocalUnitKeys.value));
+    const selection = computed$1(() => buildReleasePreviewSelection(preview.value, []));
+    const filteredRows = computed$1(() => filterReleaseRows(selection.value.rows, searchQuery.value ?? ""));
+    const isSearching = computed$1(() => (searchQuery.value ?? "").trim().length > 0);
     const previewMinDays = computed$1(() => preview.value.minSeedingDays ?? normalizeSeedDays(props.minDays));
     const totalSpaceLabel = computed$1(() => formatBytes(selection.value.effectiveReadyBytes) || "0 B");
+    const displayKeptCount = computed$1(() => Math.max(props.keptLocalCount, props.keptItems.length));
+    const actionDisabledHint = computed$1(
+      () => props.runtimeActionsEnabled ? null : props.runtimeActionBlockedReason || "保存启用插件后可操作"
+    );
+    const confirmBlockedHint = computed$1(() => {
+      if (!props.runtimeActionsEnabled) return props.runtimeActionBlockedReason || "保存启用插件后可操作";
+      if (loadingInitial.value || preview.value.phase === "building") return "正在生成释放清单，请稍候";
+      if (preview.value.phase !== "ready") return "读取释放清单失败，请先重试后再确认";
+      return "";
+    });
     const progressPct = computed$1(
       () => preview.value.phase === "building" && preview.value.total > 0 ? Math.min(100, Math.round(preview.value.scanned / preview.value.total * 100)) : void 0
     );
@@ -1436,6 +1528,12 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
       }
       return item.torrent_names.length === 0 ? "无关联种子 · 仅移除媒体库本地版本" : "";
     };
+    const keptItemKey = (item) => `${item.title}:${item.unit_keys.join(",")}`;
+    function mergeKeptItem(existing, incoming) {
+      const incomingSet = new Set(incoming.unit_keys);
+      const filtered = existing.filter((entry) => !entry.unit_keys.some((key) => incomingSet.has(key)));
+      return [incoming, ...filtered];
+    }
     async function fetchPreview(options) {
       stopPolling();
       loadSeq += 1;
@@ -1452,7 +1550,7 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
           protected_tags: reqTagsSig,
           include_unseeded: reqIncludeUnseeded,
           cursor: options?.cursor,
-          limit: 100
+          limit: PREVIEW_PAGE_LIMIT
         });
         if (seq !== loadSeq) return;
         if (!res.ok || !res.data) {
@@ -1515,30 +1613,32 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
         }
       }
     );
-    watch$1(
-      () => keepLocalUnitKeys.value.length,
-      (count) => emit("update:pending-keep-count", count),
-      { immediate: true }
-    );
-    function excludeItem(item) {
-      keepLocalUnitKeys.value = [.../* @__PURE__ */ new Set([...keepLocalUnitKeys.value, ...item.unit_keys])];
-    }
-    function clearPendingKeep() {
-      keepLocalUnitKeys.value = [];
-    }
-    async function handleCloseChecklist() {
-      if (keepLocalUnitKeys.value.length > 0) {
-        const discard = await props.confirmDialog({
-          type: "warn",
-          title: "放弃未确认的保留选择",
-          content: "刚才选择的保留本地项尚未确认，直接收起不会生效。",
-          confirmText: "放弃并收起",
-          cancelText: "继续核对"
-        });
-        if (!discard) return;
-        keepLocalUnitKeys.value = [];
+    async function handleKeepItem(item) {
+      if (!props.runtimeActionsEnabled || keepingGroupIds.value.includes(item.group_id)) return;
+      keepingGroupIds.value = [...keepingGroupIds.value, item.group_id];
+      const payloadItem = {
+        title: item.title,
+        year: item.year,
+        media_type: item.media_type,
+        item_count: item.item_count,
+        estimated_freed_bytes: item.estimated_freed_bytes,
+        unit_keys: [...item.unit_keys]
+      };
+      try {
+        const res = await props.api.keepReleaseLocal({ items: [payloadItem] });
+        if (!res.ok) {
+          props.toast?.error?.(res.message);
+          return;
+        }
+        preview.value = removeGroupsFromPreview(preview.value, item.unit_keys);
+        const nextItems = Array.isArray(res.data?.kept_items) ? res.data.kept_items : mergeKeptItem(props.keptItems, payloadItem);
+        const nextCount = res.data && typeof res.data.kept_local_count === "number" ? Math.max(0, res.data.kept_local_count) : Math.max(props.keptLocalCount + 1, nextItems.length);
+        emit("kept-changed", { count: nextCount, items: nextItems });
+        props.toast?.success?.(res.message || `已将「${item.title}」设为保留本地`);
+        notifyCirvelStatusChanged();
+      } finally {
+        keepingGroupIds.value = keepingGroupIds.value.filter((id) => id !== item.group_id);
       }
-      manualChecklistOpen.value = false;
     }
     async function handleConfirm() {
       if (!props.runtimeActionsEnabled || confirming.value) return;
@@ -1567,7 +1667,7 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
             previewIncludeUnseeded: preview.value.includeUnseeded,
             protectedTagsSig: currentProtectedTagsSig.value,
             previewProtectedTagsSig: preview.value.protectedTagsSig,
-            keepLocalUnitKeys: keepLocalUnitKeys.value,
+            keepLocalUnitKeys: [],
             needsSave: props.needsSaveBeforeConfirm
           },
           { saveBeforeConfirm: props.saveBeforeConfirm, confirmRelease: (req) => props.api.confirmReleaseLocal(req) }
@@ -1580,7 +1680,6 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
           return;
         }
         manualChecklistOpen.value = false;
-        keepLocalUnitKeys.value = [];
         props.toast?.success?.(outcome.message);
         emit("confirmed", outcome.status ?? null);
         notifyCirvelStatusChanged();
@@ -1588,12 +1687,35 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
         confirming.value = false;
       }
     }
-    async function handleRestoreKept() {
+    async function handleRestoreKeptItem(item) {
+      if (!props.runtimeActionsEnabled || restoringKept.value || restoringItemKey.value !== null) return;
+      const key = keptItemKey(item);
+      restoringItemKey.value = key;
+      try {
+        const res = await props.api.restoreKeptReleaseLocal(item.unit_keys);
+        if (!res.ok) {
+          props.toast?.error?.(res.message);
+          return;
+        }
+        const removedSet = new Set(item.unit_keys);
+        const fallbackItems = props.keptItems.filter((entry) => !entry.unit_keys.some((k) => removedSet.has(k)));
+        const nextItems = Array.isArray(res.data?.kept_items) ? res.data.kept_items : fallbackItems;
+        const nextCount = res.data && typeof res.data.kept_local_count === "number" ? Math.max(0, res.data.kept_local_count) : nextItems.length;
+        if (nextItems.length === 0) keptListExpanded.value = false;
+        emit("kept-changed", { count: nextCount, items: nextItems });
+        props.toast?.success?.(res.message || `已取消保留「${item.title}」`);
+        if (checklistVisible.value) void fetchPreview();
+        notifyCirvelStatusChanged();
+      } finally {
+        restoringItemKey.value = null;
+      }
+    }
+    async function handleRestoreAllKept() {
       if (!props.runtimeActionsEnabled || restoringKept.value) return;
       const accepted = await props.confirmDialog({
         type: "warn",
         title: "重新允许自动释放",
-        content: `确定后，这 ${props.keptLocalCount} 项已保留本地的条目会重新进入自动释放候选，满足条件后自动删除本地文件且无法恢复。`,
+        content: `确定后，这 ${displayKeptCount.value} 项已保留本地的条目会重新进入自动释放候选，满足条件后自动删除本地文件且无法恢复。`,
         confirmText: "重新允许释放",
         cancelText: "取消"
       });
@@ -1605,8 +1727,11 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
           props.toast?.error?.(res.message);
           return;
         }
-        keepLocalUnitKeys.value = [];
-        emit("kept-restored", Math.max(0, res.data?.kept_local_count ?? 0));
+        keptListExpanded.value = false;
+        emit("kept-changed", {
+          count: Math.max(0, res.data?.kept_local_count ?? 0),
+          items: Array.isArray(res.data?.kept_items) ? res.data.kept_items : []
+        });
         props.toast?.success?.(res.message || "已重新允许这些条目进入自动释放");
         if (checklistVisible.value) void fetchPreview();
         notifyCirvelStatusChanged();
@@ -1614,7 +1739,6 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
         restoringKept.value = false;
       }
     }
-    __expose({ clearPendingKeep });
     return (_ctx, _cache) => {
       const _component_VBtn = _resolveComponent$1("VBtn");
       const _component_VTextField = _resolveComponent$1("VTextField");
@@ -1623,18 +1747,17 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
       const _component_VIcon = _resolveComponent$1("VIcon");
       const _component_VSkeletonLoader = _resolveComponent$1("VSkeletonLoader");
       const _component_VProgressLinear = _resolveComponent$1("VProgressLinear");
-      const _component_VVirtualScroll = _resolveComponent$1("VVirtualScroll");
       const _component_VExpandTransition = _resolveComponent$1("VExpandTransition");
       return _openBlock$1(), _createBlock(_component_VExpandTransition, null, {
         default: _withCtx$1(() => [
           _withDirectives$1(_createElementVNode$1("div", _hoisted_1$1, [
             _createElementVNode$1("div", _hoisted_2$1, [
               _createElementVNode$1("div", _hoisted_3$1, [
-                _cache[8] || (_cache[8] = _createElementVNode$1("label", {
+                _cache[11] || (_cache[11] = _createElementVNode$1("label", {
                   for: "cv-min-seed-days",
                   class: "cv-sub-title cv-setting-label"
                 }, "最少做种天数", -1)),
-                _cache[9] || (_cache[9] = _createElementVNode$1("div", { class: "cv-desc mt-1" }, " 关联做种任务满这个天数后才释放，无完成时间按整理时间算，0 表示不等。做种已满天数的影片后续补上 STRM，核验通过会直接释放。 ", -1)),
+                _cache[12] || (_cache[12] = _createElementVNode$1("div", { class: "cv-desc mt-1" }, "做种满这个天数且网盘版本可用后自动释放本地副本，0 表示不等。", -1)),
                 minDaysChanged.value ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_4$1, [
                   _createVNode$1(_component_VBtn, {
                     color: "primary",
@@ -1643,7 +1766,7 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
                     loading: loadingInitial.value || preview.value.phase === "building",
                     onClick: _cache[0] || (_cache[0] = ($event) => fetchPreview())
                   }, {
-                    default: _withCtx$1(() => [..._cache[7] || (_cache[7] = [
+                    default: _withCtx$1(() => [..._cache[10] || (_cache[10] = [
                       _createTextVNode$1(" 按新天数刷新清单 ", -1)
                     ])]),
                     _: 1
@@ -1667,12 +1790,12 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
               }, null, 8, ["model-value"])
             ]),
             _createElementVNode$1("div", _hoisted_5$1, [
-              _cache[10] || (_cache[10] = _createElementVNode$1("div", { class: "cv-setting-row__copy" }, [
+              _cache[13] || (_cache[13] = _createElementVNode$1("div", { class: "cv-setting-row__copy" }, [
                 _createElementVNode$1("label", {
                   for: "cv-release-include-unseeded",
                   class: "cv-sub-title cv-setting-label"
                 }, " 同时释放没有做种任务的本地文件 "),
-                _createElementVNode$1("div", { class: "cv-desc mt-1" }, " 没有做种任务或无法确认关联种子的本地版本也会释放，但只移除 Plex 媒体库本地版本，不动下载源和种子。 ")
+                _createElementVNode$1("div", { class: "cv-desc mt-1" }, "无关联做种任务时只移除 Plex 媒体库本地版本，不动下载源和种子。")
               ], -1)),
               _createVNode$1(_component_VSwitch, {
                 id: "cv-release-include-unseeded",
@@ -1686,29 +1809,42 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
               _createElementVNode$1("div", _hoisted_7$1, [
                 _createElementVNode$1("div", _hoisted_8$1, [
                   _createElementVNode$1("div", _hoisted_9$1, _toDisplayString$1(requiresConfirm.value ? "待确认释放清单" : "待释放清单"), 1),
-                  _createElementVNode$1("div", _hoisted_10$1, _toDisplayString$1(requiresConfirm.value ? "请先核对候选影片。不想释放的点「保留本地」。本地和 STRM 分放在两个库时，MoviePilot 需同步这两个库。释放后只保留 STRM 库的海报。" : "核验通过后才会自动释放。不想释放的点「保留本地」。"), 1)
+                  _createElementVNode$1("div", _hoisted_10$1, _toDisplayString$1(requiresConfirm.value ? "不想释放的影片点「保留本地」即刻记住，核对无误后再确认开启自动释放。" : "核验通过后才会自动释放，不想释放的影片点「保留本地」即刻记住。"), 1)
                 ]),
-                preview.value.phase === "ready" ? (_openBlock$1(), _createBlock(_component_VChip, {
-                  key: 0,
-                  color: "primary",
-                  size: "small",
-                  variant: "tonal",
-                  class: "cv-num cv-no-shrink"
-                }, {
-                  default: _withCtx$1(() => [
-                    _createTextVNode$1(_toDisplayString$1(selection.value.effectiveReadyCount) + " 部 · 预计腾出 " + _toDisplayString$1(totalSpaceLabel.value), 1)
-                  ]),
-                  _: 1
-                })) : _createCommentVNode$1("", true)
+                preview.value.phase === "ready" ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_11$1, [
+                  _createVNode$1(_component_VChip, {
+                    color: "primary",
+                    size: "small",
+                    variant: "tonal",
+                    class: "cv-num cv-no-shrink"
+                  }, {
+                    default: _withCtx$1(() => [
+                      _createTextVNode$1(" 将释放 " + _toDisplayString$1(selection.value.effectiveReadyCount) + " 部 · 预计腾出 " + _toDisplayString$1(totalSpaceLabel.value), 1)
+                    ]),
+                    _: 1
+                  }),
+                  displayKeptCount.value > 0 ? (_openBlock$1(), _createBlock(_component_VChip, {
+                    key: 0,
+                    color: "default",
+                    size: "small",
+                    variant: "tonal",
+                    class: "cv-num cv-no-shrink"
+                  }, {
+                    default: _withCtx$1(() => [
+                      _createTextVNode$1(" 已保留 " + _toDisplayString$1(displayKeptCount.value) + " 项 ", 1)
+                    ]),
+                    _: 1
+                  })) : _createCommentVNode$1("", true)
+                ])) : _createCommentVNode$1("", true)
               ]),
-              protectedTagsChanged.value || includeUnseededChanged.value ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_11$1, [
+              protectedTagsChanged.value || includeUnseededChanged.value ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_12$1, [
                 _createVNode$1(_component_VIcon, {
                   icon: "mdi-alert-circle-outline",
                   color: "warning",
                   size: "16",
                   class: "cv-no-shrink"
                 }),
-                _createElementVNode$1("span", _hoisted_12$1, _toDisplayString$1(staleNoticeText.value), 1),
+                _createElementVNode$1("span", _hoisted_13$1, _toDisplayString$1(staleNoticeText.value), 1),
                 _createVNode$1(_component_VBtn, {
                   color: "primary",
                   size: "small",
@@ -1716,18 +1852,18 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
                   loading: loadingInitial.value || preview.value.phase === "building",
                   onClick: _cache[2] || (_cache[2] = ($event) => fetchPreview())
                 }, {
-                  default: _withCtx$1(() => [..._cache[11] || (_cache[11] = [
+                  default: _withCtx$1(() => [..._cache[14] || (_cache[14] = [
                     _createTextVNode$1(" 刷新释放清单 ", -1)
                   ])]),
                   _: 1
                 }, 8, ["loading"])
               ])) : _createCommentVNode$1("", true),
-              _createElementVNode$1("div", _hoisted_13$1, [
+              _createElementVNode$1("div", _hoisted_14$1, [
                 loadingInitial.value ? (_openBlock$1(), _createBlock(_component_VSkeletonLoader, {
                   key: 0,
                   type: "list-item-two-line@3"
-                })) : preview.value.phase === "building" ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_14$1, [
-                  _createElementVNode$1("div", _hoisted_15$1, _toDisplayString$1(preview.value.total > 0 ? `正在生成只读释放清单，已核对 ${preview.value.scanned} / ${preview.value.total}` : "正在核对媒体库本地与 STRM 副本，生成只读释放清单…"), 1),
+                })) : preview.value.phase === "building" ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_15$1, [
+                  _createElementVNode$1("div", _hoisted_16$1, _toDisplayString$1(preview.value.total > 0 ? `正在生成只读释放清单，已核对 ${preview.value.scanned} / ${preview.value.total}` : "正在核对媒体库本地与 STRM 副本，生成只读释放清单…"), 1),
                   _createVNode$1(_component_VProgressLinear, {
                     color: "primary",
                     indeterminate: progressPct.value === void 0,
@@ -1735,41 +1871,52 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
                     rounded: "",
                     height: "6"
                   }, null, 8, ["indeterminate", "model-value"])
-                ])) : preview.value.phase === "error" ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_16$1, [
+                ])) : preview.value.phase === "error" ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_17$1, [
                   _createVNode$1(_component_VIcon, {
                     icon: preview.value.isAdminRequired ? "mdi-shield-key-outline" : "mdi-alert-circle-outline",
                     color: "error",
                     size: "18",
                     class: "cv-no-shrink"
                   }, null, 8, ["icon"]),
-                  _createElementVNode$1("span", _hoisted_17$1, _toDisplayString$1(_unref$1(ensureSentencePeriod)(preview.value.errorMessage || "读取释放清单失败")), 1),
+                  _createElementVNode$1("span", _hoisted_18, _toDisplayString$1(_unref$1(ensureSentencePeriod)(preview.value.errorMessage || "读取释放清单失败")), 1),
                   _createVNode$1(_component_VBtn, {
                     color: "default",
                     size: "small",
                     variant: "outlined",
                     onClick: _cache[3] || (_cache[3] = ($event) => fetchPreview())
                   }, {
-                    default: _withCtx$1(() => [..._cache[12] || (_cache[12] = [
+                    default: _withCtx$1(() => [..._cache[15] || (_cache[15] = [
                       _createTextVNode$1("重试", -1)
                     ])]),
                     _: 1
                   })
                 ])) : (_openBlock$1(), _createElementBlock$1(_Fragment$1, { key: 3 }, [
-                  selection.value.rows.length > 0 ? (_openBlock$1(), _createBlock(_component_VVirtualScroll, {
-                    key: 0,
-                    items: selection.value.rows,
-                    "item-height": 58,
-                    "max-height": "380",
-                    class: "cv-release-list"
-                  }, {
-                    default: _withCtx$1(({ item, index }) => [
-                      _createElementVNode$1("div", {
+                  selection.value.rows.length > 0 ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_19, [
+                    _createVNode$1(_component_VTextField, {
+                      "model-value": searchQuery.value,
+                      "aria-label": "搜索候选影片",
+                      clearable: "",
+                      color: "primary",
+                      density: "compact",
+                      "hide-details": "",
+                      placeholder: "搜索片名、年份或种子名",
+                      "prepend-inner-icon": "mdi-magnify",
+                      variant: "outlined",
+                      "onUpdate:modelValue": _cache[4] || (_cache[4] = ($event) => searchQuery.value = $event ?? "")
+                    }, null, 8, ["model-value"]),
+                    isSearching.value ? (_openBlock$1(), _createElementBlock$1("span", _hoisted_20, " 找到 " + _toDisplayString$1(filteredRows.value.length) + " / " + _toDisplayString$1(selection.value.rows.length) + " 部 ", 1)) : _createCommentVNode$1("", true)
+                  ])) : _createCommentVNode$1("", true),
+                  filteredRows.value.length > 0 ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_21, [
+                    (_openBlock$1(true), _createElementBlock$1(_Fragment$1, null, _renderList$1(filteredRows.value, (item, index) => {
+                      return _openBlock$1(), _createElementBlock$1("div", {
+                        key: item.group.group_id,
+                        role: "listitem",
                         class: _normalizeClass$1(["cv-release-row", { "cv-release-row--bordered": index > 0 }])
                       }, [
-                        _createElementVNode$1("div", _hoisted_18, [
-                          _createElementVNode$1("div", _hoisted_19, [
-                            _createElementVNode$1("span", _hoisted_20, _toDisplayString$1(item.group.title), 1),
-                            formatSubtitle(item.group) ? (_openBlock$1(), _createElementBlock$1("span", _hoisted_21, _toDisplayString$1(formatSubtitle(item.group)), 1)) : _createCommentVNode$1("", true),
+                        _createElementVNode$1("div", _hoisted_22, [
+                          _createElementVNode$1("div", _hoisted_23, [
+                            _createElementVNode$1("span", _hoisted_24, _toDisplayString$1(item.group.title), 1),
+                            formatSubtitle(item.group) ? (_openBlock$1(), _createElementBlock$1("span", _hoisted_25, _toDisplayString$1(formatSubtitle(item.group)), 1)) : _createCommentVNode$1("", true),
                             item.seeding ? (_openBlock$1(), _createBlock(_component_VChip, {
                               key: 1,
                               color: "info",
@@ -1777,15 +1924,15 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
                               variant: "tonal",
                               class: "cv-no-shrink"
                             }, {
-                              default: _withCtx$1(() => [..._cache[13] || (_cache[13] = [
+                              default: _withCtx$1(() => [..._cache[16] || (_cache[16] = [
                                 _createTextVNode$1(" 仍在做种 ", -1)
                               ])]),
                               _: 1
                             })) : _createCommentVNode$1("", true)
                           ]),
-                          formatDaysMeta(item.group, item.seeding) ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_22, _toDisplayString$1(formatDaysMeta(item.group, item.seeding)), 1)) : _createCommentVNode$1("", true)
+                          formatDaysMeta(item.group, item.seeding) ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_26, _toDisplayString$1(formatDaysMeta(item.group, item.seeding)), 1)) : _createCommentVNode$1("", true)
                         ]),
-                        _createElementVNode$1("div", _hoisted_23, [
+                        _createElementVNode$1("div", _hoisted_27, [
                           _createElementVNode$1("span", {
                             class: _normalizeClass$1([item.seeding ? "cv-meta" : "cv-item-title", "cv-num cv-no-shrink"])
                           }, _toDisplayString$1(_unref$1(formatBytes)(item.group.estimated_freed_bytes)), 3),
@@ -1793,61 +1940,64 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
                             color: "default",
                             size: "small",
                             variant: "text",
-                            onClick: ($event) => excludeItem(item.group)
+                            disabled: !__props.runtimeActionsEnabled,
+                            loading: keepingGroupIds.value.includes(item.group.group_id),
+                            title: actionDisabledHint.value || void 0,
+                            onClick: ($event) => handleKeepItem(item.group)
                           }, {
-                            default: _withCtx$1(() => [..._cache[14] || (_cache[14] = [
-                              _createTextVNode$1("保留本地", -1)
+                            default: _withCtx$1(() => [..._cache[17] || (_cache[17] = [
+                              _createTextVNode$1(" 保留本地 ", -1)
                             ])]),
                             _: 1
-                          }, 8, ["onClick"])
+                          }, 8, ["disabled", "loading", "title", "onClick"])
                         ])
-                      ], 2)
-                    ]),
-                    _: 1
-                  }, 8, ["items"])) : (_openBlock$1(), _createElementBlock$1("div", _hoisted_24, _toDisplayString$1(preview.value.nextCursor ? "当前已加载条目均已设为保留本地，可继续加载其余候选。" : selection.value.excludedCount > 0 ? "当前清单里的条目已全部设为保留本地，确认后会保存这些保留项。" : __props.includeUnseeded ? "当前没有立即释放的影片，确认后会在后续影片满足条件时自动释放，无关联种子时只移除媒体库本地版本。" : `当前没有立即释放的影片，确认后会在后续影片做种满 ${__props.minDays} 天且核验通过时自动释放。`), 1)),
-                  preview.value.nextCursor ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_25, [
+                      ], 2);
+                    }), 128))
+                  ])) : isSearching.value ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_28, [
+                    _cache[19] || (_cache[19] = _createElementVNode$1("span", { class: "cv-desc" }, "没有匹配的候选影片", -1)),
+                    _createVNode$1(_component_VBtn, {
+                      color: "default",
+                      size: "small",
+                      variant: "text",
+                      onClick: _cache[5] || (_cache[5] = ($event) => searchQuery.value = "")
+                    }, {
+                      default: _withCtx$1(() => [..._cache[18] || (_cache[18] = [
+                        _createTextVNode$1("清空搜索", -1)
+                      ])]),
+                      _: 1
+                    })
+                  ])) : (_openBlock$1(), _createElementBlock$1("div", _hoisted_29, _toDisplayString$1(preview.value.nextCursor ? "当前已加载条目均已设为保留本地，可继续加载其余候选。" : __props.includeUnseeded ? "当前没有立即释放的影片，确认后会在后续影片满足条件时自动释放，无关联种子时只移除媒体库本地版本。" : `当前没有立即释放的影片，确认后会在后续影片做种满 ${__props.minDays} 天且核验通过时自动释放。`), 1)),
+                  preview.value.nextCursor ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_30, [
                     _createVNode$1(_component_VBtn, {
                       color: "default",
                       size: "small",
                       variant: "tonal",
                       loading: loadingMore.value,
-                      onClick: _cache[4] || (_cache[4] = ($event) => fetchPreview({ cursor: preview.value.nextCursor }))
+                      onClick: _cache[6] || (_cache[6] = ($event) => fetchPreview({ cursor: preview.value.nextCursor }))
                     }, {
                       default: _withCtx$1(() => [
-                        _createTextVNode$1(" 加载更多（共 " + _toDisplayString$1(preview.value.totalGroups) + " 部） ", 1)
+                        _createTextVNode$1(_toDisplayString$1(preview.value.groups.length > 0 ? `加载更多（已显示 ${preview.value.groups.length} / 共 ${preview.value.totalGroups} 部）` : `加载更多（还有 ${preview.value.totalGroups} 部未显示）`), 1)
                       ]),
                       _: 1
                     }, 8, ["loading"])
                   ])) : _createCommentVNode$1("", true)
                 ], 64))
               ]),
-              selection.value.activeSeedingCount > 0 ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_26, " 其中 " + _toDisplayString$1(selection.value.activeSeedingCount) + " 项仍在做种期内，暂不计入上方数量与容量，满 " + _toDisplayString$1(previewMinDays.value) + " 天且核验通过后自动释放。 ", 1)) : _createCommentVNode$1("", true),
-              preview.value.skippedNotes.length > 0 ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_27, _toDisplayString$1(_unref$1(ensureSentencePeriod)(preview.value.skippedNotes.join(" · "))), 1)) : _createCommentVNode$1("", true),
-              _createElementVNode$1("div", _hoisted_28, [
-                _createElementVNode$1("div", _hoisted_29, [
-                  __props.runtimeActionBlockedReason ? (_openBlock$1(), _createElementBlock$1("span", _hoisted_30, _toDisplayString$1(__props.runtimeActionBlockedReason), 1)) : (_openBlock$1(), _createElementBlock$1("span", _hoisted_31, _toDisplayString$1(requiresConfirm.value ? "未确认前不会自动删除本地文件" : keepLocalUnitKeys.value.length > 0 ? "保留本地项需点击「确认更新清单」后才生效" : "已开启自动释放"), 1)),
-                  selection.value.excludedCount > 0 ? (_openBlock$1(), _createBlock(_component_VBtn, {
-                    key: 2,
-                    color: "default",
-                    size: "small",
-                    variant: "text",
-                    onClick: _cache[5] || (_cache[5] = ($event) => keepLocalUnitKeys.value = [])
-                  }, {
-                    default: _withCtx$1(() => [
-                      _createTextVNode$1("恢复已保留本地的 " + _toDisplayString$1(selection.value.excludedCount) + " 项", 1)
-                    ]),
-                    _: 1
-                  })) : _createCommentVNode$1("", true)
+              selection.value.activeSeedingCount > 0 ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_31, " 其中 " + _toDisplayString$1(selection.value.activeSeedingCount) + " 项仍在做种期内，暂不计入上方数量与容量，满 " + _toDisplayString$1(previewMinDays.value) + " 天且核验通过后自动释放。 ", 1)) : _createCommentVNode$1("", true),
+              preview.value.skippedNotes.length > 0 ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_32, _toDisplayString$1(_unref$1(ensureSentencePeriod)(preview.value.skippedNotes.join(" · "))), 1)) : _createCommentVNode$1("", true),
+              _createElementVNode$1("div", _hoisted_33, [
+                _createElementVNode$1("div", _hoisted_34, [
+                  confirmBlockedHint.value ? (_openBlock$1(), _createElementBlock$1("span", _hoisted_35, _toDisplayString$1(confirmBlockedHint.value), 1)) : (_openBlock$1(), _createElementBlock$1("span", _hoisted_36, _toDisplayString$1(requiresConfirm.value ? "未确认前不会自动删除本地文件" : "已开启自动释放"), 1))
                 ]),
-                _createElementVNode$1("div", _hoisted_32, [
+                _createElementVNode$1("div", _hoisted_37, [
                   !requiresConfirm.value ? (_openBlock$1(), _createBlock(_component_VBtn, {
                     key: 0,
                     color: "default",
                     size: "small",
                     variant: "text",
-                    onClick: handleCloseChecklist
+                    onClick: _cache[7] || (_cache[7] = ($event) => manualChecklistOpen.value = false)
                   }, {
-                    default: _withCtx$1(() => [..._cache[15] || (_cache[15] = [
+                    default: _withCtx$1(() => [..._cache[20] || (_cache[20] = [
                       _createTextVNode$1("收起", -1)
                     ])]),
                     _: 1
@@ -1856,53 +2006,116 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
                     color: "primary",
                     size: "small",
                     variant: "flat",
+                    class: "cv-confirm-release-btn",
                     loading: confirming.value,
                     disabled: !__props.runtimeActionsEnabled || loadingInitial.value || preview.value.phase !== "ready",
+                    title: confirmBlockedHint.value || void 0,
                     onClick: handleConfirm
                   }, {
                     default: _withCtx$1(() => [
                       _createTextVNode$1(_toDisplayString$1(requiresConfirm.value ? "确认释放清单" : "确认更新清单"), 1)
                     ]),
                     _: 1
-                  }, 8, ["loading", "disabled"])
+                  }, 8, ["loading", "disabled", "title"])
                 ])
               ])
             ])) : _createCommentVNode$1("", true),
-            !checklistVisible.value && __props.confirmed || __props.keptLocalCount > 0 ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_33, [
-              !checklistVisible.value && __props.confirmed ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_34, [
-                _createElementVNode$1("span", _hoisted_35, _toDisplayString$1(__props.includeUnseeded ? "已开启自动释放（含无做种任务，无关联时只移除媒体库本地版本）。" : "已开启自动释放，满足条件的本地版本会通过 Plex 自动移除。"), 1),
+            !checklistVisible.value && __props.confirmed || displayKeptCount.value > 0 ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_38, [
+              !checklistVisible.value && __props.confirmed ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_39, [
+                _createElementVNode$1("span", _hoisted_40, _toDisplayString$1(__props.includeUnseeded ? "已开启自动释放（含无做种任务，无关联时只移除媒体库本地版本）。" : "已开启自动释放，满足条件的本地版本会通过 Plex 自动移除。"), 1),
                 _createVNode$1(_component_VBtn, {
                   color: "default",
                   size: "x-small",
                   variant: "outlined",
                   class: "cv-no-shrink",
-                  onClick: _cache[6] || (_cache[6] = () => {
+                  onClick: _cache[8] || (_cache[8] = () => {
                     manualChecklistOpen.value = true;
                     void fetchPreview();
                   })
                 }, {
-                  default: _withCtx$1(() => [..._cache[16] || (_cache[16] = [
+                  default: _withCtx$1(() => [..._cache[21] || (_cache[21] = [
                     _createTextVNode$1("重新核对", -1)
                   ])]),
                   _: 1
                 })
               ])) : _createCommentVNode$1("", true),
-              __props.keptLocalCount > 0 ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_36, [
-                _createElementVNode$1("span", _hoisted_37, "已保留本地 " + _toDisplayString$1(__props.keptLocalCount) + " 项，不会自动释放。", 1),
-                _createVNode$1(_component_VBtn, {
-                  color: "default",
-                  size: "x-small",
-                  variant: "outlined",
-                  class: "cv-no-shrink",
-                  disabled: !__props.runtimeActionsEnabled,
-                  loading: restoringKept.value,
-                  onClick: handleRestoreKept
-                }, {
-                  default: _withCtx$1(() => [..._cache[17] || (_cache[17] = [
-                    _createTextVNode$1("重新允许释放", -1)
-                  ])]),
+              displayKeptCount.value > 0 ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_41, [
+                _createElementVNode$1("div", _hoisted_42, [
+                  _createElementVNode$1("span", _hoisted_43, "已保留本地 " + _toDisplayString$1(displayKeptCount.value) + " 项，不会自动释放。", 1),
+                  _createElementVNode$1("div", _hoisted_44, [
+                    __props.keptItems.length > 0 ? (_openBlock$1(), _createBlock(_component_VBtn, {
+                      key: 0,
+                      color: "default",
+                      size: "x-small",
+                      variant: "text",
+                      "aria-expanded": keptListExpanded.value,
+                      onClick: _cache[9] || (_cache[9] = ($event) => keptListExpanded.value = !keptListExpanded.value)
+                    }, {
+                      default: _withCtx$1(() => [
+                        _createTextVNode$1(_toDisplayString$1(keptListExpanded.value ? "收起" : "展开查看") + " ", 1),
+                        _createVNode$1(_component_VIcon, {
+                          icon: keptListExpanded.value ? "mdi-chevron-up" : "mdi-chevron-down",
+                          size: "15",
+                          end: ""
+                        }, null, 8, ["icon"])
+                      ]),
+                      _: 1
+                    }, 8, ["aria-expanded"])) : _createCommentVNode$1("", true),
+                    _createVNode$1(_component_VBtn, {
+                      color: "default",
+                      size: "x-small",
+                      variant: "outlined",
+                      class: "cv-no-shrink",
+                      disabled: !__props.runtimeActionsEnabled,
+                      loading: restoringKept.value,
+                      onClick: handleRestoreAllKept
+                    }, {
+                      default: _withCtx$1(() => [..._cache[22] || (_cache[22] = [
+                        _createTextVNode$1(" 全部重新允许释放 ", -1)
+                      ])]),
+                      _: 1
+                    }, 8, ["disabled", "loading"])
+                  ])
+                ]),
+                _createVNode$1(_component_VExpandTransition, null, {
+                  default: _withCtx$1(() => [
+                    _withDirectives$1(_createElementVNode$1("div", _hoisted_45, [
+                      (_openBlock$1(true), _createElementBlock$1(_Fragment$1, null, _renderList$1(__props.keptItems, (item, idx) => {
+                        return _openBlock$1(), _createElementBlock$1("div", {
+                          key: keptItemKey(item),
+                          role: "listitem",
+                          class: _normalizeClass$1(["cv-kept-row", { "cv-kept-row--bordered": idx > 0 }])
+                        }, [
+                          _createElementVNode$1("div", _hoisted_46, [
+                            _createElementVNode$1("div", _hoisted_47, [
+                              _createElementVNode$1("span", _hoisted_48, _toDisplayString$1(item.title), 1),
+                              formatSubtitle(item) ? (_openBlock$1(), _createElementBlock$1("span", _hoisted_49, _toDisplayString$1(formatSubtitle(item)), 1)) : _createCommentVNode$1("", true)
+                            ])
+                          ]),
+                          _createElementVNode$1("div", _hoisted_50, [
+                            item.estimated_freed_bytes && item.estimated_freed_bytes > 0 ? (_openBlock$1(), _createElementBlock$1("span", _hoisted_51, _toDisplayString$1(_unref$1(formatBytes)(item.estimated_freed_bytes)), 1)) : _createCommentVNode$1("", true),
+                            _createVNode$1(_component_VBtn, {
+                              color: "default",
+                              size: "small",
+                              variant: "text",
+                              disabled: !__props.runtimeActionsEnabled || restoringKept.value || restoringItemKey.value !== null,
+                              loading: restoringItemKey.value === keptItemKey(item),
+                              onClick: ($event) => handleRestoreKeptItem(item)
+                            }, {
+                              default: _withCtx$1(() => [..._cache[23] || (_cache[23] = [
+                                _createTextVNode$1(" 取消保留 ", -1)
+                              ])]),
+                              _: 1
+                            }, 8, ["disabled", "loading", "onClick"])
+                          ])
+                        ], 2);
+                      }), 128))
+                    ], 512), [
+                      [_vShow$1, keptListExpanded.value && __props.keptItems.length > 0]
+                    ])
+                  ]),
                   _: 1
-                }, 8, ["disabled", "loading"])
+                })
               ])) : _createCommentVNode$1("", true)
             ])) : _createCommentVNode$1("", true)
           ], 512), [
@@ -1915,7 +2128,7 @@ const _sfc_main$1 = /* @__PURE__ */ _defineComponent$1({
   }
 });
 
-const ReleaseLocalSection = /* @__PURE__ */ _export_sfc(_sfc_main$1, [["__scopeId", "data-v-1b880921"]]);
+const ReleaseLocalSection = /* @__PURE__ */ _export_sfc(_sfc_main$1, [["__scopeId", "data-v-55af9f00"]]);
 
 const {defineComponent:_defineComponent} = await importShared('vue');
 
@@ -2009,9 +2222,8 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
     const releaseConfirmedMinDays = ref(null);
     const releaseConfirmedIncludeUnseeded = ref(false);
     const keptLocalCount = ref(0);
-    const pendingReleaseKeepCount = ref(0);
+    const keptItems = ref([]);
     const cloudSectionRef = ref(null);
-    const releaseSectionRef = ref(null);
     const cardVariant = computed(() => props.nestedInDialog ? "flat" : "elevated");
     const cardClass = computed(() => props.nestedInDialog ? "border cv-glass-card" : "cv-glass-card");
     const runtimeActionsEnabled = computed(() => draft.enabled && baseline.value.enabled);
@@ -2023,16 +2235,6 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
     const baselineMappingsSig = computed(() => cloudMappingsSignature(baseline.value.cloudMappings));
     const dirtyCount = computed(() => countConfigDiffs(draft, baseline.value));
     const isDirty = computed(() => dirtyCount.value > 0);
-    const wouldKeepReleaseActiveOnSave = computed(
-      () => draft.enabled && canKeepConfirmedOnSave({
-        enabled: draft.releaseLocalEnabled,
-        confirmed: releaseConfirmed.value,
-        confirmedMinDays: releaseConfirmedMinDays.value,
-        nextMinDays: normalizeSeedDays(draft.releaseLocalMinDays),
-        confirmedIncludeUnseeded: releaseConfirmedIncludeUnseeded.value,
-        nextIncludeUnseeded: draft.releaseLocalIncludeUnseeded
-      })
-    );
     const saveBlockedReason = computed(() => {
       if (dirtyCount.value === 0) return null;
       if (showCloudDirMapping.value && cloudValidation.value.hasIncomplete)
@@ -2040,8 +2242,6 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
       if (showCloudDirMapping.value && (!cloudValidation.value.hasConfigured || cloudValidation.value.missingRequired))
         return "请先添加并试算至少一条「网盘目录对应」";
       if (cloudValidation.value.needsPreview) return "请先点「试算对应结果」核对后再保存";
-      if (pendingReleaseKeepCount.value > 0 && wouldKeepReleaseActiveOnSave.value && runtimeActionsEnabled.value)
-        return "释放清单还有未确认的「保留本地」项，请先点「确认更新清单」后再保存";
       return null;
     });
     const needsSaveBeforeReleaseConfirm = computed(
@@ -2067,8 +2267,9 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
         releaseConfirmed.value = Boolean(rl.confirmed);
         releaseConfirmedMinDays.value = rl.confirmed_min_days ?? (rl.confirmed ? rl.min_seeding_days : null);
         releaseConfirmedIncludeUnseeded.value = rl.confirmed ? Boolean(rl.include_unseeded) : false;
+        keptItems.value = Array.isArray(rl.kept_items) ? rl.kept_items : [];
       }
-      keptLocalCount.value = Math.max(0, res.data.kept_local_count ?? rl?.kept_local_count ?? 0);
+      keptLocalCount.value = Math.max(0, rl?.kept_local_count ?? res.data.kept_local_count ?? keptItems.value.length);
     });
     async function requestRotateKey() {
       if (!runtimeActionsEnabled.value || rotatingKey.value) return;
@@ -2156,7 +2357,14 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
       releaseConfirmed.value = true;
       releaseConfirmedMinDays.value = status?.confirmed_min_days ?? normalizeSeedDays(draft.releaseLocalMinDays);
       releaseConfirmedIncludeUnseeded.value = status?.include_unseeded !== void 0 ? Boolean(status.include_unseeded) : draft.releaseLocalIncludeUnseeded;
-      if (status) keptLocalCount.value = Math.max(0, status.kept_local_count ?? keptLocalCount.value);
+      if (status) {
+        keptLocalCount.value = Math.max(0, status.kept_local_count ?? keptLocalCount.value);
+        if (Array.isArray(status.kept_items)) keptItems.value = status.kept_items;
+      }
+    }
+    function handleKeptChanged(payload) {
+      keptLocalCount.value = Math.max(0, payload.count);
+      keptItems.value = payload.items;
     }
     async function commitSave() {
       if (savingAll.value || saveBlockedReason.value || dirtyCount.value === 0) return false;
@@ -2165,7 +2373,6 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
       savingAll.value = true;
       saveError.value = null;
       try {
-        const keepActiveWithPending = pendingReleaseKeepCount.value > 0 && wouldKeepReleaseActiveOnSave.value;
         const payload = serializeConfigPayload(draft);
         const res = await cirvelApi.savePluginConfig(payload);
         if (!res.ok) {
@@ -2173,7 +2380,6 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
           return false;
         }
         syncReleaseConfirmedAfterSave(draft);
-        if (!draft.releaseLocalEnabled) releaseSectionRef.value?.clearPendingKeep();
         if (draft.enabled && !draft.pluginKey.trim()) {
           const statusRes = await cirvelApi.getStatus();
           const generatedKey = statusRes.ok ? statusRes.data?.connection?.plugin_key?.trim() : "";
@@ -2183,11 +2389,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
           }
         }
         baseline.value = cloneConfigDraft(draft);
-        if (keepActiveWithPending) {
-          bridge.getToast()?.warning?.("设置已保存，请点击「确认更新清单」使保留本地项生效");
-        } else {
-          bridge.getToast()?.success?.("Cirvel 设置已保存");
-        }
+        bridge.getToast()?.success?.("Cirvel 设置已保存");
         notifyCirvelStatusChanged();
         emit("saved", payload);
         return true;
@@ -2198,17 +2400,14 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
     function discardChanges() {
       Object.assign(draft, cloneConfigDraft(baseline.value));
       cloudSectionRef.value?.resetPreview();
-      releaseSectionRef.value?.clearPendingKeep();
       saveError.value = null;
     }
     async function confirmLeaveIfDirty() {
-      const hasPendingKeep = pendingReleaseKeepCount.value > 0;
-      if (!isDirty.value && !hasPendingKeep) return true;
-      const content = isDirty.value && hasPendingKeep ? "直接离开会丢弃刚才修改的设置和未确认的保留本地项。" : hasPendingKeep ? "释放清单里有未确认的保留本地项，直接离开不会生效。" : "直接离开会丢弃刚才修改的内容。";
+      if (!isDirty.value) return true;
       const discard = await bridge.confirm({
         type: "warn",
-        title: isDirty.value ? "有未保存的设置" : "有未确认的保留本地项",
-        content,
+        title: "有未保存的设置",
+        content: "直接离开会丢弃刚才修改的内容。",
         confirmText: "放弃更改",
         cancelText: "继续编辑"
       });
@@ -2264,7 +2463,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
           }, 8, ["variant", "class"])
         ])) : (_openBlock(), _createElementBlock("div", _hoisted_5, [
           _createElementVNode("section", _hoisted_6, [
-            _cache[21] || (_cache[21] = _createElementVNode("div", { class: "cv-group-head" }, [
+            _cache[19] || (_cache[19] = _createElementVNode("div", { class: "cv-group-head" }, [
               _createElementVNode("span", { class: "cv-group-title cv-canvas-pill" }, "基础")
             ], -1)),
             _createVNode(_component_VCard, {
@@ -2296,7 +2495,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
             }, 8, ["variant", "class"])
           ]),
           _createElementVNode("section", _hoisted_8, [
-            _cache[23] || (_cache[23] = _createElementVNode("div", { class: "cv-group-head" }, [
+            _cache[21] || (_cache[21] = _createElementVNode("div", { class: "cv-group-head" }, [
               _createElementVNode("span", { class: "cv-group-title cv-canvas-pill" }, "连接密钥")
             ], -1)),
             _createVNode(_component_VCard, {
@@ -2306,7 +2505,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
               default: _withCtx(() => [
                 _createElementVNode("div", _hoisted_9, [
                   _createElementVNode("div", _hoisted_10, [
-                    _cache[22] || (_cache[22] = _createElementVNode("div", { class: "cv-setting-row__copy" }, [
+                    _cache[20] || (_cache[20] = _createElementVNode("div", { class: "cv-setting-row__copy" }, [
                       _createElementVNode("div", { class: "cv-item-title" }, "插件密钥"),
                       _createElementVNode("div", { class: "cv-desc mt-1" }, "填进 Cirvel 面板的「MoviePilot」页，换新后旧密钥立即失效。")
                     ], -1)),
@@ -2328,7 +2527,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
             }, 8, ["variant", "class"])
           ]),
           _createElementVNode("section", _hoisted_11, [
-            _cache[25] || (_cache[25] = _createElementVNode("div", { class: "cv-group-head" }, [
+            _cache[23] || (_cache[23] = _createElementVNode("div", { class: "cv-group-head" }, [
               _createElementVNode("span", { class: "cv-group-title cv-canvas-pill" }, "整理与入库")
             ], -1)),
             _createVNode(_component_VCard, {
@@ -2349,8 +2548,8 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                     id: "cv-backfill-sub",
                     modelValue: draft.subscribeBackfillEnabled,
                     "onUpdate:modelValue": _cache[4] || (_cache[4] = ($event) => draft.subscribeBackfillEnabled = $event),
-                    title: "已有集数补进订阅",
-                    description: "Plex 里已有的集数算进订阅进度，不会重复下载。"
+                    title: "同步在库剧集到订阅进度",
+                    description: "把 Plex 已有但订阅漏记的集数标为已下载，防止手动下载或外部入库后又被订阅重下。"
                   }, null, 8, ["modelValue"]),
                   _createVNode(_component_VDivider),
                   _createVNode(SettingToggleRow, {
@@ -2371,7 +2570,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                           loading: backfillingPlexmatch.value,
                           onClick: handleBackfillPlexmatch
                         }, {
-                          default: _withCtx(() => [..._cache[24] || (_cache[24] = [
+                          default: _withCtx(() => [..._cache[22] || (_cache[22] = [
                             _createTextVNode("按整理记录补全一次", -1)
                           ])]),
                           _: 1
@@ -2387,7 +2586,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
             }, 8, ["variant", "class"])
           ]),
           _createElementVNode("section", _hoisted_15, [
-            _cache[27] || (_cache[27] = _createElementVNode("div", { class: "cv-group-head" }, [
+            _cache[25] || (_cache[25] = _createElementVNode("div", { class: "cv-group-head" }, [
               _createElementVNode("span", { class: "cv-group-title cv-canvas-pill" }, "清理与空间释放")
             ], -1)),
             _createVNode(_component_VCard, {
@@ -2441,11 +2640,9 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                     "onUpdate:modelValue": _cache[11] || (_cache[11] = ($event) => draft.releaseLocalEnabled = $event),
                     title: "释放本地",
                     badge: "会删文件",
-                    description: "同一部电影或同一集的 STRM 可访问且单文件字节数相等时，通过 Plex 删除本地版本并清理关联下载，需 Plex 开启「允许删除媒体」且目录可写。"
+                    description: "做种期满且网盘 STRM 可用时自动移除 Plex 本地副本，需开启允许删除媒体。"
                   }, null, 8, ["modelValue"]),
                   _createVNode(ReleaseLocalSection, {
-                    ref_key: "releaseSectionRef",
-                    ref: releaseSectionRef,
                     enabled: draft.releaseLocalEnabled,
                     "min-days": draft.releaseLocalMinDays,
                     "include-unseeded": draft.releaseLocalIncludeUnseeded,
@@ -2454,6 +2651,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                     "confirmed-min-days": releaseConfirmedMinDays.value,
                     "confirmed-include-unseeded": releaseConfirmedIncludeUnseeded.value,
                     "kept-local-count": keptLocalCount.value,
+                    "kept-items": keptItems.value,
                     "runtime-actions-enabled": runtimeActionsEnabled.value,
                     "runtime-action-blocked-reason": runtimeActionBlockedReason.value,
                     "needs-save-before-confirm": needsSaveBeforeReleaseConfirm.value,
@@ -2463,16 +2661,15 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                     "save-before-confirm": saveReleaseConfigBeforeConfirm,
                     "onUpdate:minDays": _cache[12] || (_cache[12] = ($event) => draft.releaseLocalMinDays = $event),
                     "onUpdate:includeUnseeded": _cache[13] || (_cache[13] = ($event) => draft.releaseLocalIncludeUnseeded = $event),
-                    "onUpdate:pendingKeepCount": _cache[14] || (_cache[14] = ($event) => pendingReleaseKeepCount.value = $event),
                     onConfirmed: handleReleaseConfirmed,
-                    onKeptRestored: _cache[15] || (_cache[15] = ($event) => keptLocalCount.value = $event)
-                  }, null, 8, ["enabled", "min-days", "include-unseeded", "protected-tags", "confirmed", "confirmed-min-days", "confirmed-include-unseeded", "kept-local-count", "runtime-actions-enabled", "runtime-action-blocked-reason", "needs-save-before-confirm", "api", "toast", "confirm-dialog"]),
+                    onKeptChanged: handleKeptChanged
+                  }, null, 8, ["enabled", "min-days", "include-unseeded", "protected-tags", "confirmed", "confirmed-min-days", "confirmed-include-unseeded", "kept-local-count", "kept-items", "runtime-actions-enabled", "runtime-action-blocked-reason", "needs-save-before-confirm", "api", "toast", "confirm-dialog"]),
                   _createVNode(_component_VExpandTransition, null, {
                     default: _withCtx(() => [
                       _withDirectives(_createElementVNode("div", null, [
                         _createVNode(_component_VDivider),
                         _createElementVNode("div", _hoisted_17, [
-                          _cache[26] || (_cache[26] = _createElementVNode("div", { class: "cv-setting-row__copy" }, [
+                          _cache[24] || (_cache[24] = _createElementVNode("div", { class: "cv-setting-row__copy" }, [
                             _createElementVNode("label", {
                               for: "cv-protected-tags",
                               class: "cv-item-title cv-setting-label"
@@ -2492,7 +2689,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                             multiple: "",
                             placeholder: "输入标签后按回车添加，例如 H&R、保种",
                             variant: "outlined",
-                            "onUpdate:modelValue": _cache[16] || (_cache[16] = ($event) => draft.protectedTags = _unref(parseProtectedTags)($event))
+                            "onUpdate:modelValue": _cache[14] || (_cache[14] = ($event) => draft.protectedTags = _unref(parseProtectedTags)($event))
                           }, null, 8, ["model-value"])
                         ])
                       ], 512), [
@@ -2508,13 +2705,13 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
           ]),
           _createVNode(NotifySection, {
             "ingest-enabled": draft.ingestNotifyEnabled,
-            "onUpdate:ingestEnabled": _cache[17] || (_cache[17] = ($event) => draft.ingestNotifyEnabled = $event),
+            "onUpdate:ingestEnabled": _cache[15] || (_cache[15] = ($event) => draft.ingestNotifyEnabled = $event),
             "play-enabled": draft.playNotifyEnabled,
-            "onUpdate:playEnabled": _cache[18] || (_cache[18] = ($event) => draft.playNotifyEnabled = $event),
+            "onUpdate:playEnabled": _cache[16] || (_cache[16] = ($event) => draft.playNotifyEnabled = $event),
             "delete-enabled": draft.deleteNotifyEnabled,
-            "onUpdate:deleteEnabled": _cache[19] || (_cache[19] = ($event) => draft.deleteNotifyEnabled = $event),
+            "onUpdate:deleteEnabled": _cache[17] || (_cache[17] = ($event) => draft.deleteNotifyEnabled = $event),
             "alert-enabled": draft.alertNotifyEnabled,
-            "onUpdate:alertEnabled": _cache[20] || (_cache[20] = ($event) => draft.alertNotifyEnabled = $event),
+            "onUpdate:alertEnabled": _cache[18] || (_cache[18] = ($event) => draft.alertNotifyEnabled = $event),
             "runtime-actions-enabled": runtimeActionsEnabled.value,
             "runtime-action-blocked-reason": runtimeActionBlockedReason.value,
             "card-variant": cardVariant.value,
@@ -2528,6 +2725,6 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
   }
 });
 
-const SettingsPanel = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-497b493f"]]);
+const SettingsPanel = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-cc851533"]]);
 
 export { CirvelSaveBar as C, SettingsPanel as S };

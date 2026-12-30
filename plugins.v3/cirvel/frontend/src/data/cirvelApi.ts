@@ -9,6 +9,7 @@ import type {
   DownloaderStatusItem,
   HostPluginApi,
   ReleaseConfirmRequest,
+  ReleaseKeepLocalRequest,
   ReleaseLocalStatus,
   ReleasePreviewResponse,
 } from '@/types/cirvel'
@@ -121,6 +122,8 @@ export function createCirvelApi(getApi: () => HostPluginApi | null, getPluginId:
       ]),
     confirmReleaseLocal: (body: ReleaseConfirmRequest) =>
       request<ReleaseLocalStatus>('post', `${base()}/release/confirm`, '确认释放本地失败，请稍后重试', body),
+    keepReleaseLocal: (body: ReleaseKeepLocalRequest) =>
+      request<ReleaseLocalStatus>('post', `${base()}/release/keep`, '设为保留本地失败，请稍后重试', body),
     restoreKeptReleaseLocal: (unitKeys?: string[]) =>
       request<ReleaseLocalStatus>(
         'post',

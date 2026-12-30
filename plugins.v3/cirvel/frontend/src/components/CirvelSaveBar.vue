@@ -138,29 +138,6 @@ onBeforeUnmount(() => window.visualViewport?.removeEventListener('resize', updat
   box-shadow: none;
 }
 
-:global([data-theme='glass']) .cv-savebar-card:not(.cv-savebar-card--dialog) {
-  border-color: var(--mp-reading-border, rgba(255, 255, 255, 0.18));
-  background: rgba(var(--mp-popover-rgb, 24, 26, 32), 0.94);
-  box-shadow:
-    0 14px 36px rgba(0, 0, 0, 0.56),
-    inset 0 1px 0 rgba(255, 255, 255, 0.08);
-}
-:global([data-theme='glass'][data-glass-color-scheme='light']) .cv-savebar-card:not(.cv-savebar-card--dialog) {
-  border-color: var(--mp-reading-border, rgba(15, 23, 42, 0.14));
-  background: rgba(var(--mp-popover-rgb, 255, 255, 255), 0.96);
-  box-shadow:
-    0 12px 30px rgba(15, 23, 42, 0.14),
-    inset 0 1px 0 rgba(255, 255, 255, 0.92);
-}
-:global([data-theme='glass']) .cv-savebar-wrap--dialog {
-  border-block-start-color: var(--mp-reading-border, rgba(255, 255, 255, 0.14));
-  background: rgba(var(--mp-popover-rgb, 24, 26, 32), 0.96);
-}
-:global([data-theme='glass'][data-glass-color-scheme='light']) .cv-savebar-wrap--dialog {
-  border-block-start-color: var(--mp-reading-border, rgba(15, 23, 42, 0.12));
-  background: rgba(var(--mp-popover-rgb, 255, 255, 255), 0.96);
-}
-
 .cv-savebar__text {
   display: inline-flex;
   flex: 1 1 10rem;

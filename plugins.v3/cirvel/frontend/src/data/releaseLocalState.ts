@@ -194,6 +194,53 @@ export function buildReleasePreviewSelection(
   }
 }
 
+/** 按搜索词实时过滤候选列表（匹配片名、年份、种子名与文件路径）。 */
+export function filterReleaseRows(rows: readonly ReleasePreviewRow[], query: string): ReleasePreviewRow[] {
+  const q = query.trim().toLowerCase()
+  if (!q) return [...rows]
+  return rows.filter(({ group }) => {
+    if (group.title.toLowerCase().includes(q)) return true
+    if (group.year !== null && group.year !== undefined && String(group.year).includes(q)) return true
+    if (group.torrent_names.some(name => name.toLowerCase().includes(q))) return true
+    if (group.files?.some(file => file.toLowerCase().includes(q))) return true
+    return false
+  })
+}
+
+/** 立即设为保留本地后，从当前预览快照移除对应条目并同步扣减可执行总量与预计容量。 */
+export function removeGroupsFromPreview(
+  snapshot: ReleasePreviewSnapshot,
+  removedUnitKeys: readonly string[],
+): ReleasePreviewSnapshot {
+  const keySet = new Set(removedUnitKeys)
+  if (keySet.size === 0) return snapshot
+  const matches = (group: ReleasePreviewGroup) => group.unit_keys.some(key => keySet.has(key))
+
+  let removedReadyCount = 0
+  let removedReadyBytes = 0
+  const nextGroups: ReleasePreviewGroup[] = []
+  for (const group of snapshot.groups) {
+    if (matches(group)) {
+      removedReadyCount += 1
+      removedReadyBytes += group.estimated_freed_bytes
+    } else {
+      nextGroups.push(group)
+    }
+  }
+  const nextSeeding = snapshot.seedingGroups.filter(group => !matches(group))
+  const nextTotalGroups = Math.max(nextGroups.length, snapshot.totalGroups - removedReadyCount)
+  const loadedReadyBytes = nextGroups.reduce((sum, g) => sum + g.estimated_freed_bytes, 0)
+  const nextTotalBytes = Math.max(loadedReadyBytes, snapshot.totalEstimatedFreedBytes - removedReadyBytes)
+
+  return {
+    ...snapshot,
+    groups: nextGroups,
+    seedingGroups: nextSeeding,
+    totalGroups: nextTotalGroups,
+    totalEstimatedFreedBytes: nextTotalBytes,
+  }
+}
+
 export interface ReleaseConfirmOutcome {
   ok: boolean
   conflict?: boolean

@@ -1,5 +1,5 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
-import { C as CirvelMark, a as CirvelWordmark, _ as _export_sfc } from './layout-CdS80q6d.js';
+import { C as CirvelMark, a as CirvelWordmark, _ as _export_sfc } from './layout-BTpiuOfD.js';
 
 const {defineComponent:_defineComponent} = await importShared('vue');
 

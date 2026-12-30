@@ -49,7 +49,10 @@ from app.plugins.cirvel.schemas import (
     PlexLibraryInfo,
     PlexServerStatus,
     ReleaseConfirmRequest,
+    ReleaseKeepLocalRequest,
+    ReleaseKeptItem,
     ReleasePreviewGroup,
+    ReleaseRestoreKeptRequest,
 )
 from app.plugins.cirvel.store import DATA_KEY_ACTIVITY_LOG, DATA_KEY_RUNTIME_STATE, StateStore
 from app.plugins.cirvel.torrents import DownloaderClient
@@ -245,10 +248,13 @@ def test_confirmation_state_machine_include_unseeded_409_and_persisted_keys() ->
     )
     assert res.success is True and res.data.confirmed is True and res.data.confirmed_min_days == 7
     assert res.data.include_unseeded is False and res.data.kept_local_count == 1
+    assert len(res.data.kept_items) == 1 and res.data.kept_items[0].unit_keys == ["movie:themoviedb:99"]
     assert any(jid == JOB_ID_RELEASE_MANUAL and delay == 0.0 for jid, _, _, delay in sched)
 
     rl_persisted = store[DATA_KEY_RUNTIME_STATE]["release_local"]
-    assert set(rl_persisted.keys()) == {"confirmed", "confirmed_min_days", "confirmed_include_unseeded", "kept_unit_keys"}
+    assert set(rl_persisted.keys()) == {
+        "confirmed", "confirmed_min_days", "confirmed_include_unseeded", "kept_unit_keys", "kept_items",
+    }
 
     # 调高天数保留确认；扩范围开启 include_unseeded 失效确认
     plugin.init_plugin({
@@ -3213,3 +3219,262 @@ def test_hr_groups_do_not_starve_trailing_group_and_submount_dev_mismatch_blocks
     assert qb_to.removed_hashes == [], "异 st_dev 掉盘复核绝不能误删种子"
     stuck = store_to.get_job(jobs[0].job_id)
     assert stuck is not None and stuck.category == "disk_offline"
+
+
+def test_keep_local_immediate_persistence_preview_filtering_legacy_backfill_and_single_restore(tmp_path: Path) -> None:
+    """
+    POST /release/keep 与保留本地完整契约：
+    1. POST /release/keep 路由已注册、分身实例拒绝、默认预览 limit 提升至 500；
+    2. 立即持久化 kept_unit_keys 与 kept_items，不翻转 confirmed、不入队 release_run；
+    3. 内存就绪预览即时剔除已保留条目（含 seeding_groups），传裸 unit_keys 自动补齐预览元数据，重复保留不产生副本；
+    4. restore_kept 支持单条撤销与部分撤销并同步更新 kept_unit_keys/kept_items；
+    5. 兼容 v0.1.0 仅有 kept_unit_keys 的旧状态：先返回可读兜底展示项，预览扫描命中后自动回填真实元数据。
+    """
+    clock = FakeClock(1766700000.0)
+    m_root = tmp_path / "media"
+    dl_root = tmp_path / "downloads"
+    for name in ("KeepMovie", "ReleaseMovie", "SeedingMovie", "KeepShow"):
+        (m_root / name).mkdir(parents=True)
+        (dl_root / name).mkdir(parents=True)
+
+    f_keep_m = m_root / "KeepMovie" / "KeepMovie.mkv"
+    s_keep_m = dl_root / "KeepMovie" / "KeepMovie.mkv"
+    s_keep_m.write_bytes(b"A" * 4096)
+    os.link(s_keep_m, f_keep_m)
+
+    f_rel_m = m_root / "ReleaseMovie" / "ReleaseMovie.mkv"
+    s_rel_m = dl_root / "ReleaseMovie" / "ReleaseMovie.mkv"
+    s_rel_m.write_bytes(b"B" * 3072)
+    os.link(s_rel_m, f_rel_m)
+
+    f_seed_m = m_root / "SeedingMovie" / "SeedingMovie.mkv"
+    s_seed_m = dl_root / "SeedingMovie" / "SeedingMovie.mkv"
+    s_seed_m.write_bytes(b"C" * 2048)
+    os.link(s_seed_m, f_seed_m)
+
+    f_ep1 = m_root / "KeepShow" / "S01E01.mkv"
+    s_ep1 = dl_root / "KeepShow" / "S01E01.mkv"
+    s_ep1.write_bytes(b"D" * 5120)
+    os.link(s_ep1, f_ep1)
+
+    f_ep2 = m_root / "KeepShow" / "S01E02.mkv"
+    s_ep2 = dl_root / "KeepShow" / "S01E02.mkv"
+    s_ep2.write_bytes(b"E" * 5120)
+    os.link(s_ep2, f_ep2)
+
+    def handler(method: str, host: str, path: str, headers: dict, query: dict, body: Any):
+        if path == "/cirvel/api/v1/strm/duplicates" and query.get("media_type") == "movie":
+            return 200, _dup_page("movie", [
+                _dup_item(
+                    section_id=1, rating_key=10, title="KeepMovie", year=2020, guids=["tmdb://91001"],
+                    local_parts=[{"media_id": 100, "part_id": 101, "file": str(f_keep_m), "size": 4096}],
+                    strm_parts=[{"media_id": 102, "part_id": 103, "file": "/strm/KeepMovie.strm"}],
+                ),
+                _dup_item(
+                    section_id=1, rating_key=20, title="ReleaseMovie", year=2021, guids=["tmdb://91002"],
+                    local_parts=[{"media_id": 200, "part_id": 201, "file": str(f_rel_m), "size": 3072}],
+                    strm_parts=[{"media_id": 202, "part_id": 203, "file": "/strm/ReleaseMovie.strm"}],
+                ),
+                _dup_item(
+                    section_id=1, rating_key=30, title="SeedingMovie", year=2022, guids=["tmdb://91003"],
+                    local_parts=[{"media_id": 300, "part_id": 301, "file": str(f_seed_m), "size": 2048}],
+                    strm_parts=[{"media_id": 302, "part_id": 303, "file": "/strm/SeedingMovie.strm"}],
+                ),
+            ])
+        if path == "/cirvel/api/v1/strm/duplicates" and query.get("media_type") == "show":
+            return 200, _dup_page("show", [
+                _dup_item(
+                    section_id=2, rating_key=41, title="Ep1", show_title="KeepShow", grandparent_rating_key=40,
+                    year=2023, season=1, episode=1, guids=["tmdb://92001"], show_guids=["tmdb://92000"],
+                    local_parts=[{"media_id": 410, "part_id": 411, "file": str(f_ep1), "size": 5120}],
+                    strm_parts=[{"media_id": 412, "part_id": 413, "file": "/strm/KeepShow/S01E01.strm"}],
+                ),
+                _dup_item(
+                    section_id=2, rating_key=42, title="Ep2", show_title="KeepShow", grandparent_rating_key=40,
+                    year=2023, season=1, episode=2, guids=["tmdb://92002"], show_guids=["tmdb://92000"],
+                    local_parts=[{"media_id": 420, "part_id": 421, "file": str(f_ep2), "size": 5120}],
+                    strm_parts=[{"media_id": 422, "part_id": 423, "file": "/strm/KeepShow/S01E02.strm"}],
+                ),
+            ])
+        return 200, {"MediaContainer": {"totalSize": 0, "Metadata": []}}
+
+    qb = FakeDownloaderClient(
+        torrents=[
+            {"hash": "h_km", "name": "KeepMovie", "size": 4096, "save_path": str(dl_root), "content_path": str(dl_root / "KeepMovie"), "completion_on": int(clock.now - 10 * 86400), "amount_left": 0, "state": "uploading", "tags": ""},
+            {"hash": "h_rm", "name": "ReleaseMovie", "size": 3072, "save_path": str(dl_root), "content_path": str(dl_root / "ReleaseMovie"), "completion_on": int(clock.now - 10 * 86400), "amount_left": 0, "state": "uploading", "tags": ""},
+            {"hash": "h_sm", "name": "SeedingMovie", "size": 2048, "save_path": str(dl_root), "content_path": str(dl_root / "SeedingMovie"), "completion_on": int(clock.now - 2 * 86400), "amount_left": 0, "state": "uploading", "tags": ""},
+            {"hash": "h_ks", "name": "KeepShow", "size": 10240, "save_path": str(dl_root), "content_path": str(dl_root / "KeepShow"), "completion_on": int(clock.now - 10 * 86400), "amount_left": 0, "state": "uploading", "tags": ""},
+        ],
+        files_by_hash={
+            "h_km": [{"id": 0, "name": "KeepMovie/KeepMovie.mkv", "size": 4096, "priority": 1}],
+            "h_rm": [{"id": 0, "name": "ReleaseMovie/ReleaseMovie.mkv", "size": 3072, "priority": 1}],
+            "h_sm": [{"id": 0, "name": "SeedingMovie/SeedingMovie.mkv", "size": 2048, "priority": 1}],
+            "h_ks": [
+                {"id": 0, "name": "KeepShow/S01E01.mkv", "size": 5120, "priority": 1},
+                {"id": 1, "name": "KeepShow/S01E02.mkv", "size": 5120, "priority": 1},
+            ],
+        },
+    )
+    dl_client = DownloaderClient(
+        helper_factory=lambda: FakeDownloaderHelper({"QB1": ("qbittorrent", qb, True)}),
+        remove_torrents_fn=lambda **kw: qb.delete_torrents(delete_file=False, ids=kw["hashs"]),
+    )
+    sec1 = SimpleNamespace(key="1", title="Movies", type="movie", locations=[str(m_root), "/strm"])
+    sec2 = SimpleNamespace(key="2", title="Shows", type="show", locations=[str(m_root), "/strm"])
+    inst = SimpleNamespace(_plex=SimpleNamespace(machineIdentifier="s1"), _libraries=[sec1, sec2])
+    conf = MediaServerConf(name="MainPlex", type="plex", enabled=True, config={"host": "http://plex:32400", "token": "TOK"})
+    svc = ServiceInfo(name="MainPlex", type="plex", instance=inst, config=conf)
+    ms_helper = lambda: SimpleNamespace(get_configs=lambda: {"MainPlex": conf}, get_services=lambda type_filter=None: {"MainPlex": svc})
+
+    plugin, _, store, sched = make_plugin(
+        handler, clock=clock, downloader_client=dl_client, ms_helper_factory=ms_helper,
+    )
+    plugin._parse_directories = lambda: ((str(m_root),), (str(dl_root),), ())
+    plugin.init_plugin({
+        "enabled": True,
+        "plugin_key": "k" * 48,
+        "release_local_enabled": True,
+        "release_local_min_days": 7,
+        "release_local_include_unseeded": False,
+    })
+
+    # 1. 路由注册与默认 limit=500 + 分身保护
+    routes = {(r["path"], tuple(r["methods"])) for r in plugin.get_api()}
+    assert ("/release/keep", ("POST",)) in routes
+    import inspect
+    assert inspect.signature(ReleaseLocal.get_preview).parameters["limit"].default == 500
+    assert inspect.signature(plugin.api_release_preview).parameters["limit"].default.default == 500
+
+    plugin.is_clone = True
+    clone_res = asyncio.run(plugin.api_release_keep(ReleaseKeepLocalRequest(unit_keys=["movie:themoviedb:91001"])))
+    assert clone_res.success is False and "不支持分身" in (clone_res.message or "")
+    plugin.is_clone = False
+
+    # 构建预览快照
+    plugin._release.build_preview_snapshot(7, include_unseeded=False)
+    prev0 = plugin._release.get_preview(min_seeding_days=7, include_unseeded=False)
+    assert prev0.state == "ready"
+    assert {g.title for g in prev0.groups} == {"KeepMovie", "ReleaseMovie", "KeepShow"}
+    assert [g.title for g in prev0.seeding_groups] == ["SeedingMovie"]
+    show_group = next(g for g in prev0.groups if g.title == "KeepShow")
+
+    # 2. POST /release/keep 传 items 立即持久化整季剧集，不翻转 confirmed、不启动 release_run，并即时更新内存预览
+    sched.clear()
+    keep_res = asyncio.run(
+        plugin.api_release_keep(
+            ReleaseKeepLocalRequest(
+                items=[
+                    ReleaseKeptItem(
+                        title=show_group.title,
+                        year=show_group.year,
+                        media_type=show_group.media_type,
+                        item_count=show_group.item_count,
+                        estimated_freed_bytes=show_group.estimated_freed_bytes,
+                        unit_keys=list(show_group.unit_keys),
+                    )
+                ]
+            )
+        )
+    )
+    assert keep_res.success is True
+    assert keep_res.data.confirmed is False
+    assert keep_res.data.confirmed_min_days is None
+    assert keep_res.data.kept_local_count == 1
+    assert len(keep_res.data.kept_items) == 1
+    assert keep_res.data.kept_items[0].title == "KeepShow"
+    assert keep_res.data.kept_items[0].item_count == 2
+    assert keep_res.data.kept_items[0].estimated_freed_bytes == 10240
+    assert keep_res.data.kept_items[0].unit_keys == ["tv:themoviedb:92001:S01:E01", "tv:themoviedb:92002:S01:E02"]
+    assert plugin._store.get_job(JOB_ID_RELEASE_MANUAL) is None
+    assert sched == []
+
+    prev1 = plugin._release.get_preview(min_seeding_days=7, include_unseeded=False)
+    assert prev1.state == "ready"
+    assert {g.title for g in prev1.groups} == {"KeepMovie", "ReleaseMovie"}
+    assert prev1.total_groups == 2 and prev1.total_estimated_freed_bytes == 4096 + 3072
+    assert sched == []
+
+    # 3. 传裸 unit_keys（覆盖 ready 组与 seeding 组）自动补齐元数据，重复保留不重复写入
+    keep_raw_res = asyncio.run(
+        plugin.api_release_keep(
+            ReleaseKeepLocalRequest(unit_keys=["movie:themoviedb:91001", "movie:themoviedb:91003"])
+        )
+    )
+    assert keep_raw_res.data.confirmed is False
+    assert keep_raw_res.data.kept_local_count == 3
+    by_title = {it.title: it for it in keep_raw_res.data.kept_items}
+    assert by_title["KeepMovie"].year == 2020 and by_title["KeepMovie"].estimated_freed_bytes == 4096
+    assert by_title["SeedingMovie"].year == 2022 and by_title["SeedingMovie"].estimated_freed_bytes == 2048
+
+    dup_res = asyncio.run(
+        plugin.api_release_keep(ReleaseKeepLocalRequest(unit_keys=["movie:themoviedb:91001"]))
+    )
+    assert dup_res.data.kept_local_count == 3 and len(dup_res.data.kept_items) == 3
+
+    prev2 = plugin._release.get_preview(min_seeding_days=7, include_unseeded=False)
+    assert prev2.state == "ready"
+    assert [g.title for g in prev2.groups] == ["ReleaseMovie"]
+    assert prev2.seeding_groups == []
+
+    # 重载插件后保留项与元数据完整恢复
+    plugin.init_plugin({
+        "enabled": True,
+        "plugin_key": "k" * 48,
+        "release_local_enabled": True,
+        "release_local_min_days": 7,
+        "release_local_include_unseeded": False,
+    })
+    reloaded = plugin.get_status().release_local
+    assert reloaded.confirmed is False
+    assert reloaded.kept_local_count == 3
+    assert {it.title for it in reloaded.kept_items} == {"KeepShow", "KeepMovie", "SeedingMovie"}
+
+    # 4. 单条撤销 KeepShow（两集整组）与部分撤销，最后全量撤销
+    undo_res = asyncio.run(
+        plugin.api_release_restore_kept(
+            ReleaseRestoreKeptRequest(unit_keys=["tv:themoviedb:92001:S01:E01", "tv:themoviedb:92002:S01:E02"])
+        )
+    )
+    assert undo_res.success is True and "已恢复 1 项" in (undo_res.message or "")
+    assert undo_res.data.kept_local_count == 2
+    assert {it.title for it in undo_res.data.kept_items} == {"KeepMovie", "SeedingMovie"}
+    assert "tv:themoviedb:92001:S01:E01" not in store[DATA_KEY_RUNTIME_STATE]["release_local"]["kept_unit_keys"]
+
+    clear_all_res = asyncio.run(plugin.api_release_restore_kept(None))
+    assert clear_all_res.success is True and clear_all_res.data.kept_local_count == 0
+    assert clear_all_res.data.kept_items == []
+    assert store[DATA_KEY_RUNTIME_STATE]["release_local"]["kept_unit_keys"] == []
+    assert store[DATA_KEY_RUNTIME_STATE]["release_local"]["kept_items"] == []
+
+    # 5. v0.1.0 遗留状态兼容（无 kept_items 字段）：先输出可读兜底，预览扫描命中后自动回填真实元数据
+    store[DATA_KEY_RUNTIME_STATE]["release_local"] = {
+        "confirmed": False,
+        "confirmed_min_days": None,
+        "confirmed_include_unseeded": False,
+        "kept_unit_keys": [
+            "movie:themoviedb:91002",
+            "file:/media/movies/OldFilm (2019)/OldFilm (2019).mkv",
+        ],
+    }
+    plugin.init_plugin({
+        "enabled": True,
+        "plugin_key": "k" * 48,
+        "release_local_enabled": True,
+        "release_local_min_days": 7,
+        "release_local_include_unseeded": False,
+    })
+    legacy_st = plugin.get_status().release_local
+    assert legacy_st.kept_local_count == 2
+    assert legacy_st.kept_items[0].media_type == "movie" and "91002" in legacy_st.kept_items[0].title
+    assert legacy_st.kept_items[1].title == "OldFilm" and legacy_st.kept_items[1].year == 2019
+
+    plugin._release.build_preview_snapshot(7, include_unseeded=False)
+    prev3 = plugin._release.get_preview(min_seeding_days=7, include_unseeded=False)
+    assert "ReleaseMovie" not in {g.title for g in prev3.groups}
+    backfilled = plugin.get_status().release_local
+    assert backfilled.kept_local_count == 2
+    assert backfilled.kept_items[0].title == "ReleaseMovie"
+    assert backfilled.kept_items[0].year == 2021
+    assert backfilled.kept_items[0].estimated_freed_bytes == 3072
+    assert backfilled.kept_items[1].title == "OldFilm"
+    plugin.stop_service()

@@ -1,8 +1,8 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
-import { S as SettingsPanel, C as CirvelSaveBar } from './SettingsPanel-BuEG8L3K.js';
-import { c as createEmptyStatusViewModel, C as CirvelStage } from './useCirvelState-CeJ5Bhn3.js';
-import { S as StatusPanel } from './StatusPanel-BpRPc8vb.js';
-import { u as useHostBridge, c as createCirvelApi, _ as _export_sfc } from './layout-CdS80q6d.js';
+import { S as SettingsPanel, C as CirvelSaveBar } from './SettingsPanel-pni98Znp.js';
+import { c as createEmptyStatusViewModel, C as CirvelStage } from './useCirvelState-Cwf8Me-3.js';
+import { S as StatusPanel } from './StatusPanel-CwhA1NNG.js';
+import { u as useHostBridge, c as createCirvelApi, _ as _export_sfc } from './layout-BTpiuOfD.js';
 
 const {inject,onActivated,onBeforeMount,onDeactivated,onUnmounted,watch} = await importShared('vue');
 
@@ -271,6 +271,6 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
   }
 });
 
-const AppPage = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-6c5a1dd0"]]);
+const AppPage = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-1d5050f1"]]);
 
 export { AppPage as default };

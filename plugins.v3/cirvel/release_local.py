@@ -60,6 +60,7 @@ from .schemas import (
     PendingJob,
     PlexServerStatus,
     RecentCleanupActivity,
+    ReleaseKeptItem,
     ReleaseLocalStatus,
     ReleasePreviewData,
     ReleasePreviewGroup,
@@ -111,6 +112,130 @@ _RELEASE_CONFIG_ATTENTIONS = (
     "release_unclaimed",
     "release_secure_required",
 )
+_SOURCE_LABELS: dict[str, str] = {
+    "themoviedb": "TMDB",
+    "tmdb": "TMDB",
+    "imdb": "IMDb",
+    "tvdb": "TVDB",
+}
+
+
+def _fallback_kept_item(unit_key: str) -> ReleaseKeptItem:
+    """为遗留或尚未拿到片名元数据的保留键构造可读展示项。"""
+    if unit_key.startswith("file:"):
+        raw_path = unit_key[5:]
+        stem = PurePosixPath(raw_path).stem or PurePosixPath(raw_path).name or raw_path
+        title, year = split_title_year(stem)
+        return ReleaseKeptItem(title=title or unit_key, year=year, unit_keys=[unit_key])
+    parts = unit_key.split(":")
+    if unit_key.startswith("movie:") and len(parts) >= 3:
+        src = _SOURCE_LABELS.get(parts[1].lower(), parts[1].upper())
+        return ReleaseKeptItem(title=f"电影（{src} {parts[2]}）", media_type="movie", unit_keys=[unit_key])
+    if unit_key.startswith("tv:") and len(parts) >= 5:
+        src = _SOURCE_LABELS.get(parts[1].lower(), parts[1].upper())
+        se = f"{parts[3]}{parts[4]}".strip()
+        label = f"剧集（{src} {parts[2]}）"
+        return ReleaseKeptItem(title=f"{label} {se}".strip(), media_type="tv", unit_keys=[unit_key])
+    if unit_key.startswith("plex:") and len(parts) >= 4:
+        return ReleaseKeptItem(title=f"Plex 条目 #{parts[3]}", unit_keys=[unit_key])
+    return ReleaseKeptItem(title=unit_key, unit_keys=[unit_key])
+
+
+def _has_kept_metadata(item: ReleaseKeptItem) -> bool:
+    return bool(item.title.strip() or item.year is not None or item.media_type or item.estimated_freed_bytes > 0)
+
+
+def _upsert_kept_items(
+    existing_raw: Sequence[Mapping[str, Any]],
+    incoming: Sequence[ReleaseKeptItem],
+) -> list[dict[str, Any]]:
+    """按重叠 unit_keys 合并去重保留项，重复保留不产生副本并尽量保留完整元数据。"""
+    items: list[dict[str, Any]] = []
+    for raw in existing_raw:
+        if not isinstance(raw, Mapping):
+            continue
+        keys = list(dict.fromkeys(k.strip() for k in (raw.get("unit_keys") or ()) if isinstance(k, str) and k.strip()))
+        if not keys:
+            continue
+        try:
+            items.append(ReleaseKeptItem.model_validate({**raw, "unit_keys": keys}).model_dump(mode="json"))
+        except Exception:  # noqa: BLE001
+            continue
+
+    for inc in incoming:
+        inc_keys = list(dict.fromkeys(k.strip() for k in inc.unit_keys if isinstance(k, str) and k.strip()))
+        if not inc_keys:
+            continue
+        inc_set = set(inc_keys)
+        overlapping = [it for it in items if inc_set.intersection(it["unit_keys"])]
+        items = [it for it in items if not inc_set.intersection(it["unit_keys"])]
+        merged_keys = list(dict.fromkeys([*(k for it in overlapping for k in it["unit_keys"]), *inc_keys]))
+        first_old = overlapping[0] if overlapping else {}
+        title = inc.title.strip() or str(first_old.get("title") or "").strip()
+        year = inc.year if inc.year is not None else first_old.get("year")
+        media_type = inc.media_type or first_old.get("media_type")
+        est_bytes = (
+            inc.estimated_freed_bytes
+            if inc.estimated_freed_bytes > 0
+            else max((int(it.get("estimated_freed_bytes") or 0) for it in overlapping), default=0)
+        )
+        if not overlapping:
+            item_count = max(1, inc.item_count)
+        elif len(merged_keys) > len(inc_keys):
+            item_count = max(inc.item_count, len(merged_keys))
+        else:
+            old_cnt = max((int(it.get("item_count") or 1) for it in overlapping), default=1)
+            item_count = max(1, inc.item_count if (inc.title.strip() or inc.item_count > 1) else old_cnt)
+        merged = ReleaseKeptItem(
+            title=title,
+            year=year,
+            media_type=media_type,
+            item_count=item_count,
+            estimated_freed_bytes=est_bytes,
+            unit_keys=merged_keys,
+        )
+        items.append(merged.model_dump(mode="json"))
+    return items
+
+
+def _members_to_kept_item(
+    members: Sequence[_MediaCandidate],
+    kept: set[str],
+    source_paths: set[str],
+    has_torrents: bool,
+) -> Optional[ReleaseKeptItem]:
+    matched = [c for c in members if c.unit_key in kept]
+    if not matched:
+        return None
+    unit_keys = list(dict.fromkeys(c.unit_key for c in matched if c.unit_key))
+    if not unit_keys:
+        return None
+    head = matched[0]
+    title = (
+        head.work_title
+        if (head.section_type == "show" and (len(matched) > 1 or has_torrents))
+        else head.display_title
+    )
+    year: Optional[int] = None
+    for c in matched:
+        if c.year is not None:
+            year = c.year
+            break
+        if c.history_row and (yr := parse_optional_int(c.history_row.year)) is not None:
+            year = yr
+            break
+    local_items = [(c.local_mp_path, c.local_stat) for c in matched if c.local_mp_path and c.local_stat]
+    extra_paths = sorted(source_paths) if (has_torrents and len(matched) == len(members)) else ()
+    est_bytes = _estimate_physical_freed_bytes(local_items, extra_paths)
+    unique_files = list(dict.fromkeys(c.local_mp_path for c in matched if c.local_mp_path))
+    return ReleaseKeptItem(
+        title=title,
+        year=year,
+        media_type=head.media_type,
+        item_count=len(unique_files) or len(matched),
+        estimated_freed_bytes=est_bytes,
+        unit_keys=unit_keys,
+    )
 
 
 def _canonical_source(raw: Optional[str]) -> Optional[str]:
@@ -429,15 +554,164 @@ class ReleaseLocal:
             self._store.remove_job(JOB_ID_RELEASE_429)
             self._store.remove_job(JOB_ID_RELEASE_MANUAL)
 
+    @staticmethod
+    def _effective_kept_items(rl: Mapping[str, Any]) -> list[ReleaseKeptItem]:
+        live_list = list(
+            dict.fromkeys(k.strip() for k in (rl.get("kept_unit_keys") or ()) if isinstance(k, str) and k.strip())
+        )
+        if not live_list:
+            return []
+        key_order = {k: idx for idx, k in enumerate(live_list)}
+        live_set = set(live_list)
+        covered: set[str] = set()
+        items: list[ReleaseKeptItem] = []
+
+        for raw in rl.get("kept_items") or ():
+            if not isinstance(raw, Mapping):
+                continue
+            old_keys = [k.strip() for k in (raw.get("unit_keys") or ()) if isinstance(k, str) and k.strip()]
+            active_keys = list(dict.fromkeys(k for k in old_keys if k in live_set and k not in covered))
+            if not active_keys:
+                continue
+            try:
+                parsed = ReleaseKeptItem.model_validate({**raw, "unit_keys": active_keys})
+            except Exception:  # noqa: BLE001
+                continue
+            if not parsed.title.strip():
+                fallback = _fallback_kept_item(active_keys[0])
+                parsed = parsed.model_copy(
+                    update={
+                        "title": fallback.title,
+                        "year": parsed.year if parsed.year is not None else fallback.year,
+                        "media_type": parsed.media_type or fallback.media_type,
+                    }
+                )
+            if len(active_keys) < len(old_keys):
+                parsed = parsed.model_copy(update={"item_count": max(1, min(parsed.item_count, len(active_keys)))})
+            items.append(parsed)
+            covered.update(active_keys)
+
+        for k in live_list:
+            if k not in covered:
+                items.append(_fallback_kept_item(k))
+                covered.add(k)
+
+        items.sort(key=lambda it: min(key_order[k] for k in it.unit_keys))
+        return items
+
+    def _resolve_keep_inputs(
+        self,
+        items: Sequence[ReleaseKeptItem],
+        unit_keys: Sequence[str],
+    ) -> tuple[list[str], list[ReleaseKeptItem]]:
+        """清洗并结合内存预览补全保留本地请求，返回待持久化 unit_keys 与带元数据的保留项列表。"""
+        with self._lock:
+            preview_groups = (
+                [*self._preview.groups, *self._preview.seeding_groups] if self._preview.state == "ready" else []
+            )
+        group_by_key: dict[str, ReleasePreviewGroup] = {uk: g for g in preview_groups for uk in g.unit_keys if uk}
+        all_keys: list[str] = []
+        seen_keys: set[str] = set()
+        resolved_items: list[ReleaseKeptItem] = []
+
+        for item in items:
+            keys = list(dict.fromkeys(k.strip() for k in item.unit_keys if isinstance(k, str) and k.strip()))
+            if not keys:
+                continue
+            for k in keys:
+                if k not in seen_keys:
+                    seen_keys.add(k)
+                    all_keys.append(k)
+            matched = next((group_by_key[k] for k in keys if k in group_by_key), None)
+            title = item.title.strip() or (matched.title if matched is not None else "")
+            year = item.year if item.year is not None else (matched.year if matched is not None else None)
+            media_type = item.media_type or (matched.media_type if matched is not None else None)
+            est_bytes = (
+                item.estimated_freed_bytes
+                if item.estimated_freed_bytes > 0
+                else (matched.estimated_freed_bytes if matched is not None else 0)
+            )
+            full_match = matched is not None and set(keys) >= set(matched.unit_keys)
+            item_count = (
+                matched.item_count
+                if (full_match and item.item_count == 1 and matched.item_count > 1)
+                else max(1, item.item_count)
+            )
+            enriched = ReleaseKeptItem(
+                title=title,
+                year=year,
+                media_type=media_type,
+                item_count=item_count,
+                estimated_freed_bytes=est_bytes,
+                unit_keys=keys,
+            )
+            if _has_kept_metadata(enriched):
+                resolved_items.append(enriched)
+
+        grouped_raw: dict[str, tuple[ReleasePreviewGroup, list[str]]] = {}
+        for raw_k in unit_keys:
+            if not isinstance(raw_k, str) or not (k := raw_k.strip()):
+                continue
+            if k in seen_keys:
+                continue
+            seen_keys.add(k)
+            all_keys.append(k)
+            if (g := group_by_key.get(k)) is not None:
+                grouped_raw.setdefault(g.group_id, (g, []))[1].append(k)
+
+        for g, g_keys in grouped_raw.values():
+            full_match = set(g_keys) >= set(g.unit_keys)
+            resolved_items.append(
+                ReleaseKeptItem(
+                    title=g.title,
+                    year=g.year,
+                    media_type=g.media_type,
+                    item_count=g.item_count if full_match else max(1, len(g_keys)),
+                    estimated_freed_bytes=g.estimated_freed_bytes if full_match else 0,
+                    unit_keys=g_keys,
+                )
+            )
+        return all_keys, resolved_items
+
+    def _backfill_kept_items(self, candidates: Sequence[ReleaseKeptItem]) -> None:
+        """回填遗留 kept_unit_keys 缺失的片名元数据，跳过并发已恢复或已有元数据的键。"""
+
+        def _mut(rl: dict[str, Any]) -> None:
+            live_keys = set(rl.get("kept_unit_keys") or ())
+            existing = list(rl.get("kept_items") or ())
+            covered = {
+                k
+                for raw in existing
+                if isinstance(raw, Mapping)
+                for k in (raw.get("unit_keys") or ())
+                if isinstance(k, str) and k
+            }
+            to_add: list[ReleaseKeptItem] = []
+            for cand in candidates:
+                missing = [k for k in cand.unit_keys if k in live_keys and k not in covered]
+                if not missing:
+                    continue
+                if len(missing) == len(cand.unit_keys):
+                    to_add.append(cand)
+                else:
+                    to_add.append(cand.model_copy(update={"unit_keys": missing, "item_count": max(1, len(missing))}))
+                covered.update(missing)
+            if to_add:
+                rl["kept_items"] = _upsert_kept_items(existing, to_add)
+
+        self._store.update_release_state(_mut)
+
     def get_status(self) -> ReleaseLocalStatus:
         rl = self._store.get_release_state()
+        kept_items = self._effective_kept_items(rl)
         return ReleaseLocalStatus(
             enabled=self.enabled,
             confirmed=bool(rl.get("confirmed")),
             confirmed_min_days=rl.get("confirmed_min_days"),
             min_seeding_days=self.min_seeding_days,
             include_unseeded=self.include_unseeded,
-            kept_local_count=len(rl.get("kept_unit_keys") or ()),
+            kept_local_count=len(kept_items),
+            kept_items=kept_items,
             active_jobs=self._store.list_jobs(kinds=frozenset({"release_run", "release_cleanup"})),
         )
 
@@ -480,7 +754,7 @@ class ReleaseLocal:
         protected_tags: Optional[str | Sequence[str]] = None,
         include_unseeded: Optional[bool] = None,
         cursor: Optional[str] = None,
-        limit: int = 100,
+        limit: int = 500,
     ) -> ReleasePreviewData:
         days = max(0, min(365, int(self.min_seeding_days if min_seeding_days is None else min_seeding_days)))
         inc = self.include_unseeded if include_unseeded is None else bool(include_unseeded)
@@ -489,7 +763,7 @@ class ReleaseLocal:
             if protected_tags is None
             else frozenset(t.casefold() for t in parse_protected_tags(protected_tags))
         )
-        lim = max(1, min(500, int(limit or 100)))
+        lim = max(1, min(500, int(limit or 500)))
         now = float(self._clock())
         confirmed = bool(self._store.get_release_state().get("confirmed"))
         need_build = False
@@ -565,7 +839,17 @@ class ReleaseLocal:
                 )
         try:
             now = float(self._clock())
-            kept = set(self._store.get_release_state().get("kept_unit_keys") or ())
+            rl_snap = self._store.get_release_state()
+            kept = set(rl_snap.get("kept_unit_keys") or ())
+            covered_kept = {
+                k
+                for raw in (rl_snap.get("kept_items") or ())
+                if isinstance(raw, Mapping)
+                for k in (raw.get("unit_keys") or ())
+                if isinstance(k, str) and k
+            }
+            uncovered_kept = kept - covered_kept
+            kept_backfill: list[ReleaseKeptItem] = []
             servers, endpoints = self._servers_provider()
             notes: list[str] = [] if servers else ["尚未检测到可用的 Plex 服务器"]
             for srv in servers:
@@ -590,7 +874,10 @@ class ReleaseLocal:
                     now=now,
                     kept=kept,
                     notes=notes,
+                    kept_sink=kept_backfill if uncovered_kept else None,
                 )
+            if kept_backfill:
+                self._backfill_kept_items(kept_backfill)
             tot = len(groups)
             with self._lock:
                 if self._same_preview_target(min_seeding_days, inc, prot):
@@ -618,6 +905,11 @@ class ReleaseLocal:
                 with self._lock:
                     if self._same_preview_target(min_seeding_days, inc, prot):
                         self._preview.scanned = scanned
+
+            live_kept = set(self._store.get_release_state().get("kept_unit_keys") or ())
+            if live_kept - kept:
+                ready = [g for g in ready if not live_kept.intersection(g.unit_keys)]
+                seeding = [g for g in seeding if not live_kept.intersection(g.unit_keys)]
 
             with self._lock:
                 if self._same_preview_target(min_seeding_days, inc, prot):
@@ -688,6 +980,32 @@ class ReleaseLocal:
             files=unique_files,
         )
 
+    def keep_local(
+        self,
+        *,
+        items: Sequence[ReleaseKeptItem] = (),
+        unit_keys: Sequence[str] = (),
+    ) -> ReleaseLocalStatus:
+        """立即持久化保留本地条目并同步从内存预览剔除，不改动确认状态也不触发释放任务。"""
+        all_keys, resolved_items = self._resolve_keep_inputs(items, unit_keys)
+        if not all_keys:
+            return self.get_status()
+
+        def _mut(rl: dict[str, Any]) -> None:
+            rl["kept_unit_keys"] = list(dict.fromkeys([*(rl.get("kept_unit_keys") or ()), *all_keys]))
+            if resolved_items:
+                rl["kept_items"] = _upsert_kept_items(rl.get("kept_items") or (), resolved_items)
+
+        self._store.update_release_state(_mut)
+        key_set = set(all_keys)
+        with self._lock:
+            if self._preview.state == "ready":
+                self._preview.groups = [g for g in self._preview.groups if not key_set.intersection(g.unit_keys)]
+                self._preview.seeding_groups = [
+                    g for g in self._preview.seeding_groups if not key_set.intersection(g.unit_keys)
+                ]
+        return self.get_status()
+
     def confirm_release(
         self,
         *,
@@ -697,13 +1015,15 @@ class ReleaseLocal:
     ) -> ReleaseLocalStatus:
         if int(min_seeding_days) != self.min_seeding_days or bool(include_unseeded) != self.include_unseeded:
             raise ValueError("确认条件与已保存配置不一致，请先保存设置后再确认")
-        keys = [k.strip() for k in keep_local_unit_keys if isinstance(k, str) and k.strip()]
+        keys, resolved_items = self._resolve_keep_inputs((), keep_local_unit_keys)
 
         def _confirm(rl: dict[str, Any]) -> None:
             rl["confirmed"] = True
             rl["confirmed_min_days"] = int(min_seeding_days)
             rl["confirmed_include_unseeded"] = bool(include_unseeded)
             rl["kept_unit_keys"] = list(dict.fromkeys([*(rl.get("kept_unit_keys") or ()), *keys]))
+            if resolved_items:
+                rl["kept_items"] = _upsert_kept_items(rl.get("kept_items") or (), resolved_items)
 
         self._store.update_release_state(_confirm)
         self._invalidate_preview()
@@ -725,10 +1045,33 @@ class ReleaseLocal:
         cnt = [0]
 
         def _mut(rl: dict[str, Any]) -> None:
-            prev = list(rl.get("kept_unit_keys") or ())
-            kept = [] if not tgts else [k for k in prev if k not in tgts]
-            cnt[0] = len(prev) - len(kept)
-            rl["kept_unit_keys"] = kept
+            prev_keys = list(rl.get("kept_unit_keys") or ())
+            prev_items = self._effective_kept_items(rl)
+            if not tgts:
+                removed_keys = len(prev_keys)
+                rl["kept_unit_keys"] = []
+                rl["kept_items"] = []
+                cnt[0] = len(prev_items) if prev_items else removed_keys
+                return
+            kept_keys = [k for k in prev_keys if k not in tgts]
+            removed_keys = len(prev_keys) - len(kept_keys)
+            rl["kept_unit_keys"] = kept_keys
+            new_stored: list[dict[str, Any]] = []
+            for raw in rl.get("kept_items") or ():
+                if not isinstance(raw, Mapping):
+                    continue
+                old_uks = [k.strip() for k in (raw.get("unit_keys") or ()) if isinstance(k, str) and k.strip()]
+                rem_uks = [k for k in old_uks if k not in tgts]
+                if not rem_uks:
+                    continue
+                updated = {**raw, "unit_keys": rem_uks}
+                if len(rem_uks) < len(old_uks):
+                    updated["item_count"] = max(1, min(int(raw.get("item_count") or len(old_uks)), len(rem_uks)))
+                new_stored.append(updated)
+            rl["kept_items"] = new_stored
+            new_items = self._effective_kept_items(rl)
+            removed_items = max(0, len(prev_items) - len(new_items))
+            cnt[0] = removed_items if removed_items > 0 else removed_keys
 
         self._store.update_release_state(_mut)
         if cnt[0]:
@@ -1324,6 +1667,7 @@ class ReleaseLocal:
         kept: set[str],
         notes: list[str],
         record_attention: bool = False,
+        kept_sink: Optional[list[ReleaseKeptItem]] = None,
     ) -> list[_ReleaseGroup]:
         """收集统一媒体库候选流、解析本地路径、认领归属并按共享种子/本地文件合并分组。"""
         raw_candidates = self._collect_media_candidates(
@@ -1403,6 +1747,10 @@ class ReleaseLocal:
         for members in buckets.values():
             members.sort(key=lambda c: (c.section_id, c.rating_key, c.media_id, c.local_part_id))
             if any(c.unit_key in kept for c in members):
+                if kept_sink is not None:
+                    m_paths = {p for c in members for p in c.source_paths}
+                    if ki := _members_to_kept_item(members, kept, m_paths, any(c.torrents for c in members)):
+                        kept_sink.append(ki)
                 continue
             torrents: dict[tuple[str, str], TorrentSnapshot] = {}
             cov_fids: dict[tuple[str, str], set[int]] = {}

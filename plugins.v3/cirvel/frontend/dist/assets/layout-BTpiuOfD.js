@@ -587,6 +587,7 @@ function createCirvelApi(getApi, getPluginId) {
       "protected_tags"
     ]),
     confirmReleaseLocal: (body) => request("post", `${base()}/release/confirm`, "确认释放本地失败，请稍后重试", body),
+    keepReleaseLocal: (body) => request("post", `${base()}/release/keep`, "设为保留本地失败，请稍后重试", body),
     restoreKeptReleaseLocal: (unitKeys) => request(
       "post",
       `${base()}/release/restore-kept`,

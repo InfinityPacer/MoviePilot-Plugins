@@ -33,7 +33,14 @@ export function buildEmptyStatusData(_scenario?: CirvelScenarioId): CirvelStatus
       min_seeding_days: 7,
       include_unseeded: false,
       kept_local_count: 0,
+      kept_items: [],
     },
+    transfer_refresh: { enabled: false, pending_count: 0, attention_items: [] },
+    subscribe_backfill: { enabled: false, recent_activities: [] },
+    plexmatch: { enabled: false, attention_items: [] },
+    linked_cleanup: { enabled: false, protected_tags: [], attention_items: [], recent_activities: [] },
+    cloud_delete: { enabled: false, strm_remove_enabled: false, mappings: [] },
+    ingest_notify: { enabled: false, play_enabled: false, delete_enabled: false, alert_enabled: false },
   }
 }
 

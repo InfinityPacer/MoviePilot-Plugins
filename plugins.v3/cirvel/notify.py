@@ -184,12 +184,55 @@ def _notice_route(event_type: str, card: Mapping[str, Any]) -> Optional[str]:
     }.get(event_type)
 
 
+@dataclass
+class _TelegramOnlyFooterContent(NotificationContent):
+    """仅在 Telegram rich_html 输出 <footer> 服务器名，其余渠道渲染与纯文本均省略末尾服务器名。"""
+
+    def render(self, text_format: Any) -> str:
+        fmt_val = getattr(text_format, "value", text_format)
+        base = NotificationContent(
+            title=self.title,
+            blocks=self.blocks,
+            fields=self.fields,
+            links=self.links,
+            footer=self.footer if fmt_val == "rich_html" else None,
+        )
+        return base.render(text_format)
+
+    def plain_text(self) -> str:
+        base = NotificationContent(
+            title=self.title,
+            blocks=self.blocks,
+            fields=self.fields,
+            links=self.links,
+            footer=None,
+        )
+        return base.plain_text()
+
+
 @dataclass(frozen=True, slots=True)
 class PreparedNotification:
     notice_type: str
     title: str
+    plain_text: str
     image: Optional[str]
     content: NotificationContent
+
+
+def _build_plain_fallback_text(
+    *,
+    subtitle: str,
+    fields: Sequence[NotificationField],
+    quote_chunks: Sequence[str],
+) -> str:
+    """为企业微信图文等非富文本渠道生成副标题前置、省略末尾服务器名页脚的紧凑正文。"""
+    parts: list[str] = []
+    if subtitle:
+        parts.append(subtitle)
+    if fields:
+        parts.append("\n".join(f"{f.label}：{f.value}" for f in fields))
+    parts.extend(c for c in quote_chunks if c)
+    return "\n\n".join(parts)
 
 
 def card_to_notification(
@@ -208,10 +251,13 @@ def card_to_notification(
             and (val := str(r.get("value") or "").strip())
         ):
             fields.append(NotificationField(label=lbl, value=val, full_width=True))
-    # 副标题作为首段正文块呈现，避免与 NotifyCard.rows 中的「播放」「删除」等字段标签重名
+    # 副标题作为首段正文块呈现，避免与 NotifyCard.rows 中的「播放」「删除」等字段标签重名；
+    # quotes 统一启用折叠引用块，避免在宿主 Telegram 富文本中退化为裸段落与副标题粘连。
     blocks: list[NotificationBlock] = []
-    if subtitle := str(card.get("subtitle") or "").strip():
+    subtitle = str(card.get("subtitle") or "").strip()
+    if subtitle:
         blocks.append(NotificationBlock(title=None, text=subtitle))
+    quote_chunks: list[str] = []
     for q in card.get("quotes") if isinstance(card.get("quotes"), list) else ():
         if not isinstance(q, Mapping):
             continue
@@ -220,17 +266,20 @@ def card_to_notification(
             ln for x in (q.get("lines") if isinstance(q.get("lines"), list) else ()) if (ln := str(x or "").strip())
         ]
         if lines:
-            blocks.append(
-                NotificationBlock(title=heading, text="\n".join(lines), collapsed=bool(q.get("expandable", False)))
-            )
+            joined = "\n".join(lines)
+            blocks.append(NotificationBlock(title=heading, text=joined, collapsed=True))
+            quote_chunks.append(f"{heading}\n{joined}" if heading else joined)
         elif heading:
-            blocks.append(NotificationBlock(title=None, text=heading))
+            blocks.append(NotificationBlock(title=None, text=heading, collapsed=True))
+            quote_chunks.append(heading)
     footer = str(card.get("footer") or "").strip() or (str(fallback_footer or "").strip() or None)
+    plain_text = _build_plain_fallback_text(subtitle=subtitle, fields=fields, quote_chunks=quote_chunks)
     return PreparedNotification(
         notice_type,
         title,
+        plain_text,
         safe_whitelisted_image_url(card.get("image_url")),
-        NotificationContent(title=title, fields=fields, blocks=blocks, footer=footer),
+        _TelegramOnlyFooterContent(title=title, fields=fields, blocks=blocks, footer=footer),
     )
 
 
@@ -324,7 +373,7 @@ def build_plugin_notification_types() -> list[PluginNotificationType]:
                 description=desc,
                 sample=PluginNotificationSample(
                     title=prep.title,
-                    text=prep.content.plain_text(),
+                    text=prep.plain_text,
                     image=prep.image,
                     content=prep.content,
                 ),
@@ -501,6 +550,7 @@ class Notifier:
             self._post_message_fn(
                 mtype=MessageType.MediaServer,
                 title=prep.title,
+                text=prep.plain_text or None,
                 image=send_img,
                 native_image=native_image,
                 rich_content=prep.content,
@@ -555,6 +605,7 @@ class Notifier:
         self._post_message_fn(
             mtype=MessageType.MediaServer,
             title=prep.title,
+            text=prep.plain_text or None,
             image=prep.image,
             native_image=False,
             rich_content=prep.content,

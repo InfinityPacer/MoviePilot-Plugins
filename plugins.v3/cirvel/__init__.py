@@ -65,6 +65,7 @@ from .schemas import (
     PlexMatchBackfillSummary,
     PlexServerStatus,
     ReleaseConfirmRequest,
+    ReleaseKeepLocalRequest,
     ReleaseLocalStatus,
     ReleasePreviewData,
     ReleaseRestoreKeptRequest,
@@ -155,7 +156,7 @@ class Cirvel(_PluginBase):
     plugin_name = "Cirvel"
     plugin_desc = "删片联动清理、释放本地空间、入库同步与通知"
     plugin_icon = "https://raw.githubusercontent.com/InfinityPacer/MoviePilot-Plugins/main/icons/cirvel.png"
-    plugin_version = "0.1.0"
+    plugin_version = "0.1.1"
     plugin_author = "InfinityPacer"
     author_url = "https://github.com/InfinityPacer"
     plugin_config_prefix = "cirvel_"
@@ -176,6 +177,12 @@ class Cirvel(_PluginBase):
         clock: Callable[[], float] = time.time,
     ) -> None:
         super().__init__()
+        orig_chain_post = self.chain.post_message
+        self.chain.post_message = lambda msg, *a, **kw: orig_chain_post(
+            msg.model_copy(update={"link": None}) if getattr(msg, "link", None) else msg,
+            *a,
+            **kw,
+        )
         self._clock, self._plex_api, self._schedule_once_override = clock, plex_api or PlexApi(), schedule_once_fn
         self._state_lock = threading.RLock()
         self._cfg: dict[str, Any] = dict(_DEFAULT_CFG)
@@ -212,6 +219,7 @@ class Cirvel(_PluginBase):
             roots_provider=self._get_cleanup_roots,
             media_roots_provider=lambda: self._get_directory_roots()[0],
             exclude_words_provider=self._get_exclude_words,
+            poster_resolver=self._notifier.obtain_poster_url,
             clock=self._clock,
         )
         self._cloud = CloudCleaner(
@@ -219,6 +227,7 @@ class Cirvel(_PluginBase):
             plex_api=self._plex_api,
             servers_provider=self._get_servers,
             storage=cloud_storage,
+            poster_resolver=self._notifier.obtain_poster_url,
             clock=self._clock,
         )
         self._release = ReleaseLocal(
@@ -525,7 +534,8 @@ class Cirvel(_PluginBase):
         )
 
     def get_form(self) -> Tuple[Optional[List[Dict[str, Any]]], Dict[str, Any]]:
-        return None, {**_DEFAULT_CFG, "plugin_key": self._cfg.get("plugin_key", "")}
+        with self._state_lock:
+            return None, {**_DEFAULT_CFG, **self._cfg}
 
     def get_page(self) -> Optional[List[Dict[str, Any]]]:
         return None
@@ -597,6 +607,13 @@ class Cirvel(_PluginBase):
                 ["GET"],
                 "后台单实例异步只读预览",
                 host_schemas.Response[ReleasePreviewData],
+            ),
+            (
+                "/release/keep",
+                self.api_release_keep,
+                ["POST"],
+                "立即保存保留本地条目",
+                host_schemas.Response[ReleaseLocalStatus],
             ),
             (
                 "/release/confirm",
@@ -955,7 +972,7 @@ class Cirvel(_PluginBase):
         protected_tags: Optional[str] = Query(default=None),
         include_unseeded: Optional[bool] = Query(default=None),
         cursor: Optional[str] = Query(default=None),
-        limit: int = Query(default=100, ge=1, le=500),
+        limit: int = Query(default=500, ge=1, le=500),
     ) -> host_schemas.Response[ReleasePreviewData]:
         return await self._admin_call(
             lambda: self._release.get_preview(
@@ -966,6 +983,18 @@ class Cirvel(_PluginBase):
                 limit=limit,
             )
         )
+
+    async def api_release_keep(
+        self, request: ReleaseKeepLocalRequest = Body(...)
+    ) -> host_schemas.Response[ReleaseLocalStatus]:
+        if self.is_clone:
+            return host_schemas.Response(success=False, message="不支持分身操作")
+        data = await asyncio.to_thread(
+            self._release.keep_local,
+            items=request.items,
+            unit_keys=request.unit_keys,
+        )
+        return host_schemas.Response(success=True, message="已设为保留本地", data=data)
 
     async def api_release_confirm(
         self, request: ReleaseConfirmRequest = Body(...)

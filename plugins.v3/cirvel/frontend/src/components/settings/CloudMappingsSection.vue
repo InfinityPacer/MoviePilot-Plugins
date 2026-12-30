@@ -621,9 +621,6 @@ defineExpose({ resetPreview })
   font-size: var(--mp-text-caption, 0.75rem);
   font-weight: 500;
 }
-:global([data-theme='glass']) .cv-field-label {
-  color: rgba(var(--v-theme-on-surface), 0.78);
-}
 .cv-mapping-cloud-pair {
   display: grid;
   grid-template-columns: minmax(7.5rem, 0.75fr) minmax(0, 1fr);

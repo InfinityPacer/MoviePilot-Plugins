@@ -54,6 +54,7 @@ export interface RecentCleanupActivity {
   kept_notes: string[]
   removed_dirs: string[]
   deleted_history_count: number
+  removed_plex_versions?: number
   freed_bytes: number
   completed_at: number
 }
@@ -64,6 +65,7 @@ export interface SubscribeBackfillActivity {
   title: string
   year?: number | null
   poster?: string | null
+  season?: number | null
   episodes: number[]
   summary: string
   completed_at: number
@@ -127,6 +129,23 @@ export interface ReleasePreviewGroup {
   estimated_freed_bytes: number
   seeding_days: number | null
   torrent_names: string[]
+  files?: string[]
+}
+
+/** 已设为保留本地的影片或剧集条目（供立即保存与逐项取消保留）。 */
+export interface ReleaseKeptItem {
+  title: string
+  year?: number | null
+  media_type?: MediaTypeKind | null
+  item_count: number
+  estimated_freed_bytes?: number
+  unit_keys: string[]
+}
+
+/** POST /release/keep 请求体，支持结构化条目列表或原始 unit_keys。 */
+export interface ReleaseKeepLocalRequest {
+  items?: ReleaseKeptItem[]
+  unit_keys?: string[]
 }
 
 export interface ReleasePreviewBuildingResponse {
@@ -165,6 +184,22 @@ export interface ReleaseLocalStatus {
   min_seeding_days: number
   include_unseeded?: boolean
   kept_local_count: number
+  kept_items?: ReleaseKeptItem[]
+}
+
+export interface PlexLibraryStatusItem {
+  id: string
+  title: string
+  type: string
+}
+
+export interface PlexServerStatusItem {
+  name: string
+  host?: string
+  server_id?: string | null
+  error?: string | null
+  libraries?: PlexLibraryStatusItem[]
+  libraries_error?: string | null
 }
 
 /** GET /status 返回数据（兼容顶层与分组载荷）。 */
@@ -178,16 +213,48 @@ export interface CirvelStatusData {
     last_server_name: string | null
     plugin_key: string
   }
-  servers?: Array<{ name: string; error?: string | null; libraries_error?: string | null }>
+  servers?: PlexServerStatusItem[]
   attention_items?: AttentionItem[]
   recent_activities?: Array<RecentCleanupActivity | SubscribeBackfillActivity>
   kept_local_count?: number
-  linked_cleanup?: { attention_items?: AttentionItem[]; recent_activities?: RecentCleanupActivity[] }
+  linked_cleanup?: {
+    enabled?: boolean
+    protected_tags?: string[]
+    attention_items?: AttentionItem[]
+    recent_activities?: RecentCleanupActivity[]
+  }
+  cloud_delete?: {
+    enabled?: boolean
+    strm_remove_enabled?: boolean
+    mappings?: Array<{ storage?: string; storage_name?: string }>
+  }
   release_local?: ReleaseLocalStatus
-  transfer_refresh?: { attention_items?: AttentionItem[] }
-  subscribe_backfill?: { recent_activities?: SubscribeBackfillActivity[] }
-  plexmatch?: { attention_items?: AttentionItem[] }
-  stats?: { week_added_titles: number; week_freed_bytes: number; total_freed_bytes: number } | null
+  transfer_refresh?: {
+    enabled?: boolean
+    pending_count?: number
+    attention_items?: AttentionItem[]
+  }
+  subscribe_backfill?: {
+    enabled?: boolean
+    recent_activities?: SubscribeBackfillActivity[]
+  }
+  plexmatch?: {
+    enabled?: boolean
+    attention_items?: AttentionItem[]
+  }
+  ingest_notify?: {
+    enabled?: boolean
+    play_enabled?: boolean
+    delete_enabled?: boolean
+    alert_enabled?: boolean
+  }
+  stats?: {
+    week_added_titles: number
+    week_freed_bytes: number
+    week_cleaned_count?: number
+    total_freed_bytes: number
+    total_cleaned_count?: number
+  } | null
 }
 
 /** 与后端 PUT /api/v1/plugin/Cirvel 对齐的 18 字段配置契约。 */
@@ -234,6 +301,13 @@ export interface ActivityDetailEntry {
   reason?: string
 }
 
+export type ActivityOutcomeTone = 'success' | 'primary' | 'info' | 'warning' | 'neutral'
+
+export interface ActivityOutcomeTag {
+  label: string
+  tone: ActivityOutcomeTone
+}
+
 export interface ActivityViewItem {
   id: string
   kind: UnifiedActivityKind
@@ -248,6 +322,7 @@ export interface ActivityViewItem {
   posterFallbackUrl?: string
   batchCount?: number
   freedLabel?: string
+  outcomeTag: ActivityOutcomeTag
   summary: string
   removed: ActivityDetailEntry[]
   kept: ActivityDetailEntry[]
@@ -272,7 +347,31 @@ export interface NewArrivalItem {
 export interface CirvelHeroStats {
   weekAddedTitles: number
   weekFreedBytes: number
+  weekCleanedCount?: number
   totalFreedBytes: number
+  totalCleanedCount?: number
+}
+
+export interface CirvelOverviewServer {
+  name: string
+  libraryCount: number
+  hasError: boolean
+}
+
+export interface CirvelOverviewCapabilities {
+  transferRefreshEnabled: boolean
+  transferPendingCount: number
+  subscribeBackfillEnabled: boolean
+  plexmatchEnabled: boolean
+  linkedCleanupEnabled: boolean
+  protectedTagsCount: number
+  cloudDeleteEnabled: boolean
+  cloudStrmRemoveEnabled: boolean
+  cloudMappingsCount: number
+  ingestNotifyEnabled: boolean
+  playNotifyEnabled: boolean
+  deleteNotifyEnabled: boolean
+  alertNotifyEnabled: boolean
 }
 
 export interface PlexServerNotice {
@@ -301,6 +400,8 @@ export interface CirvelStatusViewModel {
   sidebarNavEnabled: boolean
   hostCompatWarning?: string
   serverNotices: PlexServerNotice[]
+  servers: CirvelOverviewServer[]
+  capabilities: CirvelOverviewCapabilities
   connection: { connected: boolean; lastMessageRelative?: string; serverName?: string; pluginKey: string }
   stats: CirvelHeroStats
   keptLocalCount: number
@@ -310,6 +411,7 @@ export interface CirvelStatusViewModel {
     confirmedMinDays: number | null
     minSeedingDays: number
     includeUnseeded: boolean
+    keptItems: ReleaseKeptItem[]
   }
   newArrivals: NewArrivalItem[]
   pendingItems: PendingViewItem[]

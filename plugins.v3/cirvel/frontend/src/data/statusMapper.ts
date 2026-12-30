@@ -8,6 +8,7 @@ import {
 } from '@/data/formatters'
 import type {
   ActivityDetailEntry,
+  ActivityOutcomeTag,
   ActivityViewItem,
   ActivityVisualKind,
   AttentionCategory,
@@ -120,17 +121,44 @@ function mapAttentionItem(item: AttentionItem, source: PendingSource, nowMs: num
   }
 }
 
-function mapCleanupActivity(act: RecentCleanupActivity, nowMs: number, useCache: boolean): ActivityViewItem {
+function resolveCleanupOutcomeTag(act: RecentCleanupActivity, hasRemoval: boolean): ActivityOutcomeTag {
+  if (act.kind === 'release_local') {
+    return hasRemoval ? { label: '已释放', tone: 'success' } : { label: '未释放', tone: 'neutral' }
+  }
+  if (act.kind === 'server_alert') return { label: '运行提醒', tone: 'warning' }
+  if (act.kind === 'library_new') return { label: '新入库', tone: 'success' }
+  return hasRemoval ? { label: '联动清理', tone: 'primary' } : { label: '未删跳过', tone: 'neutral' }
+}
+
+function formatCloudStorageDisplay(rawStorage: string, storageNames?: ReadonlyMap<string, string>): string {
+  const trimmed = rawStorage.trim()
+  if (!trimmed) return ''
+  const mapped = storageNames?.get(trimmed)
+  if (mapped && !mapped.startsWith('storage-')) return mapped
+  return /^storage-[0-9a-f]{12,}$/i.test(trimmed) ? '网盘' : trimmed
+}
+
+function mapCleanupActivity(
+  act: RecentCleanupActivity,
+  nowMs: number,
+  useCache: boolean,
+  storageNames?: ReadonlyMap<string, string>,
+): ActivityViewItem {
+  const removedPlexVersions = Math.max(0, act.removed_plex_versions ?? 0)
   const removed: ActivityDetailEntry[] = [
     ...act.deleted_files.map(file => {
       const sz = formatBytes(file.size ?? (file.freed_size > 0 ? file.freed_size : null)) || undefined
       const isCloud = Boolean(file.storage && file.storage !== 'local')
+      const storageLabel = isCloud ? formatCloudStorageDisplay(file.storage, storageNames) : ''
       return {
         kind: (isCloud ? 'cloud' : 'file') as ActivityDetailEntry['kind'],
         label: file.path || file.name,
-        meta: isCloud ? [file.storage, sz].filter(Boolean).join(' · ') : sz,
+        meta: isCloud ? [storageLabel, sz].filter(Boolean).join(' · ') : sz,
       }
     }),
+    ...(removedPlexVersions > 0 && act.deleted_files.length === 0
+      ? [{ kind: 'summary' as const, label: `已移除 ${removedPlexVersions} 个 Plex 本地版本` }]
+      : []),
     ...act.removed_torrents.map(t => ({
       kind: 'torrent' as const,
       label: t.name || t.hash,
@@ -153,15 +181,16 @@ function mapCleanupActivity(act: RecentCleanupActivity, nowMs: number, useCache:
   ]
 
   const summary = normalizeBytePrecision(act.summary)
+  const cleanedNotes = act.kept_notes.map(n => n.trim()).filter(Boolean)
   const kept: ActivityDetailEntry[] = [
     ...act.kept_torrents.map(t => ({
       kind: 'kept' as const,
       label: t.downloader ? `${t.name}（${t.downloader}）` : t.name,
       reason: t.reason ?? undefined,
     })),
-    ...act.kept_notes
-      .map(n => n.trim())
-      .filter(n => n && (act.kept_torrents.length > 0 || !summary.includes(n)))
+    // 多条跳过原因时全部保留，确保类似多条件未删项可展开逐条阅读。
+    ...cleanedNotes
+      .filter(n => act.kept_torrents.length > 0 || cleanedNotes.length > 1 || !summary.includes(n))
       .map(label => ({ kind: 'kept' as const, label })),
   ]
 
@@ -177,6 +206,8 @@ function mapCleanupActivity(act: RecentCleanupActivity, nowMs: number, useCache:
           : act.kind === 'release_local'
             ? 'release'
             : 'missing'
+  const freedLabel = act.freed_bytes > 0 ? formatBytes(act.freed_bytes) : undefined
+  const hasRemoval = removed.length > 0 || Boolean(freedLabel) || removedPlexVersions > 0
 
   return {
     id: act.activity_id,
@@ -194,12 +225,24 @@ function mapCleanupActivity(act: RecentCleanupActivity, nowMs: number, useCache:
       act.item_count > 1 && (act.kind === 'library_new' || act.media_type === 'tv' || !act.poster)
         ? act.item_count
         : undefined,
-    freedLabel: act.freed_bytes > 0 ? formatBytes(act.freed_bytes) : undefined,
+    freedLabel,
+    outcomeTag: resolveCleanupOutcomeTag(act, hasRemoval),
     summary,
     removed,
     kept,
     detailHeading: DETAIL_HEADINGS[act.kind],
   }
+}
+
+function normalizeSubscribeSummary(raw: string): string {
+  const trimmed = raw.trim()
+  const prefix = '已有第'
+  const suffix = '集，不再重复下载'
+  if (trimmed.startsWith(prefix) && trimmed.endsWith(suffix)) {
+    const middle = trimmed.slice(prefix.length, trimmed.length - suffix.length).trim()
+    if (middle) return `订阅进度漏记了 Plex 已有的第 ${middle} 集，已补标为已下载`
+  }
+  return raw
 }
 
 function mapSubscribeActivity(act: SubscribeBackfillActivity, nowMs: number, useCache: boolean): ActivityViewItem {
@@ -217,12 +260,20 @@ function mapSubscribeActivity(act: SubscribeBackfillActivity, nowMs: number, use
     visualKind: poster.primary ? 'poster' : 'missing',
     posterUrl: poster.primary,
     posterFallbackUrl: poster.fallback,
-    summary: act.summary,
+    outcomeTag: { label: '同步订阅进度', tone: 'info' },
+    summary: normalizeSubscribeSummary(act.summary),
     removed: act.episodes.length
-      ? [{ kind: 'subscribe', label: `本次补进第 ${act.episodes.join('、')} 集`, meta: `共 ${act.episodes.length} 集` }]
+      ? [
+          {
+            kind: 'subscribe',
+            label: `第 ${act.episodes.join('、')} 集已补入这张订阅的「已下载」进度`,
+            meta: `共 ${act.episodes.length} 集`,
+            reason: '手动下载、后建订阅或外部入库的剧集不会自动记入订阅进度，补标后刷新订阅不再重复下载',
+          },
+        ]
       : [],
     kept: [],
-    detailHeading: '订阅集数补齐',
+    detailHeading: '已标为订阅已下载',
   }
 }
 
@@ -336,6 +387,13 @@ export function mapCirvelStatusToViewModel(
     })
     .sort((a, b) => b.completedAt - a.completedAt)
 
+  const storageNames = new Map<string, string>()
+  for (const m of status.cloud_delete?.mappings ?? []) {
+    const sid = typeof m?.storage === 'string' ? m.storage.trim() : ''
+    const sname = typeof m?.storage_name === 'string' ? m.storage_name.trim() : ''
+    if (sid && sname && !sname.startsWith('storage-')) storageNames.set(sid, sname)
+  }
+
   return {
     enabled: status.enabled,
     sidebarNavEnabled: status.sidebar_nav_enabled ?? true,
@@ -344,6 +402,26 @@ export function mapCirvelStatusToViewModel(
         ? ensureSentencePeriod(status.host_compat.message)
         : undefined,
     serverNotices: buildServerNotices(status),
+    servers: (status.servers ?? []).map(srv => ({
+      name: srv.name,
+      libraryCount: Array.isArray(srv.libraries) ? srv.libraries.length : 0,
+      hasError: Boolean(srv.error || srv.libraries_error),
+    })),
+    capabilities: {
+      transferRefreshEnabled: Boolean(status.transfer_refresh?.enabled),
+      transferPendingCount: Math.max(0, status.transfer_refresh?.pending_count ?? 0),
+      subscribeBackfillEnabled: Boolean(status.subscribe_backfill?.enabled),
+      plexmatchEnabled: Boolean(status.plexmatch?.enabled),
+      linkedCleanupEnabled: Boolean(status.linked_cleanup?.enabled),
+      protectedTagsCount: status.linked_cleanup?.protected_tags?.length ?? 0,
+      cloudDeleteEnabled: Boolean(status.cloud_delete?.enabled),
+      cloudStrmRemoveEnabled: Boolean(status.cloud_delete?.strm_remove_enabled),
+      cloudMappingsCount: Array.isArray(status.cloud_delete?.mappings) ? status.cloud_delete.mappings.length : 0,
+      ingestNotifyEnabled: Boolean(status.ingest_notify?.enabled),
+      playNotifyEnabled: Boolean(status.ingest_notify?.play_enabled),
+      deleteNotifyEnabled: Boolean(status.ingest_notify?.delete_enabled),
+      alertNotifyEnabled: Boolean(status.ingest_notify?.alert_enabled),
+    },
     connection: {
       connected: status.connection.connected,
       lastMessageRelative:
@@ -356,20 +434,23 @@ export function mapCirvelStatusToViewModel(
     stats: {
       weekAddedTitles: Math.max(0, status.stats?.week_added_titles ?? 0),
       weekFreedBytes: Math.max(0, status.stats?.week_freed_bytes ?? 0),
+      weekCleanedCount: Math.max(0, status.stats?.week_cleaned_count ?? 0),
       totalFreedBytes: Math.max(0, status.stats?.total_freed_bytes ?? 0),
+      totalCleanedCount: Math.max(0, status.stats?.total_cleaned_count ?? 0),
     },
-    keptLocalCount: Math.max(0, status.kept_local_count ?? rl?.kept_local_count ?? 0),
+    keptLocalCount: Math.max(0, rl?.kept_local_count ?? status.kept_local_count ?? 0),
     releaseLocal: {
       enabled: Boolean(rl?.enabled),
       confirmed: Boolean(rl?.confirmed),
       confirmedMinDays: rl?.confirmed_min_days ?? null,
       minSeedingDays: rl?.min_seeding_days ?? 7,
       includeUnseeded: Boolean(rl?.include_unseeded),
+      keptItems: Array.isArray(rl?.kept_items) ? rl.kept_items : [],
     },
     newArrivals,
     pendingItems,
     activities: [
-      ...cleanupRaw.map(a => mapCleanupActivity(a, nowMs, useCache)),
+      ...cleanupRaw.map(a => mapCleanupActivity(a, nowMs, useCache, storageNames)),
       ...subRaw.map(a => mapSubscribeActivity(a, nowMs, useCache)),
     ].sort((a, b) => b.completedAt - a.completedAt),
   }
@@ -379,10 +460,33 @@ export const createEmptyStatusViewModel = (): CirvelStatusViewModel => ({
   enabled: true,
   sidebarNavEnabled: true,
   serverNotices: [],
+  servers: [],
+  capabilities: {
+    transferRefreshEnabled: false,
+    transferPendingCount: 0,
+    subscribeBackfillEnabled: false,
+    plexmatchEnabled: false,
+    linkedCleanupEnabled: false,
+    protectedTagsCount: 0,
+    cloudDeleteEnabled: false,
+    cloudStrmRemoveEnabled: false,
+    cloudMappingsCount: 0,
+    ingestNotifyEnabled: false,
+    playNotifyEnabled: false,
+    deleteNotifyEnabled: false,
+    alertNotifyEnabled: false,
+  },
   connection: { connected: false, pluginKey: '' },
-  stats: { weekAddedTitles: 0, weekFreedBytes: 0, totalFreedBytes: 0 },
+  stats: { weekAddedTitles: 0, weekFreedBytes: 0, weekCleanedCount: 0, totalFreedBytes: 0, totalCleanedCount: 0 },
   keptLocalCount: 0,
-  releaseLocal: { enabled: false, confirmed: false, confirmedMinDays: null, minSeedingDays: 7, includeUnseeded: false },
+  releaseLocal: {
+    enabled: false,
+    confirmed: false,
+    confirmedMinDays: null,
+    minSeedingDays: 7,
+    includeUnseeded: false,
+    keptItems: [],
+  },
   newArrivals: [],
   pendingItems: [],
   activities: [],

@@ -207,7 +207,7 @@ onMounted(() => void loadPluginConfig())
   padding-block-start: 1.5rem;
 }
 .cv-app-page__settings {
-  max-inline-size: 62rem;
+  max-inline-size: 64rem;
   margin-inline: auto;
   padding: 0.25rem 0.5rem 2.5rem;
 }

@@ -62,28 +62,29 @@ const fallbackIcon = computed(() =>
 </script>
 
 <template>
-  <div class="cv-poster-wrap" :class="`cv-poster-wrap--${size}`">
-    <div v-if="isStacked" class="cv-poster-back" aria-hidden="true" />
-    <div
-      class="cv-poster"
-      :class="{ 'cv-poster--tinted': kind === 'batch', 'cv-poster--alert': kind === 'alert' }"
-      :aria-label="alt"
-    >
-      <img
-        v-if="showRealPoster"
-        :src="activeSrc"
-        :alt="alt"
-        class="cv-poster__img"
-        :class="{ 'cv-poster__img--landscape': isLandscape }"
-        loading="lazy"
-        @load="handleLoad"
-        @error="handleError"
-      />
-      <div v-else class="cv-poster__placeholder" aria-hidden="true">
-        <VIcon :icon="fallbackIcon" :size="size === 'sm' ? 16 : size === 'lg' ? 22 : 20" />
-      </div>
-      <span v-if="isStacked && batchCount" class="cv-poster__badge cv-num">{{ batchCount }}</span>
+  <div class="cv-poster-wrap" :class="[`cv-poster-wrap--${size}`, { 'cv-poster-wrap--icon-tile': kind === 'alert' }]">
+    <div v-if="kind === 'alert'" class="cv-alert-tile" :aria-label="alt">
+      <VIcon :icon="fallbackIcon" :size="size === 'sm' ? 16 : 19" />
     </div>
+    <template v-else>
+      <div v-if="isStacked" class="cv-poster-back" aria-hidden="true" />
+      <div class="cv-poster" :aria-label="alt">
+        <img
+          v-if="showRealPoster"
+          :src="activeSrc"
+          :alt="alt"
+          class="cv-poster__img"
+          :class="{ 'cv-poster__img--landscape': isLandscape }"
+          loading="lazy"
+          @load="handleLoad"
+          @error="handleError"
+        />
+        <div v-else class="cv-poster__placeholder" aria-hidden="true">
+          <VIcon :icon="fallbackIcon" :size="size === 'sm' ? 15 : size === 'lg' ? 20 : 18" />
+        </div>
+        <span v-if="isStacked && batchCount" class="cv-poster__badge cv-num">{{ batchCount }}</span>
+      </div>
+    </template>
   </div>
 </template>
 
@@ -93,16 +94,37 @@ const fallbackIcon = computed(() =>
   flex: 0 0 auto;
 }
 .cv-poster-wrap--lg {
-  inline-size: 3.25rem;
-  block-size: 4.875rem;
+  inline-size: 3rem;
+  block-size: 4.5rem;
 }
 .cv-poster-wrap--md {
-  inline-size: 2.75rem;
-  block-size: 4.125rem;
+  inline-size: 2.625rem;
+  block-size: 3.9375rem;
 }
 .cv-poster-wrap--sm {
   inline-size: 2.125rem;
   block-size: 3.1875rem;
+}
+.cv-poster-wrap--icon-tile {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  block-size: auto;
+}
+.cv-alert-tile {
+  display: grid;
+  place-items: center;
+  inline-size: 2.5rem;
+  block-size: 2.5rem;
+  border: 1px solid var(--mp-warning-border, rgba(217, 119, 6, 0.24));
+  border-radius: 0.625rem;
+  background: var(--mp-warning-soft, rgba(217, 119, 6, 0.1));
+  color: var(--mp-warning-fg, rgb(var(--v-theme-warning)));
+}
+.cv-poster-wrap--sm .cv-alert-tile {
+  inline-size: 2.125rem;
+  block-size: 2.125rem;
+  border-radius: 0.5rem;
 }
 .cv-poster-back {
   position: absolute;
@@ -111,7 +133,7 @@ const fallbackIcon = computed(() =>
   inline-size: calc(100% - 2px);
   block-size: calc(100% - 2px);
   border: 1px solid var(--mp-border, rgba(var(--v-theme-on-surface), 0.1));
-  border-radius: 0.4375rem;
+  border-radius: 0.5rem;
   background: var(--mp-muted, rgba(var(--v-theme-on-surface), 0.05));
 }
 .cv-poster {
@@ -121,8 +143,12 @@ const fallbackIcon = computed(() =>
   block-size: 100%;
   overflow: hidden;
   border: 1px solid var(--mp-border, rgba(var(--v-theme-on-surface), 0.1));
-  border-radius: 0.4375rem;
-  background: var(--mp-muted, rgba(var(--v-theme-on-surface), 0.06));
+  border-radius: 0.5rem;
+  background: linear-gradient(
+    165deg,
+    rgba(var(--v-theme-on-surface), 0.07) 0%,
+    rgba(var(--v-theme-on-surface), 0.03) 100%
+  );
 }
 .cv-poster__img {
   display: block;
@@ -139,26 +165,19 @@ const fallbackIcon = computed(() =>
   inline-size: 100%;
   block-size: 100%;
   place-items: center;
-  color: var(--mp-muted-fg, rgba(var(--v-theme-on-surface), 0.5));
-}
-.cv-poster--tinted .cv-poster__placeholder {
-  background: var(--mp-primary-soft, rgba(var(--v-theme-primary), 0.12));
-  color: var(--mp-primary-fg, rgb(var(--v-theme-primary)));
-}
-.cv-poster--alert .cv-poster__placeholder {
-  background: var(--mp-warning-soft, rgba(var(--v-theme-warning), 0.14));
-  color: var(--mp-warning-fg, rgb(var(--v-theme-warning)));
+  color: rgba(var(--v-theme-on-surface), 0.4);
 }
 .cv-poster__badge {
   position: absolute;
   inset-block-end: 0.2rem;
   inset-inline-end: 0.2rem;
-  padding: 0.05rem 0.3rem;
+  padding: 0.05rem 0.32rem;
+  border: 1px solid rgba(255, 255, 255, 0.14);
   border-radius: 0.25rem;
-  background: rgba(13, 14, 17, 0.84);
+  background: rgba(13, 14, 17, 0.82);
   color: var(--mp-on-media, #f8fafc);
-  font-size: 0.625rem;
-  font-weight: 700;
+  font-size: 0.6875rem;
+  font-weight: 600;
   line-height: 1.25;
   white-space: nowrap;
 }

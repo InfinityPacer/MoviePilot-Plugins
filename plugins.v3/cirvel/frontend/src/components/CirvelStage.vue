@@ -98,6 +98,15 @@ const showArrivalsStrip = computed(
   () => !props.compact && props.connected && !props.loading && !props.error && visibleArrivals.value.length > 0,
 )
 const showOnboardingStrip = computed(() => !props.compact && !props.connected && !props.loading && !props.error)
+const isIdleHeadline = computed(
+  () =>
+    props.connected &&
+    !props.loading &&
+    !props.error &&
+    props.stats.weekAddedTitles <= 0 &&
+    props.stats.weekFreedBytes <= 0,
+)
+const isIdleStage = computed(() => !props.compact && visibleArrivals.value.length === 0 && isIdleHeadline.value)
 const activeArrival = computed(() =>
   !visibleArrivals.value.length
     ? null
@@ -206,6 +215,8 @@ const visibleLines = computed(() => (props.error && props.compact ? [headline.va
       class="cv-stage"
       :class="{
         'cv-stage--full': !compact,
+        'cv-stage--idle': isIdleStage,
+        'cv-stage--idle-headline': isIdleHeadline,
         'cv-stage--compact': compact,
         'cv-stage--dialog': compact && !showBrand,
         'cv-stage--fallback-backdrop': isFallbackBackdrop,
@@ -261,7 +272,7 @@ const visibleLines = computed(() => (props.error && props.compact ? [headline.va
             </template>
             <template v-if="showConnDetails && enabled && connected && lastMsgText">
               <span class="cv-sep cv-hide-sm" aria-hidden="true">·</span>
-              <span class="cv-conn-time cv-no-shrink cv-hide-sm">{{ lastMsgText }}</span>
+              <span class="cv-conn-time cv-num cv-no-shrink cv-hide-sm">{{ lastMsgText }}</span>
             </template>
           </div>
 
@@ -420,13 +431,18 @@ const visibleLines = computed(() => (props.error && props.compact ? [headline.va
 .cv-stage--full {
   min-block-size: clamp(20rem, 42vh, 26rem);
   padding: 1.25rem var(--cv-stage-px) 1.5rem;
-  border-radius: 1.375rem;
+  border-radius: 1.25rem;
   box-shadow:
-    0 18px 44px -26px rgba(0, 0, 0, 0.65),
+    var(--app-surface-shadow, 0 8px 22px -14px rgba(15, 23, 42, 0.18)),
     inset 0 1px 0 rgba(255, 255, 255, 0.08);
 }
 .cv-stage--with-strip {
   min-block-size: clamp(27rem, 56vh, 34rem);
+}
+.cv-stage--idle {
+  min-block-size: auto;
+  gap: 0.75rem;
+  padding: 1.15rem var(--cv-stage-px) 1.25rem;
 }
 .cv-stage--compact {
   block-size: 100%;
@@ -476,11 +492,20 @@ const visibleLines = computed(() => (props.error && props.compact ? [headline.va
   filter: contrast(1.04) saturate(1.04);
   mask-image: linear-gradient(90deg, transparent 0%, rgba(0, 0, 0, 0.48) 18%, black 38%);
 }
-/* 仅兜底剧照水平镜像，将原图左 24% 人物移至右侧避开大数字；mask-image 同步取 270deg 以维持屏幕左侧渐隐。 */
+/* 仅兜底剧照水平镜像，将原图左 24% 人物移至右侧避开大数字，并略微外扩裁去原图边缘内嵌暗框；mask-image 同步取 270deg 维持左侧渐隐。 */
 .cv-stage__backdrop--fallback {
   object-position: 32% 40%;
-  transform: scaleX(-1);
+  transform: scale(-1.12, 1.22);
+  transform-origin: center center;
   mask-image: linear-gradient(270deg, transparent 0%, rgba(0, 0, 0, 0.48) 18%, black 38%);
+}
+.cv-stage--idle .cv-stage__backdrop {
+  inline-size: 56%;
+  opacity: 0.86;
+}
+.cv-stage--idle .cv-stage__backdrop--fallback {
+  object-position: 28% 36%;
+  transform: scale(-1.16, 1.28);
 }
 .cv-stage--compact .cv-stage__backdrop {
   inline-size: 72%;
@@ -538,13 +563,13 @@ const visibleLines = computed(() => (props.error && props.compact ? [headline.va
   border: 1px solid rgba(255, 255, 255, 0.14);
   border-radius: 999px;
   background: rgba(11, 15, 19, 0.76);
-  font-size: 0.78rem;
+  font-size: var(--mp-text-caption, 0.75rem);
   line-height: 1.35;
 }
 .cv-stage--compact .cv-stage__conn {
   gap: 0.35rem;
   padding: 0.18rem 0.55rem;
-  font-size: 0.74rem;
+  font-size: var(--mp-text-caption, 0.75rem);
   white-space: nowrap;
 }
 .cv-dot {
@@ -654,14 +679,25 @@ const visibleLines = computed(() => (props.error && props.compact ? [headline.va
   min-block-size: 1.55rem;
   padding: 0.2rem 0.45rem 0.2rem 0.62rem;
   gap: 0.18rem;
-  border-radius: 0.45rem;
+  border-radius: 0.5rem;
   color: #f2f7f7;
-  font-size: 0.75rem;
+  font-size: var(--mp-text-caption, 0.75rem);
 }
 
 .cv-stage__main {
   padding-block: clamp(1.85rem, 4.6vh, 3rem) clamp(1rem, 2.2vh, 1.5rem);
   max-inline-size: 46rem;
+}
+.cv-stage--idle .cv-stage__main {
+  padding-block: 0.3rem 0.1rem;
+  max-inline-size: none;
+}
+.cv-stage--idle .cv-stage__copy {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 0.75rem 1.5rem;
 }
 .cv-stage--compact .cv-stage__main {
   display: flex;
@@ -712,10 +748,39 @@ const visibleLines = computed(() => (props.error && props.compact ? [headline.va
   letter-spacing: -0.028em;
   text-shadow: 0 2px 22px rgba(0, 0, 0, 0.52);
 }
+.cv-stage--idle .cv-stage__title {
+  font-size: clamp(var(--mp-text-page-title, 1.25rem), 2vw, var(--mp-text-display, 1.5rem));
+  line-height: 1.25;
+  letter-spacing: -0.02em;
+}
+.cv-stage--idle .cv-line-2,
+.cv-stage--compact.cv-stage--idle-headline .cv-line-2 {
+  display: inline-block;
+  margin-block-start: 0.3rem;
+  color: rgba(235, 242, 242, 0.82);
+  font-size: var(--mp-text-body, 0.875rem);
+  font-weight: 400;
+  line-height: 1.45;
+  letter-spacing: 0;
+}
+.cv-stage--dialog.cv-stage--idle-headline {
+  min-block-size: 8.75rem;
+}
+.cv-stage--dialog.cv-stage--idle-headline .cv-stage__title {
+  font-size: var(--mp-text-display, 1.5rem);
+  line-height: 1.25;
+}
+.cv-stage--compact:not(.cv-stage--dialog).cv-stage--idle-headline .cv-stage__title {
+  font-size: var(--mp-text-page-title, 1.25rem);
+  line-height: 1.22;
+}
+.cv-stage--idle .cv-accent {
+  font-weight: 600;
+}
 .cv-stage--compact .cv-stage__title {
-  font-size: clamp(1.375rem, 6.2cqi, 1.95rem);
-  line-height: 1.14;
-  letter-spacing: -0.025em;
+  font-size: clamp(var(--mp-text-page-title, 1.25rem), 5.6cqi, var(--mp-text-display, 1.5rem));
+  line-height: 1.18;
+  letter-spacing: -0.022em;
 }
 .cv-line-2 {
   color: rgba(255, 255, 255, 0.92);
@@ -726,17 +791,20 @@ const visibleLines = computed(() => (props.error && props.compact ? [headline.va
 .cv-stage__subline {
   margin: 0.875rem 0 0;
   color: rgba(235, 242, 242, 0.86);
-  font-size: 0.9375rem;
+  font-size: var(--mp-text-body, 0.875rem);
   line-height: 1.5;
   text-shadow: 0 1px 12px rgba(0, 0, 0, 0.55);
 }
 .cv-stage--compact .cv-stage__subline {
   margin-block-start: 0.4rem;
-  font-size: 0.8rem;
+  font-size: var(--mp-text-subbody, 0.8125rem);
   line-height: 1.4;
 }
 .cv-meta-row {
   margin-block-start: 1.125rem;
+}
+.cv-stage--idle .cv-meta-row {
+  margin-block-start: 0;
 }
 .cv-stage--compact .cv-meta-row {
   min-block-size: 1.8rem;
@@ -816,7 +884,7 @@ const visibleLines = computed(() => (props.error && props.compact ? [headline.va
   .cv-stage--full .cv-hide-sm {
     display: none;
   }
-  .cv-stage--full .cv-stage__backdrop {
+  .cv-stage--full:not(.cv-stage--idle) .cv-stage__backdrop {
     inset-block-end: auto;
     inline-size: 100%;
     block-size: 56%;
@@ -825,10 +893,10 @@ const visibleLines = computed(() => (props.error && props.compact ? [headline.va
     object-position: center 16%;
     mask-image: linear-gradient(180deg, black 0%, black 58%, transparent 100%);
   }
-  .cv-stage--full .cv-stage__backdrop--fallback {
+  .cv-stage--full:not(.cv-stage--idle) .cv-stage__backdrop--fallback {
     object-position: 34% 38%;
   }
-  .cv-stage--full .cv-stage__scrim {
+  .cv-stage--full:not(.cv-stage--idle) .cv-stage__scrim {
     background:
       radial-gradient(ellipse 56% 28% at 14% 7%, rgba(9, 13, 16, 0.72), transparent 76%),
       linear-gradient(
@@ -850,6 +918,9 @@ const visibleLines = computed(() => (props.error && props.compact ? [headline.va
     padding: 0.875rem var(--cv-stage-px) 1.05rem;
     border-radius: 1.125rem;
   }
+  .cv-stage--idle {
+    padding: 0.95rem var(--cv-stage-px) 1.05rem;
+  }
   .cv-stage--full .cv-stage__conn {
     padding: 0.24rem 0.6rem;
     font-size: 0.74rem;
@@ -857,11 +928,14 @@ const visibleLines = computed(() => (props.error && props.compact ? [headline.va
   .cv-stage--full .cv-conn-server {
     max-inline-size: 8.5rem;
   }
-  .cv-stage--full .cv-stage__main {
+  .cv-stage--full:not(.cv-stage--idle) .cv-stage__main {
     padding-block: clamp(7.25rem, 38vw, 9.75rem) 0.75rem;
   }
-  .cv-stage--full .cv-stage__title {
+  .cv-stage--full:not(.cv-stage--idle) .cv-stage__title {
     font-size: clamp(1.95rem, 8.4vw, 2.45rem);
+  }
+  .cv-stage--idle .cv-stage__title {
+    font-size: 1.375rem;
   }
   .cv-stage--full .cv-stage__subline {
     margin-block-start: 0.55rem;

@@ -1,7 +1,7 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
-import { S as SettingsPanel, C as CirvelSaveBar } from './SettingsPanel-BuEG8L3K.js';
-import { D as DialogHeader } from './DialogHeader-D5dNBJeI.js';
-import { _ as _export_sfc } from './layout-CdS80q6d.js';
+import { S as SettingsPanel, C as CirvelSaveBar } from './SettingsPanel-pni98Znp.js';
+import { D as DialogHeader } from './DialogHeader-BLTQ3FcJ.js';
+import { u as useHostBridge, c as createCirvelApi, _ as _export_sfc } from './layout-BTpiuOfD.js';
 
 const {defineComponent:_defineComponent} = await importShared('vue');
 
@@ -9,7 +9,7 @@ const {createVNode:_createVNode,createElementVNode:_createElementVNode,withModif
 
 const _hoisted_1 = { class: "cv-dialog-config" };
 const _hoisted_2 = { class: "cv-dialog-body" };
-const {ref} = await importShared('vue');
+const {computed,onMounted,ref,watch} = await importShared('vue');
 const _sfc_main = /* @__PURE__ */ _defineComponent({
   __name: "Config",
   props: {
@@ -25,8 +25,45 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
     const props = __props;
     const emit = __emit;
     emit("layout", { maxWidth: "72rem" });
+    function hasNonEmptyConfig(val) {
+      return Boolean(val && typeof val === "object" && Object.keys(val).length > 0);
+    }
+    const bridge = useHostBridge(props);
+    const cirvelApi = createCirvelApi(bridge.getApi, bridge.getPluginId);
     const panelRef = ref(null);
+    const fetchedConfig = ref(null);
+    const loadingConfig = ref(!hasNonEmptyConfig(props.initialConfig));
     const saveBarState = ref({ dirtyCount: 0, saving: false, blockedReason: null, saveError: null });
+    const effectiveInitialConfig = computed(
+      () => hasNonEmptyConfig(props.initialConfig) ? props.initialConfig : fetchedConfig.value
+    );
+    watch(
+      () => props.initialConfig,
+      (next) => {
+        if (hasNonEmptyConfig(next)) {
+          fetchedConfig.value = { ...next };
+          loadingConfig.value = false;
+        }
+      },
+      { deep: true }
+    );
+    onMounted(async () => {
+      if (hasNonEmptyConfig(props.initialConfig)) {
+        loadingConfig.value = false;
+        return;
+      }
+      loadingConfig.value = true;
+      try {
+        const res = await cirvelApi.getPluginConfig();
+        if (res.ok && res.data) fetchedConfig.value = res.data;
+      } finally {
+        loadingConfig.value = false;
+      }
+    });
+    function handleSaved(payload) {
+      fetchedConfig.value = { ...payload };
+      emit("saved", payload);
+    }
     async function handleLeave(action) {
       if (!(await panelRef.value?.confirmLeaveIfDirty() ?? true)) return;
       if (action === "switch") emit("switch");
@@ -54,14 +91,15 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
             _createVNode(SettingsPanel, {
               ref_key: "panelRef",
               ref: panelRef,
-              "initial-config": props.initialConfig,
+              "initial-config": effectiveInitialConfig.value,
               api: props.api,
               "host-sdk": props.hostSdk,
               "plugin-id": props.pluginId,
+              loading: loadingConfig.value,
               "nested-in-dialog": "",
-              onSaved: _cache[2] || (_cache[2] = ($event) => emit("saved", $event)),
-              "onUpdate:saveState": _cache[3] || (_cache[3] = ($event) => saveBarState.value = $event)
-            }, null, 8, ["initial-config", "api", "host-sdk", "plugin-id"])
+              onSaved: handleSaved,
+              "onUpdate:saveState": _cache[2] || (_cache[2] = ($event) => saveBarState.value = $event)
+            }, null, 8, ["initial-config", "api", "host-sdk", "plugin-id", "loading"])
           ]),
           _createVNode(CirvelSaveBar, {
             mode: "dialog",
@@ -69,8 +107,8 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
             saving: saveBarState.value.saving,
             blocked: saveBarState.value.blockedReason,
             error: saveBarState.value.saveError,
-            onSave: _cache[4] || (_cache[4] = ($event) => panelRef.value?.commitSave()),
-            onDiscard: _cache[5] || (_cache[5] = ($event) => panelRef.value?.discardChanges())
+            onSave: _cache[3] || (_cache[3] = ($event) => panelRef.value?.commitSave()),
+            onDiscard: _cache[4] || (_cache[4] = ($event) => panelRef.value?.discardChanges())
           }, null, 8, ["dirty-count", "saving", "blocked", "error"])
         ], 32)
       ]);
@@ -78,6 +116,6 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
   }
 });
 
-const Config = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-d95cba78"]]);
+const Config = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-db8ba9b9"]]);
 
 export { Config as default };
