@@ -439,3 +439,43 @@ def test_release_workflow_forbids_overwriting_existing_tags() -> None:
     assert "git push origin :refs/tags/" not in workflow
     assert "Refusing to overwrite existing release/tag" in workflow
 
+
+def test_checker_enforces_tag_immutability_across_v2_blocked_on_v3_and_isolates_nested_non_git_dir(
+        tmp_path: Path,
+) -> None:
+    """跨代同名插件（v2 声明 v3=false, release=true）同样拦截已发 tag 未升版修改；嵌套非 Git 子目录不向上逃逸。"""
+    _write_fixture(tmp_path, old_version="0.1.1", package_version="0.2.0", source_version="0.2.0")
+    v2_pkg = json.loads((tmp_path / "package.v2.json").read_text(encoding="utf-8"))
+    v2_pkg["Example"]["release"] = True
+    (tmp_path / "package.v2.json").write_text(json.dumps(v2_pkg), encoding="utf-8")
+    v2_dir = tmp_path / "plugins.v2/example"
+    v2_dir.mkdir(parents=True)
+    (v2_dir / "__init__.py").write_text('class Example:\n    plugin_version = "0.1.1"\n', encoding="utf-8")
+
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    _git_commit_all(tmp_path, "feat(example): release v2 0.1.1 and v3 0.2.0")
+    subprocess.run(["git", "tag", "Example_v0.1.1"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "tag", "Example_v0.2.0"], cwd=tmp_path, check=True)
+
+    # 嵌套在该 Git 仓库下的非 Git 临时子目录不应逃逸读取父仓库 tag。
+    nested_non_git = tmp_path / "nested_sandbox"
+    _write_fixture(nested_non_git, package_version="0.2.0", source_version="0.2.0")
+    assert _run_checker(nested_non_git).returncode == 0
+    shutil.rmtree(nested_non_git)
+
+    # 修改 v2 目录未升版时必须被 package.v2.json 校验拦截，且不影响 v3。
+    (v2_dir / "helper.py").write_text("X = 1\n", encoding="utf-8")
+    _git_commit_all(tmp_path, "fix(example-v2): touch v2 without bump")
+    assert _run_checker(tmp_path, "package.v3.json").returncode == 0
+    v2_unbumped = _run_checker(tmp_path, "package.v2.json")
+    assert v2_unbumped.returncode == 1
+    assert "Example_v0.1.1" in v2_unbumped.stdout
+
+    # 递增 v2 版本后通过。
+    v2_pkg["Example"]["version"] = "0.1.2"
+    (tmp_path / "package.v2.json").write_text(json.dumps(v2_pkg), encoding="utf-8")
+    (v2_dir / "__init__.py").write_text('class Example:\n    plugin_version = "0.1.2"\n', encoding="utf-8")
+    _git_commit_all(tmp_path, "chore(example-v2): bump to 0.1.2")
+    assert _run_checker(tmp_path, "package.v2.json").returncode == 0
+
+

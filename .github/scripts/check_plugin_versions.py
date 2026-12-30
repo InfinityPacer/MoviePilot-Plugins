@@ -135,7 +135,9 @@ def _git_existing_tags(repo_dir: Path) -> tuple[Path | None, set[str]]:
     )
     if top.returncode != 0:
         return None, set()
-    toplevel = Path(top.stdout.strip())
+    toplevel = Path(top.stdout.strip()).resolve()
+    if toplevel != repo_dir.resolve():
+        return None, set()
     head = subprocess.run(
         ["git", "-C", str(toplevel), "rev-parse", "-q", "--verify", "HEAD"],
         text=True,
@@ -175,10 +177,16 @@ def check_package(path: Path) -> list[str]:
         if not isinstance(meta, dict):
             errors.append(f"{path}: {plugin_id} 元数据必须为对象")
             continue
-        if path.name != "package.v3.json" and not _is_v3_release_entry(path, meta):
-            continue
         package_version = str(meta.get("version") or "").strip()
         plugin_dir = _plugin_dir(path, plugin_id)
+        if meta.get("release") is True and toplevel is not None and package_version and plugin_dir is not None:
+            tag = f"{plugin_id}_v{package_version}"
+            if tag in existing_tags and _has_changes_since_tag(toplevel, tag, plugin_dir):
+                errors.append(
+                    f"{path}: {plugin_id} 目录相对已发布标签 {tag} 有变更，必须递增 version 与 plugin_version ({plugin_dir})"
+                )
+        if path.name != "package.v3.json" and not _is_v3_release_entry(path, meta):
+            continue
         if not plugin_dir:
             errors.append(f"{path}: {plugin_id} 缺少插件目录 {_expected_plugin_dir(path, plugin_id)}")
             continue
@@ -195,12 +203,6 @@ def check_package(path: Path) -> list[str]:
                 f"{path}: {plugin_id} 版本不一致，package={package_version}, "
                 f"plugin_version={source_version} ({init_file})"
             )
-        if meta.get("release") is True and toplevel is not None and package_version:
-            tag = f"{plugin_id}_v{package_version}"
-            if tag in existing_tags and _has_changes_since_tag(toplevel, tag, plugin_dir):
-                errors.append(
-                    f"{path}: {plugin_id} 目录相对已发布标签 {tag} 有变更，必须递增 version 与 plugin_version ({plugin_dir})"
-                )
         if path.name == "package.v3.json":
             errors.extend(_check_v3_metadata(path, plugin_id, meta))
     return errors
