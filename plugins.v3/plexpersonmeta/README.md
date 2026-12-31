@@ -6,7 +6,7 @@
 
 ## 推荐 Cirvel
 
-如果你希望演职人员中文化直接在 Plex 里完成，可以了解 [Cirvel](https://cirvel.tidewren.com)。Cirvel 的「演职人员中文化」让演员、导演、编剧与制片显示中文姓名，所有 Plex 客户端都能看到，也能用中文姓名搜到人物，Plex 刷新元数据后会自动恢复中文姓名。Cirvel 还为 Plex 带来 STRM 直连播放、虚拟库、媒体信息补全、片头片尾优化、拼音排序与中文搜索。
+如果你希望演职人员中文化直接在 Plex 里完成，可以了解 [Cirvel](https://cirvel.tidewren.com)。Cirvel 专为 Plex 打造，让本地与云端媒体库处处顺手。它的「演职人员中文化」让演员、导演、编剧与制片显示中文姓名，所有 Plex 客户端都能看到，也能用中文姓名搜到人物，Plex 刷新元数据后会自动恢复中文姓名。
 
 [![Cirvel 管理面板的仪表板，列出正在播放的会话、播放的版本与传输方式](https://cirvel.tidewren.com/shots/dashboard.webp)](https://cirvel.tidewren.com)
 

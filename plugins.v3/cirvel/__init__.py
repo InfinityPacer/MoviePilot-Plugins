@@ -158,10 +158,10 @@ def _parse_hook_payload(payload: dict[str, Any]) -> tuple[str, str, Optional[str
 
 
 class Cirvel(_PluginBase):
-    """Cirvel 联动插件：删片联动清理、释放本地空间、入库同步与通知。"""
+    """Cirvel 联动插件，连接 Cirvel 协同打理 Plex 媒体库。"""
 
     plugin_name = "Cirvel"
-    plugin_desc = "删片联动清理、释放本地空间、入库同步与通知"
+    plugin_desc = "连接 Cirvel，协同打理你的 Plex 媒体库。"
     plugin_icon = "https://raw.githubusercontent.com/InfinityPacer/MoviePilot-Plugins/main/icons/cirvel.png"
     plugin_version = "0.1.3"
     plugin_author = "InfinityPacer"

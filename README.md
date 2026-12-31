@@ -4,7 +4,7 @@
 
 ## 推荐 Cirvel
 
-在用 Plex 的话，推荐了解 [Cirvel](https://cirvel.tidewren.com)，为 Plex 带来 STRM 直连播放、虚拟库、媒体信息补全、片头片尾优化、演职人员中文化、拼音排序与中文搜索，让播放与媒体库管理更顺手。本仓库的 Plex 插件在配置页中也提供了 Cirvel 入口。
+[Cirvel](https://cirvel.tidewren.com) 专为 Plex 打造，让本地与云端媒体库处处顺手。本仓库的 Plex 插件在配置页中也提供了 Cirvel 入口。
 
 [![Cirvel 管理面板的仪表板，列出正在播放的会话、播放的版本与传输方式](https://cirvel.tidewren.com/shots/dashboard.webp)](https://cirvel.tidewren.com)
 
