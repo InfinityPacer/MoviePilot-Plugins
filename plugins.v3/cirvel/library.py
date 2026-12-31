@@ -46,14 +46,16 @@ from .store import (
     host_video_extensions,
     is_local_storage,
     is_relative_to,
+    normalize_media_source,
     normalize_posix_path,
     parent_dir,
     parse_optional_int,
-    parse_plex_guids,
     parse_positive_int,
+    parse_work_guids,
     path_parts,
     split_title_year,
 )
+from .subscriptions import WorkIdentity, match_subscriptions
 
 DEFAULT_DEBOUNCE_SECONDS = 5.0
 DEFAULT_MAX_DEBOUNCE_SECONDS = 20.0
@@ -566,32 +568,30 @@ class SubscribeBackfill:
             return False
         if not (eps := sorted({e for x in raw_eps if (e := parse_positive_int(x)) is not None})):
             return False
-        tmdb_id, imdb_id, tvdb_id = parse_plex_guids(extra.get("guids"))
-        title, year = str(meta.get("grandparentTitle") or "").strip(), parse_positive_int(meta.get("year"))
+        tmdb_id, imdb_id, tvdb_id, douban_id = parse_work_guids(extra.get("guids"))
+        if not any((tmdb_id, imdb_id, tvdb_id, douban_id)):
+            tmdb_id, imdb_id, tvdb_id, douban_id = parse_work_guids(meta.get("Guid"))
+        title = str(meta.get("grandparentTitle") or "").strip()
+        year = parse_positive_int(meta.get("year"))
         chain = self._chain_factory()
         try:
             subs = list(chain.subscription_repository.list() or ())
         except Exception:  # noqa: BLE001
             return False
+        work = WorkIdentity(
+            media_type="tv",
+            tmdb_id=tmdb_id,
+            imdb_id=imdb_id,
+            tvdb_id=tvdb_id,
+            douban_id=douban_id,
+            title=title or None,
+            year=year,
+            season=int(season),
+        )
         hit = False
-        for sub in subs:
-            if sub.type != MediaType.TV.value or (int(sub.season) if sub.season is not None else 1) != int(season):
-                continue
-            src, mid = sub.media_source, str(sub.media_id or "").strip()
-            matched = (
-                (src == MediaSource.TMDB and tmdb_id and mid.isdigit() and tmdb_id == int(mid))
-                or (src == MediaSource.IMDb and imdb_id and imdb_id.casefold() == mid.casefold())
-                or (src == MediaSource.TVDB and tvdb_id and tvdb_id == mid)
-                or (
-                    bool(title)
-                    and fold_name(str(sub.name or "").strip()) == fold_name(title)
-                    and year
-                    and parse_positive_int(sub.year) == year
-                )
-            )
-            if matched:
-                self._apply_backfill(chain, sub, eps)
-                hit = True
+        for sub in match_subscriptions(subs, work):
+            self._apply_backfill(chain, sub, eps)
+            hit = True
         return hit
 
     def backfill_subscriptions(self, subscribe_ids: Optional[Sequence[int]] = None) -> bool:
@@ -621,12 +621,10 @@ class SubscribeBackfill:
         for sub in (s for s in subs if s is not None and s.type == MediaType.TV.value):
             target_s = int(sub.season) if sub.season is not None else 1
             found_eps: set[int] = set()
+            msrc = normalize_media_source(sub.media_source)
+            mid = str(sub.media_id or "").strip() or None
             for srv in synced:
                 try:
-                    msrc = (
-                        str(sub.media_source.value if hasattr(sub.media_source, "value") else (sub.media_source or ""))
-                        or None
-                    )
                     items = self._plex_api.find_work_items(
                         endpoints[srv.name],
                         srv,
@@ -634,7 +632,7 @@ class SubscribeBackfill:
                         title=str(sub.name or "").strip() or None,
                         year=parse_positive_int(sub.year),
                         media_source=msrc,
-                        media_id=str(sub.media_id or "").strip() or None,
+                        media_id=mid,
                         season=target_s,
                     )
                     found_eps.update(

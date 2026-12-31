@@ -9,6 +9,7 @@ import type {
   RecentCleanupActivity,
   ReleasePreviewGroup,
   ReleasePreviewReadyResponse,
+  ReleaseSearchItem,
   SubscribeBackfillActivity,
 } from '@/types/cirvel'
 
@@ -323,7 +324,9 @@ function buildMockAttentions(base: number): AttentionItem[] {
   ]
 }
 
-/** 构造包含真实边界态的测试状态快照（含故障动态、待办、待确认释放等）。 */
+const MOCK_AVAILABLE_COLLECTIONS = ['4K 珍藏', '经典必留', '日漫收藏', 'IMAX 增强版']
+
+/** 构造包含真实边界态的测试状态快照（含健康空态、故障动态、待办、待确认释放等）。 */
 export function buildMockStatusData(
   scenario: CirvelScenarioId,
   nowSec = Math.floor(Date.now() / 1000),
@@ -333,6 +336,84 @@ export function buildMockStatusData(
   empty.connection.plugin_key = key
 
   if (scenario === 'first-install') return empty
+
+  if (scenario === 'connected-empty') {
+    return {
+      ...empty,
+      connection: {
+        connected: true,
+        last_message_at: nowSec - 90,
+        last_server_name: '客厅 Plex',
+        plugin_key: key,
+      },
+      servers: [
+        {
+          name: '客厅 Plex',
+          error: null,
+          libraries_error: null,
+          libraries: [
+            { id: '1', title: '电影', type: 'movie' },
+            { id: '2', title: '剧集', type: 'show' },
+            { id: '3', title: '4K 影院', type: 'movie' },
+            { id: '4', title: '动画', type: 'show' },
+          ],
+        },
+      ],
+      attention_items: [],
+      recent_activities: [],
+      kept_local_count: 0,
+      linked_cleanup: {
+        enabled: true,
+        protected_tags: ['H&R'],
+        attention_items: [],
+        recent_activities: [],
+      },
+      cloud_delete: {
+        enabled: false,
+        strm_remove_enabled: false,
+        mappings: [],
+      },
+      transfer_refresh: {
+        enabled: true,
+        pending_count: 0,
+        attention_items: [],
+      },
+      subscribe_backfill: {
+        enabled: true,
+        delete_cancel_subscribe_enabled: false,
+        recent_activities: [],
+      },
+      plexmatch: {
+        enabled: false,
+        attention_items: [],
+      },
+      ingest_notify: {
+        enabled: true,
+        play_enabled: false,
+        delete_enabled: false,
+        alert_enabled: true,
+      },
+      release_local: {
+        enabled: true,
+        confirmed: true,
+        confirmed_min_days: 7,
+        min_seeding_days: 7,
+        include_unseeded: false,
+        skip_favorites: false,
+        skip_collections: [],
+        available_collections: [...MOCK_AVAILABLE_COLLECTIONS],
+        kept_local_count: 0,
+        kept_items: [],
+      },
+      stats: {
+        week_added_titles: 0,
+        week_freed_bytes: 0,
+        week_cleaned_count: 0,
+        total_freed_bytes: 0,
+        total_cleaned_count: 0,
+      },
+    }
+  }
 
   const attentions = buildMockAttentions(nowSec)
   return {
@@ -377,6 +458,7 @@ export function buildMockStatusData(
     },
     subscribe_backfill: {
       enabled: true,
+      delete_cancel_subscribe_enabled: scenario === 'many-pending',
       recent_activities: [],
     },
     plexmatch: {
@@ -395,6 +477,9 @@ export function buildMockStatusData(
       confirmed_min_days: null,
       min_seeding_days: 7,
       include_unseeded: false,
+      skip_favorites: scenario === 'many-pending',
+      skip_collections: scenario === 'many-pending' ? ['4K 珍藏'] : [],
+      available_collections: [...MOCK_AVAILABLE_COLLECTIONS],
       kept_local_count: 2,
       kept_items: [
         {
@@ -484,8 +569,33 @@ export function buildMockCloudPreview(req: CloudMappingPreviewRequest): CloudMap
   }
 }
 
-export function buildMockReleasePreview(minDays = 7, includeUnseeded = false): ReleasePreviewReadyResponse {
-  const groups: ReleasePreviewGroup[] = [
+export interface MockReleasePreviewOptions {
+  skipFavorites?: boolean
+  skipCollections?: readonly string[]
+}
+
+const MOCK_PREVIEW_META: Record<string, { favorite?: boolean; collections?: string[] }> = {
+  'movie:tmdb:890101': { favorite: true, collections: ['4K 珍藏'] },
+  'tv:tmdb:890103:s1': { collections: ['经典必留'] },
+  'tv:tmdb:890201:s1': { favorite: true, collections: ['日漫收藏'] },
+}
+
+export function buildMockReleasePreview(
+  minDays = 7,
+  includeUnseeded = false,
+  options?: MockReleasePreviewOptions,
+): ReleasePreviewReadyResponse {
+  const skipFav = Boolean(options?.skipFavorites)
+  const skipCols = new Set((options?.skipCollections ?? []).map(c => c.trim().toLowerCase()).filter(Boolean))
+  const keepCandidate = (group: ReleasePreviewGroup) => {
+    const meta = MOCK_PREVIEW_META[group.group_id]
+    if (!meta) return true
+    if (skipFav && meta.favorite) return false
+    if (skipCols.size > 0 && meta.collections?.some(col => skipCols.has(col.toLowerCase()))) return false
+    return true
+  }
+
+  const allGroups: ReleasePreviewGroup[] = [
     {
       group_id: 'movie:tmdb:890101',
       unit_keys: ['movie:tmdb:890101'],
@@ -512,7 +622,7 @@ export function buildMockReleasePreview(minDays = 7, includeUnseeded = false): R
     },
   ]
   if (includeUnseeded) {
-    groups.push({
+    allGroups.push({
       group_id: 'movie:tmdb:890105',
       unit_keys: ['movie:tmdb:890105'],
       title: '无风海域',
@@ -524,7 +634,8 @@ export function buildMockReleasePreview(minDays = 7, includeUnseeded = false): R
       torrent_names: [],
     })
   }
-  const seedingGroups: ReleasePreviewGroup[] =
+  const groups = allGroups.filter(keepCandidate)
+  const rawSeedingGroups: ReleasePreviewGroup[] =
     minDays > 0
       ? [
           {
@@ -551,6 +662,7 @@ export function buildMockReleasePreview(minDays = 7, includeUnseeded = false): R
           },
         ]
       : []
+  const seedingGroups = rawSeedingGroups.filter(keepCandidate)
   return {
     state: 'ready',
     min_seeding_days: minDays,
@@ -562,6 +674,94 @@ export function buildMockReleasePreview(minDays = 7, includeUnseeded = false): R
     next_cursor: null,
     skipped_notes: [],
   }
+}
+
+const MOCK_LOCAL_LIBRARY_WORKS: Array<Omit<ReleaseSearchItem, 'already_kept'>> = [
+  {
+    unit_key: 'movie:tmdb:890001',
+    title: '深海信号',
+    year: 2024,
+    media_type: 'movie',
+    server_name: '客厅 Plex',
+    library_title: '4K 影院',
+  },
+  {
+    unit_key: 'tv:themoviedb:890002',
+    title: '极昼观测站',
+    year: 2025,
+    media_type: 'tv',
+    server_name: '客厅 Plex',
+    library_title: '剧集',
+  },
+  {
+    unit_key: 'movie:tmdb:890101',
+    title: '静默轨道',
+    year: 2025,
+    media_type: 'movie',
+    server_name: '客厅 Plex',
+    library_title: '电影',
+  },
+  {
+    unit_key: 'tv:tmdb:890103',
+    title: '港口信号灯',
+    year: 2025,
+    media_type: 'tv',
+    server_name: '客厅 Plex',
+    library_title: '剧集',
+  },
+  {
+    unit_key: 'tv:themoviedb:890301',
+    title: '星海漫游',
+    year: 2025,
+    media_type: 'tv',
+    server_name: '客厅 Plex',
+    library_title: '剧集',
+  },
+  {
+    unit_key: 'movie:themoviedb:890302',
+    title: '冬日灯塔',
+    year: 2023,
+    media_type: 'movie',
+    server_name: '客厅 Plex',
+    library_title: '4K 影院',
+  },
+  {
+    unit_key: 'movie:themoviedb:890303',
+    title: "The Architecture of Silent Horizons Extended Director's Cut",
+    year: 2023,
+    media_type: 'movie',
+    server_name: '客厅 Plex',
+    library_title: '电影',
+  },
+  {
+    unit_key: 'plex:show:srv-mock-1:9001',
+    title: '云端守望（未刮削合集测试）',
+    year: null,
+    media_type: 'tv',
+    server_name: '客厅 Plex',
+    library_title: '动画',
+  },
+]
+
+/** 模拟 GET /release/search 返回本地库作品级候选，含缺年份、长英文标题与整剧键边界。 */
+export function buildMockReleaseSearchItems(
+  query: string,
+  keptUnitKeys: ReadonlySet<string> = new Set(),
+  limit = 20,
+): ReleaseSearchItem[] {
+  const kw = query.trim().toLowerCase()
+  if (!kw) return []
+  return MOCK_LOCAL_LIBRARY_WORKS.filter(
+    item =>
+      item.title.toLowerCase().includes(kw) ||
+      item.library_title.toLowerCase().includes(kw) ||
+      (item.year !== null && item.year !== undefined && String(item.year).includes(kw)),
+  )
+    .slice(0, Math.max(1, Math.min(20, limit)))
+    .map(item => ({
+      ...item,
+      already_kept: keptUnitKeys.has(item.unit_key),
+    }))
 }
 
 export function buildMockDownloaders(): DownloaderStatusItem[] {

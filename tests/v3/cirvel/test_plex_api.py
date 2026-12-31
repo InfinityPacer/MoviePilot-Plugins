@@ -981,3 +981,116 @@ def test_fetch_show_episodes_pagination_over_500_and_art_path_guard() -> None:
 
     over_api, _ = make_test_plex_api(lambda *a: (200, b"A" * (2 * 1024 * 1024 + 1)), include_headers=True)
     assert over_api.fetch_art_bytes(ep, "/library/metadata/1/poster") is None
+
+
+def test_plex_api_collections_search_user_rating_and_strict_errors() -> None:
+    """校验 fetch_section_collections 排除智能合集、search_section_works、userRating/Collection 批读与 strict_errors/空季防短路。"""
+    ep = PlexServerEndpoint("MainPlex", "http://plex:32400", "TOK")
+
+    def handler(method: str, host: str, path: str, headers: dict, query: dict, body: Any):
+        if path == "/library/sections/1/collections":
+            return 200, {
+                "MediaContainer": {
+                    "Metadata": [
+                        {"title": "4K 珍藏", "smart": "0"},
+                        {"title": "经典必留"},
+                        {"title": "4K 珍藏", "smart": False},
+                        {"title": "智能高分", "smart": "1"},
+                        {"title": "智能近期", "smart": 1},
+                        {"title": "智能推荐", "smart": True},
+                    ]
+                }
+            }
+        if path == "/library/sections/1/all" and query.get("title") == "星际":
+            return 200, {
+                "MediaContainer": {
+                    "totalSize": 2,
+                    "Metadata": [
+                        {
+                            "ratingKey": "10", "title": "星际穿越", "year": 2014, "Guid": [{"id": "tmdb://157336"}],
+                            "Media": [{"id": 1, "Part": [{"id": 1, "file": "/movies/a.mkv"}]}],
+                        },
+                        {
+                            "ratingKey": "11", "title": "星际纯STRM", "year": 2015, "Guid": [{"id": "tmdb://157337"}],
+                            "Media": [{"id": 2, "Part": [{"id": 2, "file": "/strm/b.strm"}]}],
+                        },
+                    ],
+                }
+            }
+        if path == "/library/all" and query.get("type") == "2":
+            assert "Collection" not in str(query.get("excludeElements") or "")
+            return 200, {
+                "MediaContainer": {
+                    "totalSize": 1,
+                    "Metadata": [
+                        {
+                            "ratingKey": "500", "librarySectionID": "2", "title": "绝命毒师", "year": 2008,
+                            "Guid": [{"id": "tmdb://1396"}], "userRating": 10.0,
+                            "Collection": [{"tag": "神剧合集"}],
+                        }
+                    ],
+                }
+            }
+        if path == "/library/sections/2/all":
+            return 500, {"error": "boom"}
+        return 200, {"MediaContainer": {"totalSize": 0, "Metadata": []}}
+
+    api, adapter = make_test_plex_api(
+        handler, include_headers=True, ms_oper_factory=lambda: SimpleNamespace(exists=lambda **kw: None)
+    )
+    assert api.fetch_section_collections(ep, "1") == ["4K 珍藏", "经典必留"]
+
+    hits = api.search_section_works(ep, "1", "movie", "星际", limit=20)
+    assert [(h.rating_key, h.has_local_part) for h in hits] == [("10", True), ("11", False)]
+
+    shows = api.fetch_shows_by_keys(ep, ["500"], include_collections=True)
+    assert shows["500"].user_rating == 10.0 and shows["500"].collections == ("神剧合集",)
+
+    srv = PlexServerStatus(
+        name="MainPlex", host="http://plex:32400", server_id="s1",
+        libraries=[
+            PlexLibraryInfo(id="2", title="Shows A", type="show", locations=["/s1"]),
+            PlexLibraryInfo(id="3", title="Shows B", type="show", locations=["/s2"]),
+        ],
+        libraries_synced_at=1.0,
+    )
+    adapter.calls.clear()
+    with pytest.raises(PlexClientError):
+        api.find_work_items(
+            ep, srv, media_type="show", title="绝命毒师", guids=["tmdb://1396", "tvdb://81189"],
+            season=1, strict_errors=True,
+        )
+    assert len(adapter.calls) == 1, "strict_errors=True 首错立即中止，不再继续后续 guid 或标题查询"
+
+    # M3：guid 命中一个缺目标季的空季剧条目时不得提前短路，继续按 title 命中另一个存有第 1 季的同剧条目
+    def split_season_handler(method: str, host: str, path: str, headers: dict, query: dict, body: Any):
+        if path == "/library/sections/2/all" and query.get("guid") == "tmdb://1396":
+            return 200, {"MediaContainer": {"totalSize": 1, "Metadata": [{"ratingKey": "601", "title": "绝命毒师", "Guid": [{"id": "tmdb://1396"}]}]}}
+        if path == "/library/sections/2/all" and query.get("show.id") == "601":
+            return 200, {"MediaContainer": {"totalSize": 0, "Metadata": []}}
+        if path == "/library/sections/2/all" and query.get("title") == "绝命毒师":
+            return 200, {"MediaContainer": {"totalSize": 1, "Metadata": [{"ratingKey": "602", "title": "绝命毒师", "Guid": []}]}}
+        if path == "/library/sections/2/all" and query.get("show.id") == "602":
+            return 200, {
+                "MediaContainer": {
+                    "totalSize": 1,
+                    "Metadata": [{
+                        "ratingKey": "6021", "grandparentRatingKey": "602", "parentIndex": 1, "index": 3,
+                        "Media": [{"id": 1, "Part": [{"id": 1, "file": "/s1/S01E03.mkv"}]}],
+                    }],
+                }
+            }
+        return 200, {"MediaContainer": {"totalSize": 0, "Metadata": []}}
+
+    api_split, _ = make_test_plex_api(
+        split_season_handler, include_headers=True, ms_oper_factory=lambda: SimpleNamespace(exists=lambda **kw: None)
+    )
+    srv_one = PlexServerStatus(
+        name="MainPlex", host="http://plex:32400", server_id="s1",
+        libraries=[PlexLibraryInfo(id="2", title="Shows A", type="show", locations=["/s1"])],
+        libraries_synced_at=1.0,
+    )
+    found_eps = api_split.find_work_items(
+        ep, srv_one, media_type="show", title="绝命毒师", guids=["tmdb://1396"], season=1, strict_errors=True
+    )
+    assert len(found_eps) == 1 and found_eps[0].rating_key == "6021"

@@ -1,7 +1,7 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
-import { S as SettingsPanel, C as CirvelSaveBar } from './SettingsPanel-n5Qiw3L4.js';
-import { D as DialogHeader } from './DialogHeader-DsF7ONym.js';
-import { u as useHostBridge, c as createCirvelApi, _ as _export_sfc } from './layout-Dj0EERx9.js';
+import { S as SettingsPanel, C as CirvelSaveBar } from './SettingsPanel-BNyJZ7a-.js';
+import { D as DialogHeader } from './DialogHeader-DifNvzZa.js';
+import { u as useHostBridge, c as createCirvelApi, _ as _export_sfc } from './layout-BSkPcjfi.js';
 
 const {defineComponent:_defineComponent} = await importShared('vue');
 

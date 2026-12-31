@@ -13,7 +13,7 @@ import threading
 import time
 import unicodedata
 from collections import deque
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from datetime import datetime
 from pathlib import PurePosixPath
 from typing import Any, Literal, Optional
@@ -21,6 +21,7 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel
 
+from app.schemas.types import MediaSource
 from app.sdk.config import settings as host_settings
 from app.sdk.logging import logger
 from app.sdk.string import StringUtils
@@ -50,6 +51,7 @@ STATS_RETENTION_DAYS = 30
 _HIST_MERGE_WIN = 300.0
 _VLIB_PREFIX = "/cirvel/vlib"
 _TAG_SPLIT_RE = re.compile(r"[,，;；\r\n]+")
+_COLLECTION_SPLIT_RE = re.compile(r"[\r\n,，]+")
 _TRAILING_YEAR_RE = re.compile(r"\s*[\(（](\d{4})[\)）]\s*$")
 _UNMATCHED_NOTE_RE = re.compile(r"^(?:共 (\d+) 个文件)?没有找到对应的整理记录，未改动(?:本地)?源文件和种子$")
 _CLOUD_MISSING_NOTE_RE = re.compile(
@@ -57,8 +59,74 @@ _CLOUD_MISSING_NOTE_RE = re.compile(
     r"未改动网盘文件（请核对网盘目录对应）$"
 )
 _LEGACY_CLOUD_MISSING_NOTE = "网盘文件已不存在"
-SEASON_DIR_RE = re.compile(r"^(?:season\s*\d+|s\d{1,2}|specials|sps|特别篇|第\s*\d+\s*季)$", re.IGNORECASE)
+SEASON_DIR_RE = re.compile(
+    r"^(?:season\s*\d+|s\d{1,3}|specials?|sps?|ova|oad|特别篇|第\s*[零一二三四五六七八九十百\d]+\s*季)$",
+    re.IGNORECASE,
+)
+DISC_DIR_RE = re.compile(r"^(?:cd\s*\d+|dis[ck]\s*\d+|dvd\s*\d+|part\s*\d+)$", re.IGNORECASE)
 EPISODE_FILE_RE = re.compile(r"(?:^|[\s._\-\(\[])S\d{1,2}\s*E\d{1,3}(?:$|[\s._\-\)\]])|第\s*\d+\s*集", re.IGNORECASE)
+_WORK_AUX_SUBDIR_RE = re.compile(
+    r"^(?:bdmv|stream|video_ts|extras?|featurettes?|behind\s+the\s+scenes|samples?)$",
+    re.IGNORECASE,
+)
+_WORK_EXT_ID_RE = re.compile(
+    r"\{(?:tmdb|imdb|tvdb)-[^}]+\}|\[(?:tmdbid|imdbid|tvdbid)[=-][^\]]+\]",
+    re.IGNORECASE,
+)
+WORK_YEAR_WITH_TITLE_RE = re.compile(r"[.\s_\-\(\[（]((?:19|20)\d{2})(?:$|[.\s_\-\)\]）])")
+_YEAR_RANGE_RE = re.compile(
+    r"(?:^|[.\s_\-\(\[（])(?:19|20)\d{2}\s*[-_~～]\s*(?:19|20)\d{2}(?:$|[.\s_\-\)\]）])"
+)
+_PURE_YEAR_RE = re.compile(r"^(?:19|20)\d{2}$")
+_CJK_RE = re.compile(r"[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]")
+_CATEGORY_CN_WORDS = (
+    "合集",
+    "系列",
+    "电影",
+    "剧集",
+    "电视剧",
+    "动漫",
+    "番剧",
+    "日番",
+    "国漫",
+    "动画",
+    "纪录片",
+    "综艺",
+    "经典",
+    "精选",
+    "专题",
+    "分类",
+    "片单",
+)
+_CATEGORY_EN_RE = re.compile(
+    r"\b(?:collections?|series|movies?|films?|tv\s*shows?|anime|antholog(?:y|ies)|box\s*sets?)\b",
+    re.IGNORECASE,
+)
+RELEASE_GROUP_PREFIX_RE = re.compile(r"^(?:\[[^\]]+\]|【[^】]+】)\s*")
+COMPANION_EXTS = frozenset(
+    {
+        ".nfo",
+        ".jpg",
+        ".jpeg",
+        ".png",
+        ".webp",
+        ".tbn",
+        ".gif",
+        ".bmp",
+        ".srt",
+        ".ass",
+        ".ssa",
+        ".sub",
+        ".idx",
+        ".vtt",
+        ".sup",
+        ".lrc",
+        ".txt",
+        ".xml",
+        ".bif",
+    }
+)
+COMPANION_NAMES = frozenset({".plexmatch", ".ds_store", "thumbs.db", "desktop.ini"})
 
 
 def normalize_host(host: str) -> str:
@@ -129,11 +197,16 @@ def as_mapping(value: Any) -> Mapping[str, Any]:
     return value if isinstance(value, Mapping) else {}
 
 
+def is_ascii_digits(value: str) -> bool:
+    """仅接受纯 ASCII 数字串，避免 Unicode 上标/阿拉伯数字通过 str.isdigit()。"""
+    return bool(value) and value.isascii() and value.isdigit()
+
+
 def parse_optional_int(value: Any) -> Optional[int]:
     if value is None or isinstance(value, bool):
         return None
     head = str(value).strip().split(".", 1)[0]
-    return StringUtils.str_int(head) if head.isdigit() else None
+    return StringUtils.str_int(head) if is_ascii_digits(head) else None
 
 
 def parse_positive_int(value: Any) -> Optional[int]:
@@ -200,6 +273,41 @@ def parse_protected_tags(raw: Any) -> list[str]:
     return out
 
 
+def normalize_skip_collections(raw: Any) -> list[str]:
+    """清洗跳过合集名称列表，保持输入顺序并按大小写折叠去重。"""
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        parts = [p.strip() for p in _COLLECTION_SPLIT_RE.split(raw)]
+    elif isinstance(raw, (list, tuple, set)):
+        parts = [str(x).strip() for x in raw if isinstance(x, str)]
+    else:
+        return []
+    seen: set[str] = set()
+    out: list[str] = []
+    for name in parts:
+        if name and (key := fold_name(name)) not in seen:
+            seen.add(key)
+            out.append(name)
+    return out
+
+
+def normalize_media_source(raw: Any) -> Optional[str]:
+    """将宿主 MediaSource 枚举或字符串归一化为标准来源名。"""
+    if raw is None:
+        return None
+    val = str(raw.value if isinstance(raw, MediaSource) else raw).strip().lower()
+    if val in {MediaSource.TMDB.value, "tmdb"}:
+        return MediaSource.TMDB.value
+    if val == MediaSource.IMDb.value:
+        return MediaSource.IMDb.value
+    if val in {MediaSource.TVDB.value, "thetvdb"}:
+        return MediaSource.TVDB.value
+    if val == MediaSource.Douban.value:
+        return MediaSource.Douban.value
+    return val or None
+
+
 def is_local_storage(storage: Optional[str]) -> bool:
     s = str(storage or "").strip()
     return not s or s == "local"
@@ -214,21 +322,29 @@ def record_media_type(raw_type: Any) -> Optional[MediaTypeKind]:
     return None
 
 
-def parse_plex_guids(raw_guids: Any) -> tuple[Optional[int], Optional[str], Optional[str]]:
-    tmdb_id, imdb_id, tvdb_id = None, None, None
+def parse_work_guids(raw_guids: Any) -> tuple[Optional[int], Optional[str], Optional[str], Optional[str]]:
+    """提取 Plex/事件 GUID 中的 TMDB、IMDb、TVDB 与豆瓣编号。"""
+    tmdb_id, imdb_id, tvdb_id, douban_id = None, None, None, None
     if not isinstance(raw_guids, Sequence) or isinstance(raw_guids, (str, bytes)):
-        return tmdb_id, imdb_id, tvdb_id
+        return tmdb_id, imdb_id, tvdb_id, douban_id
     for e in raw_guids:
         raw = e.get("id") if isinstance(e, Mapping) else (e if isinstance(e, str) else "")
         if not isinstance(raw, str):
             continue
         c, low = raw.strip(), raw.strip().lower()
-        if low.startswith("tmdb://") and (v := c[7:].strip()).isdigit() and int(v) > 0:
+        if low.startswith("tmdb://") and is_ascii_digits(v := c[7:].strip()) and int(v) > 0:
             tmdb_id = int(v)
         elif low.startswith("imdb://") and (v := c[7:].strip()):
             imdb_id = v
         elif low.startswith("tvdb://") and (v := c[7:].strip()):
             tvdb_id = v
+        elif low.startswith("douban://") and (v := c[9:].strip()):
+            douban_id = v
+    return tmdb_id, imdb_id, tvdb_id, douban_id
+
+
+def parse_plex_guids(raw_guids: Any) -> tuple[Optional[int], Optional[str], Optional[str]]:
+    tmdb_id, imdb_id, tvdb_id, _ = parse_work_guids(raw_guids)
     return tmdb_id, imdb_id, tvdb_id
 
 
@@ -280,6 +396,131 @@ def is_video_path(path: str, video_exts: frozenset[str]) -> bool:
 def is_strm_or_video(filename: str, video_exts: frozenset[str]) -> bool:
     low = filename.lower()
     return low.endswith(".strm") or PurePosixPath(low).suffix in video_exts
+
+
+def is_companion_file(
+    filename: str,
+    *,
+    video_exts: frozenset[str],
+    only_stem: Optional[str] = None,
+    other_video_stems: Collection[str] = (),
+) -> bool:
+    """判断文件名是否属于可随视频联动清理的白名单附属文件，并避开同目录同主名或更长主名留存视频的附属。"""
+    if not filename or is_strm_or_video(filename, video_exts):
+        return False
+    low = filename.lower()
+    if not (low in COMPANION_NAMES or PurePosixPath(low).suffix in COMPANION_EXTS):
+        return False
+    if only_stem:
+        stem_f = fold_name(only_stem)
+        fn_f = fold_name(filename)
+        if not stem_f or not fn_f.startswith((f"{stem_f}.", f"{stem_f}-")):
+            return False
+        for raw_other in other_video_stems:
+            ost = fold_name(raw_other)
+            if not ost:
+                continue
+            if ost == stem_f or (len(ost) > len(stem_f) and fn_f.startswith((f"{ost}.", f"{ost}-"))):
+                return False
+    return True
+
+
+def is_work_aux_dir(name: str) -> bool:
+    """判断目录名是否属于季、分碟、光盘或花絮等作品附属子目录。"""
+    s = (name or "").strip()
+    return bool(s and (SEASON_DIR_RE.match(s) or DISC_DIR_RE.match(s) or _WORK_AUX_SUBDIR_RE.match(s)))
+
+
+def _has_cjk(text: str) -> bool:
+    return bool(_CJK_RE.search(text))
+
+
+def _has_category_or_collection_word(text: str) -> bool:
+    return any(w in text for w in _CATEGORY_CN_WORDS) or bool(_CATEGORY_EN_RE.search(text))
+
+
+def _extract_work_folder_year_and_prefix(name: str) -> Optional[tuple[str, int]]:
+    """提取单部作品目录的片名前缀与唯一年份，排除纯年份目录与年份区间目录。"""
+    if not name or _YEAR_RANGE_RE.search(name):
+        return None
+    if (tm := _TRAILING_YEAR_RE.search(name)) is not None:
+        yr = int(tm.group(1))
+        if 1900 <= yr <= 2099 and (prefix := name[: tm.start()].strip(" ._-([（【")):
+            return prefix, yr
+    matches: list[tuple[str, int]] = []
+    for ym in WORK_YEAR_WITH_TITLE_RE.finditer(name):
+        prefix = name[: ym.start()].strip(" ._-([（【")
+        if not prefix:
+            continue
+        if _PURE_YEAR_RE.fullmatch(prefix) and name[ym.start()] not in "([（":
+            continue
+        matches.append((prefix, int(ym.group(1))))
+    return matches[0] if len(matches) == 1 else None
+
+
+def matches_work_folder_name(
+    folder_name: str,
+    folded_titles: set[str],
+    *,
+    allow_any_year: bool = True,
+    expected_year: Optional[int] = None,
+) -> bool:
+    """判断目录名是否属于单部作品专属目录。
+
+    只读目录折叠（allow_any_year=True）放行带单作品年份的目录，仍排除年份区间与纯年份分类目录；
+    删目录门禁（allow_any_year=False）必须命中外部编号、作品标题，或跨语种双语目录且精确匹配 expected_year。
+    """
+    name = (folder_name or "").strip()
+    if not name:
+        return False
+    if _WORK_EXT_ID_RE.search(name):
+        return True
+    if folded_titles:
+        stem, _ = split_title_year(name)
+        cands = {fold_name(stem)}
+        stripped = RELEASE_GROUP_PREFIX_RE.sub("", stem).strip()
+        if stripped:
+            cands.add(fold_name(stripped))
+            if (stripped.startswith("[") and stripped.endswith("]")) or (
+                stripped.startswith("【") and stripped.endswith("】")
+            ):
+                if inner := stripped[1:-1].strip():
+                    cands.add(fold_name(inner))
+        for folded in cands:
+            if not folded:
+                continue
+            if any(
+                wt
+                and (
+                    folded == wt
+                    or folded.startswith(
+                        (
+                            f"{wt}.",
+                            f"{wt} ",
+                            f"{wt}_",
+                            f"{wt}-",
+                            f"{wt}(",
+                            f"{wt}（",
+                            f"{wt}[",
+                            f"{wt}【",
+                            f"{wt}{{",
+                        )
+                    )
+                )
+                for wt in folded_titles
+            ):
+                return True
+    year_info = _extract_work_folder_year_and_prefix(name)
+    if year_info is None:
+        return False
+    if allow_any_year:
+        return True
+    prefix, folder_year = year_info
+    if expected_year is None or folder_year != expected_year or _has_category_or_collection_word(prefix):
+        return False
+    if not folded_titles:
+        return False
+    return _has_cjk(prefix) != any(_has_cjk(wt) for wt in folded_titles)
 
 
 def strip_strm_suffix(name: str) -> str:
@@ -577,6 +818,8 @@ def _default_release_state() -> dict[str, Any]:
         "confirmed": False,
         "confirmed_min_days": None,
         "confirmed_include_unseeded": False,
+        "confirmed_skip_favorites": False,
+        "confirmed_skip_collections": [],
         "kept_unit_keys": [],
         "kept_items": [],
     }
@@ -691,6 +934,8 @@ class StateStore:
         cmd = src.get("confirmed_min_days")
         rl["confirmed_min_days"] = int(cmd) if isinstance(cmd, int) and not isinstance(cmd, bool) and cmd >= 0 else None
         rl["confirmed_include_unseeded"] = bool(src.get("confirmed_include_unseeded", False))
+        rl["confirmed_skip_favorites"] = bool(src.get("confirmed_skip_favorites", False))
+        rl["confirmed_skip_collections"] = normalize_skip_collections(src.get("confirmed_skip_collections"))
         kept_items = StateStore._normalize_kept_items(src.get("kept_items"))
         raw_keys = [k.strip() for k in (src.get("kept_unit_keys") or ()) if isinstance(k, str) and k.strip()]
         item_keys = [k for it in kept_items for k in it["unit_keys"]]
@@ -734,6 +979,7 @@ class StateStore:
     def _release_copy_locked(self) -> dict[str, Any]:
         return {
             **self._release,
+            "confirmed_skip_collections": list(self._release.get("confirmed_skip_collections") or ()),
             "kept_unit_keys": list(self._release["kept_unit_keys"]),
             "kept_items": [
                 {**item, "unit_keys": list(item.get("unit_keys") or ())}

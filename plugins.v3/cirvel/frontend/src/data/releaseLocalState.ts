@@ -1,6 +1,8 @@
 import type { CirvelApiResult } from '@/data/cirvelApi'
+import { parseSkipCollections } from '@/data/configModel'
 import type {
   ReleaseConfirmRequest,
+  ReleaseKeptItem,
   ReleaseLocalStatus,
   ReleasePreviewGroup,
   ReleasePreviewReadyResponse,
@@ -16,6 +18,8 @@ export interface ReleasePreviewSnapshot {
   minSeedingDays: number | null
   includeUnseeded: boolean | null
   protectedTagsSig: string | null
+  skipFavorites: boolean | null
+  skipCollectionsSig: string | null
   groups: ReleasePreviewGroup[]
   seedingGroups: ReleasePreviewGroup[]
   totalGroups: number
@@ -47,6 +51,8 @@ export const createEmptyPreviewSnapshot = (): ReleasePreviewSnapshot => ({
   minSeedingDays: null,
   includeUnseeded: null,
   protectedTagsSig: null,
+  skipFavorites: null,
+  skipCollectionsSig: null,
   groups: [],
   seedingGroups: [],
   totalGroups: 0,
@@ -61,6 +67,16 @@ export const isBuildingPreview = (
   res: ReleasePreviewResponse,
 ): res is Extract<ReleasePreviewResponse, { state: 'building' }> => res.state === 'building'
 
+function hasRemovedConfirmedCollection(
+  confirmedCollections: readonly string[] | undefined,
+  nextCollections: readonly string[] | undefined,
+): boolean {
+  const confirmed = parseSkipCollections(confirmedCollections ?? []).map(item => item.toLowerCase())
+  if (confirmed.length === 0) return false
+  const nextSet = new Set(parseSkipCollections(nextCollections ?? []).map(item => item.toLowerCase()))
+  return confirmed.some(col => !nextSet.has(col))
+}
+
 export function needsReleaseConfirmation(p: {
   enabled: boolean
   confirmed: boolean
@@ -68,11 +84,17 @@ export function needsReleaseConfirmation(p: {
   draftMinDays: number
   confirmedIncludeUnseeded: boolean
   draftIncludeUnseeded: boolean
+  confirmedSkipFavorites?: boolean
+  draftSkipFavorites?: boolean
+  confirmedSkipCollections?: readonly string[]
+  draftSkipCollections?: readonly string[]
 }): boolean {
   if (!p.enabled) return false
   if (!p.confirmed) return true
   if (p.confirmedMinDays !== null && p.draftMinDays < p.confirmedMinDays) return true
-  return !p.confirmedIncludeUnseeded && p.draftIncludeUnseeded
+  if (!p.confirmedIncludeUnseeded && p.draftIncludeUnseeded) return true
+  if (p.confirmedSkipFavorites && !p.draftSkipFavorites) return true
+  return hasRemovedConfirmedCollection(p.confirmedSkipCollections, p.draftSkipCollections)
 }
 
 export function canKeepConfirmedOnSave(p: {
@@ -82,10 +104,16 @@ export function canKeepConfirmedOnSave(p: {
   nextMinDays: number
   confirmedIncludeUnseeded: boolean
   nextIncludeUnseeded: boolean
+  confirmedSkipFavorites?: boolean
+  nextSkipFavorites?: boolean
+  confirmedSkipCollections?: readonly string[]
+  nextSkipCollections?: readonly string[]
 }): boolean {
   if (!p.enabled || !p.confirmed || p.confirmedMinDays === null) return false
   if (p.nextMinDays < p.confirmedMinDays) return false
-  return p.confirmedIncludeUnseeded || !p.nextIncludeUnseeded
+  if (!p.confirmedIncludeUnseeded && p.nextIncludeUnseeded) return false
+  if (p.confirmedSkipFavorites && !p.nextSkipFavorites) return false
+  return !hasRemovedConfirmedCollection(p.confirmedSkipCollections, p.nextSkipCollections)
 }
 
 /** 仅依据结构化 HTTP 状态码与错误码识别非管理员令牌错误。 */
@@ -110,7 +138,12 @@ export function applyReadyPreview(
   current: ReleasePreviewSnapshot,
   data: ReleasePreviewReadyResponse,
   append: boolean,
-  options?: { protectedTagsSig?: string | null; includeUnseeded?: boolean | null },
+  options?: {
+    protectedTagsSig?: string | null
+    includeUnseeded?: boolean | null
+    skipFavorites?: boolean | null
+    skipCollectionsSig?: string | null
+  },
 ): ReleasePreviewSnapshot {
   const incoming = data.groups ?? []
   const groups = append ? mergeUniqueGroups(current.groups, incoming) : mergeUniqueGroups([], incoming)
@@ -131,6 +164,9 @@ export function applyReadyPreview(
     minSeedingDays: data.min_seeding_days,
     includeUnseeded: resolvedIncludeUnseeded,
     protectedTagsSig: options?.protectedTagsSig !== undefined ? options.protectedTagsSig : current.protectedTagsSig,
+    skipFavorites: options?.skipFavorites !== undefined ? options.skipFavorites : current.skipFavorites,
+    skipCollectionsSig:
+      options?.skipCollectionsSig !== undefined ? options.skipCollectionsSig : current.skipCollectionsSig,
     groups,
     seedingGroups,
     totalGroups: data.total_groups,
@@ -207,6 +243,18 @@ export function filterReleaseRows(rows: readonly ReleasePreviewRow[], query: str
   })
 }
 
+/** 判断保留项是否为整剧作品级键（自动保护全季与后续新入库集）。 */
+export function isWorkLevelTvKeptItem(item: ReleaseKeptItem): boolean {
+  if (item.media_type !== 'tv') return false
+  return item.unit_keys.some(
+    key => key.startsWith('plex:show:') || (key.startsWith('tv:') && key.split(':').length === 3),
+  )
+}
+
+function isWorkTvKey(key: string): boolean {
+  return key.startsWith('tv:') && key.split(':').length === 3
+}
+
 /** 立即设为保留本地后，从当前预览快照移除对应条目并同步扣减可执行总量与预计容量。 */
 export function removeGroupsFromPreview(
   snapshot: ReleasePreviewSnapshot,
@@ -214,7 +262,9 @@ export function removeGroupsFromPreview(
 ): ReleasePreviewSnapshot {
   const keySet = new Set(removedUnitKeys)
   if (keySet.size === 0) return snapshot
-  const matches = (group: ReleasePreviewGroup) => group.unit_keys.some(key => keySet.has(key))
+  const workTvPrefixes = removedUnitKeys.filter(isWorkTvKey).map(key => `${key}:`)
+  const matches = (group: ReleasePreviewGroup) =>
+    group.unit_keys.some(key => keySet.has(key) || workTvPrefixes.some(prefix => key.startsWith(prefix)))
 
   let removedReadyCount = 0
   let removedReadyBytes = 0
@@ -258,6 +308,11 @@ export async function executeReleaseConfirmFlow(
     previewIncludeUnseeded: boolean | null
     protectedTagsSig?: string | null
     previewProtectedTagsSig?: string | null
+    skipFavorites?: boolean | null
+    previewSkipFavorites?: boolean | null
+    skipCollections?: string[]
+    skipCollectionsSig?: string | null
+    previewSkipCollectionsSig?: string | null
     keepLocalUnitKeys: string[]
     needsSave: boolean
   },
@@ -281,6 +336,24 @@ export async function executeReleaseConfirmFlow(
   ) {
     return { ok: false, conflict: true, message: '保护标签已改动，请先刷新清单核对后再确认。' }
   }
+  if (
+    params.previewSkipFavorites !== undefined &&
+    params.previewSkipFavorites !== null &&
+    params.skipFavorites !== undefined &&
+    params.skipFavorites !== null &&
+    params.previewSkipFavorites !== params.skipFavorites
+  ) {
+    return { ok: false, conflict: true, message: '跳过收藏影片已改动，请先刷新清单核对后再确认。' }
+  }
+  if (
+    params.previewSkipCollectionsSig !== undefined &&
+    params.previewSkipCollectionsSig !== null &&
+    params.skipCollectionsSig !== undefined &&
+    params.skipCollectionsSig !== null &&
+    params.previewSkipCollectionsSig !== params.skipCollectionsSig
+  ) {
+    return { ok: false, conflict: true, message: '跳过指定合集已改动，请先刷新清单核对后再确认。' }
+  }
   if (params.needsSave) {
     const saved = await deps.saveBeforeConfirm()
     if (!saved.ok) return { ok: false, message: saved.message || '保存配置失败，请稍后重试。' }
@@ -288,6 +361,10 @@ export async function executeReleaseConfirmFlow(
   const req: ReleaseConfirmRequest = {
     min_seeding_days: params.minSeedingDays,
     include_unseeded: params.includeUnseeded,
+    ...(params.skipFavorites !== undefined && params.skipFavorites !== null
+      ? { skip_favorites: Boolean(params.skipFavorites) }
+      : {}),
+    ...(params.skipCollections !== undefined ? { skip_collections: [...params.skipCollections] } : {}),
     ...(params.keepLocalUnitKeys.length > 0 ? { keep_local_unit_keys: [...params.keepLocalUnitKeys] } : {}),
   }
   const res = await deps.confirmRelease(req)

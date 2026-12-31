@@ -312,6 +312,8 @@ class ReleaseConfirmRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
     min_seeding_days: int = Field(ge=0, le=365)
     include_unseeded: bool
+    skip_favorites: Optional[bool] = None
+    skip_collections: Optional[list[str]] = None
     keep_local_unit_keys: list[str] = Field(default_factory=list)
 
 
@@ -319,12 +321,29 @@ class ReleaseRestoreKeptRequest(BaseModel):
     unit_keys: Optional[list[str]] = None
 
 
+class ReleaseSearchItem(BaseModel):
+    """释放本地搜索栏返回的作品级候选（电影或整部剧）。"""
+
+    unit_key: str
+    title: str
+    year: Optional[int] = None
+    media_type: MediaTypeKind
+    server_name: str = ""
+    library_title: str = ""
+    already_kept: bool = False
+
+
 class ReleaseLocalStatus(BaseModel):
     enabled: bool = False
     confirmed: bool = False
     confirmed_min_days: Optional[int] = None
+    confirmed_skip_favorites: Optional[bool] = None
+    confirmed_skip_collections: list[str] = Field(default_factory=list)
     min_seeding_days: int = Field(default=7, ge=0, le=365)
     include_unseeded: bool = False
+    skip_favorites: bool = False
+    skip_collections: list[str] = Field(default_factory=list)
+    available_collections: list[str] = Field(default_factory=list)
     kept_local_count: int = Field(default=0, ge=0)
     kept_items: list[ReleaseKeptItem] = Field(default_factory=list)
     active_jobs: list[PendingJob] = Field(default_factory=list)
@@ -356,6 +375,7 @@ class SubscribeBackfillActivity(BaseModel):
 
 class SubscribeBackfillStatus(BaseModel):
     enabled: bool = True
+    delete_cancel_subscribe_enabled: bool = False
     recent_activities: list[SubscribeBackfillActivity] = Field(default_factory=list)
 
 

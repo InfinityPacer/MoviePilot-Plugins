@@ -456,6 +456,37 @@ def test_subscribe_backfill_and_plexmatch_narrow_backfill(tmp_path: Path) -> Non
     assert len(sub_acts) == 1
     assert sub_acts[0].summary == "订阅进度漏记了 Plex 已有的第 1 至 2 集，已补标为已下载"
 
+    # 带 episode_group 与 season=0 特别篇的订阅在 library.new 与全量补订阅中均不漏查，由宿主 backfill_existing_episodes 过滤范围
+    eg_sub = SimpleNamespace(
+        id=9, name="Frieren", year="2023", type=MediaType.TV.value,
+        media_source=MediaSource.TMDB, media_id="209867", season=2, episode_group="65a1b2c3", poster=None,
+    )
+    sp_sub = SimpleNamespace(
+        id=10, name="Frieren", year="2023", type=MediaType.TV.value,
+        media_source=MediaSource.TMDB, media_id="209867", season=0, episode_group="65a1b2c3", poster=None,
+    )
+    eg_calls: list[tuple[int, list[int]]] = []
+    eg_chain = SimpleNamespace(
+        subscription_repository=SimpleNamespace(list=lambda: [eg_sub, sp_sub], get=lambda sid: eg_sub if sid == 9 else sp_sub),
+        backfill_existing_episodes=lambda s, eps, **kw: (
+            eg_calls.append((s.id, list(eps))),
+            {"accepted": [e for e in eps if e <= 10]},
+        )[1],
+    )
+    sb_eg = SubscribeBackfill(
+        plex_api=api, store=store, servers_provider=lambda: ([srv], {"MainPlex": ep}),
+        subscribe_chain_factory=lambda: eg_chain, clock=FakeClock(),
+    )
+    assert sb_eg.handle_library_new({
+        "Metadata": {"type": "episode", "grandparentTitle": "Frieren", "year": 2023},
+        "Extra": {"kind": "episode", "season": 2, "episodes": [1, 2, 11], "guids": ["tmdb://209867"]},
+    }) is True
+    assert sb_eg.handle_library_new({
+        "Metadata": {"type": "episode", "grandparentTitle": "Frieren", "year": 2023},
+        "Extra": {"kind": "episode", "season": 0, "episodes": [1], "guids": ["tmdb://209867"]},
+    }) is True
+    assert eg_calls == [(9, [1, 2, 11]), (10, [1])]
+
     tv_root = tmp_path / "tv"
     show_a = tv_root / "Sherlock (2010)" / "Season 01"
     show_b = tv_root / "CustomShow" / "Season 01"

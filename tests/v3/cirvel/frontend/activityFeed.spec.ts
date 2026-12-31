@@ -146,12 +146,16 @@ describe('overviewModel', () => {
       confirmedMinDays: null,
       minSeedingDays: 7,
       includeUnseeded: false,
+      skipFavorites: false,
+      skipCollections: [],
+      availableCollections: [],
       keptItems: [],
     }
     vm.capabilities = {
       transferRefreshEnabled: true,
       transferPendingCount: 2,
       subscribeBackfillEnabled: true,
+      deleteCancelSubscribeEnabled: false,
       plexmatchEnabled: false,
       linkedCleanupEnabled: true,
       protectedTagsCount: 1,

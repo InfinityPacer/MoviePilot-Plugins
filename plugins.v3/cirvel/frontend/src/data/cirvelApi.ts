@@ -12,6 +12,7 @@ import type {
   ReleaseKeepLocalRequest,
   ReleaseLocalStatus,
   ReleasePreviewResponse,
+  ReleaseSearchItem,
 } from '@/types/cirvel'
 
 export type CirvelApiResult<T> =
@@ -65,13 +66,33 @@ export function createCirvelApi(getApi: () => HostPluginApi | null, getPluginId:
     try {
       let raw: unknown
       if (method === 'get') {
-        const clean: Record<string, string> = {}
+        const clean: Record<string, string | string[]> = {}
+        let hasArrayParam = false
         if (bodyOrParams && typeof bodyOrParams === 'object') {
           for (const [k, v] of Object.entries(bodyOrParams as Record<string, unknown>)) {
-            if (v !== undefined && (v !== '' || preserveEmptyKeys?.includes(k))) clean[k] = String(v)
+            if (Array.isArray(v)) {
+              const items = v.map(item => String(item).trim()).filter(Boolean)
+              if (items.length > 0) {
+                clean[k] = items
+                hasArrayParam = true
+              } else if (preserveEmptyKeys?.includes(k)) {
+                clean[k] = ''
+              }
+            } else if (v !== undefined && (v !== '' || preserveEmptyKeys?.includes(k))) {
+              clean[k] = String(v)
+            }
           }
         }
-        raw = await api.get!(path, Object.keys(clean).length ? { ...SILENT_OPTIONS, params: clean } : SILENT_OPTIONS)
+        raw = await api.get!(
+          path,
+          Object.keys(clean).length
+            ? {
+                ...SILENT_OPTIONS,
+                params: clean,
+                ...(hasArrayParam ? { paramsSerializer: { indexes: null } } : {}),
+              }
+            : SILENT_OPTIONS,
+        )
       } else {
         raw = await api[method]!(path, bodyOrParams, SILENT_OPTIONS)
       }
@@ -114,12 +135,20 @@ export function createCirvelApi(getApi: () => HostPluginApi | null, getPluginId:
       min_seeding_days?: number
       protected_tags?: string
       include_unseeded?: boolean
+      skip_favorites?: boolean
+      skip_collections?: string[]
       cursor?: string
       limit?: number
     }) =>
       request<ReleasePreviewResponse>('get', `${base()}/release/preview`, '读取释放清单失败，请稍后重试', params, [
         'protected_tags',
+        'skip_collections',
       ]),
+    searchReleaseLocal: (params: { q: string; limit?: number }) =>
+      request<ReleaseSearchItem[]>('get', `${base()}/release/search`, '搜索本地媒体库失败，请稍后重试', {
+        q: params.q,
+        limit: params.limit ?? 20,
+      }),
     confirmReleaseLocal: (body: ReleaseConfirmRequest) =>
       request<ReleaseLocalStatus>('post', `${base()}/release/confirm`, '确认释放本地失败，请稍后重试', body),
     keepReleaseLocal: (body: ReleaseKeepLocalRequest) =>

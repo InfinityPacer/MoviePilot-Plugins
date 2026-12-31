@@ -52,15 +52,21 @@ function resolveServerRow(snapshot: CirvelStatusViewModel): { label: string; ton
 }
 
 function resolveIngestRow(snapshot: CirvelStatusViewModel): OverviewCapabilityRow {
-  const { transferRefreshEnabled, transferPendingCount, subscribeBackfillEnabled, plexmatchEnabled } =
-    snapshot.capabilities
+  const {
+    transferRefreshEnabled,
+    transferPendingCount,
+    subscribeBackfillEnabled,
+    deleteCancelSubscribeEnabled,
+    plexmatchEnabled,
+  } = snapshot.capabilities
   const enabledNames: string[] = []
   if (transferRefreshEnabled) enabledNames.push('刷新')
   if (subscribeBackfillEnabled) enabledNames.push('订阅进度同步')
+  if (deleteCancelSubscribeEnabled) enabledNames.push('删片退订')
   if (plexmatchEnabled) enabledNames.push('.plexmatch')
 
   let statusText = '未开启'
-  if (enabledNames.length === 3) statusText = '已开 3 项'
+  if (enabledNames.length >= 3) statusText = `已开 ${enabledNames.length} 项`
   else if (enabledNames.length === 2) statusText = `${enabledNames[0]}与${enabledNames[1]}已开启`
   else if (enabledNames.length === 1) statusText = `仅${enabledNames[0]}已开启`
 

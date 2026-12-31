@@ -1,12 +1,13 @@
 import type { CirvelPluginConfig, CloudPathMappingInput } from '@/types/cirvel'
 
-/** 本地表单编辑态配置结构，与后端 18 个持久化字段一一对应。 */
+/** 本地表单编辑态配置结构，与后端 21 个持久化字段一一对应。 */
 export interface CirvelConfigDraft {
   enabled: boolean
   sidebarNavEnabled: boolean
   pluginKey: string
   transferRefreshEnabled: boolean
   subscribeBackfillEnabled: boolean
+  deleteCancelSubscribeEnabled: boolean
   plexmatchEnabled: boolean
   linkedCleanupEnabled: boolean
   cloudDeleteEnabled: boolean
@@ -15,6 +16,8 @@ export interface CirvelConfigDraft {
   releaseLocalEnabled: boolean
   releaseLocalMinDays: number
   releaseLocalIncludeUnseeded: boolean
+  releaseLocalSkipFavorites: boolean
+  releaseLocalSkipCollections: string[]
   protectedTags: string[]
   ingestNotifyEnabled: boolean
   playNotifyEnabled: boolean
@@ -27,12 +30,14 @@ const BOOL_FIELD_KEYS: Array<keyof CirvelConfigDraft> = [
   'sidebarNavEnabled',
   'transferRefreshEnabled',
   'subscribeBackfillEnabled',
+  'deleteCancelSubscribeEnabled',
   'plexmatchEnabled',
   'linkedCleanupEnabled',
   'cloudDeleteEnabled',
   'cloudStrmRemoveEnabled',
   'releaseLocalEnabled',
   'releaseLocalIncludeUnseeded',
+  'releaseLocalSkipFavorites',
   'ingestNotifyEnabled',
   'playNotifyEnabled',
   'deleteNotifyEnabled',
@@ -64,6 +69,34 @@ export function parseProtectedTags(value: unknown): string[] {
 
 export function protectedTagsSignature(value: unknown): string {
   return parseProtectedTags(value).join(',')
+}
+
+/** 清洗跳过合集名列表，保持输入顺序并按大小写折叠去重（与后端 normalize_skip_collections 一致）。 */
+export function parseSkipCollections(value: unknown): string[] {
+  const rawList = Array.isArray(value)
+    ? value.filter((item): item is string => typeof item === 'string')
+    : typeof value === 'string'
+      ? value.split(/[,，\r\n]+/)
+      : []
+  const seen = new Set<string>()
+  const result: string[] = []
+  for (const part of rawList) {
+    const trimmed = part.trim()
+    const key = trimmed.toLowerCase()
+    if (!trimmed || seen.has(key)) continue
+    seen.add(key)
+    result.push(trimmed)
+  }
+  return result
+}
+
+export function skipCollectionsSignature(value: unknown): string {
+  return JSON.stringify(parseSkipCollections(value))
+}
+
+/** 预览快照比对用的大小写无关合集签名，与后端 fold_name 口径一致。 */
+export function skipCollectionsPreviewKey(value: unknown): string {
+  return JSON.stringify(parseSkipCollections(value).map(item => item.toLowerCase()))
 }
 
 export function normalizeSeedDays(value: unknown, fallback = 7): number {
@@ -104,6 +137,7 @@ export function normalizeConfigDraft(raw?: Record<string, unknown> | null): Cirv
     pluginKey: typeof s.plugin_key === 'string' ? s.plugin_key.trim() : '',
     transferRefreshEnabled: boolOr(s.transfer_refresh_enabled, true),
     subscribeBackfillEnabled: boolOr(s.subscribe_backfill_enabled, true),
+    deleteCancelSubscribeEnabled: boolOr(s.delete_cancel_subscribe_enabled, false),
     plexmatchEnabled: boolOr(s.plexmatch_enabled, false),
     linkedCleanupEnabled: boolOr(s.linked_cleanup_enabled, false),
     cloudDeleteEnabled: boolOr(s.cloud_delete_enabled, false),
@@ -112,6 +146,8 @@ export function normalizeConfigDraft(raw?: Record<string, unknown> | null): Cirv
     releaseLocalEnabled: boolOr(s.release_local_enabled, boolOr(s.release_local, false)),
     releaseLocalMinDays: normalizeSeedDays(s.release_local_min_days),
     releaseLocalIncludeUnseeded: boolOr(s.release_local_include_unseeded, false),
+    releaseLocalSkipFavorites: boolOr(s.release_local_skip_favorites, false),
+    releaseLocalSkipCollections: parseSkipCollections(s.release_local_skip_collections),
     protectedTags: 'protected_tags' in s ? parseProtectedTags(s.protected_tags) : ['H&R'],
     ingestNotifyEnabled: boolOr(s.ingest_notify_enabled, false),
     playNotifyEnabled: boolOr(s.play_notify_enabled, false),
@@ -121,13 +157,24 @@ export function normalizeConfigDraft(raw?: Record<string, unknown> | null): Cirv
 }
 
 export function cloneConfigDraft(draft: CirvelConfigDraft): CirvelConfigDraft {
-  return { ...draft, protectedTags: [...draft.protectedTags], cloudMappings: draft.cloudMappings.map(i => ({ ...i })) }
+  return {
+    ...draft,
+    releaseLocalSkipCollections: [...draft.releaseLocalSkipCollections],
+    protectedTags: [...draft.protectedTags],
+    cloudMappings: draft.cloudMappings.map(i => ({ ...i })),
+  }
 }
 
 export function countConfigDiffs(draft: CirvelConfigDraft, base: CirvelConfigDraft): number {
   let count = BOOL_FIELD_KEYS.filter(key => draft[key] !== base[key]).length
   if (cloudMappingsSignature(draft.cloudMappings) !== cloudMappingsSignature(base.cloudMappings)) count += 1
   if (normalizeSeedDays(draft.releaseLocalMinDays) !== normalizeSeedDays(base.releaseLocalMinDays)) count += 1
+  if (
+    skipCollectionsSignature(draft.releaseLocalSkipCollections) !==
+    skipCollectionsSignature(base.releaseLocalSkipCollections)
+  ) {
+    count += 1
+  }
   if (protectedTagsSignature(draft.protectedTags) !== protectedTagsSignature(base.protectedTags)) count += 1
   return count
 }
@@ -147,6 +194,7 @@ export function serializeConfigPayload(draft: CirvelConfigDraft): CirvelPluginCo
     sidebar_nav_enabled: draft.sidebarNavEnabled,
     transfer_refresh_enabled: draft.transferRefreshEnabled,
     subscribe_backfill_enabled: draft.subscribeBackfillEnabled,
+    delete_cancel_subscribe_enabled: draft.deleteCancelSubscribeEnabled,
     plexmatch_enabled: draft.plexmatchEnabled,
     linked_cleanup_enabled: draft.linkedCleanupEnabled,
     cloud_delete_enabled: draft.cloudDeleteEnabled,
@@ -155,6 +203,8 @@ export function serializeConfigPayload(draft: CirvelConfigDraft): CirvelPluginCo
     release_local_enabled: draft.releaseLocalEnabled,
     release_local_min_days: normalizeSeedDays(draft.releaseLocalMinDays),
     release_local_include_unseeded: draft.releaseLocalIncludeUnseeded,
+    release_local_skip_favorites: draft.releaseLocalSkipFavorites,
+    release_local_skip_collections: parseSkipCollections(draft.releaseLocalSkipCollections),
     protected_tags: draft.protectedTags.join(','),
     ingest_notify_enabled: draft.ingestNotifyEnabled,
     play_notify_enabled: draft.playNotifyEnabled,
