@@ -28,5 +28,6 @@ def _clean_transfer_history():
 
     th = table("transferhistory")
     msi = table("mediaserveritem")
-    run_sync_transaction(lambda s: (s.execute(delete(th)), s.execute(delete(msi))))
+    sub = table("subscribe")
+    run_sync_transaction(lambda s: (s.execute(delete(th)), s.execute(delete(msi)), s.execute(delete(sub))))
     yield

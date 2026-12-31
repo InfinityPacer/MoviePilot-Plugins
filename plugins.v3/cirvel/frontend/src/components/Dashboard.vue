@@ -119,7 +119,7 @@ const alwaysShowStatusPill = computed(
 const topStatusText = computed(() => {
   if (isError.value || !snapshot.value.enabled || !snapshot.value.connection.connected) return vm.value.badge.label
   if (activeDecisionCount.value > 0) return vm.value.badge.label
-  return activeSlide.value ? vm.value.overview.serverLabel : '已连接'
+  return activeSlide.value ? vm.value.serverLabel : '已连接'
 })
 
 const standbyHeadline = computed(() => {
@@ -131,7 +131,7 @@ const standbyHeadline = computed(() => {
 })
 
 const standbyMeta = computed(() => {
-  const parts = [vm.value.overview.serverLabel]
+  const parts = [vm.value.serverLabel]
   if (vm.value.lastContactText) parts.push(vm.value.lastContactText)
   return parts.filter(Boolean).join(' · ')
 })

@@ -1,7 +1,8 @@
 """
 网盘双向联动（独立双开关，共用目录对应）与只读目录试算。
 
-- cloud_delete_enabled：Plex 删 STRM 时严格单文件删网盘视频（仅调 StorageChain.delete_file，严禁 delete_media_file）；
+- cloud_delete_enabled：Plex 删 STRM 时先严格单文件删网盘视频，再与本地同口径清理白名单附属文件，
+  仅在受控作品/季目录真正变空时删空目录（仅调 StorageChain.delete_file 与 list_files_strict，严禁 delete_media_file、list_files 与 any_files）；
 - cloud_strm_remove_enabled：整理历史删网盘视频后按 HistoryDeleted 的 media_source/media_id/episodes
   经 plex_api.find_work_items 点查移除 Plex STRM 版本（旧宿主降级 title+year+seasons+dest）。
 """
@@ -16,8 +17,10 @@ from collections.abc import Callable, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, Optional
 
+from app.application.directory import DirectoryHelper
 from app.chain.storage import StorageChain
 from app.schemas.file import FileItem
+from app.sdk.logging import logger
 from app.sdk.services import StorageHelper
 
 from .history import fetch_newer_transfers_for_dest, fetch_transfers_by_guids
@@ -48,6 +51,11 @@ from .schemas import (
     RecentCleanupActivity,
 )
 from .store import (
+    DISC_DIR_RE,
+    EPISODE_FILE_RE,
+    RELEASE_GROUP_PREFIX_RE,
+    SEASON_DIR_RE,
+    WORK_YEAR_WITH_TITLE_RE,
     StateStore,
     activity_summary,
     as_mapping,
@@ -56,11 +64,16 @@ from .store import (
     fold_parts,
     has_valid_size,
     host_video_extensions,
+    is_companion_file,
     is_local_storage,
     is_record_newer_than,
     is_relative_to,
+    is_strm_or_video,
     is_vlib_path,
+    is_work_aux_dir,
     job_counted_item_key,
+    matches_work_folder_name,
+    media_stem,
     normalize_posix_path,
     parent_dir,
     parse_optional_int,
@@ -73,6 +86,20 @@ from .store import (
 
 _BACKOFF: tuple[float, ...] = (30.0, 60.0, 180.0, 600.0)
 _EP_NUM_RE = re.compile(r"\d+")
+_KNOWN_AUX_SUBDIRS = frozenset(
+    {
+        "subs",
+        "sub",
+        "subtitles",
+        "字幕",
+        "extrafanart",
+        "extrathumbs",
+        "actors",
+        ".actors",
+        "metadata",
+    }
+)
+_TITLE_TAIL_SPLIT_RE = re.compile(r"\s*(?:\[\d{1,3}\]|【\d{1,3}】|\s-\s*(?:ep?\s*)?\d{1,4}\b)", re.IGNORECASE)
 
 
 class CloudSyncError(RuntimeError):
@@ -109,13 +136,18 @@ def _join_posix(prefix: str, rel: str) -> str:
 
 
 class CloudStorage:
-    """对宿主 StorageChain / StorageHelper 的安全薄封装（仅单文件删除）。"""
+    """对宿主 StorageChain / StorageHelper / DirectoryHelper 的安全薄封装（严禁 delete_media_file）。"""
 
     def __init__(
-        self, *, chain_factory: Callable[[], Any] = StorageChain, helper_factory: Callable[[], Any] = StorageHelper
+        self,
+        *,
+        chain_factory: Callable[[], Any] = StorageChain,
+        helper_factory: Callable[[], Any] = StorageHelper,
+        directory_helper_factory: Callable[[], Any] = DirectoryHelper,
     ) -> None:
         self._chain_factory = chain_factory
         self._helper_factory = helper_factory
+        self._directory_helper_factory = directory_helper_factory
 
     def list_cloud_storages(self) -> list[CloudStorageInfo]:
         out: list[CloudStorageInfo] = []
@@ -143,7 +175,7 @@ class CloudStorage:
         self,
         storage: str,
         dir_path: str,
-    ) -> tuple[Literal["ok", "not_found", "not_dir", "empty", "error"], list[FileItem]]:
+    ) -> tuple[Literal["ok", "not_found", "not_dir", "empty"], list[FileItem]]:
         norm = normalize_posix_path(dir_path) or "/"
         chain = self._chain_factory()
         if norm == "/":
@@ -155,15 +187,36 @@ class CloudStorage:
             if found.type != "dir":
                 return "not_dir", []
             dir_item = found
-        entries = chain.list_files(dir_item, recursion=False)
-        if entries is None:
-            return "error", []
+        entries = chain.list_files_strict(dir_item)
         return ("empty", []) if not entries else ("ok", list(entries))
+
+    def get_media_cleanup_root(self, item: FileItem) -> Optional[str]:
+        try:
+            root = self._directory_helper_factory().get_media_cleanup_root(item)
+        except Exception:  # noqa: BLE001
+            return None
+        return normalize_posix_path(str(root)) if root is not None else None
 
     def delete_single_file(self, item: FileItem) -> bool:
         if item.type != "file":
             raise CloudSyncError("目标不是普通文件，拒绝删除网盘文件夹", retryable=False, location=item.path)
         return bool(self._chain_factory().delete_file(item))
+
+    def delete_empty_dir(self, item: FileItem, *, stop_root: str) -> bool:
+        """在确认边界、路径深度且严格复核目录已为空后删除网盘目录，绝不删除非空目录、根目录或边界本身。"""
+        if item.type != "dir":
+            raise CloudSyncError("目标不是文件夹，拒绝按目录删除", retryable=False, location=item.path)
+        target = normalize_posix_path(item.path or "")
+        root = normalize_posix_path(stop_root)
+        if not target or len(path_parts(target)) < 2:
+            raise CloudSyncError("根目录或一级目录不允许删除", retryable=False, location=target or item.path)
+        if not root or not is_relative_to(target, root, strict=True):
+            raise CloudSyncError("目录未严格位于清理边界之下，拒绝删除", retryable=False, location=target)
+        chain = self._chain_factory()
+        # 宿主网盘 delete_file 对目录均为递归删树，删前再执行一次严格列举确认剩余 0 项。
+        if chain.list_files_strict(item):
+            return False
+        return bool(chain.delete_file(item))
 
 
 class CloudCleaner:
@@ -400,9 +453,9 @@ class CloudCleaner:
                             "not_found": f"网盘目录「{tp}」不存在",
                             "not_dir": f"网盘路径「{tp}」不是文件夹",
                         }
-                        cloud_error = err_map.get(st, f"存储「{info.name}」列举目录失败")
-                except Exception as exc:  # noqa: BLE001
-                    cloud_error = f"读取网盘目录失败：{type(exc).__name__}"
+                        cloud_error = err_map[st]
+                except Exception:  # noqa: BLE001
+                    cloud_error = f"存储「{info.name}」列举目录失败，可直接输入路径或稍后重试"
         return CloudMappingCandidatesData(
             plex_roots=plex_roots,
             plex_subdirs=plex_subdirs,
@@ -440,8 +493,6 @@ class CloudCleaner:
             raise CloudSyncError(
                 f"列举网盘目录「{parent}」失败，稍后重试", category="disk_offline", location=parent
             ) from exc
-        if st == "error":
-            raise CloudSyncError(f"列举网盘目录「{parent}」失败，稍后重试", category="disk_offline", location=parent)
         if st == "not_dir":
             raise CloudSyncError(f"网盘路径「{parent}」不是文件夹，未删除", retryable=False, location=parent)
         if st in {"not_found", "empty"}:
@@ -463,8 +514,9 @@ class CloudCleaner:
         if len(vids) == 1:
             return vids[0]
         if mdir is not None:
+            mdir_path = normalize_posix_path(mdir.path or "") or mapped
             raise CloudSyncError(
-                f"网盘路径「{mdir.path}」是文件夹而不是文件，未删除", retryable=False, location=mdir.path
+                f"网盘路径「{mdir_path}」是文件夹而不是文件，未删除", retryable=False, location=mdir_path
             )
         return None
 
@@ -764,16 +816,336 @@ class CloudCleaner:
             raise CloudSyncError(f"删除网盘文件「{nt}」失败，稍后重试", category="disk_offline", location=nt) from exc
         if not ok:
             raise CloudSyncError(f"删除网盘文件「{nt}」未成功，稍后重试", category="disk_offline", location=nt)
+        storage_lbl = self.resolve_storage_label(t_storage, mapping.storage_name)
+        comp_records: list[CleanupFileRecord] = []
+        removed_dirs: list[str] = []
+        try:
+            comp_records, removed_dirs = self._cleanup_after_video_delete(
+                job=job,
+                mapping=mapping,
+                strm_path=sp,
+                server_id=sid,
+                deleted_item=t_item,
+                deleted_path=nt,
+                storage_label=storage_lbl,
+                video_exts=vexts,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"Cirvel 清理网盘「{nt}」后续附属文件或空目录失败：{exc}")
         self._store.remove_job(job.job_id)
         del_rec = CleanupFileRecord(
             name=t_item.name or PurePosixPath(nt).name,
             path=nt,
-            storage=self.resolve_storage_label(t_storage, mapping.storage_name),
+            storage=storage_lbl,
             size=asz,
             freed_size=asz or 0,
         )
-        self._record_act(job, deleted_files=[del_rec])
+        self._record_act(job, deleted_files=[del_rec, *comp_records], removed_dirs=removed_dirs)
         return True
+
+    @staticmethod
+    def _entry_name(entry: FileItem) -> str:
+        return entry.name or PurePosixPath(normalize_posix_path(entry.path or "")).name
+
+    @staticmethod
+    def _collect_work_titles(
+        job: PendingJob,
+        *,
+        deleted_path: str,
+        strm_path: str,
+        video_exts: frozenset[str],
+    ) -> set[str]:
+        dname = PurePosixPath(deleted_path).name
+        vstem = _video_stem(dname, video_exts) or PurePosixPath(dname).stem
+        sstem = media_stem(PurePosixPath(strm_path).name, video_exts)
+        out: set[str] = set()
+        for raw in (job.title, job.payload.get("media_title"), vstem, sstem):
+            text = str(raw or "").strip()
+            if not text:
+                continue
+            variants = [text]
+            if (ungrouped := RELEASE_GROUP_PREFIX_RE.sub("", text).strip()) and ungrouped != text:
+                variants.append(ungrouped)
+            for v in variants:
+                base, _ = split_title_year(v)
+                for item in (v, base):
+                    if f := fold_name(item):
+                        out.add(f)
+                for pat in (EPISODE_FILE_RE, WORK_YEAR_WITH_TITLE_RE, _TITLE_TAIL_SPLIT_RE):
+                    if (m := pat.search(base)) is not None:
+                        if head := base[: m.start()].strip(" ._-([（【"):
+                            if f := fold_name(split_title_year(head)[0]):
+                                out.add(f)
+        return out
+
+    def _resolve_stop_root(
+        self,
+        *,
+        mapping: CloudPathMapping,
+        strm_path: str,
+        server_id: Optional[str],
+        deleted_item: FileItem,
+        deleted_path: str,
+        folder: str,
+    ) -> Optional[str]:
+        """计算不可越过的最深停止根边界，覆盖目录对应、命中的 Plex 子库与宿主目录配置。"""
+        cands: list[str] = []
+        cp = normalize_posix_path(mapping.cloud_prefix)
+        if cp and is_relative_to(folder, cp):
+            cands.append(cp)
+        try:
+            servers, _ = self._servers_provider()
+        except Exception:  # noqa: BLE001
+            servers = []
+        for srv in servers:
+            if server_id and srv.server_id != server_id:
+                continue
+            if mapping.server_id and srv.server_id != mapping.server_id:
+                continue
+            for lib in srv.libraries:
+                for raw_loc in lib.locations:
+                    loc = normalize_posix_path(raw_loc)
+                    if (
+                        loc
+                        and not is_vlib_path(loc)
+                        and is_relative_to(strm_path, loc, strict=True)
+                        and is_relative_to(loc, mapping.plex_prefix)
+                    ):
+                        rel = PurePosixPath(loc).relative_to(PurePosixPath(mapping.plex_prefix)).as_posix()
+                        mapped_loc = _join_posix(mapping.cloud_prefix, rel)
+                        if mapped_loc and is_relative_to(folder, mapped_loc):
+                            cands.append(mapped_loc)
+        probe = deleted_item.model_copy(
+            update={"storage": deleted_item.storage or mapping.storage, "path": deleted_path}
+        )
+        host_root = self._storage.get_media_cleanup_root(probe)
+        # 宿主自动分类目录对根下散装文件会返回深于 folder 的路径，反向包含时同样保留为停止边界。
+        if host_root and (is_relative_to(folder, host_root) or is_relative_to(host_root, folder)):
+            cands.append(host_root)
+        return max(cands, key=lambda r: len(path_parts(r))) if cands else None
+
+    def _subdirs_confirmed_video_free(
+        self,
+        *,
+        storage: str,
+        folder: str,
+        subdirs: Sequence[FileItem],
+        video_exts: frozenset[str],
+    ) -> bool:
+        """单层核验已知附属或季子目录不含视频且无报错，遇到未知子目录或失败直接保守返回 False。"""
+        for sd in subdirs:
+            sd_name = self._entry_name(sd)
+            if not sd_name or not (is_work_aux_dir(sd_name) or fold_name(sd_name) in _KNOWN_AUX_SUBDIRS):
+                return False
+            sd_path = normalize_posix_path(sd.path or "") or _join_posix(folder, sd_name)
+            try:
+                st, sub_entries = self._storage.list_dir_once(storage, sd_path)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"Cirvel 检查网盘子目录「{sd_path}」失败，保留目录：{exc}")
+                return False
+            if st == "not_dir":
+                return False
+            if st in {"not_found", "empty"}:
+                continue
+            for se in sub_entries:
+                if se.type == "dir":
+                    return False
+                if se.type == "file" and is_strm_or_video(self._entry_name(se), video_exts):
+                    return False
+        return True
+
+    def _delete_companion_entries(
+        self,
+        *,
+        entries: Sequence[FileItem],
+        folder: str,
+        storage_label: str,
+        video_exts: frozenset[str],
+        only_stem: Optional[str],
+    ) -> tuple[list[CleanupFileRecord], int, bool]:
+        """按白名单逐个删除附属单文件，返回已删记录、失败次数以及是否存在未删普通文件。"""
+        other_video_stems = (
+            {
+                fold_name(media_stem(en, video_exts))
+                for e in entries
+                if e.type == "file" and (en := self._entry_name(e)) and is_strm_or_video(en, video_exts)
+            }
+            if only_stem
+            else set()
+        )
+        records: list[CleanupFileRecord] = []
+        failed, has_unmatched_file = 0, False
+        for e in entries:
+            if e.type != "file":
+                continue
+            en = self._entry_name(e)
+            if not is_companion_file(
+                en,
+                video_exts=video_exts,
+                only_stem=only_stem,
+                other_video_stems=other_video_stems,
+            ):
+                has_unmatched_file = True
+                continue
+            cpath = normalize_posix_path(e.path or "") or _join_posix(folder, en)
+            try:
+                if self._storage.delete_single_file(e):
+                    csz = parse_optional_int(e.size)
+                    records.append(
+                        CleanupFileRecord(
+                            name=en,
+                            path=cpath,
+                            storage=storage_label,
+                            size=csz,
+                            freed_size=csz or 0,
+                        )
+                    )
+                else:
+                    failed += 1
+                    logger.warning(f"Cirvel 清理网盘附属文件「{cpath}」未成功")
+            except Exception as exc:  # noqa: BLE001
+                failed += 1
+                logger.warning(f"Cirvel 清理网盘附属文件「{cpath}」失败：{exc}")
+        return records, failed, has_unmatched_file
+
+    def _try_delete_empty_dir(self, *, storage: str, dir_path: str, stop_root: str) -> bool:
+        try:
+            dir_item = self._storage.get_file_item_strict(storage, dir_path)
+            if dir_item is None or dir_item.type != "dir":
+                return False
+            ok = self._storage.delete_empty_dir(dir_item, stop_root=stop_root)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"Cirvel 清理网盘空目录「{dir_path}」失败：{exc}")
+            return False
+        if not ok:
+            logger.warning(f"Cirvel 清理网盘空目录「{dir_path}」未成功")
+        return ok
+
+    def _cleanup_after_video_delete(
+        self,
+        *,
+        job: PendingJob,
+        mapping: CloudPathMapping,
+        strm_path: str,
+        server_id: Optional[str],
+        deleted_item: FileItem,
+        deleted_path: str,
+        storage_label: str,
+        video_exts: frozenset[str],
+    ) -> tuple[list[CleanupFileRecord], list[str]]:
+        """视频主文件删完后的谨慎收尾：先删白名单附属文件，仅在目录真正变空且符合作品边界时删空目录。"""
+        folder = parent_dir(deleted_path)
+        if not folder:
+            return [], []
+        stop_root = self._resolve_stop_root(
+            mapping=mapping,
+            strm_path=strm_path,
+            server_id=server_id,
+            deleted_item=deleted_item,
+            deleted_path=deleted_path,
+            folder=folder,
+        )
+        if not stop_root:
+            return [], []
+        storage = mapping.storage
+        try:
+            st, entries = self._storage.list_dir_once(storage, folder)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"Cirvel 列举网盘目录「{folder}」失败，跳过后续清理：{exc}")
+            return [], []
+        if st in {"not_dir", "not_found"}:
+            return [], []
+
+        deleted_name = PurePosixPath(deleted_path).name
+        deleted_stem = _video_stem(deleted_name, video_exts) or PurePosixPath(deleted_name).stem
+        work_titles = self._collect_work_titles(
+            job, deleted_path=deleted_path, strm_path=strm_path, video_exts=video_exts
+        )
+
+        def _is_work_folder(dir_name: str) -> bool:
+            return matches_work_folder_name(
+                dir_name, work_titles, allow_any_year=False, expected_year=job.year
+            )
+
+        folder_name = PurePosixPath(folder).name if folder != "/" else ""
+        parent_work_dir = parent_dir(folder)
+        parent_name = PurePosixPath(parent_work_dir).name if parent_work_dir and parent_work_dir != "/" else ""
+        in_bounds = len(path_parts(folder)) >= 2 and is_relative_to(folder, stop_root, strict=True)
+        # 季/分碟/OVA 等附属子目录仅在其直接父目录确认为该作品专属目录时才允许删空，避免误删散装 OVA/特别篇分类目录。
+        aux_under_work = bool(folder_name and is_work_aux_dir(folder_name)) and bool(
+            parent_name and _is_work_folder(parent_name)
+        )
+        folder_eligible = in_bounds and (_is_work_folder(folder_name) or aux_under_work)
+        subdirs = [e for e in entries if e.type == "dir"]
+        has_non_file_other = any(e.type not in {"file", "dir"} for e in entries)
+        has_video = any(e.type == "file" and is_strm_or_video(self._entry_name(e), video_exts) for e in entries)
+        if folder_eligible and not has_video and subdirs:
+            if not self._subdirs_confirmed_video_free(
+                storage=storage, folder=folder, subdirs=subdirs, video_exts=video_exts
+            ):
+                has_video = True
+
+        # 仍有其他视频或非专属作品/季目录（例如分类目录、纯年份目录或边界目录）时，仅删同名附属单文件不删目录。
+        if not folder_eligible or has_video:
+            comp_records, _, _ = self._delete_companion_entries(
+                entries=entries,
+                folder=folder,
+                storage_label=storage_label,
+                video_exts=video_exts,
+                only_stem=deleted_stem,
+            )
+            return comp_records, []
+
+        comp_records, failed, has_unknown_file = self._delete_companion_entries(
+            entries=entries,
+            folder=folder,
+            storage_label=storage_label,
+            video_exts=video_exts,
+            only_stem=None,
+        )
+        removed_dirs: list[str] = []
+        if subdirs or has_non_file_other or has_unknown_file or failed:
+            return comp_records, removed_dirs
+        if not self._try_delete_empty_dir(storage=storage, dir_path=folder, stop_root=stop_root):
+            return comp_records, removed_dirs
+        removed_dirs.append(folder)
+
+        # 第 2 步：仅当季目录（剧集）或分碟目录（电影）真正变空删掉后，检查其直接父作品目录并立即停止。
+        can_check_parent = (job.media_type == "tv" and bool(SEASON_DIR_RE.match(folder_name))) or (
+            job.media_type == "movie" and bool(DISC_DIR_RE.match(folder_name))
+        )
+        if not can_check_parent:
+            return comp_records, removed_dirs
+        if (
+            not parent_work_dir
+            or len(path_parts(parent_work_dir)) < 2
+            or not is_relative_to(parent_work_dir, stop_root, strict=True)
+            or not _is_work_folder(parent_name)
+        ):
+            return comp_records, removed_dirs
+        try:
+            st_p, p_entries = self._storage.list_dir_once(storage, parent_work_dir)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"Cirvel 列举网盘作品目录「{parent_work_dir}」失败，保留目录：{exc}")
+            return comp_records, removed_dirs
+        if st_p not in {"ok", "empty"}:
+            return comp_records, removed_dirs
+        if any(e.type != "file" for e in p_entries) or any(
+            is_strm_or_video(self._entry_name(e), video_exts) for e in p_entries
+        ):
+            return comp_records, removed_dirs
+        p_comps, p_failed, p_unknown = self._delete_companion_entries(
+            entries=p_entries,
+            folder=parent_work_dir,
+            storage_label=storage_label,
+            video_exts=video_exts,
+            only_stem=None,
+        )
+        comp_records.extend(p_comps)
+        if not p_failed and not p_unknown:
+            if self._try_delete_empty_dir(storage=storage, dir_path=parent_work_dir, stop_root=stop_root):
+                removed_dirs.append(parent_work_dir)
+        return comp_records, removed_dirs
 
     def _has_same_stem_cloud_video(self, storage: str, cloud_path: str, *, video_exts: frozenset[str]) -> bool:
         cdir = parent_dir(cloud_path) or "/"
@@ -784,8 +1156,6 @@ class CloudCleaner:
             raise CloudSyncError(
                 f"列举网盘目录「{cdir}」失败，稍后重试", category="disk_offline", location=cdir
             ) from exc
-        if st == "error":
-            raise CloudSyncError(f"列举网盘目录「{cdir}」失败，稍后重试", category="disk_offline", location=cdir)
         if st != "ok":
             return False
         for e in entries:
@@ -939,6 +1309,7 @@ class CloudCleaner:
         *,
         deleted_files: Sequence[CleanupFileRecord] = (),
         kept_notes: Sequence[str] = (),
+        removed_dirs: Sequence[str] = (),
         removed_plex_versions: int = 0,
     ) -> None:
         now = float(self._clock())
@@ -966,6 +1337,7 @@ class CloudCleaner:
             summary="",
             deleted_files=files,
             kept_notes=[n for n in kept_notes if n],
+            removed_dirs=list(dict.fromkeys(removed_dirs)),
             removed_plex_versions=removed_plex_versions,
             freed_bytes=sum(f.freed_size for f in files),
             completed_at=now,

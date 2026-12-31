@@ -1,6 +1,6 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
-import { b as buildOverviewSummary, u as useCirvelStatus, f as fallbackStageStillUrl } from './useCirvelState-B25M2bFI.js';
-import { f as formatLastMessageText, b as formatBytes, u as useHostBridge, C as CirvelMark, a as CirvelWordmark, e as ensureSentencePeriod, _ as _export_sfc } from './layout-Dj0EERx9.js';
+import { b as buildOverviewSummary, u as useCirvelStatus, f as fallbackStageStillUrl } from './useCirvelState-DTsA2gVR.js';
+import { f as formatLastMessageText, b as formatBytes, u as useHostBridge, C as CirvelMark, a as CirvelWordmark, e as ensureSentencePeriod, _ as _export_sfc } from './layout-BSkPcjfi.js';
 
 function resolveDashboardBadge(snapshot, activeDecisionCount, isError) {
   if (isError) return { label: "读取失败", tone: "error" };
@@ -43,11 +43,22 @@ function buildStandbyNote(vm) {
   }
   return `${parts.join("，")}。`;
 }
+function resolveDashboardServerLabel(snapshot) {
+  const { connection, servers, enabled } = snapshot;
+  if (!enabled) return "插件已停用";
+  if (!connection.connected) return "尚未连接 Cirvel";
+  const primaryName = (connection.serverName || servers[0]?.name || "").trim();
+  if (servers.length > 1 && primaryName) {
+    return `${primaryName} 等 ${servers.length} 台`;
+  }
+  if (primaryName) return primaryName;
+  return "Cirvel 已就绪";
+}
 function formatDisconnectedServerHint(snapshot) {
   if (snapshot.servers.length === 0) return "等待 Cirvel 首次连接";
-  const totalLibs = snapshot.servers.reduce((sum, s) => sum + s.libraryCount, 0);
-  const name = snapshot.servers[0].name;
-  return totalLibs > 0 ? `已检测到 ${name} · ${totalLibs} 个媒体库` : `已检测到 ${name}`;
+  const name = snapshot.servers[0].name.trim();
+  if (!name) return "等待 Cirvel 首次连接";
+  return snapshot.servers.length > 1 ? `已检测到 ${name} 等 ${snapshot.servers.length} 台` : `已检测到 ${name}`;
 }
 function formatArrivalMeta(item) {
   const typeLabel = item.mediaType === "tv" ? "剧集" : item.mediaType === "movie" ? "电影" : "";
@@ -73,6 +84,7 @@ function buildArrivalSlides(snapshot, primaryNotice, limit = 5) {
 }
 function buildDashboardViewModel(snapshot, decisionItems, activeDecisionCount, isError) {
   const overview = buildOverviewSummary(snapshot);
+  const serverLabel = resolveDashboardServerLabel(snapshot);
   const badge = resolveDashboardBadge(snapshot, activeDecisionCount, isError);
   const primaryNotice = resolveDashboardNotice(snapshot, decisionItems, activeDecisionCount);
   const lastContactText = formatLastMessageText(snapshot.connection.lastMessageRelative);
@@ -81,6 +93,7 @@ function buildDashboardViewModel(snapshot, decisionItems, activeDecisionCount, i
   const disconnectedHint = formatDisconnectedServerHint(snapshot);
   return {
     overview,
+    serverLabel,
     badge,
     primaryNotice,
     lastContactText,
@@ -232,7 +245,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
     const topStatusText = computed(() => {
       if (isError.value || !snapshot.value.enabled || !snapshot.value.connection.connected) return vm.value.badge.label;
       if (activeDecisionCount.value > 0) return vm.value.badge.label;
-      return activeSlide.value ? vm.value.overview.serverLabel : "已连接";
+      return activeSlide.value ? vm.value.serverLabel : "已连接";
     });
     const standbyHeadline = computed(() => {
       if (vm.value.primaryNotice) return vm.value.primaryNotice.text;
@@ -242,7 +255,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
       return "Cirvel 联动已就绪";
     });
     const standbyMeta = computed(() => {
-      const parts = [vm.value.overview.serverLabel];
+      const parts = [vm.value.serverLabel];
       if (vm.value.lastContactText) parts.push(vm.value.lastContactText);
       return parts.filter(Boolean).join(" · ");
     });
@@ -463,6 +476,6 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
   }
 });
 
-const Dashboard = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-e07d3c81"]]);
+const Dashboard = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-da2ea5ea"]]);
 
 export { Dashboard as default };

@@ -253,7 +253,9 @@ def test_confirmation_state_machine_include_unseeded_409_and_persisted_keys() ->
 
     rl_persisted = store[DATA_KEY_RUNTIME_STATE]["release_local"]
     assert set(rl_persisted.keys()) == {
-        "confirmed", "confirmed_min_days", "confirmed_include_unseeded", "kept_unit_keys", "kept_items",
+        "confirmed", "confirmed_min_days", "confirmed_include_unseeded",
+        "confirmed_skip_favorites", "confirmed_skip_collections",
+        "kept_unit_keys", "kept_items",
     }
 
     # 调高天数保留确认；扩范围开启 include_unseeded 失效确认

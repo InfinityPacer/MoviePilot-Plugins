@@ -1,17 +1,19 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
-import { j as copyToClipboard, _ as _export_sfc } from './layout-Dj0EERx9.js';
+import { j as copyToClipboard, _ as _export_sfc } from './layout-BSkPcjfi.js';
 
 const BOOL_FIELD_KEYS = [
   "enabled",
   "sidebarNavEnabled",
   "transferRefreshEnabled",
   "subscribeBackfillEnabled",
+  "deleteCancelSubscribeEnabled",
   "plexmatchEnabled",
   "linkedCleanupEnabled",
   "cloudDeleteEnabled",
   "cloudStrmRemoveEnabled",
   "releaseLocalEnabled",
   "releaseLocalIncludeUnseeded",
+  "releaseLocalSkipFavorites",
   "ingestNotifyEnabled",
   "playNotifyEnabled",
   "deleteNotifyEnabled",
@@ -36,6 +38,25 @@ function parseProtectedTags(value) {
 }
 function protectedTagsSignature(value) {
   return parseProtectedTags(value).join(",");
+}
+function parseSkipCollections(value) {
+  const rawList = Array.isArray(value) ? value.filter((item) => typeof item === "string") : typeof value === "string" ? value.split(/[,，\r\n]+/) : [];
+  const seen = /* @__PURE__ */ new Set();
+  const result = [];
+  for (const part of rawList) {
+    const trimmed = part.trim();
+    const key = trimmed.toLowerCase();
+    if (!trimmed || seen.has(key)) continue;
+    seen.add(key);
+    result.push(trimmed);
+  }
+  return result;
+}
+function skipCollectionsSignature(value) {
+  return JSON.stringify(parseSkipCollections(value));
+}
+function skipCollectionsPreviewKey(value) {
+  return JSON.stringify(parseSkipCollections(value).map((item) => item.toLowerCase()));
 }
 function normalizeSeedDays(value, fallback = 7) {
   if (value === null || value === void 0 || typeof value === "string" && value.trim() === "") return fallback;
@@ -71,6 +92,7 @@ function normalizeConfigDraft(raw) {
     pluginKey: typeof s.plugin_key === "string" ? s.plugin_key.trim() : "",
     transferRefreshEnabled: boolOr(s.transfer_refresh_enabled, true),
     subscribeBackfillEnabled: boolOr(s.subscribe_backfill_enabled, true),
+    deleteCancelSubscribeEnabled: boolOr(s.delete_cancel_subscribe_enabled, false),
     plexmatchEnabled: boolOr(s.plexmatch_enabled, false),
     linkedCleanupEnabled: boolOr(s.linked_cleanup_enabled, false),
     cloudDeleteEnabled: boolOr(s.cloud_delete_enabled, false),
@@ -79,6 +101,8 @@ function normalizeConfigDraft(raw) {
     releaseLocalEnabled: boolOr(s.release_local_enabled, boolOr(s.release_local, false)),
     releaseLocalMinDays: normalizeSeedDays(s.release_local_min_days),
     releaseLocalIncludeUnseeded: boolOr(s.release_local_include_unseeded, false),
+    releaseLocalSkipFavorites: boolOr(s.release_local_skip_favorites, false),
+    releaseLocalSkipCollections: parseSkipCollections(s.release_local_skip_collections),
     protectedTags: "protected_tags" in s ? parseProtectedTags(s.protected_tags) : ["H&R"],
     ingestNotifyEnabled: boolOr(s.ingest_notify_enabled, false),
     playNotifyEnabled: boolOr(s.play_notify_enabled, false),
@@ -87,12 +111,20 @@ function normalizeConfigDraft(raw) {
   };
 }
 function cloneConfigDraft(draft) {
-  return { ...draft, protectedTags: [...draft.protectedTags], cloudMappings: draft.cloudMappings.map((i) => ({ ...i })) };
+  return {
+    ...draft,
+    releaseLocalSkipCollections: [...draft.releaseLocalSkipCollections],
+    protectedTags: [...draft.protectedTags],
+    cloudMappings: draft.cloudMappings.map((i) => ({ ...i }))
+  };
 }
 function countConfigDiffs(draft, base) {
   let count = BOOL_FIELD_KEYS.filter((key) => draft[key] !== base[key]).length;
   if (cloudMappingsSignature(draft.cloudMappings) !== cloudMappingsSignature(base.cloudMappings)) count += 1;
   if (normalizeSeedDays(draft.releaseLocalMinDays) !== normalizeSeedDays(base.releaseLocalMinDays)) count += 1;
+  if (skipCollectionsSignature(draft.releaseLocalSkipCollections) !== skipCollectionsSignature(base.releaseLocalSkipCollections)) {
+    count += 1;
+  }
   if (protectedTagsSignature(draft.protectedTags) !== protectedTagsSignature(base.protectedTags)) count += 1;
   return count;
 }
@@ -108,6 +140,7 @@ function serializeConfigPayload(draft) {
     sidebar_nav_enabled: draft.sidebarNavEnabled,
     transfer_refresh_enabled: draft.transferRefreshEnabled,
     subscribe_backfill_enabled: draft.subscribeBackfillEnabled,
+    delete_cancel_subscribe_enabled: draft.deleteCancelSubscribeEnabled,
     plexmatch_enabled: draft.plexmatchEnabled,
     linked_cleanup_enabled: draft.linkedCleanupEnabled,
     cloud_delete_enabled: draft.cloudDeleteEnabled,
@@ -116,6 +149,8 @@ function serializeConfigPayload(draft) {
     release_local_enabled: draft.releaseLocalEnabled,
     release_local_min_days: normalizeSeedDays(draft.releaseLocalMinDays),
     release_local_include_unseeded: draft.releaseLocalIncludeUnseeded,
+    release_local_skip_favorites: draft.releaseLocalSkipFavorites,
+    release_local_skip_collections: parseSkipCollections(draft.releaseLocalSkipCollections),
     protected_tags: draft.protectedTags.join(","),
     ingest_notify_enabled: draft.ingestNotifyEnabled,
     play_notify_enabled: draft.playNotifyEnabled,
@@ -346,4 +381,4 @@ function clampTitleBeforeYear(title, maxUnits) {
   return `${sliced}…`;
 }
 
-export { PluginKeyBox as P, normalizeConfigDraft as a, countConfigDiffs as b, cloudMappingsSignature as c, cloneConfigDraft as d, parseProtectedTags as e, serializeConfigPayload as f, getPendingRenderSpec as g, clampTitleBeforeYear as h, normalizeSeedDays as n, protectedTagsSignature as p, splitBreakablePath as s };
+export { PluginKeyBox as P, cloudMappingsSignature as a, protectedTagsSignature as b, clampTitleBeforeYear as c, skipCollectionsPreviewKey as d, normalizeConfigDraft as e, countConfigDiffs as f, getPendingRenderSpec as g, cloneConfigDraft as h, skipCollectionsSignature as i, parseProtectedTags as j, serializeConfigPayload as k, normalizeSeedDays as n, parseSkipCollections as p, splitBreakablePath as s };

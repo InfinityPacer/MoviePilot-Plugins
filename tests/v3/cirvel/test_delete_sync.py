@@ -14,7 +14,12 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-from app.plugins.cirvel.delete_sync import KEEP_STRM_JOB_ID, SCAN_TRIGGER_DELAY_SECONDS, DeleteSync
+from app.plugins.cirvel.delete_sync import (
+    KEEP_STRM_JOB_ID,
+    SCAN_TRIGGER_DELAY_SECONDS,
+    DeleteSync,
+    cleanup_media_library_folder,
+)
 from app.plugins.cirvel.plex_api import PlexServerEndpoint
 from app.plugins.cirvel.schemas import PlexLibraryInfo, PlexServerStatus
 from app.plugins.cirvel.store import StateStore
@@ -252,3 +257,32 @@ def test_delete_sync_cross_mount_uses_find_work_items_and_old_host_fallback(tmp_
     ds.process_pending_finisher()
     assert not movie_dir.exists()
     ds.stop()
+
+
+def test_cleanup_media_library_folder_protects_longer_sibling_version_companions(tmp_path: Path) -> None:
+    """[N1] 回归：本地与网盘共用 is_companion_file，删基础版视频留更长后缀 STRM 时绝不误删留存版字幕与 NFO。"""
+    root = tmp_path / "movies"
+    movie_dir = root / "盗梦空间 (2010)"
+    movie_dir.mkdir(parents=True)
+    for name in (
+        "盗梦空间.nfo",
+        "盗梦空间.zh.srt",
+        "盗梦空间.4K.strm",
+        "盗梦空间.4K.zh.srt",
+        "盗梦空间-2160p.strm",
+        "盗梦空间-2160p.nfo",
+        "poster.jpg",
+    ):
+        (movie_dir / name).write_text("x", encoding="utf-8")
+
+    removed, _ = cleanup_media_library_folder(
+        str(movie_dir / "盗梦空间.mkv"),
+        media_kind="movie",
+        roots=[str(root)],
+    )
+    assert set(removed) == {str(movie_dir / "盗梦空间.nfo"), str(movie_dir / "盗梦空间.zh.srt")}
+    assert (movie_dir / "盗梦空间.4K.strm").exists()
+    assert (movie_dir / "盗梦空间.4K.zh.srt").exists()
+    assert (movie_dir / "盗梦空间-2160p.strm").exists()
+    assert (movie_dir / "盗梦空间-2160p.nfo").exists()
+    assert (movie_dir / "poster.jpg").exists()

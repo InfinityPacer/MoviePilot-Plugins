@@ -69,19 +69,23 @@ from .schemas import (
     ReleaseLocalStatus,
     ReleasePreviewData,
     ReleaseRestoreKeptRequest,
+    ReleaseSearchItem,
 )
 from .store import (
     DEFAULT_PROTECTED_TAGS,
     DEFAULT_RELEASE_MIN_DAYS,
     StateStore,
     normalize_posix_path,
+    normalize_skip_collections,
     parse_optional_int,
     parse_protected_tags,
 )
+from .subscriptions import SubscriptionApiError, SubscriptionService
 from .torrents import DownloaderClient
 
 _STATUS_REFRESH_TIMEOUT = 6.0
 _MAX_HOOK_THUMB_BYTES = 512 * 1024
+_MAX_JSON_BODY_BYTES = 1024 * 1024
 _JOB_ID_CLEANUP_NOW = "cleanup_pending"
 _NAV_ICON = (
     "svg:M17.37 6.24A7.87 7.87 0 1 0 17.37 17.76A0.92 0.92 0 0 0 16.11 16.41"
@@ -94,6 +98,7 @@ _DEFAULT_CFG: dict[str, Any] = {
     "plugin_key": "",
     "transfer_refresh_enabled": True,
     "subscribe_backfill_enabled": True,
+    "delete_cancel_subscribe_enabled": False,
     "plexmatch_enabled": False,
     "linked_cleanup_enabled": False,
     "cloud_delete_enabled": False,
@@ -102,6 +107,8 @@ _DEFAULT_CFG: dict[str, Any] = {
     "release_local_enabled": False,
     "release_local_min_days": DEFAULT_RELEASE_MIN_DAYS,
     "release_local_include_unseeded": False,
+    "release_local_skip_favorites": False,
+    "release_local_skip_collections": [],
     "protected_tags": "H&R",
     "ingest_notify_enabled": False,
     "play_notify_enabled": False,
@@ -156,7 +163,7 @@ class Cirvel(_PluginBase):
     plugin_name = "Cirvel"
     plugin_desc = "删片联动清理、释放本地空间、入库同步与通知"
     plugin_icon = "https://raw.githubusercontent.com/InfinityPacer/MoviePilot-Plugins/main/icons/cirvel.png"
-    plugin_version = "0.1.2"
+    plugin_version = "0.1.3"
     plugin_author = "InfinityPacer"
     author_url = "https://github.com/InfinityPacer"
     plugin_config_prefix = "cirvel_"
@@ -259,6 +266,14 @@ class Cirvel(_PluginBase):
             subscribe_chain_factory=subscribe_chain_factory,
             clock=self._clock,
         )
+        self._subscriptions = SubscriptionService(
+            plex_api=self._plex_api,
+            servers_provider=self._get_servers,
+            subscribe_chain_factory=subscribe_chain_factory,
+            schedule_once=self._schedule_once,
+            post_message_fn=lambda **kw: self.post_message(**kw),
+            best_version_filter_groups_provider=self._get_best_version_filter_groups,
+        )
         self._plexmatch = PlexMatch(store=self._store, clock=self._clock)
 
     def _run_once_callback(self, callback: Callable[[], Any]) -> Any:
@@ -360,6 +375,13 @@ class Cirvel(_PluginBase):
         except Exception:  # noqa: BLE001
             return []
 
+    def _get_best_version_filter_groups(self) -> list[str]:
+        try:
+            raw = self.systemconfig.get(SystemConfigKey.BestVersionFilterRuleGroups)
+            return [str(g).strip() for g in raw if str(g or "").strip()] if isinstance(raw, list) else []
+        except Exception:  # noqa: BLE001
+            return []
+
     def _configure_subsystems(self, enabled: bool, cfg: dict[str, Any], raw_tags: Any) -> None:
         self._cleanup.configure(
             enabled=enabled and cfg["linked_cleanup_enabled"], protected_tags=parse_protected_tags(raw_tags)
@@ -373,10 +395,13 @@ class Cirvel(_PluginBase):
             enabled=enabled and cfg["release_local_enabled"],
             min_seeding_days=cfg["release_local_min_days"],
             include_unseeded=cfg["release_local_include_unseeded"],
+            skip_favorites=cfg["release_local_skip_favorites"],
+            skip_collections=cfg["release_local_skip_collections"],
             release_flag=cfg["release_local_enabled"],
         )
         self._transfer_refresh.configure(enabled=enabled and cfg["transfer_refresh_enabled"])
         self._subscribe_backfill.configure(enabled=enabled and cfg["subscribe_backfill_enabled"])
+        self._subscriptions.configure(delete_cancel_enabled=enabled and cfg["delete_cancel_subscribe_enabled"])
         self._plexmatch.configure(enabled=enabled and cfg["plexmatch_enabled"])
         self._notifier.configure(
             ingest=enabled and cfg["ingest_notify_enabled"],
@@ -405,12 +430,14 @@ class Cirvel(_PluginBase):
         raw_key = str(src.get("plugin_key") or "").strip()
         cand_key = secrets.token_hex(24) if (enabled and not raw_key) else raw_key
         mappings = [m.model_dump(mode="json") for m in self._cloud.normalize_mappings(src.get("cloud_mappings") or [])]
+        skip_collections = normalize_skip_collections(src.get("release_local_skip_collections"))
         cfg = {
             **src,
             "enabled": enabled,
             "plugin_key": cand_key,
             "cloud_mappings": mappings,
             "release_local_min_days": min_days,
+            "release_local_skip_collections": skip_collections,
             "protected_tags": src.get("protected_tags", "H&R"),
             **{
                 k: bool(src.get(k, _DEFAULT_CFG[k]))
@@ -418,12 +445,14 @@ class Cirvel(_PluginBase):
                     "sidebar_nav_enabled",
                     "transfer_refresh_enabled",
                     "subscribe_backfill_enabled",
+                    "delete_cancel_subscribe_enabled",
                     "plexmatch_enabled",
                     "linked_cleanup_enabled",
                     "cloud_delete_enabled",
                     "cloud_strm_remove_enabled",
                     "release_local_enabled",
                     "release_local_include_unseeded",
+                    "release_local_skip_favorites",
                     "ingest_notify_enabled",
                     "play_notify_enabled",
                     "delete_notify_enabled",
@@ -439,6 +468,7 @@ class Cirvel(_PluginBase):
                 cfg["plugin_key"] = raw_key
         with self._state_lock:
             self._cfg, self._servers_cache, self._endpoints_cache, self._servers_sig = cfg, [], {}, None
+        self._release.invalidate_collections_cache()
 
         supported = supports_history_deleted_dest()
         self._host_compat = HostCompatStatus(
@@ -547,8 +577,11 @@ class Cirvel(_PluginBase):
     def get_api(self) -> List[Dict[str, Any]]:
         admin = [Depends(require_admin)]
         anon = [
-            ("/status", self.api_cirvel_status, ["POST"], "供 Cirvel 测试连接与查询 8 项开关状态"),
+            ("/status", self.api_cirvel_status, ["POST"], "供 Cirvel 测试连接与查询功能开关状态"),
             ("/hook", self.api_cirvel_hook, ["POST"], "接收 Cirvel 推送的 Webhook 事件"),
+            ("/subscriptions/query", self.api_cirvel_subscriptions_query, ["POST"], "批量查询作品订阅状态"),
+            ("/subscriptions/action", self.api_cirvel_subscriptions_action, ["POST"], "执行通用订阅联动动作"),
+            ("/episode-groups", self.api_cirvel_episode_groups, ["POST"], "汇总剧集 TMDB 剧集组映射"),
         ]
         admin_specs: list[tuple[str, Any, list[str], str, Any]] = [
             ("/status", self.api_get_status, ["GET"], "获取 Cirvel 插件状态", host_schemas.Response[CirvelStatusData]),
@@ -630,6 +663,13 @@ class Cirvel(_PluginBase):
                 host_schemas.Response[ReleaseLocalStatus],
             ),
             (
+                "/release/search",
+                self.api_release_search,
+                ["GET"],
+                "搜索 Plex 本地库电影与父剧供加入保留本地",
+                host_schemas.Response[list[ReleaseSearchItem]],
+            ),
+            (
                 "/plexmatch/backfill",
                 self.api_backfill_plexmatch,
                 ["POST"],
@@ -669,17 +709,25 @@ class Cirvel(_PluginBase):
             return JSONResponse(status_code=401, content={"error": "unauthorized"})
         return None
 
+    async def _read_json_object(self, request: Request) -> tuple[Optional[dict[str, Any]], Optional[JSONResponse]]:
+        try:
+            body = await request.body()
+            if len(body) > _MAX_JSON_BODY_BYTES:
+                return None, JSONResponse(status_code=400, content={"error": "invalid_payload"})
+            payload = json.loads(body.decode("utf-8")) if body else {}
+        except Exception:  # noqa: BLE001
+            return None, JSONResponse(status_code=400, content={"error": "invalid_payload"})
+        if not isinstance(payload, dict):
+            return None, JSONResponse(status_code=400, content={"error": "invalid_payload"})
+        return payload, None
+
     async def api_cirvel_status(self, request: Request) -> JSONResponse:
         if err := self._check_cirvel_auth(request):
             return err
-        try:
-            body = await request.body()
-            payload = json.loads(body.decode("utf-8")) if body else {}
-        except Exception:  # noqa: BLE001
-            return JSONResponse(status_code=400, content={"error": "invalid_payload"})
-        if not isinstance(payload, dict) or (
-            (raw_u := payload.get("server_uuid")) is not None and not isinstance(raw_u, str)
-        ):
+        payload, body_err = await self._read_json_object(request)
+        if body_err is not None or payload is None:
+            return body_err or JSONResponse(status_code=400, content={"error": "invalid_payload"})
+        if (raw_u := payload.get("server_uuid")) is not None and not isinstance(raw_u, str):
             return JSONResponse(status_code=400, content={"error": "invalid_payload"})
         suid = (raw_u or "").strip()
         servers, _ = await asyncio.to_thread(self._get_servers, force_refresh=False)
@@ -701,6 +749,7 @@ class Cirvel(_PluginBase):
                 "cloud_delete",
                 "cloud_strm_remove",
                 "release_local",
+                "delete_cancel_subscribe",
                 "ingest_notify",
                 "play_notify",
                 "delete_notify",
@@ -711,6 +760,43 @@ class Cirvel(_PluginBase):
             status_code=200,
             content={"version": self.plugin_version, "server_known": matched is not None, "features": features},
         )
+
+    async def api_cirvel_subscriptions_query(self, request: Request) -> JSONResponse:
+        if err := self._check_cirvel_auth(request):
+            return err
+        payload, body_err = await self._read_json_object(request)
+        if body_err is not None or payload is None:
+            return body_err or JSONResponse(status_code=400, content={"error": "invalid_payload"})
+        try:
+            data = await asyncio.to_thread(self._subscriptions.query_subscriptions, payload)
+        except SubscriptionApiError as exc:
+            content = {"error": exc.error, **({"message": exc.message} if exc.message else {})}
+            return JSONResponse(status_code=exc.status_code, content=content)
+        return JSONResponse(status_code=200, content=data)
+
+    async def api_cirvel_subscriptions_action(self, request: Request) -> JSONResponse:
+        if err := self._check_cirvel_auth(request):
+            return err
+        payload, body_err = await self._read_json_object(request)
+        if body_err is not None or payload is None:
+            return JSONResponse(status_code=400, content={"error": "invalid_payload", "message": "请求格式无效"})
+        try:
+            data = await asyncio.to_thread(self._subscriptions.execute_action, payload)
+        except SubscriptionApiError as exc:
+            return JSONResponse(
+                status_code=exc.status_code,
+                content={"error": exc.error, "message": exc.message or exc.error},
+            )
+        return JSONResponse(status_code=200, content=data)
+
+    async def api_cirvel_episode_groups(self, request: Request) -> JSONResponse:
+        if err := self._check_cirvel_auth(request):
+            return err
+        payload, body_err = await self._read_json_object(request)
+        if body_err is not None or payload is None:
+            return body_err or JSONResponse(status_code=400, content={"error": "invalid_payload"})
+        data = await asyncio.to_thread(self._subscriptions.list_episode_groups)
+        return JSONResponse(status_code=200, content=data)
 
     async def api_cirvel_hook(self, request: Request) -> JSONResponse:
         if err := self._check_cirvel_auth(request):
@@ -802,7 +888,7 @@ class Cirvel(_PluginBase):
 
         if event_type != "media.deleted" or parsed_ev is None:
             return JSONResponse(status_code=200, content={"status": "ignored", "reason": "unsupported_event"})
-        if not (self._cleanup.enabled or self._cloud.delete_enabled):
+        if not (self._cleanup.enabled or self._cloud.delete_enabled or self._subscriptions.delete_cancel_enabled):
             return JSONResponse(status_code=200, content={"status": "ignored", "reason": "linked_cleanup_disabled"})
         jobs = [
             *self._cleanup.build_plex_delete_jobs(f"id:{suid}", parsed_ev),
@@ -814,10 +900,15 @@ class Cirvel(_PluginBase):
             return JSONResponse(status_code=503, content={"error": "storage_unavailable"})
         if claimed and jobs:
             self._schedule_once(_JOB_ID_CLEANUP_NOW, self._run_pending_cleanup_now, "执行联动清理待办", 0.0)
-        return JSONResponse(status_code=200, content={"status": "accepted"})
+        cancel_bg = (
+            BackgroundTask(self._subscriptions.handle_plex_deleted_cancel, suid, parsed_ev)
+            if (claimed and self._subscriptions.delete_cancel_enabled and not parsed_ev.remaining_parts)
+            else None
+        )
+        return JSONResponse(status_code=200, content={"status": "accepted"}, background=cancel_bg)
 
     def get_status(self) -> CirvelStatusData:
-        servers, _ = self._get_servers(force_refresh=False)
+        servers, endpoints = self._get_servers(force_refresh=False)
         lc = self._cleanup.get_status()
         extra_att = [*self._release.attention_items(), *self._cloud.attention_items()]
         if extra_att:
@@ -841,9 +932,13 @@ class Cirvel(_PluginBase):
             delete_sync=self._delete_sync.get_status(),
             linked_cleanup=lc,
             cloud_delete=self._cloud.get_status(),
-            release_local=self._release.get_status(),
+            release_local=self._release.get_status(
+                servers=servers, endpoints=endpoints, refresh_collections=self._release.enabled
+            ),
             transfer_refresh=self._transfer_refresh.get_status(),
-            subscribe_backfill=self._subscribe_backfill.get_status(),
+            subscribe_backfill=self._subscribe_backfill.get_status().model_copy(
+                update={"delete_cancel_subscribe_enabled": self._subscriptions.delete_cancel_enabled}
+            ),
             plexmatch=self._plexmatch.get_status(),
             ingest_notify=IngestNotifyStatus(
                 enabled=self._notifier.ingest_enabled,
@@ -880,6 +975,7 @@ class Cirvel(_PluginBase):
     def api_refresh(self) -> host_schemas.Response[CirvelStatusData]:
         if not self.is_clone:
             self._get_servers(force_refresh=True)
+            self._release.invalidate_collections_cache()
         return host_schemas.Response(success=True, message="已刷新", data=self.get_status())
 
     def api_regenerate_key(self) -> host_schemas.Response[CirvelStatusData]:
@@ -974,6 +1070,8 @@ class Cirvel(_PluginBase):
         min_seeding_days: Optional[int] = Query(default=None, ge=0, le=365),
         protected_tags: Optional[str] = Query(default=None),
         include_unseeded: Optional[bool] = Query(default=None),
+        skip_favorites: Optional[bool] = Query(default=None),
+        skip_collections: Optional[list[str]] = Query(default=None),
         cursor: Optional[str] = Query(default=None),
         limit: int = Query(default=500, ge=1, le=500),
     ) -> host_schemas.Response[ReleasePreviewData]:
@@ -982,10 +1080,19 @@ class Cirvel(_PluginBase):
                 min_seeding_days=min_seeding_days,
                 protected_tags=protected_tags,
                 include_unseeded=include_unseeded,
+                skip_favorites=skip_favorites,
+                skip_collections=skip_collections,
                 cursor=cursor,
                 limit=limit,
             )
         )
+
+    async def api_release_search(
+        self,
+        q: str = Query(default=""),
+        limit: int = Query(default=20, ge=1, le=20),
+    ) -> host_schemas.Response[list[ReleaseSearchItem]]:
+        return await self._admin_call(lambda: self._release.search_local_works(q, limit=limit))
 
     async def api_release_keep(
         self, request: ReleaseKeepLocalRequest = Body(...)
@@ -1009,6 +1116,8 @@ class Cirvel(_PluginBase):
                 self._release.confirm_release,
                 min_seeding_days=request.min_seeding_days,
                 include_unseeded=request.include_unseeded,
+                skip_favorites=request.skip_favorites,
+                skip_collections=request.skip_collections,
                 keep_local_unit_keys=request.keep_local_unit_keys,
             )
             return host_schemas.Response(success=True, message="已确认释放本地清单", data=data)

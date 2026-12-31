@@ -145,13 +145,16 @@ class _FakeCloudChainForCleanup:
     def get_file_item_strict(self, storage: str, path: Path) -> FileItem | None:
         return self.files.get((storage, str(path)))
 
-    def list_files(self, fileitem: FileItem, recursion: bool = False) -> list[FileItem]:
+    def list_files_strict(self, fileitem: FileItem) -> list[FileItem]:
         prefix = str(fileitem.path).rstrip("/") + "/"
         return [
             it
             for (st, p), it in self.files.items()
             if st == fileitem.storage and p.startswith(prefix) and "/" not in p[len(prefix) :]
         ]
+
+    def list_files(self, fileitem: FileItem, recursion: bool = False) -> list[FileItem]:
+        raise AssertionError("严禁调用非严格 StorageChain.list_files！")
 
     def delete_file(self, item: FileItem) -> bool:
         self.deleted_items.append(item)
@@ -345,7 +348,10 @@ def test_plex_delete_strm_cleans_cloud_record_with_both_cloud_delete_switches_an
     assert fetch_transfer_by_id(hid_on) is None
     assert not src_on.exists()
     assert ("cldon1", False) in qb.removed_hashes
-    assert [it.path for it in chain.deleted_items] == ["/cloud/movies/WithCloudDel (2023)/WithCloudDel.mkv"]
+    assert [it.path for it in chain.deleted_items] == [
+        "/cloud/movies/WithCloudDel (2023)/WithCloudDel.mkv",
+        "/cloud/movies/WithCloudDel (2023)",
+    ]
     assert spy_events_on.call_count == 0
     plugin.stop_service()
 

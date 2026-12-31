@@ -15,8 +15,10 @@ import {
   normalizeConfigDraft,
   normalizeSeedDays,
   parseProtectedTags,
+  parseSkipCollections,
   protectedTagsSignature,
   serializeConfigPayload,
+  skipCollectionsSignature,
   type CirvelConfigDraft,
 } from '@/data/configModel'
 import { useHostBridge } from '@/data/hostBridge'
@@ -80,9 +82,13 @@ const cloudValidation = ref({
   needsPreview: false,
   missingRequired: false,
 })
+const statusLoaded = ref(false)
 const releaseConfirmed = ref(false)
 const releaseConfirmedMinDays = ref<number | null>(null)
 const releaseConfirmedIncludeUnseeded = ref(false)
+const releaseConfirmedSkipFavorites = ref(false)
+const releaseConfirmedSkipCollections = ref<string[]>([])
+const availableCollections = ref<string[]>([])
 const keptLocalCount = ref(0)
 const keptItems = ref<ReleaseKeptItem[]>([])
 const cloudSectionRef = ref<InstanceType<typeof CloudMappingsSection> | null>(null)
@@ -116,6 +122,9 @@ const needsSaveBeforeReleaseConfirm = computed(
     draft.releaseLocalEnabled !== baseline.value.releaseLocalEnabled ||
     normalizeSeedDays(draft.releaseLocalMinDays) !== normalizeSeedDays(baseline.value.releaseLocalMinDays) ||
     draft.releaseLocalIncludeUnseeded !== baseline.value.releaseLocalIncludeUnseeded ||
+    draft.releaseLocalSkipFavorites !== baseline.value.releaseLocalSkipFavorites ||
+    skipCollectionsSignature(draft.releaseLocalSkipCollections) !==
+      skipCollectionsSignature(baseline.value.releaseLocalSkipCollections) ||
     protectedTagsSignature(draft.protectedTags) !== protectedTagsSignature(baseline.value.protectedTags),
 )
 
@@ -133,16 +142,27 @@ watch(isDirty, dirty => emit('update:dirty', dirty), { immediate: true })
 watch(saveBarState, state => emit('update:save-state', state), { immediate: true })
 
 onMounted(async () => {
-  const res = await cirvelApi.getStatus()
-  if (!res.ok || !res.data) return
-  const rl = res.data.release_local
-  if (rl) {
-    releaseConfirmed.value = Boolean(rl.confirmed)
-    releaseConfirmedMinDays.value = rl.confirmed_min_days ?? (rl.confirmed ? rl.min_seeding_days : null)
-    releaseConfirmedIncludeUnseeded.value = rl.confirmed ? Boolean(rl.include_unseeded) : false
-    keptItems.value = Array.isArray(rl.kept_items) ? rl.kept_items : []
+  try {
+    const res = await cirvelApi.getStatus()
+    if (!res.ok || !res.data) return
+    const rl = res.data.release_local
+    if (rl) {
+      releaseConfirmed.value = Boolean(rl.confirmed)
+      releaseConfirmedMinDays.value = rl.confirmed_min_days ?? (rl.confirmed ? rl.min_seeding_days : null)
+      releaseConfirmedIncludeUnseeded.value = rl.confirmed ? Boolean(rl.include_unseeded) : false
+      releaseConfirmedSkipFavorites.value = rl.confirmed
+        ? Boolean(rl.confirmed_skip_favorites ?? rl.skip_favorites)
+        : false
+      releaseConfirmedSkipCollections.value = rl.confirmed
+        ? parseSkipCollections(rl.confirmed_skip_collections ?? rl.skip_collections ?? [])
+        : []
+      availableCollections.value = Array.isArray(rl.available_collections) ? rl.available_collections : []
+      keptItems.value = Array.isArray(rl.kept_items) ? rl.kept_items : []
+    }
+    keptLocalCount.value = Math.max(0, rl?.kept_local_count ?? res.data.kept_local_count ?? keptItems.value.length)
+  } finally {
+    statusLoaded.value = true
   }
-  keptLocalCount.value = Math.max(0, rl?.kept_local_count ?? res.data.kept_local_count ?? keptItems.value.length)
 })
 
 async function requestRotateKey() {
@@ -198,6 +218,7 @@ async function handleBackfillPlexmatch() {
 }
 
 function syncReleaseConfirmedAfterSave(savedDraft: CirvelConfigDraft) {
+  const nextCollections = parseSkipCollections(savedDraft.releaseLocalSkipCollections)
   if (
     !canKeepConfirmedOnSave({
       enabled: savedDraft.releaseLocalEnabled,
@@ -206,25 +227,36 @@ function syncReleaseConfirmedAfterSave(savedDraft: CirvelConfigDraft) {
       nextMinDays: normalizeSeedDays(savedDraft.releaseLocalMinDays),
       confirmedIncludeUnseeded: releaseConfirmedIncludeUnseeded.value,
       nextIncludeUnseeded: savedDraft.releaseLocalIncludeUnseeded,
+      confirmedSkipFavorites: releaseConfirmedSkipFavorites.value,
+      nextSkipFavorites: savedDraft.releaseLocalSkipFavorites,
+      confirmedSkipCollections: releaseConfirmedSkipCollections.value,
+      nextSkipCollections: nextCollections,
     })
   ) {
     releaseConfirmed.value = false
     releaseConfirmedMinDays.value = null
     releaseConfirmedIncludeUnseeded.value = false
+    releaseConfirmedSkipFavorites.value = false
+    releaseConfirmedSkipCollections.value = []
   } else {
     releaseConfirmedIncludeUnseeded.value = savedDraft.releaseLocalIncludeUnseeded
+    releaseConfirmedSkipFavorites.value = savedDraft.releaseLocalSkipFavorites
+    releaseConfirmedSkipCollections.value = nextCollections
   }
 }
 
 async function saveReleaseConfigBeforeConfirm(): Promise<{ ok: boolean; message?: string }> {
   const normalizedMinDays = normalizeSeedDays(draft.releaseLocalMinDays)
   const normalizedTags = parseProtectedTags(draft.protectedTags)
+  const normalizedCollections = parseSkipCollections(draft.releaseLocalSkipCollections)
   const nextDraft: CirvelConfigDraft = {
     ...cloneConfigDraft(baseline.value),
     enabled: draft.enabled,
     releaseLocalEnabled: true,
     releaseLocalMinDays: normalizedMinDays,
     releaseLocalIncludeUnseeded: draft.releaseLocalIncludeUnseeded,
+    releaseLocalSkipFavorites: draft.releaseLocalSkipFavorites,
+    releaseLocalSkipCollections: normalizedCollections,
     protectedTags: normalizedTags,
   }
   const payload = serializeConfigPayload(nextDraft)
@@ -232,6 +264,7 @@ async function saveReleaseConfigBeforeConfirm(): Promise<{ ok: boolean; message?
   if (!res.ok) return { ok: false, message: res.message }
   syncReleaseConfirmedAfterSave(nextDraft)
   draft.releaseLocalMinDays = normalizedMinDays
+  draft.releaseLocalSkipCollections = [...normalizedCollections]
   draft.protectedTags = [...normalizedTags]
   baseline.value = nextDraft
   emit('saved', payload)
@@ -243,6 +276,17 @@ function handleReleaseConfirmed(status: ReleaseLocalStatus | null) {
   releaseConfirmedMinDays.value = status?.confirmed_min_days ?? normalizeSeedDays(draft.releaseLocalMinDays)
   releaseConfirmedIncludeUnseeded.value =
     status?.include_unseeded !== undefined ? Boolean(status.include_unseeded) : draft.releaseLocalIncludeUnseeded
+  releaseConfirmedSkipFavorites.value =
+    status?.confirmed_skip_favorites !== undefined && status.confirmed_skip_favorites !== null
+      ? Boolean(status.confirmed_skip_favorites)
+      : status?.skip_favorites !== undefined
+        ? Boolean(status.skip_favorites)
+        : draft.releaseLocalSkipFavorites
+  releaseConfirmedSkipCollections.value = Array.isArray(status?.confirmed_skip_collections)
+    ? parseSkipCollections(status.confirmed_skip_collections)
+    : Array.isArray(status?.skip_collections)
+      ? parseSkipCollections(status.skip_collections)
+      : parseSkipCollections(draft.releaseLocalSkipCollections)
   if (status) {
     keptLocalCount.value = Math.max(0, status.kept_local_count ?? keptLocalCount.value)
     if (Array.isArray(status.kept_items)) keptItems.value = status.kept_items
@@ -257,6 +301,7 @@ function handleKeptChanged(payload: { count: number; items: ReleaseKeptItem[] })
 async function commitSave(): Promise<boolean> {
   if (savingAll.value || saveBlockedReason.value || dirtyCount.value === 0) return false
   draft.releaseLocalMinDays = normalizeSeedDays(draft.releaseLocalMinDays)
+  draft.releaseLocalSkipCollections = parseSkipCollections(draft.releaseLocalSkipCollections)
   draft.protectedTags = parseProtectedTags(draft.protectedTags)
   savingAll.value = true
   saveError.value = null
@@ -391,9 +436,9 @@ defineExpose({
         </VCard>
       </section>
 
-      <!-- 3. 整理与入库 -->
-      <section class="cv-group" aria-label="整理与入库">
-        <div class="cv-group-head"><span class="cv-group-title cv-canvas-pill">整理与入库</span></div>
+      <!-- 3. 入库与订阅 -->
+      <section class="cv-group" aria-label="入库与订阅">
+        <div class="cv-group-head"><span class="cv-group-title cv-canvas-pill">入库与订阅</span></div>
         <VCard :variant="cardVariant" :class="cardClass">
           <div class="cv-reading-liner">
             <SettingToggleRow
@@ -408,6 +453,13 @@ defineExpose({
               v-model="draft.subscribeBackfillEnabled"
               title="同步在库剧集到订阅进度"
               description="把 Plex 已有但订阅漏记的集数标为已下载，防止手动下载或外部入库后又被订阅重下。"
+            />
+            <VDivider />
+            <SettingToggleRow
+              id="cv-delete-cancel-sub"
+              v-model="draft.deleteCancelSubscribeEnabled"
+              title="删片后取消订阅"
+              description="在 Plex 删空整部电影或剧集某一季（含边看边删把当季删空）后自动取消对应订阅并发送提醒，整理历史中删除文件不触发。"
             />
             <VDivider />
             <SettingToggleRow
@@ -454,7 +506,7 @@ defineExpose({
               v-model="draft.cloudDeleteEnabled"
               title="删除网盘文件"
               badge="会删文件"
-              description="在 Plex 里删 STRM 时，一起删掉网盘里对应的视频，无法恢复。"
+              description="在 Plex 里删 STRM 时，一起删掉网盘里对应的视频、附属文件和变空的影片文件夹，无法恢复。"
             />
             <VDivider />
             <SettingToggleRow
@@ -485,10 +537,16 @@ defineExpose({
               :enabled="draft.releaseLocalEnabled"
               :min-days="draft.releaseLocalMinDays"
               :include-unseeded="draft.releaseLocalIncludeUnseeded"
+              :skip-favorites="draft.releaseLocalSkipFavorites"
+              :skip-collections="draft.releaseLocalSkipCollections"
+              :available-collections="availableCollections"
               :protected-tags="draft.protectedTags"
               :confirmed="releaseConfirmed"
               :confirmed-min-days="releaseConfirmedMinDays"
               :confirmed-include-unseeded="releaseConfirmedIncludeUnseeded"
+              :confirmed-skip-favorites="releaseConfirmedSkipFavorites"
+              :confirmed-skip-collections="releaseConfirmedSkipCollections"
+              :status-loaded="statusLoaded"
               :kept-local-count="keptLocalCount"
               :kept-items="keptItems"
               :runtime-actions-enabled="runtimeActionsEnabled"
@@ -500,6 +558,8 @@ defineExpose({
               :save-before-confirm="saveReleaseConfigBeforeConfirm"
               @update:min-days="draft.releaseLocalMinDays = $event"
               @update:include-unseeded="draft.releaseLocalIncludeUnseeded = $event"
+              @update:skip-favorites="draft.releaseLocalSkipFavorites = $event"
+              @update:skip-collections="draft.releaseLocalSkipCollections = $event"
               @confirmed="handleReleaseConfirmed"
               @kept-changed="handleKeptChanged"
             />

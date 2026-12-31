@@ -53,6 +53,14 @@ from .plex_api import (
     guids_share_external_id,
     normalize_plex_rating_key,
 )
+from .release_filters import (
+    apply_plex_skip_filters,
+    candidate_match_keys,
+    fallback_kept_item,
+    fetch_available_collections,
+    search_plex_local_works,
+    verify_files_not_skipped_live,
+)
 from .schemas import (
     AttentionItem,
     CleanupFileRecord,
@@ -64,6 +72,7 @@ from .schemas import (
     ReleaseLocalStatus,
     ReleasePreviewData,
     ReleasePreviewGroup,
+    ReleaseSearchItem,
 )
 from .store import (
     DEFAULT_RELEASE_MIN_DAYS,
@@ -76,7 +85,9 @@ from .store import (
     is_local_storage,
     is_relative_to,
     is_video_path,
+    normalize_media_source,
     normalize_posix_path,
+    normalize_skip_collections,
     parse_optional_int,
     parse_plex_guids,
     parse_protected_tags,
@@ -104,6 +115,8 @@ _COOLDOWN_CHECK_FAILED_SECONDS = 3600.0
 _COOLDOWN_TRANSIENT_SECONDS = 600.0
 _PREVIEW_TTL_SECONDS = 300.0
 _PREVIEW_ERROR_TTL_SECONDS = 30.0
+_COLLECTIONS_CACHE_TTL_SECONDS = 300.0
+_COLLECTIONS_ERROR_TTL_SECONDS = 60.0
 _MULTI_EP_NAME_RE = re.compile(r"S\d{1,2}E\d{1,3}(?:[-~]E?\d{1,3}|E\d{1,3})", re.IGNORECASE)
 _EP_NUM_RE = re.compile(r"\d+")
 _RELEASE_CONFIG_ATTENTIONS = (
@@ -112,33 +125,6 @@ _RELEASE_CONFIG_ATTENTIONS = (
     "release_unclaimed",
     "release_secure_required",
 )
-_SOURCE_LABELS: dict[str, str] = {
-    "themoviedb": "TMDB",
-    "tmdb": "TMDB",
-    "imdb": "IMDb",
-    "tvdb": "TVDB",
-}
-
-
-def _fallback_kept_item(unit_key: str) -> ReleaseKeptItem:
-    """为遗留或尚未拿到片名元数据的保留键构造可读展示项。"""
-    if unit_key.startswith("file:"):
-        raw_path = unit_key[5:]
-        stem = PurePosixPath(raw_path).stem or PurePosixPath(raw_path).name or raw_path
-        title, year = split_title_year(stem)
-        return ReleaseKeptItem(title=title or unit_key, year=year, unit_keys=[unit_key])
-    parts = unit_key.split(":")
-    if unit_key.startswith("movie:") and len(parts) >= 3:
-        src = _SOURCE_LABELS.get(parts[1].lower(), parts[1].upper())
-        return ReleaseKeptItem(title=f"电影（{src} {parts[2]}）", media_type="movie", unit_keys=[unit_key])
-    if unit_key.startswith("tv:") and len(parts) >= 5:
-        src = _SOURCE_LABELS.get(parts[1].lower(), parts[1].upper())
-        se = f"{parts[3]}{parts[4]}".strip()
-        label = f"剧集（{src} {parts[2]}）"
-        return ReleaseKeptItem(title=f"{label} {se}".strip(), media_type="tv", unit_keys=[unit_key])
-    if unit_key.startswith("plex:") and len(parts) >= 4:
-        return ReleaseKeptItem(title=f"Plex 条目 #{parts[3]}", unit_keys=[unit_key])
-    return ReleaseKeptItem(title=unit_key, unit_keys=[unit_key])
 
 
 def _has_kept_metadata(item: ReleaseKeptItem) -> bool:
@@ -204,16 +190,20 @@ def _members_to_kept_item(
     source_paths: set[str],
     has_torrents: bool,
 ) -> Optional[ReleaseKeptItem]:
-    matched = [c for c in members if c.unit_key in kept]
+    matched = [c for c in members if candidate_match_keys(c) & kept]
     if not matched:
         return None
-    unit_keys = list(dict.fromkeys(c.unit_key for c in matched if c.unit_key))
+    unit_keys = list(dict.fromkeys(k for c in matched for k in sorted(candidate_match_keys(c) & kept)))
     if not unit_keys:
         return None
     head = matched[0]
+    is_work_level_show = head.section_type == "show" and any(
+        (k.startswith("tv:") and len(k.split(":")) == 3) or k.startswith("plex:show:")
+        for k in unit_keys
+    )
     title = (
         head.work_title
-        if (head.section_type == "show" and (len(matched) > 1 or has_torrents))
+        if (head.section_type == "show" and (is_work_level_show or len(matched) > 1 or has_torrents))
         else head.display_title
     )
     year: Optional[int] = None
@@ -236,19 +226,6 @@ def _members_to_kept_item(
         estimated_freed_bytes=est_bytes,
         unit_keys=unit_keys,
     )
-
-
-def _canonical_source(raw: Optional[str]) -> Optional[str]:
-    if not raw:
-        return None
-    val = str(raw.value if hasattr(raw, "value") else raw).strip().lower()
-    if val in {"tmdb", MediaSource.TMDB.value}:
-        return MediaSource.TMDB.value
-    if val == MediaSource.IMDb.value:
-        return MediaSource.IMDb.value
-    if val in {MediaSource.TVDB.value, "thetvdb"}:
-        return MediaSource.TVDB.value
-    return val or None
 
 
 def _identity_from_guids(guids: Sequence[str]) -> tuple[Optional[str], Optional[str]]:
@@ -350,6 +327,7 @@ class _MediaCandidate:
     source_specs: list[dict[str, Any]] = field(default_factory=list)
     source_paths: set[str] = field(default_factory=set)
     blocked_reason: Optional[str] = None
+    skip_by_filter: bool = False
     fallback_transfer_ts: Optional[float] = None
 
     @property
@@ -433,6 +411,8 @@ class _PreviewSnap:
     min_seeding_days: int = DEFAULT_RELEASE_MIN_DAYS
     include_unseeded: bool = False
     protected_tags: frozenset[str] = frozenset()
+    skip_favorites: bool = False
+    skip_collections: tuple[str, ...] = ()
     state: Literal["idle", "building", "ready", "error"] = "idle"
     scanned: int = 0
     total: int = 0
@@ -441,6 +421,7 @@ class _PreviewSnap:
     error_message: Optional[str] = None
     groups: list[ReleasePreviewGroup] = field(default_factory=list)
     seeding_groups: list[ReleasePreviewGroup] = field(default_factory=list)
+    group_match_keys: dict[str, set[str]] = field(default_factory=dict)
     skipped_notes: list[str] = field(default_factory=list)
 
 
@@ -480,9 +461,14 @@ class ReleaseLocal:
         self.enabled = False
         self.min_seeding_days = DEFAULT_RELEASE_MIN_DAYS
         self.include_unseeded = False
+        self.skip_favorites = False
+        self.skip_collections: list[str] = []
         self._configured_once = False
         self._preview = _PreviewSnap()
         self._cooldown_until: dict[str, float] = {}
+        self._collections_cache: list[str] = []
+        self._collections_fetched_at: float = 0.0
+        self._collections_cache_ttl: float = _COLLECTIONS_CACHE_TTL_SECONDS
 
     def _invalidate_preview(self) -> None:
         with self._lock:
@@ -490,7 +476,14 @@ class ReleaseLocal:
                 min_seeding_days=self.min_seeding_days,
                 include_unseeded=self.include_unseeded,
                 protected_tags=self._cleanup.protected_tags_folded,
+                skip_favorites=self.skip_favorites,
+                skip_collections=tuple(fold_name(c) for c in self.skip_collections),
             )
+
+    def invalidate_collections_cache(self) -> None:
+        with self._lock:
+            self._collections_fetched_at = 0.0
+            self._collections_cache_ttl = _COLLECTIONS_CACHE_TTL_SECONDS
 
     def _reset_runtime_progress(self) -> None:
         with self._lock:
@@ -522,32 +515,58 @@ class ReleaseLocal:
         enabled: bool,
         min_seeding_days: int = DEFAULT_RELEASE_MIN_DAYS,
         include_unseeded: bool = False,
+        skip_favorites: bool = False,
+        skip_collections: Sequence[str] = (),
         release_flag: Optional[bool] = None,
     ) -> None:
         days = max(0, min(365, int(min_seeding_days)))
         inc = bool(include_unseeded)
+        fav = bool(skip_favorites)
+        cols = normalize_skip_collections(skip_collections)
         flag = bool(enabled) if release_flag is None else bool(release_flag)
         with self._lock:
-            scope_changed = self._configured_once and (days != self.min_seeding_days or inc != self.include_unseeded)
+            scope_changed = self._configured_once and (
+                days != self.min_seeding_days
+                or inc != self.include_unseeded
+                or fav != self.skip_favorites
+                or tuple(fold_name(c) for c in cols) != tuple(fold_name(c) for c in self.skip_collections)
+            )
             self._configured_once = True
             self.enabled = bool(enabled)
             self.min_seeding_days = days
             self.include_unseeded = inc
+            self.skip_favorites = fav
+            self.skip_collections = cols
             if scope_changed:
                 self._preview = _PreviewSnap(
                     min_seeding_days=days,
                     include_unseeded=inc,
                     protected_tags=self._cleanup.protected_tags_folded,
+                    skip_favorites=fav,
+                    skip_collections=tuple(fold_name(c) for c in cols),
                 )
                 self._cooldown_until.clear()
 
         def _sync(rl: dict[str, Any]) -> None:
             cmd = rl.get("confirmed_min_days")
             ciu = bool(rl.get("confirmed_include_unseeded", False))
-            keep_ok = flag and bool(rl.get("confirmed")) and isinstance(cmd, int) and days >= cmd and (ciu or not inc)
+            csf = bool(rl.get("confirmed_skip_favorites", False))
+            csc_folded = {fold_name(c) for c in normalize_skip_collections(rl.get("confirmed_skip_collections"))}
+            cur_cols_folded = {fold_name(c) for c in cols}
+            keep_ok = (
+                flag
+                and bool(rl.get("confirmed"))
+                and isinstance(cmd, int)
+                and days >= cmd
+                and (ciu or not inc)
+                and (not csf or fav)
+                and csc_folded <= cur_cols_folded
+            )
             rl["confirmed"] = keep_ok
             rl["confirmed_min_days"] = cmd if keep_ok else None
             rl["confirmed_include_unseeded"] = inc if keep_ok else False
+            rl["confirmed_skip_favorites"] = fav if keep_ok else False
+            rl["confirmed_skip_collections"] = list(cols) if keep_ok else []
 
         self._store.update_release_state(_sync)
         if not flag:
@@ -578,7 +597,7 @@ class ReleaseLocal:
             except Exception:  # noqa: BLE001
                 continue
             if not parsed.title.strip():
-                fallback = _fallback_kept_item(active_keys[0])
+                fallback = fallback_kept_item(active_keys[0])
                 parsed = parsed.model_copy(
                     update={
                         "title": fallback.title,
@@ -593,7 +612,7 @@ class ReleaseLocal:
 
         for k in live_list:
             if k not in covered:
-                items.append(_fallback_kept_item(k))
+                items.append(fallback_kept_item(k))
                 covered.add(k)
 
         items.sort(key=lambda it: min(key_order[k] for k in it.unit_keys))
@@ -701,15 +720,75 @@ class ReleaseLocal:
 
         self._store.update_release_state(_mut)
 
-    def get_status(self) -> ReleaseLocalStatus:
+    def get_available_collections(
+        self,
+        *,
+        servers: Optional[Sequence[PlexServerStatus]] = None,
+        endpoints: Optional[Mapping[str, PlexServerEndpoint]] = None,
+        force: bool = False,
+    ) -> list[str]:
+        now = float(self._clock())
+        with self._lock:
+            if (
+                not force
+                and self._collections_fetched_at > 0
+                and (now - self._collections_fetched_at) < self._collections_cache_ttl
+            ):
+                return list(self._collections_cache)
+        if servers is None or endpoints is None:
+            servers, endpoints = self._servers_provider()
+        if not any(
+            s.libraries_synced_at is not None and s.libraries_error is None and s.name in endpoints for s in servers
+        ):
+            with self._lock:
+                return list(self._collections_cache)
+        ok, cols = fetch_available_collections(self._plex_api, servers, endpoints)
+        with self._lock:
+            self._collections_fetched_at = now
+            if ok:
+                self._collections_cache = cols
+                self._collections_cache_ttl = _COLLECTIONS_CACHE_TTL_SECONDS
+            else:
+                # Plex 暂不可用时保留上次成功缓存，并短退避避免每次打开状态页重复卡顿。
+                self._collections_cache_ttl = _COLLECTIONS_ERROR_TTL_SECONDS
+            return list(self._collections_cache)
+
+    def search_local_works(self, query: str, *, limit: int = 20) -> list[ReleaseSearchItem]:
+        kw = (query or "").strip()
+        if not kw:
+            return []
+        servers, endpoints = self._servers_provider()
+        kept = set(self._store.get_release_state().get("kept_unit_keys") or ())
+        return search_plex_local_works(self._plex_api, servers, endpoints, kw, kept, limit=limit)
+
+    def get_status(
+        self,
+        *,
+        servers: Optional[Sequence[PlexServerStatus]] = None,
+        endpoints: Optional[Mapping[str, PlexServerEndpoint]] = None,
+        refresh_collections: bool = False,
+    ) -> ReleaseLocalStatus:
         rl = self._store.get_release_state()
         kept_items = self._effective_kept_items(rl)
+        if refresh_collections:
+            avail = self.get_available_collections(servers=servers, endpoints=endpoints)
+        else:
+            with self._lock:
+                avail = list(self._collections_cache)
+        confirmed = bool(rl.get("confirmed"))
         return ReleaseLocalStatus(
             enabled=self.enabled,
-            confirmed=bool(rl.get("confirmed")),
+            confirmed=confirmed,
             confirmed_min_days=rl.get("confirmed_min_days"),
+            confirmed_skip_favorites=bool(rl.get("confirmed_skip_favorites", False)) if confirmed else None,
+            confirmed_skip_collections=(
+                normalize_skip_collections(rl.get("confirmed_skip_collections")) if confirmed else []
+            ),
             min_seeding_days=self.min_seeding_days,
             include_unseeded=self.include_unseeded,
+            skip_favorites=self.skip_favorites,
+            skip_collections=list(self.skip_collections),
+            available_collections=avail,
             kept_local_count=len(kept_items),
             kept_items=kept_items,
             active_jobs=self._store.list_jobs(kinds=frozenset({"release_run", "release_cleanup"})),
@@ -753,11 +832,20 @@ class ReleaseLocal:
         min_seeding_days: Optional[int] = None,
         protected_tags: Optional[str | Sequence[str]] = None,
         include_unseeded: Optional[bool] = None,
+        skip_favorites: Optional[bool] = None,
+        skip_collections: Optional[Sequence[str]] = None,
         cursor: Optional[str] = None,
         limit: int = 500,
     ) -> ReleasePreviewData:
         days = max(0, min(365, int(self.min_seeding_days if min_seeding_days is None else min_seeding_days)))
         inc = self.include_unseeded if include_unseeded is None else bool(include_unseeded)
+        fav = self.skip_favorites if skip_favorites is None else bool(skip_favorites)
+        cols = (
+            list(self.skip_collections)
+            if skip_collections is None
+            else normalize_skip_collections(skip_collections)
+        )
+        cols_key = tuple(fold_name(c) for c in cols)
         prot = (
             self._cleanup.protected_tags_folded
             if protected_tags is None
@@ -769,7 +857,13 @@ class ReleaseLocal:
         need_build = False
         with self._lock:
             s = self._preview
-            same_key = s.min_seeding_days == days and s.include_unseeded == inc and s.protected_tags == prot
+            same_key = (
+                s.min_seeding_days == days
+                and s.include_unseeded == inc
+                and s.protected_tags == prot
+                and s.skip_favorites == fav
+                and s.skip_collections == cols_key
+            )
             if s.state == "error" and same_key and (now - s.error_at) < _PREVIEW_ERROR_TTL_SECONDS:
                 raise ValueError(s.error_message or "生成释放本地预览失败，请稍后重试")
             if s.state == "ready" and same_key and (now - s.built_at) < _PREVIEW_TTL_SECONDS:
@@ -794,6 +888,8 @@ class ReleaseLocal:
                     min_seeding_days=days,
                     include_unseeded=inc,
                     protected_tags=prot,
+                    skip_favorites=fav,
+                    skip_collections=cols_key,
                     state="building",
                     total=0,
                 )
@@ -802,13 +898,15 @@ class ReleaseLocal:
         if need_build:
             ok = self._schedule_once(
                 JOB_ID_RELEASE_PREVIEW,
-                lambda d=days, p=prot, u=inc: self.build_preview_snapshot(d, p, u),
+                lambda d=days, p=prot, u=inc, sf=fav, sc_cols=tuple(cols): self.build_preview_snapshot(
+                    d, p, u, skip_favorites=sf, skip_collections=sc_cols
+                ),
                 "构建释放本地预览",
                 0.0,
             )
             if not ok:
                 with self._lock:
-                    if self._same_preview_target(days, inc, prot):
+                    if self._same_preview_target(days, inc, prot, fav, cols_key):
                         self._preview = _PreviewSnap()
                 raise ValueError("MoviePilot 调度器暂不可用，请稍后重试")
         return ReleasePreviewData(
@@ -826,15 +924,27 @@ class ReleaseLocal:
         min_seeding_days: int,
         protected_tags: Optional[frozenset[str]] = None,
         include_unseeded: Optional[bool] = None,
+        *,
+        skip_favorites: Optional[bool] = None,
+        skip_collections: Optional[Sequence[str]] = None,
     ) -> None:
         prot = self._cleanup.protected_tags_folded if protected_tags is None else frozenset(protected_tags)
         inc = self.include_unseeded if include_unseeded is None else bool(include_unseeded)
+        fav = self.skip_favorites if skip_favorites is None else bool(skip_favorites)
+        cols = (
+            list(self.skip_collections)
+            if skip_collections is None
+            else normalize_skip_collections(skip_collections)
+        )
+        cols_key = tuple(fold_name(c) for c in cols)
         with self._lock:
             if self._preview.state != "building":
                 self._preview = _PreviewSnap(
                     min_seeding_days=min_seeding_days,
                     include_unseeded=inc,
                     protected_tags=prot,
+                    skip_favorites=fav,
+                    skip_collections=cols_key,
                     state="building",
                 )
         try:
@@ -874,17 +984,20 @@ class ReleaseLocal:
                     now=now,
                     kept=kept,
                     notes=notes,
+                    skip_favorites=fav,
+                    skip_collections=cols,
                     kept_sink=kept_backfill if uncovered_kept else None,
                 )
             if kept_backfill:
                 self._backfill_kept_items(kept_backfill)
             tot = len(groups)
             with self._lock:
-                if self._same_preview_target(min_seeding_days, inc, prot):
+                if self._same_preview_target(min_seeding_days, inc, prot, fav, cols_key):
                     self._preview.total = tot
 
             ready: list[ReleasePreviewGroup] = []
             seeding: list[ReleasePreviewGroup] = []
+            group_match_keys: dict[str, set[str]] = {}
             min_secs = float(min_seeding_days) * 86400.0
             scanned = 0
             for group in groups:
@@ -901,49 +1014,80 @@ class ReleaseLocal:
                     )
                     if status in {"ready", "seeding"}:
                         ready_or_seed = self._to_preview_group(group, now=now)
+                        group_match_keys[group.gid] = {
+                            k for c in group.candidates for k in candidate_match_keys(c)
+                        }
                         (ready if status == "ready" else seeding).append(ready_or_seed)
                 with self._lock:
-                    if self._same_preview_target(min_seeding_days, inc, prot):
+                    if self._same_preview_target(min_seeding_days, inc, prot, fav, cols_key):
                         self._preview.scanned = scanned
 
             live_kept = set(self._store.get_release_state().get("kept_unit_keys") or ())
             if live_kept - kept:
-                ready = [g for g in ready if not live_kept.intersection(g.unit_keys)]
-                seeding = [g for g in seeding if not live_kept.intersection(g.unit_keys)]
+                ready = [
+                    g
+                    for g in ready
+                    if not (
+                        live_kept.intersection(g.unit_keys)
+                        or live_kept.intersection(group_match_keys.get(g.group_id, ()))
+                    )
+                ]
+                seeding = [
+                    g
+                    for g in seeding
+                    if not (
+                        live_kept.intersection(g.unit_keys)
+                        or live_kept.intersection(group_match_keys.get(g.group_id, ()))
+                    )
+                ]
 
             with self._lock:
-                if self._same_preview_target(min_seeding_days, inc, prot):
+                if self._same_preview_target(min_seeding_days, inc, prot, fav, cols_key):
                     self._preview = _PreviewSnap(
                         min_seeding_days=min_seeding_days,
                         include_unseeded=inc,
                         protected_tags=prot,
+                        skip_favorites=fav,
+                        skip_collections=cols_key,
                         state="ready",
                         scanned=scanned,
                         total=tot,
                         built_at=float(self._clock()),
                         groups=ready,
                         seeding_groups=seeding,
+                        group_match_keys=group_match_keys,
                         skipped_notes=list(dict.fromkeys(notes)),
                     )
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"Cirvel 构建释放本地预览失败：{exc}")
             with self._lock:
-                if self._same_preview_target(min_seeding_days, inc, prot):
+                if self._same_preview_target(min_seeding_days, inc, prot, fav, cols_key):
                     self._preview = _PreviewSnap(
                         min_seeding_days=min_seeding_days,
                         include_unseeded=inc,
                         protected_tags=prot,
+                        skip_favorites=fav,
+                        skip_collections=cols_key,
                         state="error",
                         error_at=float(self._clock()),
                         error_message=f"生成释放本地预览失败：{exc}",
                     )
 
-    def _same_preview_target(self, days: int, inc: bool, prot: frozenset[str]) -> bool:
+    def _same_preview_target(
+        self,
+        days: int,
+        inc: bool,
+        prot: frozenset[str],
+        fav: bool,
+        cols_key: tuple[str, ...],
+    ) -> bool:
         return (
             self._preview.state == "building"
             and self._preview.min_seeding_days == days
             and self._preview.include_unseeded == inc
             and self._preview.protected_tags == prot
+            and self._preview.skip_favorites == fav
+            and self._preview.skip_collections == cols_key
         )
 
     @staticmethod
@@ -1000,9 +1144,16 @@ class ReleaseLocal:
         key_set = set(all_keys)
         with self._lock:
             if self._preview.state == "ready":
-                self._preview.groups = [g for g in self._preview.groups if not key_set.intersection(g.unit_keys)]
+                gmk = self._preview.group_match_keys
+                self._preview.groups = [
+                    g
+                    for g in self._preview.groups
+                    if not (key_set.intersection(g.unit_keys) or key_set.intersection(gmk.get(g.group_id, ())))
+                ]
                 self._preview.seeding_groups = [
-                    g for g in self._preview.seeding_groups if not key_set.intersection(g.unit_keys)
+                    g
+                    for g in self._preview.seeding_groups
+                    if not (key_set.intersection(g.unit_keys) or key_set.intersection(gmk.get(g.group_id, ())))
                 ]
         return self.get_status()
 
@@ -1011,9 +1162,17 @@ class ReleaseLocal:
         *,
         min_seeding_days: int,
         include_unseeded: bool,
+        skip_favorites: Optional[bool] = None,
+        skip_collections: Optional[Sequence[str]] = None,
         keep_local_unit_keys: Sequence[str] = (),
     ) -> ReleaseLocalStatus:
         if int(min_seeding_days) != self.min_seeding_days or bool(include_unseeded) != self.include_unseeded:
+            raise ValueError("确认条件与已保存配置不一致，请先保存设置后再确认")
+        if skip_favorites is not None and bool(skip_favorites) != self.skip_favorites:
+            raise ValueError("确认条件与已保存配置不一致，请先保存设置后再确认")
+        if skip_collections is not None and {fold_name(c) for c in normalize_skip_collections(skip_collections)} != {
+            fold_name(c) for c in self.skip_collections
+        }:
             raise ValueError("确认条件与已保存配置不一致，请先保存设置后再确认")
         keys, resolved_items = self._resolve_keep_inputs((), keep_local_unit_keys)
 
@@ -1021,6 +1180,8 @@ class ReleaseLocal:
             rl["confirmed"] = True
             rl["confirmed_min_days"] = int(min_seeding_days)
             rl["confirmed_include_unseeded"] = bool(include_unseeded)
+            rl["confirmed_skip_favorites"] = self.skip_favorites
+            rl["confirmed_skip_collections"] = list(self.skip_collections)
             rl["kept_unit_keys"] = list(dict.fromkeys([*(rl.get("kept_unit_keys") or ()), *keys]))
             if resolved_items:
                 rl["kept_items"] = _upsert_kept_items(rl.get("kept_items") or (), resolved_items)
@@ -1272,7 +1433,7 @@ class ReleaseLocal:
             rk = normalize_plex_rating_key(row.item_id)
             if not rk:
                 continue
-            gkey = (_canonical_source(row.media_source) or row.media_source.lower(), row.media_id.lower())
+            gkey = (normalize_media_source(row.media_source) or row.media_source.lower(), row.media_id.lower())
             if mtype == "movie" and len(movie_sec_ids) >= 2:
                 movie_groups.setdefault(gkey, set()).add(rk)
             elif mtype == "tv" and len(show_sec_ids) >= 2 and (sinfo := _parse_seasoninfo(row.seasoninfo)):
@@ -1418,7 +1579,7 @@ class ReleaseLocal:
         cache: dict[tuple[Any, ...], list[TransferRow]],
     ) -> list[TransferRow]:
         """仅按索引列（media_source+media_id 或 title）查询作品本地整理记录，单轮复用缓存。"""
-        src = _canonical_source(cand.media_source)
+        src = normalize_media_source(cand.media_source)
         mid = (cand.media_id_str or "").strip() or None
         if not (src and mid):
             # 剧集单集 Guid 是单集编号而非剧编号，只采用剧级 show_guids；电影直接使用条目 guids
@@ -1666,6 +1827,8 @@ class ReleaseLocal:
         now: float,
         kept: set[str],
         notes: list[str],
+        skip_favorites: bool = False,
+        skip_collections: Sequence[str] = (),
         record_attention: bool = False,
         kept_sink: Optional[list[ReleaseKeptItem]] = None,
     ) -> list[_ReleaseGroup]:
@@ -1679,6 +1842,15 @@ class ReleaseLocal:
         )
         if not raw_candidates:
             return []
+        if skip_favorites or skip_collections:
+            apply_plex_skip_filters(
+                plex_api=self._plex_api,
+                candidates=raw_candidates,
+                endpoints=endpoints,
+                skip_favorites=skip_favorites,
+                skip_collections=skip_collections,
+                notes=notes,
+            )
         srv_by_name = {s.name: s for s in servers}
         media_roots = self._media_roots()
         dl_roots = self._dl_roots()
@@ -1746,11 +1918,13 @@ class ReleaseLocal:
         groups: list[_ReleaseGroup] = []
         for members in buckets.values():
             members.sort(key=lambda c: (c.section_id, c.rating_key, c.media_id, c.local_part_id))
-            if any(c.unit_key in kept for c in members):
+            if any(candidate_match_keys(c) & kept for c in members):
                 if kept_sink is not None:
                     m_paths = {p for c in members for p in c.source_paths}
                     if ki := _members_to_kept_item(members, kept, m_paths, any(c.torrents for c in members)):
                         kept_sink.append(ki)
+                continue
+            if any(c.skip_by_filter for c in members):
                 continue
             torrents: dict[tuple[str, str], TorrentSnapshot] = {}
             cov_fids: dict[tuple[str, str], set[int]] = {}
@@ -1944,6 +2118,8 @@ class ReleaseLocal:
                 now=now,
                 kept=kept,
                 notes=notes,
+                skip_favorites=self.skip_favorites,
+                skip_collections=self.skip_collections,
                 record_attention=True,
             )
             if not groups:
@@ -2165,7 +2341,14 @@ class ReleaseLocal:
             fspec.pop("strm_candidates", None)
 
         # 阶段 2：慢核验之后、实际删除前的实时门禁（首次仅核本地状态，手动续删重查下载器与种子）
-        unit_keys = list(dict.fromkeys(str(f["unit_key"]) for f in all_files if f.get("unit_key")))
+        unit_keys = list(
+            dict.fromkeys(
+                [
+                    *(str(f["unit_key"]) for f in all_files if f.get("unit_key")),
+                    *(str(mk) for f in all_files for mk in (f.get("match_keys") or ()) if mk),
+                ]
+            )
+        )
         cov_fids = {
             (str(e[0]), str(e[1])): {int(fid) for fid in e[2]}
             for e in (p.get("cov_fids") or ())
@@ -2187,6 +2370,18 @@ class ReleaseLocal:
                 skip_cooldown=guard_state == "stop_all",
             )
             return "continue" if guard_state == "skip" else guard_state
+        if filter_reason := verify_files_not_skipped_live(
+            plex_api=self._plex_api,
+            ep=ep,
+            files=pending_files,
+            skip_favorites=self.skip_favorites,
+            skip_collections=self.skip_collections,
+        ):
+            _defer(
+                f"{filter_reason}，已保留剩余文件、下载源和种子",
+                location=str(pending_files[0]["local_mp_path"]),
+            )
+            return "continue"
 
         # 阶段 3：首次执行且有确认关联种子时，删前将原任务事实写入 pending_jobs 防止删后断联
         if not is_retry:
@@ -2369,11 +2564,13 @@ class ReleaseLocal:
                 {
                     "title": cand.display_title,
                     "unit_key": cand.unit_key,
+                    "match_keys": sorted(candidate_match_keys(cand)),
                     "local_mp_path": cand.local_mp_path,
                     "local_size": cand.local_plex_size,
                     "section_id": cand.section_id,
                     "section_type": cand.section_type,
                     "rating_key": cand.rating_key,
+                    "grandparent_rating_key": cand.grandparent_rating_key,
                     "media_id": cand.media_id,
                     "local_part_id": cand.local_part_id,
                     "local_plex_path": cand.local_plex_path,

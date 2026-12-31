@@ -20,7 +20,7 @@ from app.db.uow import run_sync_transaction
 from app.schemas.file import FileURI
 from app.schemas.types import MediaSource, MediaType
 
-from .store import fold_name, is_local_storage, normalize_posix_path, parse_plex_guids
+from .store import fold_name, is_local_storage, normalize_posix_path, parse_plex_guids, parse_positive_int
 
 _TH = table(
     "transferhistory",
@@ -45,8 +45,9 @@ _TH = table(
     column("download_hash", String),
     column("status", Boolean),
     column("date", String),
+    column("episode_group", String),
 )
-_COLS = tuple(_TH.c)
+_COLS = tuple(c for c in _TH.c if c.name != "episode_group")
 _MSI = table(
     "mediaserveritem",
     column("id", Integer),
@@ -360,6 +361,40 @@ def fetch_transfers_by_guids(
                 dest_cloud_only=dest_cloud_only,
             )
     return rows
+
+
+def build_tv_episode_groups_stmt() -> Any:
+    """用 MAX(id) GROUP BY media_id 回表查窄列，返回行数降至 O(剧数) 且兼容 SQLite 与 PostgreSQL。"""
+    latest = (
+        select(func.max(_TH.c.id).label("max_id"))
+        .where(
+            _TH.c.status.is_(True),
+            _TH.c.type == MediaType.TV.value,
+            _TH.c.media_source == MediaSource.TMDB.value,
+            _TH.c.media_id.is_not(None),
+        )
+        .group_by(_TH.c.media_id)
+        .subquery("latest_tv_eg")
+    )
+    return (
+        select(_TH.c.id, _TH.c.media_source, _TH.c.media_id, _TH.c.episode_group)
+        .select_from(latest.join(_TH, _TH.c.id == latest.c.max_id))
+        .order_by(_TH.c.id.desc())
+    )
+
+
+def fetch_latest_tv_episode_groups() -> dict[int, Optional[str]]:
+    """按最新主键汇总成功整理电视剧（TMDB）的 episode_group；最新为空时记为 None，绝不回退旧组。"""
+    stmt = build_tv_episode_groups_stmt()
+    rows = run_sync_transaction(lambda s: s.execute(stmt).all())
+    latest: dict[int, Optional[str]] = {}
+    for row in rows:
+        tid = parse_positive_int(row[2])
+        if tid is None or tid in latest:
+            continue
+        eg = str(row[3] or "").strip() or None
+        latest[tid] = eg
+    return latest
 
 
 def fetch_local_tv_tmdb_page(*, after_id: int = 0, limit: int = 500) -> list[TransferRow]:

@@ -12,7 +12,6 @@ import os
 import stat
 import threading
 import time
-import unicodedata
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -29,8 +28,10 @@ from .store import (
     StateStore,
     as_mapping,
     dir_tree_has_media,
+    fold_name,
     fold_parts,
     host_video_extensions,
+    is_companion_file,
     is_local_storage,
     is_relative_to,
     is_strm_or_video,
@@ -48,30 +49,6 @@ KEEP_STRM_JOB_ID = "keep_strm_finish"
 DEFAULT_SETTLE_SECONDS = 15.0
 SCAN_TRIGGER_DELAY_SECONDS = 1.5
 IDLE_RECHECK_DELAY_SECONDS = 5.0
-_COMPANION_EXTS = frozenset(
-    {
-        ".nfo",
-        ".jpg",
-        ".jpeg",
-        ".png",
-        ".webp",
-        ".tbn",
-        ".gif",
-        ".bmp",
-        ".srt",
-        ".ass",
-        ".ssa",
-        ".sub",
-        ".idx",
-        ".vtt",
-        ".sup",
-        ".lrc",
-        ".txt",
-        ".xml",
-        ".bif",
-    }
-)
-_COMPANION_NAMES = frozenset({".plexmatch", ".ds_store", "thumbs.db", "desktop.ini"})
 
 
 def history_deleted_fields() -> frozenset[str]:
@@ -153,28 +130,25 @@ def _unlink_companions(
     target_dir: str, *, video_exts: frozenset[str], only_stem: Optional[str] = None
 ) -> tuple[list[str], int]:
     removed, freed = [], 0
-    stem_f = unicodedata.normalize("NFC", only_stem).casefold() if only_stem else None
     try:
         entries = sorted(os.scandir(target_dir), key=lambda e: e.name)
     except OSError:
         return removed, freed
-    if stem_f and any(
-        e.is_file(follow_symlinks=False)
-        and is_strm_or_video(e.name, video_exts)
-        and unicodedata.normalize("NFC", media_stem(e.name, video_exts)).casefold() == stem_f
-        for e in entries
-    ):
-        return removed, freed
+    other_video_stems = (
+        {
+            fold_name(media_stem(e.name, video_exts))
+            for e in entries
+            if e.is_file(follow_symlinks=False) and is_strm_or_video(e.name, video_exts)
+        }
+        if only_stem
+        else set()
+    )
     for e in entries:
-        low = e.name.lower()
-        if (
-            not e.is_file(follow_symlinks=False)
-            or is_strm_or_video(e.name, video_exts)
-            or not (low in _COMPANION_NAMES or PurePosixPath(low).suffix in _COMPANION_EXTS)
-        ):
-            continue
-        if stem_f and not unicodedata.normalize("NFC", e.name).casefold().startswith(
-            (f"{stem_f}.", f"{stem_f}-")
+        if not e.is_file(follow_symlinks=False) or not is_companion_file(
+            e.name,
+            video_exts=video_exts,
+            only_stem=only_stem,
+            other_video_stems=other_video_stems,
         ):
             continue
         try:

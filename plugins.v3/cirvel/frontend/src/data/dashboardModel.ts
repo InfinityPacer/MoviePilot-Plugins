@@ -81,11 +81,23 @@ export function buildStandbyNote(vm: CirvelStatusViewModel): string {
   return `${parts.join('，')}。`
 }
 
+export function resolveDashboardServerLabel(snapshot: CirvelStatusViewModel): string {
+  const { connection, servers, enabled } = snapshot
+  if (!enabled) return '插件已停用'
+  if (!connection.connected) return '尚未连接 Cirvel'
+  const primaryName = (connection.serverName || servers[0]?.name || '').trim()
+  if (servers.length > 1 && primaryName) {
+    return `${primaryName} 等 ${servers.length} 台`
+  }
+  if (primaryName) return primaryName
+  return 'Cirvel 已就绪'
+}
+
 export function formatDisconnectedServerHint(snapshot: CirvelStatusViewModel): string {
   if (snapshot.servers.length === 0) return '等待 Cirvel 首次连接'
-  const totalLibs = snapshot.servers.reduce((sum, s) => sum + s.libraryCount, 0)
-  const name = snapshot.servers[0].name
-  return totalLibs > 0 ? `已检测到 ${name} · ${totalLibs} 个媒体库` : `已检测到 ${name}`
+  const name = snapshot.servers[0].name.trim()
+  if (!name) return '等待 Cirvel 首次连接'
+  return snapshot.servers.length > 1 ? `已检测到 ${name} 等 ${snapshot.servers.length} 台` : `已检测到 ${name}`
 }
 
 function formatArrivalMeta(item: NewArrivalItem): string {
@@ -128,6 +140,7 @@ export function buildDashboardViewModel(
   isError: boolean,
 ) {
   const overview = buildOverviewSummary(snapshot)
+  const serverLabel = resolveDashboardServerLabel(snapshot)
   const badge = resolveDashboardBadge(snapshot, activeDecisionCount, isError)
   const primaryNotice = resolveDashboardNotice(snapshot, decisionItems, activeDecisionCount)
   const lastContactText = formatLastMessageText(snapshot.connection.lastMessageRelative)
@@ -136,6 +149,7 @@ export function buildDashboardViewModel(
   const disconnectedHint = formatDisconnectedServerHint(snapshot)
   return {
     overview,
+    serverLabel,
     badge,
     primaryNotice,
     lastContactText,

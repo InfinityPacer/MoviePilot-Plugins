@@ -1,10 +1,11 @@
-/** 样张与视觉验收支持的五种页面状态。 */
-export type CirvelScenarioId = 'normal' | 'many-pending' | 'first-install' | 'loading' | 'error'
+/** 样张与视觉验收支持的六种页面状态。 */
+export type CirvelScenarioId = 'normal' | 'connected-empty' | 'many-pending' | 'first-install' | 'loading' | 'error'
 
 const STORAGE_KEY = 'cirvel:mock-state'
 const CHANGE_EVENT = 'cirvel:mock-state-change'
 const VALID_SCENARIOS: ReadonlySet<CirvelScenarioId> = new Set([
   'normal',
+  'connected-empty',
   'many-pending',
   'first-install',
   'loading',

@@ -200,14 +200,19 @@ def test_lifecycle_two_plugindata_keys_single_cleanup_service_and_cold_start_gua
     _, form_defaults = plugin.get_form()
     expected_keys = {
         "enabled", "sidebar_nav_enabled", "plugin_key", "transfer_refresh_enabled", "subscribe_backfill_enabled",
-        "plexmatch_enabled", "linked_cleanup_enabled", "cloud_delete_enabled", "cloud_strm_remove_enabled",
-        "cloud_mappings", "release_local_enabled", "release_local_min_days", "release_local_include_unseeded",
+        "delete_cancel_subscribe_enabled", "plexmatch_enabled", "linked_cleanup_enabled", "cloud_delete_enabled",
+        "cloud_strm_remove_enabled", "cloud_mappings", "release_local_enabled", "release_local_min_days",
+        "release_local_include_unseeded", "release_local_skip_favorites", "release_local_skip_collections",
         "protected_tags", "ingest_notify_enabled", "play_notify_enabled", "delete_notify_enabled",
         "alert_notify_enabled",
     }
     assert set(form_defaults.keys()) == expected_keys
 
     routes = {(r["path"], tuple(r["methods"])) for r in plugin.get_api()}
+    assert ("/subscriptions/query", ("POST",)) in routes
+    assert ("/subscriptions/action", ("POST",)) in routes
+    assert ("/episode-groups", ("POST",)) in routes
+    assert ("/release/search", ("GET",)) in routes
     assert ("/release/list", ("POST",)) not in routes
     assert ("/release/result", ("POST",)) not in routes
     assert ("/release/confirm-small", ("POST",)) not in routes
@@ -224,6 +229,7 @@ def test_post_status_returns_8_features_and_auth_boundaries() -> None:
         "enabled": True, "plugin_key": key,
         "linked_cleanup_enabled": True, "cloud_delete_enabled": False,
         "cloud_strm_remove_enabled": True, "release_local_enabled": False,
+        "delete_cancel_subscribe_enabled": True,
         "ingest_notify_enabled": True, "play_notify_enabled": False,
         "delete_notify_enabled": True, "alert_notify_enabled": True,
     })
@@ -240,6 +246,7 @@ def test_post_status_returns_8_features_and_auth_boundaries() -> None:
         "cloud_delete": False,
         "cloud_strm_remove": True,
         "release_local": False,
+        "delete_cancel_subscribe": True,
         "ingest_notify": True,
         "play_notify": False,
         "delete_notify": True,
@@ -776,7 +783,8 @@ def test_moviepilot_hook_v1_fixture_contract(tmp_path: Path) -> None:
     ok_body = json.loads(r_ok.body)
     assert ok_body["version"] == plugin.plugin_version
     assert ok_body["server_known"] is True
-    assert set(ok_body["features"].keys()) == set(ok_spec["body"]["features"].keys())
+    assert set(ok_spec["body"]["features"].keys()) <= set(ok_body["features"].keys())
+    assert ok_body["features"]["delete_cancel_subscribe"] is False
 
     r_unk = asyncio.run(plugin.api_cirvel_status(_json_request({"server_uuid": "0" * 32}, key=key)))
     assert r_unk.status_code == fixture["status"]["responses"]["server_unknown"]["status"]
@@ -1043,7 +1051,7 @@ def test_single_strm_delete_shared_item_count_and_concise_multi_note_summary() -
     )
     fake_chain = SimpleNamespace(
         get_file_item_strict=lambda **kw: None,
-        list_files=lambda *a, **kw: [],
+        list_files_strict=lambda fileitem: [],
         delete_file=lambda *a, **kw: True,
     )
     storage = CloudStorage(chain_factory=lambda: fake_chain, helper_factory=fake_helper)
@@ -1244,7 +1252,7 @@ def test_single_strm_delete_shared_item_count_and_concise_multi_note_summary() -
     )
     fake_chain_uuid = SimpleNamespace(
         get_file_item_strict=lambda storage, path: cloud_entries.get((storage, str(path))),
-        list_files=lambda fileitem, recursion=False: [cloud_file_item] if fileitem.type == "dir" else [],
+        list_files_strict=lambda fileitem: [cloud_file_item] if fileitem.type == "dir" else [],
         delete_file=lambda item: True,
     )
     storage_uuid = CloudStorage(chain_factory=lambda: fake_chain_uuid, helper_factory=fake_helper_uuid)

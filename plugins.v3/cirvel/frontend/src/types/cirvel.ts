@@ -148,6 +148,17 @@ export interface ReleaseKeepLocalRequest {
   unit_keys?: string[]
 }
 
+/** GET /release/search 返回的 Plex 本地库作品级候选（电影或整部剧）。 */
+export interface ReleaseSearchItem {
+  unit_key: string
+  title: string
+  year?: number | null
+  media_type: MediaTypeKind
+  server_name: string
+  library_title: string
+  already_kept: boolean
+}
+
 export interface ReleasePreviewBuildingResponse {
   state: 'building'
   scanned: number
@@ -170,10 +181,12 @@ export interface ReleasePreviewReadyResponse {
 
 export type ReleasePreviewResponse = ReleasePreviewBuildingResponse | ReleasePreviewReadyResponse
 
-/** POST /release/confirm 请求体，min_seeding_days 与 include_unseeded 必填。 */
+/** POST /release/confirm 请求体，min_seeding_days 与 include_unseeded 必填，可附带收藏与合集过滤条件供后端核对。 */
 export interface ReleaseConfirmRequest {
   min_seeding_days: number
   include_unseeded: boolean
+  skip_favorites?: boolean
+  skip_collections?: string[]
   keep_local_unit_keys?: string[]
 }
 
@@ -181,8 +194,13 @@ export interface ReleaseLocalStatus {
   enabled: boolean
   confirmed: boolean
   confirmed_min_days?: number | null
+  confirmed_skip_favorites?: boolean | null
+  confirmed_skip_collections?: string[]
   min_seeding_days: number
   include_unseeded?: boolean
+  skip_favorites?: boolean
+  skip_collections?: string[]
+  available_collections?: string[]
   kept_local_count: number
   kept_items?: ReleaseKeptItem[]
 }
@@ -236,6 +254,7 @@ export interface CirvelStatusData {
   }
   subscribe_backfill?: {
     enabled?: boolean
+    delete_cancel_subscribe_enabled?: boolean
     recent_activities?: SubscribeBackfillActivity[]
   }
   plexmatch?: {
@@ -257,13 +276,14 @@ export interface CirvelStatusData {
   } | null
 }
 
-/** 与后端 PUT /api/v1/plugin/Cirvel 对齐的 18 字段配置契约。 */
+/** 与后端 PUT /api/v1/plugin/Cirvel 对齐的 21 字段配置契约。 */
 export interface CirvelPluginConfig {
   enabled: boolean
   sidebar_nav_enabled: boolean
   plugin_key?: string
   transfer_refresh_enabled: boolean
   subscribe_backfill_enabled: boolean
+  delete_cancel_subscribe_enabled: boolean
   plexmatch_enabled: boolean
   linked_cleanup_enabled: boolean
   cloud_delete_enabled: boolean
@@ -272,6 +292,8 @@ export interface CirvelPluginConfig {
   release_local_enabled: boolean
   release_local_min_days: number
   release_local_include_unseeded: boolean
+  release_local_skip_favorites: boolean
+  release_local_skip_collections: string[]
   protected_tags: string
   ingest_notify_enabled: boolean
   play_notify_enabled: boolean
@@ -362,6 +384,7 @@ export interface CirvelOverviewCapabilities {
   transferRefreshEnabled: boolean
   transferPendingCount: number
   subscribeBackfillEnabled: boolean
+  deleteCancelSubscribeEnabled: boolean
   plexmatchEnabled: boolean
   linkedCleanupEnabled: boolean
   protectedTagsCount: number
@@ -411,6 +434,9 @@ export interface CirvelStatusViewModel {
     confirmedMinDays: number | null
     minSeedingDays: number
     includeUnseeded: boolean
+    skipFavorites: boolean
+    skipCollections: string[]
+    availableCollections: string[]
     keptItems: ReleaseKeptItem[]
   }
   newArrivals: NewArrivalItem[]

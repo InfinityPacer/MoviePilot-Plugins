@@ -246,6 +246,26 @@ describe('statusMapper', () => {
     ])
     const alert = vm.activities.find(a => a.kind === 'server_alert')
     expect(alert?.outcomeTag).toEqual({ label: '运行提醒', tone: 'warning' })
+    expect(vm.capabilities.deleteCancelSubscribeEnabled).toBe(true)
+    expect(vm.releaseLocal.skipFavorites).toBe(true)
+    expect(vm.releaseLocal.skipCollections).toEqual(['4K 珍藏'])
+    expect(vm.releaseLocal.availableCollections).toContain('4K 珍藏')
+  })
+
+  it('maps connected-empty scenario as healthy connected idle state with zero pending, alerts, and kept items', () => {
+    const status = buildMockStatusData('connected-empty', fixedNowSec)
+    const vm = mapCirvelStatusToViewModel(status, fixedNowMs)
+
+    expect(vm.connection.connected).toBe(true)
+    expect(vm.servers).toEqual([{ name: '客厅 Plex', libraryCount: 4, hasError: false }])
+    expect(vm.serverNotices).toEqual([])
+    expect(vm.pendingItems).toEqual([])
+    expect(vm.activities).toEqual([])
+    expect(vm.newArrivals).toEqual([])
+    expect(vm.keptLocalCount).toBe(0)
+    expect(vm.releaseLocal.enabled).toBe(true)
+    expect(vm.releaseLocal.confirmed).toBe(true)
+    expect(vm.releaseLocal.availableCollections.length).toBeGreaterThan(0)
   })
 
   it('deduplicates newArrivals across dual local/STRM library_new events for the same work and inherits missing backdrop', () => {

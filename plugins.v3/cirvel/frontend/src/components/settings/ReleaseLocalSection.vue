@@ -1,9 +1,15 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 
+import ReleaseKeepLocalPanel from '@/components/settings/ReleaseKeepLocalPanel.vue'
 import type { CirvelApiClient } from '@/data/cirvelApi'
 import { notifyCirvelStatusChanged } from '@/data/cirvelApi'
-import { normalizeSeedDays, protectedTagsSignature } from '@/data/configModel'
+import {
+  normalizeSeedDays,
+  parseSkipCollections,
+  protectedTagsSignature,
+  skipCollectionsPreviewKey,
+} from '@/data/configModel'
 import { ensureSentencePeriod, formatBytes } from '@/data/formatters'
 import {
   applyReadyPreview,
@@ -26,10 +32,16 @@ const props = withDefaults(
     enabled: boolean
     minDays: number
     includeUnseeded: boolean
+    skipFavorites?: boolean
+    skipCollections?: string[]
+    availableCollections?: string[]
     protectedTags?: string[]
     confirmed: boolean
     confirmedMinDays: number | null
     confirmedIncludeUnseeded: boolean
+    confirmedSkipFavorites?: boolean
+    confirmedSkipCollections?: string[]
+    statusLoaded?: boolean
     keptLocalCount: number
     keptItems?: ReleaseKeptItem[]
     runtimeActionsEnabled: boolean
@@ -40,12 +52,23 @@ const props = withDefaults(
     confirmDialog: HostConfirm
     saveBeforeConfirm: () => Promise<{ ok: boolean; message?: string }>
   }>(),
-  { protectedTags: () => [], keptItems: () => [] },
+  {
+    skipFavorites: false,
+    skipCollections: () => [],
+    availableCollections: () => [],
+    protectedTags: () => [],
+    confirmedSkipFavorites: false,
+    confirmedSkipCollections: () => [],
+    statusLoaded: true,
+    keptItems: () => [],
+  },
 )
 
 const emit = defineEmits<{
   'update:minDays': [number]
   'update:includeUnseeded': [boolean]
+  'update:skipFavorites': [boolean]
+  'update:skipCollections': [string[]]
   confirmed: [ReleaseLocalStatus | null]
   'kept-changed': [{ count: number; items: ReleaseKeptItem[] }]
 }>()
@@ -54,15 +77,13 @@ const preview = ref<ReleasePreviewSnapshot>(createEmptyPreviewSnapshot())
 const loadingInitial = ref(false)
 const loadingMore = ref(false)
 const confirming = ref(false)
-const restoringKept = ref(false)
 const keepingGroupIds = ref<string[]>([])
-const restoringItemKey = ref<string | null>(null)
 const searchQuery = ref('')
-const keptListExpanded = ref(false)
 const manualChecklistOpen = ref(false)
 const minDaysInput = ref(String(props.minDays))
 let pollTimer: ReturnType<typeof setTimeout> | undefined
 let loadSeq = 0
+let activeRequestKey: string | null = null
 
 watch(
   () => props.minDays,
@@ -88,7 +109,11 @@ function stopPolling() {
     pollTimer = undefined
   }
 }
-onBeforeUnmount(stopPolling)
+onBeforeUnmount(() => {
+  loadSeq += 1
+  activeRequestKey = null
+  stopPolling()
+})
 
 const requiresConfirm = computed(() =>
   needsReleaseConfirmation({
@@ -98,10 +123,27 @@ const requiresConfirm = computed(() =>
     draftMinDays: props.minDays,
     confirmedIncludeUnseeded: props.confirmedIncludeUnseeded,
     draftIncludeUnseeded: props.includeUnseeded,
+    confirmedSkipFavorites: props.confirmedSkipFavorites,
+    draftSkipFavorites: props.skipFavorites,
+    confirmedSkipCollections: props.confirmedSkipCollections,
+    draftSkipCollections: normalizedSkipCollections.value,
   }),
 )
 const currentProtectedTagsSig = computed(() => protectedTagsSignature(props.protectedTags))
-const checklistVisible = computed(() => props.enabled && (requiresConfirm.value || manualChecklistOpen.value))
+const normalizedSkipCollections = computed(() => parseSkipCollections(props.skipCollections))
+const currentSkipCollectionsKey = computed(() => skipCollectionsPreviewKey(normalizedSkipCollections.value))
+const currentRequestKey = computed(() =>
+  buildPreviewRequestKey({
+    minDays: normalizeSeedDays(props.minDays),
+    includeUnseeded: props.includeUnseeded,
+    protectedTagsSig: currentProtectedTagsSig.value,
+    skipFavorites: props.skipFavorites,
+    skipCollectionsKey: currentSkipCollectionsKey.value,
+  }),
+)
+const checklistVisible = computed(
+  () => props.enabled && props.statusLoaded && (requiresConfirm.value || manualChecklistOpen.value),
+)
 const minDaysChanged = computed(
   () =>
     preview.value.phase === 'ready' &&
@@ -120,10 +162,24 @@ const protectedTagsChanged = computed(
     preview.value.protectedTagsSig !== null &&
     preview.value.protectedTagsSig !== currentProtectedTagsSig.value,
 )
+const skipFavoritesChanged = computed(
+  () =>
+    preview.value.phase === 'ready' &&
+    preview.value.skipFavorites !== null &&
+    preview.value.skipFavorites !== props.skipFavorites,
+)
+const skipCollectionsChanged = computed(
+  () =>
+    preview.value.phase === 'ready' &&
+    preview.value.skipCollectionsSig !== null &&
+    preview.value.skipCollectionsSig !== currentSkipCollectionsKey.value,
+)
 const staleNoticeText = computed(() => {
   const changed: string[] = []
   if (minDaysChanged.value) changed.push('最少做种天数')
   if (includeUnseededChanged.value) changed.push('释放范围')
+  if (skipFavoritesChanged.value) changed.push('跳过收藏影片')
+  if (skipCollectionsChanged.value) changed.push('跳过指定合集')
   if (protectedTagsChanged.value) changed.push('保护标签')
   return changed.length > 0 ? `${changed.join('、')}已改动，请先刷新清单核对后再确认。` : null
 })
@@ -146,6 +202,9 @@ const progressPct = computed(() =>
   preview.value.phase === 'building' && preview.value.total > 0
     ? Math.min(100, Math.round((preview.value.scanned / preview.value.total) * 100))
     : undefined,
+)
+const collectionPlaceholder = computed(() =>
+  props.availableCollections.length > 0 ? '选择或输入 Plex 合集' : '输入合集名，如 4K 珍藏',
 )
 
 const formatSubtitle = (item: { year?: number | null; item_count: number; media_type?: 'movie' | 'tv' | null }) =>
@@ -170,12 +229,26 @@ const formatDaysMeta = (item: ReleasePreviewGroup, seeding: boolean) => {
   return item.torrent_names.length === 0 ? '无关联种子 · 仅移除媒体库本地版本' : ''
 }
 
-const keptItemKey = (item: ReleaseKeptItem) => `${item.title}:${item.unit_keys.join(',')}`
-
 function mergeKeptItem(existing: readonly ReleaseKeptItem[], incoming: ReleaseKeptItem): ReleaseKeptItem[] {
   const incomingSet = new Set(incoming.unit_keys)
   const filtered = existing.filter(entry => !entry.unit_keys.some(key => incomingSet.has(key)))
   return [incoming, ...filtered]
+}
+
+function buildPreviewRequestKey(params: {
+  minDays: number
+  includeUnseeded: boolean
+  protectedTagsSig: string
+  skipFavorites: boolean
+  skipCollectionsKey: string
+}): string {
+  return JSON.stringify([
+    params.minDays,
+    params.includeUnseeded,
+    params.protectedTagsSig,
+    params.skipFavorites,
+    params.skipCollectionsKey,
+  ])
 }
 
 /** 只读异步预览（严禁旁路保存配置），支持 building 轮询与 ready 分页。 */
@@ -190,15 +263,27 @@ async function fetchPreview(options?: { cursor?: string }) {
   const reqDays = normalizeSeedDays(props.minDays)
   const reqIncludeUnseeded = props.includeUnseeded
   const reqTagsSig = currentProtectedTagsSig.value
+  const reqSkipFavorites = props.skipFavorites
+  const reqSkipCollections = normalizedSkipCollections.value
+  const reqSkipCollectionsKey = currentSkipCollectionsKey.value
+  activeRequestKey = buildPreviewRequestKey({
+    minDays: reqDays,
+    includeUnseeded: reqIncludeUnseeded,
+    protectedTagsSig: reqTagsSig,
+    skipFavorites: reqSkipFavorites,
+    skipCollectionsKey: reqSkipCollectionsKey,
+  })
   try {
     const res = await props.api.getReleasePreview({
       min_seeding_days: reqDays,
       protected_tags: reqTagsSig,
       include_unseeded: reqIncludeUnseeded,
+      skip_favorites: reqSkipFavorites,
+      skip_collections: reqSkipCollections,
       cursor: options?.cursor,
       limit: PREVIEW_PAGE_LIMIT,
     })
-    if (seq !== loadSeq) return
+    if (seq !== loadSeq || (!checklistVisible.value && !append)) return
     if (!res.ok || !res.data) {
       const adminErr = !res.ok && isAdminRequiredError(res)
       preview.value = {
@@ -220,6 +305,8 @@ async function fetchPreview(options?: { cursor?: string }) {
         minSeedingDays: res.data.min_seeding_days ?? reqDays,
         includeUnseeded: res.data.include_unseeded ?? reqIncludeUnseeded,
         protectedTagsSig: reqTagsSig,
+        skipFavorites: reqSkipFavorites,
+        skipCollectionsSig: reqSkipCollectionsKey,
         errorMessage: null,
         isAdminRequired: false,
       }
@@ -229,6 +316,8 @@ async function fetchPreview(options?: { cursor?: string }) {
     preview.value = applyReadyPreview(preview.value, res.data, append, {
       protectedTagsSig: reqTagsSig,
       includeUnseeded: reqIncludeUnseeded,
+      skipFavorites: reqSkipFavorites,
+      skipCollectionsSig: reqSkipCollectionsKey,
     })
   } finally {
     if (seq === loadSeq) {
@@ -239,32 +328,48 @@ async function fetchPreview(options?: { cursor?: string }) {
 }
 
 watch(
-  [checklistVisible, () => props.includeUnseeded] as const,
-  ([vis, nextInclude], [prevVis, prevInclude]) => {
+  [checklistVisible, () => props.includeUnseeded, () => props.skipFavorites, currentSkipCollectionsKey] as const,
+  ([vis, nextInclude, nextSkipFav, nextSkipColsKey], prev) => {
+    const [prevVis, prevInclude, prevSkipFav, prevSkipColsKey] = prev ?? [false, false, false, '']
     if (!vis) {
+      loadSeq += 1
+      activeRequestKey = null
+      loadingInitial.value = false
+      loadingMore.value = false
       stopPolling()
       return
     }
     const opened = !prevVis
-    const scopeChanged = Boolean(prevVis) && nextInclude !== prevInclude
+    const filterChanged =
+      Boolean(prevVis) &&
+      (nextInclude !== prevInclude || nextSkipFav !== prevSkipFav || nextSkipColsKey !== prevSkipColsKey)
+    const snapshotOutdated =
+      preview.value.phase === 'idle' ||
+      preview.value.phase === 'error' ||
+      preview.value.minSeedingDays !== normalizeSeedDays(props.minDays) ||
+      preview.value.includeUnseeded !== nextInclude ||
+      preview.value.protectedTagsSig !== currentProtectedTagsSig.value ||
+      preview.value.skipFavorites !== nextSkipFav ||
+      preview.value.skipCollectionsSig !== nextSkipColsKey
     if (
-      (opened &&
-        (preview.value.phase === 'idle' ||
-          preview.value.minSeedingDays !== normalizeSeedDays(props.minDays) ||
-          preview.value.includeUnseeded !== nextInclude ||
-          preview.value.protectedTagsSig !== currentProtectedTagsSig.value)) ||
-      (scopeChanged && preview.value.includeUnseeded !== nextInclude)
+      (opened && snapshotOutdated && activeRequestKey !== currentRequestKey.value) ||
+      (filterChanged && (snapshotOutdated || activeRequestKey !== currentRequestKey.value))
     ) {
       void fetchPreview()
     }
   },
   { immediate: true },
 )
+
 watch(
   () => props.enabled,
   en => {
     if (!en) {
       manualChecklistOpen.value = false
+      loadSeq += 1
+      activeRequestKey = null
+      loadingInitial.value = false
+      loadingMore.value = false
       stopPolling()
     }
   },
@@ -304,6 +409,22 @@ async function handleKeepItem(item: ReleasePreviewGroup) {
   }
 }
 
+function handlePanelKeptChanged(payload: {
+  count: number
+  items: ReleaseKeptItem[]
+  keptKeys?: string[]
+  restoredKeys?: string[]
+  restoredAll?: boolean
+}) {
+  if (payload.keptKeys?.length) {
+    preview.value = removeGroupsFromPreview(preview.value, payload.keptKeys)
+    if (checklistVisible.value && preview.value.phase === 'ready') void fetchPreview()
+  } else if ((payload.restoredKeys?.length || payload.restoredAll) && checklistVisible.value) {
+    void fetchPreview()
+  }
+  emit('kept-changed', { count: payload.count, items: payload.items })
+}
+
 async function handleConfirm() {
   if (!props.runtimeActionsEnabled || confirming.value) return
   if (staleNoticeText.value) {
@@ -337,6 +458,11 @@ async function handleConfirm() {
         previewIncludeUnseeded: preview.value.includeUnseeded,
         protectedTagsSig: currentProtectedTagsSig.value,
         previewProtectedTagsSig: preview.value.protectedTagsSig,
+        skipFavorites: props.skipFavorites,
+        previewSkipFavorites: preview.value.skipFavorites,
+        skipCollections: normalizedSkipCollections.value,
+        skipCollectionsSig: currentSkipCollectionsKey.value,
+        previewSkipCollectionsSig: preview.value.skipCollectionsSig,
         keepLocalUnitKeys: [],
         needsSave: props.needsSaveBeforeConfirm,
       },
@@ -357,68 +483,12 @@ async function handleConfirm() {
     confirming.value = false
   }
 }
-
-async function handleRestoreKeptItem(item: ReleaseKeptItem) {
-  if (!props.runtimeActionsEnabled || restoringKept.value || restoringItemKey.value !== null) return
-  const key = keptItemKey(item)
-  restoringItemKey.value = key
-  try {
-    const res = await props.api.restoreKeptReleaseLocal(item.unit_keys)
-    if (!res.ok) {
-      props.toast?.error?.(res.message)
-      return
-    }
-    const removedSet = new Set(item.unit_keys)
-    const fallbackItems = props.keptItems.filter(entry => !entry.unit_keys.some(k => removedSet.has(k)))
-    const nextItems = Array.isArray(res.data?.kept_items) ? res.data.kept_items : fallbackItems
-    const nextCount =
-      res.data && typeof res.data.kept_local_count === 'number'
-        ? Math.max(0, res.data.kept_local_count)
-        : nextItems.length
-    if (nextItems.length === 0) keptListExpanded.value = false
-    emit('kept-changed', { count: nextCount, items: nextItems })
-    props.toast?.success?.(res.message || `已取消保留「${item.title}」`)
-    if (checklistVisible.value) void fetchPreview()
-    notifyCirvelStatusChanged()
-  } finally {
-    restoringItemKey.value = null
-  }
-}
-
-async function handleRestoreAllKept() {
-  if (!props.runtimeActionsEnabled || restoringKept.value) return
-  const accepted = await props.confirmDialog({
-    type: 'warn',
-    title: '重新允许自动释放',
-    content: `确定后，这 ${displayKeptCount.value} 项已保留本地的条目会重新进入自动释放候选，满足条件后自动删除本地文件且无法恢复。`,
-    confirmText: '重新允许释放',
-    cancelText: '取消',
-  })
-  if (!accepted) return
-  restoringKept.value = true
-  try {
-    const res = await props.api.restoreKeptReleaseLocal()
-    if (!res.ok) {
-      props.toast?.error?.(res.message)
-      return
-    }
-    keptListExpanded.value = false
-    emit('kept-changed', {
-      count: Math.max(0, res.data?.kept_local_count ?? 0),
-      items: Array.isArray(res.data?.kept_items) ? res.data.kept_items : [],
-    })
-    props.toast?.success?.(res.message || '已重新允许这些条目进入自动释放')
-    if (checklistVisible.value) void fetchPreview()
-    notifyCirvelStatusChanged()
-  } finally {
-    restoringKept.value = false
-  }
-}
 </script>
 
 <template>
   <VExpandTransition>
     <div v-show="enabled" class="cv-nested-block">
+      <!-- ① 释放规则 -->
       <div class="cv-nested-item cv-nested-item--split">
         <div class="cv-setting-row__copy">
           <label for="cv-min-seed-days" class="cv-sub-title cv-setting-label">最少做种天数</label>
@@ -468,6 +538,60 @@ async function handleRestoreAllKept() {
         />
       </div>
 
+      <div class="cv-nested-item cv-nested-item--split">
+        <div class="cv-setting-row__copy">
+          <label for="cv-release-skip-favorites" class="cv-sub-title cv-setting-label">跳过收藏影片</label>
+          <div class="cv-desc mt-1">
+            按 MoviePilot 所连 Plex 账号的五星收藏跳过（对应 Infuse 收藏），剧集按整部剧或单集核对。
+          </div>
+        </div>
+        <VSwitch
+          id="cv-release-skip-favorites"
+          :model-value="skipFavorites"
+          color="primary"
+          hide-details
+          @update:model-value="emit('update:skipFavorites', Boolean($event))"
+        />
+      </div>
+
+      <div class="cv-nested-item d-flex flex-column ga-2">
+        <div class="cv-setting-row__copy">
+          <label for="cv-release-skip-collections" class="cv-sub-title cv-setting-label">跳过指定合集</label>
+          <div class="cv-desc mt-1">
+            属于这些 Plex 合集的电影或整部剧不会被自动释放，可直接点选或输入合集名按回车添加。
+          </div>
+        </div>
+        <VCombobox
+          id="cv-release-skip-collections"
+          :items="availableCollections"
+          :model-value="skipCollections"
+          aria-label="跳过指定合集"
+          chips
+          closable-chips
+          color="primary"
+          density="compact"
+          hide-details
+          hide-no-data
+          multiple
+          :placeholder="collectionPlaceholder"
+          variant="outlined"
+          @update:model-value="emit('update:skipCollections', parseSkipCollections($event))"
+        />
+      </div>
+
+      <!-- ② 常驻「保留本地」搜索与已保留名单 -->
+      <ReleaseKeepLocalPanel
+        :kept-local-count="keptLocalCount"
+        :kept-items="keptItems"
+        :runtime-actions-enabled="runtimeActionsEnabled"
+        :runtime-action-blocked-reason="runtimeActionBlockedReason"
+        :api="api"
+        :toast="toast"
+        :confirm-dialog="confirmDialog"
+        @kept-changed="handlePanelKeptChanged"
+      />
+
+      <!-- ③ 待释放预览清单 -->
       <div v-if="checklistVisible" class="cv-nested-item d-flex flex-column ga-3">
         <div class="cv-checklist-head">
           <div class="cv-setting-row__copy cv-checklist-head__copy">
@@ -490,7 +614,11 @@ async function handleRestoreAllKept() {
           </div>
         </div>
 
-        <div v-if="protectedTagsChanged || includeUnseededChanged" class="cv-stale-notice" role="status">
+        <div
+          v-if="protectedTagsChanged || includeUnseededChanged || skipFavoritesChanged || skipCollectionsChanged"
+          class="cv-stale-notice"
+          role="status"
+        >
           <VIcon icon="mdi-alert-circle-outline" color="warning" size="16" class="cv-no-shrink" />
           <span class="flex-grow-1 cv-desc">{{ staleNoticeText }}</span>
           <VBtn
@@ -665,99 +793,25 @@ async function handleRestoreAllKept() {
         </div>
       </div>
 
-      <div
-        v-if="(!checklistVisible && confirmed) || displayKeptCount > 0"
-        class="cv-nested-item d-flex flex-column ga-2"
-      >
-        <div v-if="!checklistVisible && confirmed" class="d-flex flex-wrap align-center justify-space-between ga-2">
-          <span class="cv-desc">{{
-            includeUnseeded
-              ? '已开启自动释放（含无做种任务，无关联时只移除媒体库本地版本）。'
-              : '已开启自动释放，满足条件的本地版本会通过 Plex 自动移除。'
-          }}</span>
-          <VBtn
-            color="default"
-            size="x-small"
-            variant="outlined"
-            class="cv-no-shrink"
-            @click="
-              () => {
-                manualChecklistOpen = true
-                void fetchPreview()
-              }
-            "
-            >重新核对</VBtn
-          >
-        </div>
-
-        <div v-if="displayKeptCount > 0" class="d-flex flex-column ga-2">
-          <div class="d-flex flex-wrap align-center justify-space-between ga-2">
-            <span class="cv-desc cv-num">已保留本地 {{ displayKeptCount }} 项，不会自动释放。</span>
-            <div class="d-flex flex-wrap align-center ga-1 flex-shrink-0">
-              <VBtn
-                v-if="keptItems.length > 0"
-                color="default"
-                size="x-small"
-                variant="text"
-                :aria-expanded="keptListExpanded"
-                @click="keptListExpanded = !keptListExpanded"
-              >
-                {{ keptListExpanded ? '收起' : '展开查看' }}
-                <VIcon :icon="keptListExpanded ? 'mdi-chevron-up' : 'mdi-chevron-down'" size="15" end />
-              </VBtn>
-              <VBtn
-                color="default"
-                size="x-small"
-                variant="outlined"
-                class="cv-no-shrink"
-                :disabled="!runtimeActionsEnabled"
-                :loading="restoringKept"
-                @click="handleRestoreAllKept"
-              >
-                全部重新允许释放
-              </VBtn>
-            </div>
-          </div>
-
-          <VExpandTransition>
-            <div v-show="keptListExpanded && keptItems.length > 0" class="cv-subbox cv-kept-list" role="list">
-              <div
-                v-for="(item, idx) in keptItems"
-                :key="keptItemKey(item)"
-                role="listitem"
-                class="cv-kept-row"
-                :class="{ 'cv-kept-row--bordered': idx > 0 }"
-              >
-                <div class="cv-setting-row__copy">
-                  <div class="cv-release-row__head">
-                    <span class="cv-item-title cv-break-word">{{ item.title }}</span>
-                    <span v-if="formatSubtitle(item)" class="cv-meta cv-num cv-no-shrink">{{
-                      formatSubtitle(item)
-                    }}</span>
-                  </div>
-                </div>
-                <div class="d-flex align-center ga-2 flex-shrink-0">
-                  <span
-                    v-if="item.estimated_freed_bytes && item.estimated_freed_bytes > 0"
-                    class="cv-meta cv-num cv-no-shrink"
-                  >
-                    {{ formatBytes(item.estimated_freed_bytes) }}
-                  </span>
-                  <VBtn
-                    color="default"
-                    size="small"
-                    variant="text"
-                    :disabled="!runtimeActionsEnabled || restoringKept || restoringItemKey !== null"
-                    :loading="restoringItemKey === keptItemKey(item)"
-                    @click="handleRestoreKeptItem(item)"
-                  >
-                    取消保留
-                  </VBtn>
-                </div>
-              </div>
-            </div>
-          </VExpandTransition>
-        </div>
+      <div v-else-if="confirmed" class="cv-nested-item d-flex flex-wrap align-center justify-space-between ga-2">
+        <span class="cv-desc">{{
+          includeUnseeded
+            ? '已开启自动释放（含无做种任务，无关联时只移除媒体库本地版本）。'
+            : '已开启自动释放，满足条件的本地版本会通过 Plex 自动移除。'
+        }}</span>
+        <VBtn
+          color="default"
+          size="x-small"
+          variant="outlined"
+          class="cv-no-shrink"
+          @click="
+            () => {
+              manualChecklistOpen = true
+              void fetchPreview()
+            }
+          "
+          >重新核对</VBtn
+        >
       </div>
     </div>
   </VExpandTransition>
@@ -817,8 +871,7 @@ async function handleRestoreAllKept() {
   overflow-y: auto;
   overscroll-behavior: contain;
 }
-.cv-release-row,
-.cv-kept-row {
+.cv-release-row {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
@@ -831,8 +884,7 @@ async function handleRestoreAllKept() {
   align-items: center;
   gap: 0.25rem 0.45rem;
 }
-.cv-release-row--bordered,
-.cv-kept-row--bordered {
+.cv-release-row--bordered {
   border-block-start: 1px solid var(--mp-border, rgba(var(--v-theme-on-surface), 0.1));
 }
 .cv-search-empty {
@@ -842,11 +894,6 @@ async function handleRestoreAllKept() {
   justify-content: center;
   gap: 0.5rem;
   padding-block: 1rem;
-}
-.cv-kept-list {
-  max-block-size: 16rem;
-  overflow-y: auto;
-  overscroll-behavior: contain;
 }
 .cv-stale-notice {
   display: flex;
@@ -867,8 +914,7 @@ async function handleRestoreAllKept() {
   }
 }
 @container (width <= 480px) {
-  .cv-release-row,
-  .cv-kept-row {
+  .cv-release-row {
     grid-template-columns: minmax(0, 1fr);
     align-items: start;
     gap: 0.35rem;

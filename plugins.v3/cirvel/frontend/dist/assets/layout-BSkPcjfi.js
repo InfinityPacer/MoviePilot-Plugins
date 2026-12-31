@@ -273,12 +273,30 @@ function createCirvelApi(getApi, getPluginId) {
       let raw;
       if (method === "get") {
         const clean = {};
+        let hasArrayParam = false;
         if (bodyOrParams && typeof bodyOrParams === "object") {
           for (const [k, v] of Object.entries(bodyOrParams)) {
-            if (v !== void 0 && (v !== "" || preserveEmptyKeys?.includes(k))) clean[k] = String(v);
+            if (Array.isArray(v)) {
+              const items = v.map((item) => String(item).trim()).filter(Boolean);
+              if (items.length > 0) {
+                clean[k] = items;
+                hasArrayParam = true;
+              } else if (preserveEmptyKeys?.includes(k)) {
+                clean[k] = "";
+              }
+            } else if (v !== void 0 && (v !== "" || preserveEmptyKeys?.includes(k))) {
+              clean[k] = String(v);
+            }
           }
         }
-        raw = await api.get(path, Object.keys(clean).length ? { ...SILENT_OPTIONS, params: clean } : SILENT_OPTIONS);
+        raw = await api.get(
+          path,
+          Object.keys(clean).length ? {
+            ...SILENT_OPTIONS,
+            params: clean,
+            ...hasArrayParam ? { paramsSerializer: { indexes: null } } : {}
+          } : SILENT_OPTIONS
+        );
       } else {
         raw = await api[method](path, bodyOrParams, SILENT_OPTIONS);
       }
@@ -307,8 +325,13 @@ function createCirvelApi(getApi, getPluginId) {
       body
     ),
     getReleasePreview: (params) => request("get", `${base()}/release/preview`, "读取释放清单失败，请稍后重试", params, [
-      "protected_tags"
+      "protected_tags",
+      "skip_collections"
     ]),
+    searchReleaseLocal: (params) => request("get", `${base()}/release/search`, "搜索本地媒体库失败，请稍后重试", {
+      q: params.q,
+      limit: params.limit ?? 20
+    }),
     confirmReleaseLocal: (body) => request("post", `${base()}/release/confirm`, "确认释放本地失败，请稍后重试", body),
     keepReleaseLocal: (body) => request("post", `${base()}/release/keep`, "设为保留本地失败，请稍后重试", body),
     restoreKeptReleaseLocal: (unitKeys) => request(

@@ -8,10 +8,13 @@ import {
   executeReleaseConfirmFlow,
   filterReleaseRows,
   isBuildingPreview,
+  isWorkLevelTvKeptItem,
   needsReleaseConfirmation,
   removeGroupsFromPreview,
 } from '@/data/releaseLocalState'
 import type { ReleasePreviewBuildingResponse, ReleasePreviewReadyResponse } from '@/types/cirvel'
+
+import { buildMockReleasePreview } from './fixtures/mockScenarios'
 
 describe('releaseLocalState', () => {
   it('determines when confirmation is required across enable, days, and include_unseeded transitions', () => {
@@ -568,5 +571,99 @@ describe('releaseLocalState', () => {
     expect(afterKeepSeeding.seedingGroups).toHaveLength(0)
     expect(afterKeepSeeding.totalGroups).toBe(2)
     expect(afterKeepSeeding.totalEstimatedFreedBytes).toBe(40_000)
+  })
+
+  it('tracks skipFavorites/skipCollections staleness, forwards them on confirm (C-3), and strips work-level TV groups', async () => {
+    const snap = applyReadyPreview(createEmptyPreviewSnapshot(), buildMockReleasePreview(7, false), false, {
+      skipFavorites: false,
+      skipCollectionsSig: '[]',
+    })
+    expect([snap.skipFavorites, snap.skipCollectionsSig]).toEqual([false, '[]'])
+    const stripped = removeGroupsFromPreview(snap, ['tv:tmdb:890103'])
+    expect(stripped.groups.some(g => g.group_id === 'tv:tmdb:890103:s1')).toBe(false)
+    const mk = (unit_keys: string[]) => ({ title: '剧', media_type: 'tv' as const, item_count: 1, unit_keys })
+    expect(isWorkLevelTvKeptItem(mk(['tv:themoviedb:1396']))).toBe(true)
+    expect(isWorkLevelTvKeptItem(mk(['plex:show:srv1:900']))).toBe(true)
+    expect(isWorkLevelTvKeptItem(mk(['tv:themoviedb:1396:S01:E01']))).toBe(false)
+
+    const base = {
+      minSeedingDays: 7,
+      previewMinDays: 7,
+      includeUnseeded: false,
+      previewIncludeUnseeded: false,
+      keepLocalUnitKeys: [] as string[],
+      needsSave: false,
+    }
+    const okData = { enabled: true, confirmed: true, min_seeding_days: 7, kept_local_count: 0 }
+    const confirmRelease = vi.fn(async () => ({ ok: true as const, message: '已确认', data: okData }))
+    const deps = { saveBeforeConfirm: vi.fn(async () => ({ ok: true })), confirmRelease }
+    const run = (ov: Record<string, unknown>) => executeReleaseConfirmFlow({ ...base, ...ov }, deps)
+    const c1 = await run({ skipFavorites: true, previewSkipFavorites: false, needsSave: true })
+    const c2 = await run({ skipCollectionsSig: '["4k 珍藏"]', previewSkipCollectionsSig: '[]', needsSave: true })
+    expect([c1.conflict, c2.conflict, confirmRelease.mock.calls.length]).toEqual([true, true, 0])
+
+    const sig = '["4k 珍藏","经典必留"]'
+    const cols = ['4K 珍藏', '经典必留']
+    const res = await run({
+      skipFavorites: true,
+      previewSkipFavorites: true,
+      skipCollections: cols,
+      skipCollectionsSig: sig,
+      previewSkipCollectionsSig: sig,
+    })
+    expect(res.ok).toBe(true)
+    expect(confirmRelease).toHaveBeenCalledWith({
+      min_seeding_days: 7,
+      include_unseeded: false,
+      skip_favorites: true,
+      skip_collections: cols,
+    })
+
+    // 放宽跳过收藏/移除已确认合集须重新确认且保存时重置确认；收窄或仅大小写差异保持已确认
+    const cfBase = {
+      enabled: true,
+      confirmed: true,
+      confirmedMinDays: 7,
+      draftMinDays: 7,
+      confirmedIncludeUnseeded: false,
+      draftIncludeUnseeded: false,
+    }
+    expect(needsReleaseConfirmation({ ...cfBase, confirmedSkipFavorites: true, draftSkipFavorites: false })).toBe(true)
+    expect(needsReleaseConfirmation({ ...cfBase, confirmedSkipFavorites: false, draftSkipFavorites: true })).toBe(false)
+    expect(
+      needsReleaseConfirmation({ ...cfBase, confirmedSkipCollections: ['4K 珍藏'], draftSkipCollections: [] }),
+    ).toBe(true)
+    expect(
+      needsReleaseConfirmation({
+        ...cfBase,
+        confirmedSkipCollections: ['4K 珍藏'],
+        draftSkipCollections: [' 4k 珍藏 ', '经典必留'],
+      }),
+    ).toBe(false)
+
+    const svBase = {
+      enabled: true,
+      confirmed: true,
+      confirmedMinDays: 7,
+      nextMinDays: 7,
+      confirmedIncludeUnseeded: false,
+      nextIncludeUnseeded: false,
+    }
+    expect(canKeepConfirmedOnSave({ ...svBase, confirmedSkipFavorites: true, nextSkipFavorites: false })).toBe(false)
+    expect(canKeepConfirmedOnSave({ ...svBase, confirmedSkipFavorites: false, nextSkipFavorites: true })).toBe(true)
+    expect(
+      canKeepConfirmedOnSave({
+        ...svBase,
+        confirmedSkipCollections: ['4K 珍藏', '经典必留'],
+        nextSkipCollections: ['4K 珍藏'],
+      }),
+    ).toBe(false)
+    expect(
+      canKeepConfirmedOnSave({
+        ...svBase,
+        confirmedSkipCollections: ['4K 珍藏'],
+        nextSkipCollections: ['4k 珍藏', '经典必留'],
+      }),
+    ).toBe(true)
   })
 })

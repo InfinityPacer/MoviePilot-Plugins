@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 
 import type { CirvelApiClient } from '@/data/cirvelApi'
 import { cloudMappingsSignature } from '@/data/configModel'
@@ -11,6 +11,7 @@ import type {
   CloudMappingPreviewItem,
   CloudPathMappingInput,
   HostToast,
+  PlexDirectoryCandidate,
 } from '@/types/cirvel'
 
 interface EditableRow {
@@ -18,22 +19,47 @@ interface EditableRow {
   plexPrefix: string
   serverId: string | null
   plexSubdirs: string[]
+  plexMenuOpen: boolean
   loadingPlex: boolean
+  plexError: string | null
+  plexReqSeq: number
   storage: string
   cloudPrefix: string
   cloudSubdirs: string[]
+  cloudMenuOpen: boolean
   expandCloudLeafDirs: boolean
   loadingCloud: boolean
+  cloudError: string | null
+  cloudReqSeq: number
 }
 
-interface DirectorySelectOption {
-  title: string
-  value: string
-  label: string
-  selectionLabel: string
-  fullPath: string
+interface PlexCommonAncestor {
+  serverKey: string
+  serverId: string | null
+  serverName: string
+  path: string
+  libraryCount: number
+  libraryTitles: string[]
+  isStrm: boolean
+  allStrm: boolean
+}
+
+interface PlexDirectChild {
+  path: string
+  name: string
   badge?: string
-  isChild?: boolean
+  isStrm: boolean
+}
+
+interface GroupedPlexRoot {
+  key: string
+  serverKey: string
+  serverId: string | null
+  serverName: string
+  path: string
+  titles: string[]
+  badge: string
+  isStrm: boolean
 }
 
 const AUX_LEAF_DIR_RE =
@@ -70,46 +96,76 @@ const previewing = ref(false)
 const previews = ref<CloudMappingPreviewData[] | null>(null)
 const checkedSig = ref(props.baselineSig)
 
-function stripSlash(p: string): string {
-  let end = p.length
-  while (end > 0 && p[end - 1] === '/') end -= 1
-  return p.slice(0, end)
+// 会话内目录列举缓存，避免重复点开同一目录反复请求网盘或 Plex。
+const plexSubdirsCache = new Map<string, string[]>()
+const cloudDirsCache = new Map<string, string[]>()
+const menuListEls = new Map<string, HTMLElement>()
+
+function setMenuListEl(rowId: string, side: 'plex' | 'cloud', target: unknown) {
+  const key = `${rowId}:${side}`
+  const el =
+    target instanceof HTMLElement
+      ? target
+      : target &&
+          typeof target === 'object' &&
+          '$el' in target &&
+          (target as { $el?: unknown }).$el instanceof HTMLElement
+        ? (target as { $el: HTMLElement }).$el
+        : null
+  if (el) menuListEls.set(key, el)
+  else menuListEls.delete(key)
+}
+
+function resetMenuScroll(rowId: string, side: 'plex' | 'cloud') {
+  void nextTick(() => {
+    const el = menuListEls.get(`${rowId}:${side}`)
+    if (el) el.scrollTop = 0
+  })
+}
+
+function normalizePosixPath(raw: string): string {
+  const cleaned = raw.trim().replaceAll('\\', '/')
+  if (!cleaned) return ''
+  const segs = cleaned.split('/').filter(Boolean)
+  return segs.length === 0 ? '/' : `/${segs.join('/')}`
 }
 
 function splitSegments(p: string): string[] {
-  const clean = stripSlash(p)
-  if (!clean || clean === '/') return []
-  return clean.split('/').filter(Boolean)
+  const norm = normalizePosixPath(p)
+  if (!norm || norm === '/') return []
+  return norm.split('/').filter(Boolean)
 }
 
 function pathBasename(p: string): string {
   const segs = splitSegments(p)
-  return segs.length > 0 ? segs[segs.length - 1] : '/（根目录）'
-}
-
-function formatCompactPath(p: string): string {
-  const segs = splitSegments(p)
-  if (segs.length === 0) return '/（根目录）'
-  if (segs.length <= 4) return `/${segs.join('/')}`
-  return `/${segs[0]}/…/${segs[segs.length - 2]}/${segs[segs.length - 1]}`
+  return segs.length > 0 ? segs[segs.length - 1] : '/'
 }
 
 function parentPath(p: string): string | null {
-  const t = stripSlash(p)
-  if (!t || t === '/') return null
-  const idx = t.lastIndexOf('/')
-  return idx <= 0 ? '/' : t.slice(0, idx)
+  const norm = normalizePosixPath(p)
+  if (!norm || norm === '/') return null
+  const idx = norm.lastIndexOf('/')
+  return idx <= 0 ? '/' : norm.slice(0, idx)
 }
 
-function ancestorChain(p: string): string[] {
-  const out: string[] = []
-  let cur = parentPath(p)
-  while (cur) {
-    out.push(cur)
-    if (cur === '/') break
-    cur = parentPath(cur)
-  }
-  return out
+function isSameOrUnder(path: string, ancestor: string): boolean {
+  const p = normalizePosixPath(path)
+  const a = normalizePosixPath(ancestor)
+  if (!p || !a) return false
+  if (a === '/') return p.startsWith('/')
+  return p === a || p.startsWith(`${a}/`)
+}
+
+function isStrmRoot(r: PlexDirectoryCandidate): boolean {
+  return r.path.toLowerCase().includes('strm') || (r.library_title || '').toLowerCase().includes('strm')
+}
+
+function serverKeyOf(r: Pick<PlexDirectoryCandidate, 'server_id' | 'server_name'>): string {
+  return r.server_id || r.server_name || ''
+}
+
+function libraryIdentity(r: PlexDirectoryCandidate): string {
+  return `${serverKeyOf(r)}::${r.library_id || r.library_title || normalizePosixPath(r.path)}`
 }
 
 function hasReleaseYearToken(name: string): boolean {
@@ -130,7 +186,7 @@ function hasReleaseYearToken(name: string): boolean {
   return false
 }
 
-/** 识别网盘分类目录下成批的单片/单剧/季文件夹，默认折叠以免几百部影片目录刷屏。 */
+/** 识别网盘分类目录下成批的单片/单剧/季文件夹，默认收起以免几百部影片目录刷屏。 */
 function isMassMediaLeafList(subdirs: string[]): boolean {
   if (subdirs.length > 24) return true
   if (subdirs.length < 6) return false
@@ -150,15 +206,33 @@ const toInputs = (list: EditableRow[]): CloudPathMappingInput[] =>
     server_id: r.serverId,
   }))
 
-function matchRoot(plexPrefix: string, serverId: string | null) {
-  const norm = stripSlash(plexPrefix) || '/'
+function matchRoot(plexPrefix: string, serverId: string | null): PlexDirectoryCandidate | undefined {
+  const norm = normalizePosixPath(plexPrefix)
+  if (!norm) return undefined
   return candidates.value.plex_roots
     .filter(r => {
       if (serverId && r.server_id && r.server_id !== serverId) return false
-      const rn = stripSlash(r.path) || '/'
-      return norm === rn || norm.startsWith(`${rn}/`)
+      const rn = normalizePosixPath(r.path)
+      return Boolean(rn) && isSameOrUnder(norm, rn)
     })
-    .sort((a, b) => b.path.length - a.path.length)[0]
+    .sort((a, b) => normalizePosixPath(b.path).length - normalizePosixPath(a.path).length)[0]
+}
+
+function resolveServerIdForPath(plexPrefix: string, currentServerId: string | null): string | null {
+  const norm = normalizePosixPath(plexPrefix)
+  if (!norm) return currentServerId
+  const overlapping = candidates.value.plex_roots.filter(r => {
+    const rn = normalizePosixPath(r.path)
+    return Boolean(rn) && (isSameOrUnder(norm, rn) || isSameOrUnder(rn, norm))
+  })
+  if (currentServerId && overlapping.some(r => r.server_id === currentServerId)) return currentServerId
+  const serverIds = new Set(overlapping.map(r => r.server_id).filter((id): id is string => Boolean(id)))
+  if (serverIds.size === 1) return [...serverIds][0]
+  if (serverIds.size > 1) return null
+  const allServerIds = new Set(
+    candidates.value.plex_roots.map(r => r.server_id).filter((id): id is string => Boolean(id)),
+  )
+  return allServerIds.size === 1 ? [...allServerIds][0] : currentServerId
 }
 
 function makeRow(item: CloudPathMappingInput): EditableRow {
@@ -167,68 +241,142 @@ function makeRow(item: CloudPathMappingInput): EditableRow {
   return {
     rowId: `row-${rowSeq}`,
     plexPrefix: item.plex_prefix,
-    serverId: item.server_id ?? root?.server_id ?? null,
+    serverId: item.server_id ?? root?.server_id ?? resolveServerIdForPath(item.plex_prefix, null),
     plexSubdirs: [],
+    plexMenuOpen: false,
     loadingPlex: false,
+    plexError: null,
+    plexReqSeq: 0,
     storage: item.storage,
     cloudPrefix: item.cloud_prefix,
     cloudSubdirs: [],
+    cloudMenuOpen: false,
     expandCloudLeafDirs: false,
     loadingCloud: false,
+    cloudError: null,
+    cloudReqSeq: 0,
   }
 }
 
-async function loadPlexSubdirs(row: EditableRow) {
-  const root = matchRoot(row.plexPrefix, row.serverId)
-  if (!row.plexPrefix || !root) {
+function closeAllMenus(except?: { rowId: string; side: 'plex' | 'cloud' }) {
+  for (const r of rows.value) {
+    if (!except || except.rowId !== r.rowId || except.side !== 'plex') r.plexMenuOpen = false
+    if (!except || except.rowId !== r.rowId || except.side !== 'cloud') r.cloudMenuOpen = false
+  }
+}
+
+/** 仅在用户主动浏览某个已命中的媒体库内部目录时按需请求下级目录。 */
+async function loadPlexSubdirs(row: EditableRow, force = false) {
+  const norm = normalizePosixPath(row.plexPrefix)
+  const root = matchRoot(norm, row.serverId)
+  if (!norm || !root) {
+    row.plexReqSeq += 1
     row.plexSubdirs = []
+    row.plexError = null
+    row.loadingPlex = false
     return
   }
+  const cacheKey = `${serverKeyOf(root)}::${root.library_id}::${norm}`
+  if (!force && plexSubdirsCache.has(cacheKey)) {
+    row.plexReqSeq += 1
+    row.plexSubdirs = plexSubdirsCache.get(cacheKey) ?? []
+    row.plexError = null
+    row.loadingPlex = false
+    return
+  }
+  row.plexReqSeq += 1
+  const seq = row.plexReqSeq
   row.loadingPlex = true
+  row.plexError = null
   try {
     const res = await props.api.getCloudMappingCandidates({
       plex_server: root.server_name || undefined,
       plex_section_id: root.library_id,
-      plex_parent: row.plexPrefix,
+      plex_parent: norm,
     })
-    if (res.ok && res.data) row.plexSubdirs = res.data.plex_subdirs
+    if (seq !== row.plexReqSeq) return
+    if (res.ok && res.data) {
+      if (res.data.plex_error) {
+        row.plexError = res.data.plex_error
+        row.plexSubdirs = []
+      } else {
+        row.plexSubdirs = res.data.plex_subdirs
+        plexSubdirsCache.set(cacheKey, res.data.plex_subdirs)
+      }
+    } else if (!res.ok) {
+      row.plexError = res.message
+      row.plexSubdirs = []
+    }
   } finally {
-    row.loadingPlex = false
+    if (seq === row.plexReqSeq) row.loadingPlex = false
   }
 }
 
-async function loadCloudDirs(row: EditableRow, parent?: string) {
+/** 仅在用户主动打开网盘目录浮层或在浮层内切换层级时按需列举该目录。 */
+async function loadCloudDirs(row: EditableRow, parent?: string, force = false) {
   if (!row.storage) {
+    row.cloudReqSeq += 1
     row.cloudSubdirs = []
+    row.cloudError = null
+    row.loadingCloud = false
     return
   }
+  const target = normalizePosixPath(parent ?? row.cloudPrefix) || '/'
+  const cacheKey = `${row.storage}::${target}`
+  if (!force && cloudDirsCache.has(cacheKey)) {
+    row.cloudReqSeq += 1
+    row.cloudSubdirs = cloudDirsCache.get(cacheKey) ?? []
+    row.cloudError = null
+    row.loadingCloud = false
+    return
+  }
+  row.cloudReqSeq += 1
+  const seq = row.cloudReqSeq
   row.loadingCloud = true
+  row.cloudError = null
   try {
     const res = await props.api.getCloudMappingCandidates({
       storage: row.storage,
-      cloud_parent: parent || row.cloudPrefix || '/',
+      cloud_parent: target,
     })
+    if (seq !== row.cloudReqSeq) return
     if (res.ok && res.data) {
-      row.cloudSubdirs = res.data.cloud_dirs.map(d => d.path)
-      loadError.value = res.data.cloud_error ?? null
+      if (res.data.cloud_error) {
+        row.cloudError = res.data.cloud_error
+        row.cloudSubdirs = []
+      } else {
+        const dirs = res.data.cloud_dirs.map(d => normalizePosixPath(d.path)).filter(Boolean)
+        row.cloudSubdirs = dirs
+        cloudDirsCache.set(cacheKey, dirs)
+      }
     } else if (!res.ok) {
-      loadError.value = res.message
+      row.cloudError = res.message
+      row.cloudSubdirs = []
     }
   } finally {
-    row.loadingCloud = false
+    if (seq === row.cloudReqSeq) row.loadingCloud = false
   }
 }
 
+/** 首次打开设置仅拉取无参顶层候选（plex_roots 与 storages），严禁自动并发列举各行网盘目录。 */
 async function loadCandidates(force = false) {
   if (loadingCandidates.value || (candidatesLoaded.value && !force)) return
   loadingCandidates.value = true
   loadError.value = null
+  if (force) {
+    plexSubdirsCache.clear()
+    cloudDirsCache.clear()
+  }
   try {
     const res = await props.api.getCloudMappingCandidates()
     if (res.ok && res.data) {
       candidates.value = res.data
       candidatesLoaded.value = true
-      await Promise.all(rows.value.map(r => Promise.all([loadPlexSubdirs(r), loadCloudDirs(r, r.cloudPrefix || '/')])))
+      for (const r of rows.value) {
+        if (!r.serverId && r.plexPrefix) {
+          r.serverId = resolveServerIdForPath(r.plexPrefix, null)
+        }
+      }
     } else if (!res.ok) {
       loadError.value = res.message
     }
@@ -245,10 +393,6 @@ watch(
     rows.value = next.map(makeRow)
     previews.value = null
     checkedSig.value = nextSig === props.baselineSig ? props.baselineSig : ''
-    for (const r of rows.value) {
-      if (r.plexPrefix) void loadPlexSubdirs(r)
-      if (r.storage) void loadCloudDirs(r, r.cloudPrefix || '/')
-    }
   },
   { deep: true, immediate: true },
 )
@@ -261,7 +405,13 @@ watch(
 )
 watch(
   () => props.visible,
-  vis => (vis ? void loadCandidates() : (previews.value = null)),
+  vis => {
+    if (vis) void loadCandidates()
+    else {
+      previews.value = null
+      closeAllMenus()
+    }
+  },
   { immediate: true },
 )
 
@@ -271,7 +421,7 @@ const directoryError = computed(
   () => loadError.value || candidates.value.plex_error || candidates.value.cloud_error || null,
 )
 const hasConfigured = computed(() =>
-  rows.value.some(r => r.plexPrefix.trim() && r.storage.trim() && r.cloudPrefix.trim()),
+  rows.value.some(r => normalizePosixPath(r.plexPrefix) && r.storage.trim() && normalizePosixPath(r.cloudPrefix)),
 )
 const hasIncomplete = computed(() =>
   rows.value.some(r => {
@@ -300,199 +450,430 @@ watch(
   { immediate: true },
 )
 
-const multiPlex = computed(() => new Set(candidates.value.plex_roots.map(r => r.server_id || r.server_name)).size > 1)
-const encodePlex = (key: string, path: string) => (key ? `${key}::${path}` : path)
-const rowRoot = (row: EditableRow) => matchRoot(row.plexPrefix, row.serverId)
-const plexValue = (row: EditableRow) =>
-  row.plexPrefix ? encodePlex(row.serverId || rowRoot(row)?.server_name || '', row.plexPrefix) : ''
-const canStepUpPlex = (row: EditableRow) => {
-  const root = rowRoot(row)
-  return Boolean(root) && stripSlash(row.plexPrefix) !== stripSlash(root!.path)
-}
+const multiPlex = computed(() => new Set(candidates.value.plex_roots.map(serverKeyOf)).size > 1)
 
-function plexOptions(row: EditableRow): DirectorySelectOption[] {
-  const seen = new Set<string>()
-  const out: DirectorySelectOption[] = []
-  const curVal = plexValue(row)
-  const root = rowRoot(row)
-  const serverName = root?.server_name || ''
-  const rk = row.serverId || serverName
-  const pushOpt = (opt: DirectorySelectOption, front = false) => {
-    if (!opt.value || seen.has(opt.value)) return
-    seen.add(opt.value)
-    if (front) out.unshift(opt)
-    else out.push(opt)
+/** 从同台 Plex 服务器的媒体库目录提取被 2 个及以上库共享的非根公共上级目录（去除未分叉的冗余外层）。 */
+const plexCommonAncestors = computed<PlexCommonAncestor[]>(() => {
+  const byServer = new Map<string, PlexDirectoryCandidate[]>()
+  for (const r of candidates.value.plex_roots) {
+    const norm = normalizePosixPath(r.path)
+    if (!norm || norm === '/') continue
+    const key = serverKeyOf(r)
+    const list = byServer.get(key)
+    if (list) list.push(r)
+    else byServer.set(key, [r])
   }
 
-  const groupedRoots = new Map<string, { server_name: string; path: string; titles: string[]; isStrmNamed: boolean }>()
-  for (const r of candidates.value.plex_roots) {
-    const val = encodePlex(r.server_id || r.server_name, r.path)
-    const existing = groupedRoots.get(val)
-    if (existing) {
-      if (r.library_title && !existing.titles.includes(r.library_title)) existing.titles.push(r.library_title)
-    } else {
-      groupedRoots.set(val, {
-        server_name: r.server_name,
-        path: r.path,
-        titles: r.library_title ? [r.library_title] : [],
-        isStrmNamed: r.path.toLowerCase().includes('strm') || (r.library_title || '').toLowerCase().includes('strm'),
+  const out: PlexCommonAncestor[] = []
+  for (const [serverKey, serverRoots] of byServer.entries()) {
+    const stats = new Map<
+      string,
+      {
+        libIds: Set<string>
+        titles: string[]
+        strmCount: number
+        totalRoots: number
+        hasStrictDescendant: boolean
+        serverId: string | null
+        serverName: string
+      }
+    >()
+    for (const r of serverRoots) {
+      const segs = splitSegments(r.path)
+      const lid = libraryIdentity(r)
+      const strm = isStrmRoot(r)
+      for (let i = 1; i <= segs.length; i += 1) {
+        const prefix = `/${segs.slice(0, i).join('/')}`
+        let entry = stats.get(prefix)
+        if (!entry) {
+          entry = {
+            libIds: new Set(),
+            titles: [],
+            strmCount: 0,
+            totalRoots: 0,
+            hasStrictDescendant: false,
+            serverId: r.server_id,
+            serverName: r.server_name,
+          }
+          stats.set(prefix, entry)
+        }
+        entry.libIds.add(lid)
+        if (r.library_title && !entry.titles.includes(r.library_title)) entry.titles.push(r.library_title)
+        entry.totalRoots += 1
+        if (strm) entry.strmCount += 1
+        if (i < segs.length) entry.hasStrictDescendant = true
+      }
+    }
+
+    // 仅归入至少作为某个库严格父目录的公共上级，过滤无下级分支的同路径共享叶子目录。
+    const candidatesList = [...stats.entries()].filter(([, info]) => info.libIds.size >= 2 && info.hasStrictDescendant)
+    for (const [prefix, info] of candidatesList) {
+      // 若存在更深子目录覆盖完全相同数量的库，则当前外层未分叉，收紧到最贴近的公共目录。
+      const hasTighterSameCoverage = candidatesList.some(
+        ([otherPath, otherInfo]) =>
+          otherPath.length > prefix.length &&
+          otherPath.startsWith(`${prefix}/`) &&
+          otherInfo.libIds.size === info.libIds.size,
+      )
+      if (hasTighterSameCoverage) continue
+      out.push({
+        serverKey,
+        serverId: info.serverId,
+        serverName: info.serverName,
+        path: prefix,
+        libraryCount: info.libIds.size,
+        libraryTitles: info.titles,
+        isStrm: info.strmCount > 0 || prefix.toLowerCase().includes('strm'),
+        allStrm: info.strmCount === info.totalRoots && info.totalRoots > 0,
       })
     }
   }
-  const sortedRoots = [...groupedRoots.entries()].sort((a, b) => Number(b[1].isStrmNamed) - Number(a[1].isStrmNamed))
 
-  for (const [val, info] of sortedRoots) {
-    const srvPrefix = multiPlex.value ? `${info.server_name} · ` : ''
-    const compact = formatCompactPath(info.path)
-    const libLabel = info.titles.join(' / ')
-    const primaryTitle =
-      info.titles.find(t => t.toLowerCase().includes('strm')) ||
-      [...info.titles].sort((a, b) => a.length - b.length)[0] ||
-      ''
-    const compactBadge =
-      info.titles.length > 1 ? `${primaryTitle} +${info.titles.length - 1}` : primaryTitle || '媒体库'
-    pushOpt({
-      value: val,
-      title: libLabel ? `${srvPrefix}${info.path}（${libLabel}）` : `${srvPrefix}${info.path}`,
-      label: `${srvPrefix}${compact}`,
-      selectionLabel: `${srvPrefix}${compact}`,
-      fullPath: info.path,
-      badge: compactBadge,
-    })
-  }
+  return out.sort((a, b) => {
+    if (a.allStrm !== b.allStrm) return Number(b.allStrm) - Number(a.allStrm)
+    if (a.isStrm !== b.isStrm) return Number(b.isStrm) - Number(a.isStrm)
+    if (a.libraryCount !== b.libraryCount) return b.libraryCount - a.libraryCount
+    const depthDiff = splitSegments(a.path).length - splitSegments(b.path).length
+    if (depthDiff !== 0) return depthDiff
+    return a.path.localeCompare(b.path)
+  })
+})
 
-  if (row.plexPrefix) {
-    const srvPrefix = multiPlex.value && serverName ? `${serverName} · ` : ''
-    const compact = formatCompactPath(row.plexPrefix)
-    pushOpt(
-      {
-        value: curVal,
-        title: `${srvPrefix}${row.plexPrefix}`,
-        label: `${srvPrefix}${compact}`,
-        selectionLabel: `${srvPrefix}${compact}`,
-        fullPath: row.plexPrefix,
-        badge: '当前已选',
-      },
-      true,
-    )
-    if (root) {
-      for (const anc of ancestorChain(row.plexPrefix)) {
-        const rootNorm = stripSlash(root.path) || '/'
-        const ancNorm = stripSlash(anc) || '/'
-        if (ancNorm === rootNorm || !ancNorm.startsWith(`${rootNorm}/`)) break
-        const ancCompact = formatCompactPath(anc)
-        pushOpt({
-          value: encodePlex(rk, anc),
-          title: `${srvPrefix}${anc}`,
-          label: `${srvPrefix}${ancCompact}`,
-          selectionLabel: `${srvPrefix}${ancCompact}`,
-          fullPath: anc,
-          badge: '上级目录',
-        })
-      }
+const groupedPlexRoots = computed<GroupedPlexRoot[]>(() => {
+  const map = new Map<string, GroupedPlexRoot>()
+  for (const r of candidates.value.plex_roots) {
+    const norm = normalizePosixPath(r.path)
+    if (!norm) continue
+    const sKey = serverKeyOf(r)
+    const key = `${sKey}::${norm}`
+    const existing = map.get(key)
+    const strm = isStrmRoot(r)
+    if (existing) {
+      if (r.library_title && !existing.titles.includes(r.library_title)) existing.titles.push(r.library_title)
+      if (strm) existing.isStrm = true
+    } else {
+      map.set(key, {
+        key,
+        serverKey: sKey,
+        serverId: r.server_id,
+        serverName: r.server_name,
+        path: norm,
+        titles: r.library_title ? [r.library_title] : [],
+        badge: '',
+        isStrm: strm,
+      })
     }
   }
+  const out = [...map.values()].map(item => {
+    const primary =
+      item.titles.find(t => t.toLowerCase().includes('strm')) ||
+      [...item.titles].sort((a, b) => a.length - b.length)[0] ||
+      ''
+    const badge = item.titles.length > 1 ? `${primary} +${item.titles.length - 1}` : primary || '媒体库'
+    return { ...item, badge }
+  })
+  return out.sort((a, b) => Number(b.isStrm) - Number(a.isStrm) || a.path.localeCompare(b.path))
+})
 
-  const srvPrefix = multiPlex.value && serverName ? `${serverName} · ` : ''
-  for (const sub of row.plexSubdirs) {
-    pushOpt({
-      value: encodePlex(rk, sub),
-      title: `${srvPrefix}${sub}`,
-      label: `${srvPrefix}${pathBasename(sub)}`,
-      selectionLabel: `${srvPrefix}${formatCompactPath(sub)}`,
-      fullPath: sub,
-      badge: '下级目录',
-      isChild: true,
-    })
+function coveredLibrariesForRow(row: EditableRow): PlexDirectoryCandidate[] {
+  const norm = normalizePosixPath(row.plexPrefix)
+  if (!norm) return []
+  const seen = new Set<string>()
+  const out: PlexDirectoryCandidate[] = []
+  for (const r of candidates.value.plex_roots) {
+    if (row.serverId && r.server_id && r.server_id !== row.serverId) continue
+    const rn = normalizePosixPath(r.path)
+    if (!rn || !isSameOrUnder(rn, norm)) continue
+    const id = libraryIdentity(r)
+    if (seen.has(id)) continue
+    seen.add(id)
+    out.push(r)
   }
   return out
+}
+
+function plexCoverageCount(row: EditableRow): number {
+  return coveredLibrariesForRow(row).length
+}
+
+function plexCoverageTooltip(row: EditableRow): string {
+  const libs = coveredLibrariesForRow(row)
+  const names = libs.map(l => l.library_title).filter(Boolean)
+  if (names.length === 0) return `已覆盖 ${libs.length} 个媒体库`
+  const preview = names.slice(0, 8).join('、')
+  return names.length > 8 ? `覆盖：${preview} 等 ${libs.length} 个媒体库` : `覆盖：${preview}`
+}
+
+function canStepUpPlex(row: EditableRow): boolean {
+  return parentPath(row.plexPrefix) !== null
+}
+
+/** 当当前 Plex 目录位于 plex_roots 之上时，直接从前端已有的 plex_roots 推导直接下级目录（零后端采样）。 */
+function derivePlexChildrenFromRoots(row: EditableRow): PlexDirectChild[] {
+  const norm = normalizePosixPath(row.plexPrefix)
+  if (!norm) return []
+  const scoped = candidates.value.plex_roots.filter(r => !row.serverId || !r.server_id || r.server_id === row.serverId)
+  const source = scoped.length > 0 ? scoped : candidates.value.plex_roots
+  const children = new Map<string, { name: string; libIds: Set<string>; exactTitles: string[]; isStrm: boolean }>()
+
+  for (const r of source) {
+    const rn = normalizePosixPath(r.path)
+    if (!rn || rn === norm || !isSameOrUnder(rn, norm)) continue
+    const rest = norm === '/' ? rn.slice(1) : rn.slice(norm.length + 1)
+    const seg = rest.split('/')[0]
+    if (!seg) continue
+    const childPath = norm === '/' ? `/${seg}` : `${norm}/${seg}`
+    let entry = children.get(childPath)
+    if (!entry) {
+      entry = { name: seg, libIds: new Set(), exactTitles: [], isStrm: false }
+      children.set(childPath, entry)
+    }
+    entry.libIds.add(libraryIdentity(r))
+    if (rn === childPath && r.library_title && !entry.exactTitles.includes(r.library_title)) {
+      entry.exactTitles.push(r.library_title)
+    }
+    if (isStrmRoot(r)) entry.isStrm = true
+  }
+
+  return [...children.entries()]
+    .map(([path, info]) => {
+      let badge: string | undefined
+      if (info.libIds.size >= 2) badge = `${info.libIds.size} 个库`
+      else if (info.exactTitles.length > 0) badge = info.exactTitles[0]
+      else badge = '下级目录'
+      return { path, name: info.name, badge, isStrm: info.isStrm }
+    })
+    .sort((a, b) => Number(b.isStrm) - Number(a.isStrm) || a.name.localeCompare(b.name))
+}
+
+function plexDirectChildren(row: EditableRow): PlexDirectChild[] {
+  const map = new Map<string, PlexDirectChild>()
+  for (const child of derivePlexChildrenFromRoots(row)) {
+    map.set(child.path, child)
+  }
+  if (matchRoot(row.plexPrefix, row.serverId)) {
+    for (const sub of row.plexSubdirs) {
+      const norm = normalizePosixPath(sub)
+      if (!norm || map.has(norm)) continue
+      map.set(norm, { path: norm, name: pathBasename(norm), badge: '下级目录', isStrm: false })
+    }
+  }
+  return [...map.values()]
+}
+
+function plexFallbackRoots(row: EditableRow): GroupedPlexRoot[] {
+  const commonKeys = new Set(plexCommonAncestors.value.map(c => `${c.serverKey}::${c.path}`))
+  const childPaths = new Set(plexDirectChildren(row).map(c => c.path))
+  return groupedPlexRoots.value.filter(item => {
+    if (commonKeys.has(item.key)) return false
+    if (row.plexPrefix && childPaths.has(item.path) && (!row.serverId || item.serverId === row.serverId)) return false
+    return true
+  })
+}
+
+function isSamePlexSelection(row: EditableRow, path: string, serverId: string | null): boolean {
+  const norm = normalizePosixPath(row.plexPrefix)
+  if (!norm || norm !== normalizePosixPath(path)) return false
+  if (multiPlex.value && row.serverId && serverId && row.serverId !== serverId) return false
+  return true
+}
+
+function formatPlexLabel(serverName: string, path: string): string {
+  return multiPlex.value && serverName ? `${serverName} · ${path}` : path
 }
 
 function shouldCollapseCloudSubdirs(row: EditableRow): boolean {
-  return Boolean(
-    row.cloudPrefix && row.cloudPrefix !== '/' && !row.expandCloudLeafDirs && isMassMediaLeafList(row.cloudSubdirs),
-  )
+  const norm = normalizePosixPath(row.cloudPrefix)
+  return Boolean(norm && norm !== '/' && !row.expandCloudLeafDirs && isMassMediaLeafList(row.cloudSubdirs))
 }
 
-function cloudOptions(row: EditableRow): DirectorySelectOption[] {
-  const seen = new Set<string>()
-  const out: DirectorySelectOption[] = []
-  const pushPath = (p: string, kind: 'current' | 'ancestor' | 'root' | 'subdir') => {
-    if (!p || seen.has(p)) return
-    seen.add(p)
-    const isRoot = p === '/'
-    const badge =
-      kind === 'current'
-        ? '当前已选'
-        : kind === 'ancestor'
-          ? '上级目录'
-          : kind === 'subdir'
-            ? '下级目录'
-            : isRoot
-              ? '根目录'
-              : undefined
-    const compact = isRoot ? '/（根目录）' : formatCompactPath(p)
-    out.push({
-      value: p,
-      title: isRoot ? '/（根目录）' : p,
-      label: kind === 'subdir' ? pathBasename(p) : compact,
-      selectionLabel: compact,
-      fullPath: isRoot ? '/' : p,
-      badge,
-      isChild: kind === 'subdir',
-    })
-  }
-
-  if (row.cloudPrefix) pushPath(row.cloudPrefix, 'current')
-  for (const anc of ancestorChain(row.cloudPrefix)) {
-    pushPath(anc, anc === '/' ? 'root' : 'ancestor')
-  }
-  pushPath('/', 'root')
-  if (!shouldCollapseCloudSubdirs(row)) {
-    for (const sub of row.cloudSubdirs) pushPath(sub, 'subdir')
-  }
-  return out
+function cloudParentForRow(row: EditableRow): string | null {
+  return parentPath(row.cloudPrefix)
 }
 
-function selectPlex(row: EditableRow, encoded: string) {
-  const sep = encoded.indexOf('::')
-  const serverKey = sep < 0 ? '' : encoded.slice(0, sep)
-  row.plexPrefix = sep < 0 ? encoded : encoded.slice(sep + 2)
-  const matched = matchRoot(row.plexPrefix, serverKey || null) ?? matchRoot(row.plexPrefix, null)
-  if (matched) row.serverId = matched.server_id
-  void loadPlexSubdirs(row)
+function normalizedCloudDisplay(row: EditableRow): string {
+  return normalizePosixPath(row.cloudPrefix) || '/'
+}
+
+function updatePlexInput(row: EditableRow, value: string | null | undefined) {
+  row.plexPrefix = value ?? ''
+  row.serverId = resolveServerIdForPath(row.plexPrefix, row.serverId)
+  row.plexError = null
   emit('update:mappings', toInputs(rows.value))
+}
+
+function commitPlexInput(row: EditableRow) {
+  const normalized = normalizePosixPath(row.plexPrefix)
+  if (normalized !== row.plexPrefix) {
+    row.plexPrefix = normalized
+    row.serverId = resolveServerIdForPath(normalized, row.serverId)
+    emit('update:mappings', toInputs(rows.value))
+  }
+}
+
+function selectPlexPath(row: EditableRow, nextPath: string, nextServerId?: string | null) {
+  const normalized = normalizePosixPath(nextPath)
+  row.plexPrefix = normalized
+  row.serverId = nextServerId !== undefined ? nextServerId : resolveServerIdForPath(normalized, row.serverId)
+  row.plexError = null
+  emit('update:mappings', toInputs(rows.value))
+  if (row.plexMenuOpen) {
+    resetMenuScroll(row.rowId, 'plex')
+    if (matchRoot(normalized, row.serverId)) void loadPlexSubdirs(row)
+    else {
+      row.plexReqSeq += 1
+      row.plexSubdirs = []
+      row.loadingPlex = false
+    }
+  }
+}
+
+async function togglePlexMenu(row: EditableRow) {
+  if (row.plexMenuOpen) {
+    row.plexMenuOpen = false
+    return
+  }
+  closeAllMenus({ rowId: row.rowId, side: 'plex' })
+  row.plexMenuOpen = true
+  resetMenuScroll(row.rowId, 'plex')
+  if (!candidatesLoaded.value) await loadCandidates()
+  const norm = normalizePosixPath(row.plexPrefix)
+  if (norm && matchRoot(norm, row.serverId)) {
+    void loadPlexSubdirs(row)
+  } else {
+    row.plexSubdirs = []
+    row.plexError = null
+  }
+}
+
+function updateCloudInput(row: EditableRow, value: string | null | undefined) {
+  row.cloudPrefix = value ?? ''
+  row.expandCloudLeafDirs = false
+  row.cloudError = null
+  emit('update:mappings', toInputs(rows.value))
+}
+
+function commitCloudInput(row: EditableRow) {
+  const normalized = normalizePosixPath(row.cloudPrefix)
+  if (normalized !== row.cloudPrefix) {
+    row.cloudPrefix = normalized
+    emit('update:mappings', toInputs(rows.value))
+  }
 }
 
 function selectStorage(row: EditableRow, storageId: string) {
+  row.cloudReqSeq += 1
   row.storage = storageId || ''
   row.cloudPrefix = row.storage ? '/' : ''
   row.cloudSubdirs = []
+  row.cloudError = null
+  row.loadingCloud = false
   row.expandCloudLeafDirs = false
-  if (row.storage) void loadCloudDirs(row, '/')
+  row.cloudMenuOpen = false
   emit('update:mappings', toInputs(rows.value))
 }
 
-function selectCloud(row: EditableRow, nextPath: string) {
-  row.cloudPrefix = nextPath || '/'
+function selectCloudPath(row: EditableRow, nextPath: string) {
+  const normalized = normalizePosixPath(nextPath) || '/'
+  row.cloudPrefix = normalized
   row.expandCloudLeafDirs = false
-  void loadCloudDirs(row, row.cloudPrefix)
+  row.cloudError = null
   emit('update:mappings', toInputs(rows.value))
+  if (row.cloudMenuOpen && row.storage) {
+    resetMenuScroll(row.rowId, 'cloud')
+    void loadCloudDirs(row, normalized)
+  }
+}
+
+async function toggleCloudMenu(row: EditableRow) {
+  if (!row.storage) return
+  if (row.cloudMenuOpen) {
+    row.cloudMenuOpen = false
+    return
+  }
+  closeAllMenus({ rowId: row.rowId, side: 'cloud' })
+  row.cloudMenuOpen = true
+  row.expandCloudLeafDirs = false
+  resetMenuScroll(row.rowId, 'cloud')
+  void loadCloudDirs(row, normalizePosixPath(row.cloudPrefix) || '/')
+}
+
+/**
+ * 为「添加对应」挑选最合适的默认 Plex 前缀：
+ * 优先覆盖尚未被现有行管到的多库公共上级总目录（如 /Link 或各独立前缀组的公共总目录），
+ * 避免按子目录分库的用户被引导逐库重复添加。
+ */
+function pickDefaultPlexTarget(): { path: string; serverId: string | null } {
+  const coveredByExisting = (root: PlexDirectoryCandidate) =>
+    rows.value.some(row => {
+      const rp = normalizePosixPath(row.plexPrefix)
+      if (!rp) return false
+      if (row.serverId && root.server_id && row.serverId !== root.server_id) return false
+      return isSameOrUnder(root.path, rp)
+    })
+
+  const uncoveredAll = candidates.value.plex_roots.filter(r => normalizePosixPath(r.path) && !coveredByExisting(r))
+  if (uncoveredAll.length === 0) return { path: '', serverId: null }
+
+  // 若存在明确标记 STRM 的未覆盖库，优先只在 STRM 库范围内求公共上级，避免把同盘本地库卷入外层挂载点。
+  const uncoveredStrm = uncoveredAll.filter(isStrmRoot)
+  const pool = uncoveredStrm.length > 0 ? uncoveredStrm : uncoveredAll
+
+  // 按「服务器 + 首段根目录」划出彼此独立的非根前缀组，并对每组收紧到最贴近的公共上级总目录。
+  const groups = new Map<
+    string,
+    { serverId: string | null; segLists: string[][]; libIds: Set<string>; strmHits: number }
+  >()
+  for (const r of pool) {
+    const segs = splitSegments(r.path)
+    if (segs.length === 0) continue
+    const groupKey = `${serverKeyOf(r)}::/${segs[0]}`
+    let g = groups.get(groupKey)
+    if (!g) {
+      g = { serverId: r.server_id, segLists: [], libIds: new Set(), strmHits: 0 }
+      groups.set(groupKey, g)
+    }
+    g.segLists.push(segs)
+    g.libIds.add(libraryIdentity(r))
+    if (isStrmRoot(r)) g.strmHits += 1
+  }
+
+  const ranked = [...groups.values()]
+    .map(g => {
+      let commonLen = g.segLists[0].length
+      for (const segs of g.segLists.slice(1)) {
+        let i = 0
+        while (i < commonLen && i < segs.length && segs[i] === g.segLists[0][i]) i += 1
+        commonLen = i
+      }
+      const path = `/${g.segLists[0].slice(0, Math.max(1, commonLen)).join('/')}`
+      return {
+        path,
+        serverId: g.serverId,
+        libCount: g.libIds.size,
+        isStrm: g.strmHits > 0,
+      }
+    })
+    .sort((a, b) => {
+      if (a.isStrm !== b.isStrm) return Number(b.isStrm) - Number(a.isStrm)
+      if (a.libCount !== b.libCount) return b.libCount - a.libCount
+      return a.path.localeCompare(b.path)
+    })
+
+  return ranked[0] ? { path: ranked[0].path, serverId: ranked[0].serverId } : { path: '', serverId: null }
 }
 
 function addRow() {
-  const used = new Set(rows.value.map(r => r.plexPrefix))
-  const defRoot = candidates.value.plex_roots.find(r => !used.has(r.path) && r.path.toLowerCase().includes('strm'))
+  closeAllMenus()
+  const defPlex = pickDefaultPlexTarget()
   const defStorage = candidates.value.storages.length === 1 ? candidates.value.storages[0].id : ''
   const row = makeRow({
-    plex_prefix: defRoot?.path ?? '',
-    server_id: defRoot?.server_id ?? null,
+    plex_prefix: defPlex.path,
+    server_id: defPlex.serverId,
     storage: defStorage,
     cloud_prefix: defStorage ? '/' : '',
   })
   rows.value.push(row)
-  if (row.plexPrefix) void loadPlexSubdirs(row)
-  if (row.storage) void loadCloudDirs(row, '/')
   emit('update:mappings', toInputs(rows.value))
 }
 
@@ -501,9 +882,28 @@ function removeRow(id: string) {
   emit('update:mappings', toInputs(rows.value))
 }
 
+function normalizeAllRows() {
+  let changed = false
+  for (const r of rows.value) {
+    const np = normalizePosixPath(r.plexPrefix)
+    const nc = normalizePosixPath(r.cloudPrefix)
+    if (np !== r.plexPrefix) {
+      r.plexPrefix = np
+      r.serverId = resolveServerIdForPath(np, r.serverId)
+      changed = true
+    }
+    if (nc !== r.cloudPrefix) {
+      r.cloudPrefix = nc
+      changed = true
+    }
+  }
+  if (changed) emit('update:mappings', toInputs(rows.value))
+}
+
 async function runPreview() {
+  normalizeAllRows()
   if (hasIncomplete.value || !hasConfigured.value)
-    return void props.toast?.warning?.('请把每一条对应的 Plex 目录、网盘存储和网盘目录都选完整')
+    return void props.toast?.warning?.('请把每一条对应的 Plex 目录、网盘存储和网盘目录都填写完整')
   const complete = currentInputs.value.filter(i => i.plex_prefix && i.storage && i.cloud_prefix)
   if (!complete.length) {
     previews.value = []
@@ -545,7 +945,10 @@ defineExpose({ resetPreview })
       <div class="cv-setting-row cv-setting-row--stacked">
         <div>
           <div class="cv-item-title">网盘目录对应</div>
-          <div class="cv-desc mt-1">删除网盘文件与同步移除 STRM 共用这里的目录对应，改动后先试算再保存。</div>
+          <div class="cv-desc mt-1">
+            删除网盘文件与同步移除 STRM
+            共用这里的目录对应，支持直接输入或点选路径。多个媒体库共用同一上级目录时填一条总目录即可，改动后先试算再保存。
+          </div>
         </div>
 
         <VSkeletonLoader v-if="loadingCandidates && !candidatesLoaded" type="list-item" />
@@ -580,71 +983,223 @@ defineExpose({ resetPreview })
                 </VBtn>
               </div>
 
+              <!-- Plex STRM 目录：直接输入/粘贴 + 按需目录浮层 -->
               <div class="d-flex flex-column ga-1 cv-min-0">
-                <span class="cv-field-label">Plex STRM 目录</span>
-                <VSelect
-                  :model-value="plexValue(row) || null"
-                  :items="plexOptions(row)"
-                  :loading="row.loadingPlex"
-                  item-title="title"
-                  item-value="value"
-                  aria-label="Plex STRM 目录"
-                  color="primary"
-                  density="compact"
-                  hide-details
-                  no-data-text="未检测到 Plex 媒体库目录"
-                  persistent-placeholder
-                  placeholder="选择 Plex 的 STRM 目录"
-                  variant="outlined"
-                  @update:model-value="selectPlex(row, String($event || ''))"
-                >
-                  <template #selection="{ item }">
-                    <span class="cv-dir-selection text-truncate" :title="item.raw.fullPath || item.title">
-                      {{ item.raw.selectionLabel || item.title }}
-                    </span>
-                  </template>
-                  <template #item="{ props: itemProps, item }">
-                    <VListItem v-bind="itemProps" :title="undefined" :aria-label="item.raw.fullPath">
-                      <div class="cv-dir-option__head" :title="item.raw.fullPath">
-                        <span class="cv-dir-option__name">
-                          <span v-if="item.raw.isChild" class="cv-dir-option__arrow" aria-hidden="true">↳</span>
-                          {{ item.raw.label }}
+                <div class="cv-field-head">
+                  <span class="cv-field-label">Plex STRM 目录</span>
+                  <span
+                    v-if="plexCoverageCount(row) >= 1"
+                    class="cv-coverage-pill cv-num"
+                    :title="plexCoverageTooltip(row)"
+                  >
+                    已覆盖 {{ plexCoverageCount(row) }} 个媒体库
+                  </span>
+                </div>
+                <div class="cv-path-field">
+                  <VTextField
+                    :model-value="row.plexPrefix"
+                    :title="row.plexPrefix || undefined"
+                    aria-label="Plex STRM 目录"
+                    color="primary"
+                    density="compact"
+                    hide-details
+                    persistent-placeholder
+                    placeholder="输入或点选，如 /Link"
+                    variant="outlined"
+                    class="cv-path-input"
+                    @update:model-value="updatePlexInput(row, $event)"
+                    @blur="commitPlexInput(row)"
+                    @keydown.enter.prevent="commitPlexInput(row)"
+                  >
+                    <template #append-inner>
+                      <VBtn
+                        :aria-label="row.plexMenuOpen ? '收起 Plex 目录列表' : '浏览 Plex 目录'"
+                        :aria-expanded="String(row.plexMenuOpen)"
+                        :color="row.plexMenuOpen ? 'primary' : 'default'"
+                        :loading="row.loadingPlex"
+                        class="cv-picker-trigger"
+                        icon
+                        variant="text"
+                        @mousedown.stop
+                        @click.stop="togglePlexMenu(row)"
+                      >
+                        <VIcon icon="mdi-folder-outline" size="18" />
+                      </VBtn>
+                    </template>
+                  </VTextField>
+
+                  <VMenu
+                    v-model="row.plexMenuOpen"
+                    activator="parent"
+                    :open-on-click="false"
+                    :close-on-content-click="false"
+                    location="bottom start"
+                    :offset="4"
+                    :max-width="448"
+                  >
+                    <VSheet class="cv-dir-menu" elevation="8" rounded="lg">
+                      <div class="cv-dir-menu__head">
+                        <span class="cv-dir-menu__crumb cv-mono" :title="row.plexPrefix || 'Plex 目录'">
+                          {{ normalizePosixPath(row.plexPrefix) || '选择 Plex 目录' }}
                         </span>
-                        <span v-if="item.raw.badge" class="cv-dir-option__badge cv-no-shrink">{{
-                          item.raw.badge
-                        }}</span>
+                        <VBtn
+                          color="primary"
+                          size="x-small"
+                          variant="text"
+                          class="cv-dir-menu__done cv-no-shrink"
+                          @click="row.plexMenuOpen = false"
+                          >完成</VBtn
+                        >
                       </div>
-                    </VListItem>
-                  </template>
-                </VSelect>
-                <VBtn
-                  v-if="canStepUpPlex(row)"
-                  color="default"
-                  size="x-small"
-                  variant="tonal"
-                  prepend-icon="mdi-arrow-u-left-top"
-                  class="align-self-start mt-1"
-                  @click="
-                    parentPath(row.plexPrefix) &&
-                    selectPlex(
-                      row,
-                      encodePlex(row.serverId || rowRoot(row)?.server_name || '', parentPath(row.plexPrefix)!),
-                    )
-                  "
-                  >返回上一级 Plex 目录</VBtn
-                >
+
+                      <VProgressLinear v-if="row.loadingPlex" color="primary" indeterminate height="2" />
+
+                      <div v-if="row.plexError" class="cv-dir-menu__error" role="alert">
+                        <span class="cv-meta flex-grow-1">{{ ensureSentencePeriod(row.plexError) }}</span>
+                        <VBtn color="default" size="x-small" variant="outlined" @click="loadPlexSubdirs(row, true)"
+                          >重试</VBtn
+                        >
+                      </div>
+
+                      <button
+                        v-if="canStepUpPlex(row)"
+                        type="button"
+                        class="cv-dir-menu__step-up cv-dir-menu__item"
+                        :title="parentPath(row.plexPrefix) || '/'"
+                        @click="parentPath(row.plexPrefix) && selectPlexPath(row, parentPath(row.plexPrefix)!)"
+                      >
+                        <VIcon icon="mdi-arrow-u-left-top" size="15" class="cv-dir-option__icon" />
+                        <span class="cv-dir-option__label">返回上一级（{{ parentPath(row.plexPrefix) }}）</span>
+                      </button>
+
+                      <VList
+                        :ref="el => setMenuListEl(row.rowId, 'plex', el)"
+                        density="compact"
+                        class="cv-dir-menu__list"
+                        max-height="18rem"
+                      >
+                        <!-- 首屏优先：当前目录的直接下级子项 -->
+                        <template v-if="normalizePosixPath(row.plexPrefix)">
+                          <div class="cv-dir-menu__section">当前目录子项</div>
+                          <VListItem
+                            v-for="child in plexDirectChildren(row)"
+                            :key="`child:${child.path}`"
+                            class="cv-dir-menu__item"
+                            @click="selectPlexPath(row, child.path)"
+                          >
+                            <div class="cv-dir-option__head" :title="child.path">
+                              <span class="cv-dir-option__lead">
+                                <span class="cv-dir-option__arrow" aria-hidden="true">↳</span>
+                                <span class="cv-dir-option__label">{{ child.name }}</span>
+                              </span>
+                              <span v-if="child.badge" class="cv-dir-option__badge cv-no-shrink">
+                                {{ child.badge }}
+                              </span>
+                            </div>
+                          </VListItem>
+                          <div
+                            v-if="!row.loadingPlex && !row.plexError && plexDirectChildren(row).length === 0"
+                            class="cv-dir-menu__empty cv-meta"
+                          >
+                            当前目录下没有更深的子目录
+                          </div>
+                        </template>
+
+                        <!-- 公共上级目录（仅含严格父目录，覆盖 2 个及以上媒体库） -->
+                        <template v-if="plexCommonAncestors.length > 0">
+                          <VDivider v-if="normalizePosixPath(row.plexPrefix)" class="my-1" />
+                          <div class="cv-dir-menu__section">公共上级目录</div>
+                          <VListItem
+                            v-for="item in plexCommonAncestors"
+                            :key="`common:${item.serverKey}:${item.path}`"
+                            :active="isSamePlexSelection(row, item.path, item.serverId)"
+                            color="primary"
+                            class="cv-dir-menu__item"
+                            @click="selectPlexPath(row, item.path, item.serverId)"
+                          >
+                            <div class="cv-dir-option__head" :title="item.path">
+                              <span class="cv-dir-option__lead">
+                                <VIcon
+                                  :icon="
+                                    isSamePlexSelection(row, item.path, item.serverId)
+                                      ? 'mdi-check'
+                                      : 'mdi-folder-multiple-outline'
+                                  "
+                                  size="15"
+                                  class="cv-dir-option__icon"
+                                />
+                                <span class="cv-dir-option__label">{{
+                                  formatPlexLabel(item.serverName, item.path)
+                                }}</span>
+                              </span>
+                              <span class="cv-dir-option__badge cv-dir-option__badge--primary cv-num cv-no-shrink">
+                                公共目录 · {{ item.libraryCount }} 个库
+                              </span>
+                            </div>
+                          </VListItem>
+                        </template>
+
+                        <!-- 其余单个媒体库目录 -->
+                        <template v-if="plexFallbackRoots(row).length > 0">
+                          <VDivider
+                            v-if="plexCommonAncestors.length > 0 || normalizePosixPath(row.plexPrefix)"
+                            class="my-1"
+                          />
+                          <div class="cv-dir-menu__section">媒体库目录</div>
+                          <VListItem
+                            v-for="item in plexFallbackRoots(row)"
+                            :key="`root:${item.key}`"
+                            :active="isSamePlexSelection(row, item.path, item.serverId)"
+                            color="primary"
+                            class="cv-dir-menu__item"
+                            @click="selectPlexPath(row, item.path, item.serverId)"
+                          >
+                            <div class="cv-dir-option__head" :title="item.path">
+                              <span class="cv-dir-option__lead">
+                                <VIcon
+                                  :icon="
+                                    isSamePlexSelection(row, item.path, item.serverId)
+                                      ? 'mdi-check'
+                                      : 'mdi-folder-outline'
+                                  "
+                                  size="15"
+                                  class="cv-dir-option__icon"
+                                />
+                                <span class="cv-dir-option__label">{{
+                                  formatPlexLabel(item.serverName, item.path)
+                                }}</span>
+                              </span>
+                              <span class="cv-dir-option__badge cv-no-shrink">{{ item.badge }}</span>
+                            </div>
+                          </VListItem>
+                        </template>
+
+                        <div
+                          v-if="
+                            !row.loadingPlex &&
+                            plexCommonAncestors.length === 0 &&
+                            groupedPlexRoots.length === 0 &&
+                            !normalizePosixPath(row.plexPrefix)
+                          "
+                          class="cv-dir-menu__empty cv-meta"
+                        >
+                          未检测到 Plex 媒体库目录，可直接输入路径
+                        </div>
+                      </VList>
+                    </VSheet>
+                  </VMenu>
+                </div>
               </div>
 
-              <VIcon
-                icon="mdi-swap-horizontal"
-                size="18"
-                class="cv-mapping-arrow text-medium-emphasis"
-                aria-hidden="true"
-              />
+              <span class="cv-mapping-arrow text-medium-emphasis" aria-hidden="true">
+                <VIcon icon="mdi-swap-horizontal" size="18" />
+              </span>
 
               <div class="cv-mapping-cloud-pair">
                 <div class="d-flex flex-column ga-1 cv-min-0">
-                  <span class="cv-field-label">网盘存储</span>
+                  <div class="cv-field-head">
+                    <span class="cv-field-label">网盘存储</span>
+                  </div>
                   <VSelect
                     :model-value="row.storage || null"
                     :items="candidates.storages"
@@ -661,84 +1216,203 @@ defineExpose({ resetPreview })
                     @update:model-value="selectStorage(row, String($event || ''))"
                   />
                 </div>
+
+                <!-- 网盘对应目录：直接输入/粘贴 + 按需目录浮层 -->
                 <div class="d-flex flex-column ga-1 cv-min-0">
-                  <span class="cv-field-label">网盘对应目录</span>
-                  <VSelect
-                    :model-value="row.cloudPrefix || null"
-                    :items="cloudOptions(row)"
-                    :disabled="!row.storage"
-                    :loading="row.loadingCloud"
-                    item-title="title"
-                    item-value="value"
-                    aria-label="网盘对应目录"
-                    color="primary"
-                    density="compact"
-                    hide-details
-                    no-data-text="该目录下没有子文件夹"
-                    persistent-placeholder
-                    :placeholder="row.storage ? '选择网盘目录' : '请先选择网盘存储'"
-                    variant="outlined"
-                    @update:model-value="selectCloud(row, String($event || '/'))"
-                  >
-                    <template #selection="{ item }">
-                      <span class="cv-dir-selection text-truncate" :title="item.raw.fullPath || item.title">
-                        {{ item.raw.selectionLabel || item.title }}
-                      </span>
-                    </template>
-                    <template #item="{ props: itemProps, item }">
-                      <VListItem v-bind="itemProps" :title="undefined" :aria-label="item.raw.fullPath">
-                        <div class="cv-dir-option__head" :title="item.raw.fullPath">
-                          <span class="cv-dir-option__name">
-                            <span v-if="item.raw.isChild" class="cv-dir-option__arrow" aria-hidden="true">↳</span>
-                            {{ item.raw.label }}
+                  <div class="cv-field-head">
+                    <span class="cv-field-label">网盘对应目录</span>
+                  </div>
+                  <div class="cv-path-field">
+                    <VTextField
+                      :model-value="row.cloudPrefix"
+                      :disabled="!row.storage"
+                      :title="row.cloudPrefix || undefined"
+                      aria-label="网盘对应目录"
+                      color="primary"
+                      density="compact"
+                      hide-details
+                      persistent-placeholder
+                      :placeholder="row.storage ? '输入或点选，如 /Media' : '请先选择网盘存储'"
+                      variant="outlined"
+                      class="cv-path-input"
+                      @update:model-value="updateCloudInput(row, $event)"
+                      @blur="commitCloudInput(row)"
+                      @keydown.enter.prevent="commitCloudInput(row)"
+                    >
+                      <template #append-inner>
+                        <VBtn
+                          :aria-label="row.cloudMenuOpen ? '收起网盘目录列表' : '浏览网盘目录'"
+                          :aria-expanded="String(row.cloudMenuOpen)"
+                          :color="row.cloudMenuOpen ? 'primary' : 'default'"
+                          :disabled="!row.storage"
+                          :loading="row.loadingCloud"
+                          class="cv-picker-trigger"
+                          icon
+                          variant="text"
+                          @mousedown.stop
+                          @click.stop="toggleCloudMenu(row)"
+                        >
+                          <VIcon icon="mdi-folder-outline" size="18" />
+                        </VBtn>
+                      </template>
+                    </VTextField>
+
+                    <VMenu
+                      v-model="row.cloudMenuOpen"
+                      activator="parent"
+                      :open-on-click="false"
+                      :close-on-content-click="false"
+                      location="bottom start"
+                      :offset="4"
+                      :max-width="448"
+                    >
+                      <VSheet class="cv-dir-menu" elevation="8" rounded="lg">
+                        <div class="cv-dir-menu__head">
+                          <span class="cv-dir-menu__crumb cv-mono" :title="normalizedCloudDisplay(row)">
+                            {{ normalizedCloudDisplay(row) }}
                           </span>
-                          <span v-if="item.raw.badge" class="cv-dir-option__badge cv-no-shrink">{{
-                            item.raw.badge
-                          }}</span>
+                          <div class="d-flex align-center ga-1 cv-no-shrink">
+                            <VBtn
+                              aria-label="刷新当前网盘目录"
+                              color="default"
+                              class="cv-dir-menu__icon-btn"
+                              icon
+                              variant="text"
+                              :loading="row.loadingCloud"
+                              @click="loadCloudDirs(row, normalizedCloudDisplay(row), true)"
+                            >
+                              <VIcon icon="mdi-refresh" size="15" />
+                            </VBtn>
+                            <VBtn
+                              color="primary"
+                              size="x-small"
+                              variant="text"
+                              class="cv-dir-menu__done"
+                              @click="row.cloudMenuOpen = false"
+                              >完成</VBtn
+                            >
+                          </div>
                         </div>
-                      </VListItem>
-                    </template>
-                  </VSelect>
-                  <div
-                    v-if="(row.cloudPrefix && row.cloudPrefix !== '/') || shouldCollapseCloudSubdirs(row)"
-                    class="d-flex flex-wrap align-center ga-2 mt-1"
-                  >
-                    <VBtn
-                      v-if="row.cloudPrefix && row.cloudPrefix !== '/'"
-                      color="default"
-                      size="x-small"
-                      variant="tonal"
-                      prepend-icon="mdi-arrow-u-left-top"
-                      @click="parentPath(row.cloudPrefix) && selectCloud(row, parentPath(row.cloudPrefix)!)"
-                      >返回上一级网盘目录</VBtn
-                    >
-                    <VBtn
-                      v-if="shouldCollapseCloudSubdirs(row)"
-                      color="default"
-                      size="x-small"
-                      variant="text"
-                      class="cv-num"
-                      @click="row.expandCloudLeafDirs = true"
-                      >展开 {{ row.cloudSubdirs.length }} 个下级目录</VBtn
-                    >
+
+                        <VProgressLinear v-if="row.loadingCloud" color="primary" indeterminate height="2" />
+
+                        <div v-if="row.cloudError" class="cv-dir-menu__error" role="alert">
+                          <span class="cv-meta flex-grow-1">{{ ensureSentencePeriod(row.cloudError) }}</span>
+                          <VBtn
+                            color="default"
+                            size="x-small"
+                            variant="outlined"
+                            @click="loadCloudDirs(row, normalizedCloudDisplay(row), true)"
+                            >重试</VBtn
+                          >
+                        </div>
+
+                        <button
+                          v-if="cloudParentForRow(row)"
+                          type="button"
+                          class="cv-dir-menu__step-up cv-dir-menu__item"
+                          :title="cloudParentForRow(row) || '/'"
+                          @click="cloudParentForRow(row) && selectCloudPath(row, cloudParentForRow(row)!)"
+                        >
+                          <VIcon icon="mdi-arrow-u-left-top" size="15" class="cv-dir-option__icon" />
+                          <span class="cv-dir-option__label">返回上一级（{{ cloudParentForRow(row) }}）</span>
+                        </button>
+
+                        <VList
+                          v-if="
+                            row.loadingCloud ||
+                            !row.cloudError ||
+                            (normalizedCloudDisplay(row) !== '/' && cloudParentForRow(row) !== '/')
+                          "
+                          :ref="el => setMenuListEl(row.rowId, 'cloud', el)"
+                          density="compact"
+                          class="cv-dir-menu__list"
+                          max-height="18rem"
+                        >
+                          <VListItem
+                            v-if="normalizedCloudDisplay(row) !== '/' && cloudParentForRow(row) !== '/'"
+                            class="cv-dir-menu__item"
+                            @click="selectCloudPath(row, '/')"
+                          >
+                            <div class="cv-dir-option__head" title="/">
+                              <span class="cv-dir-option__lead">
+                                <VIcon icon="mdi-folder-home-outline" size="15" class="cv-dir-option__icon" />
+                                <span class="cv-dir-option__label">/</span>
+                              </span>
+                              <span class="cv-dir-option__badge cv-no-shrink">根目录</span>
+                            </div>
+                          </VListItem>
+
+                          <VDivider
+                            v-if="normalizedCloudDisplay(row) !== '/' && cloudParentForRow(row) !== '/'"
+                            class="my-1"
+                          />
+
+                          <div
+                            v-if="row.loadingCloud && row.cloudSubdirs.length === 0"
+                            class="cv-dir-menu__empty cv-meta"
+                          >
+                            正在读取网盘目录…
+                          </div>
+
+                          <VListItem
+                            v-else-if="shouldCollapseCloudSubdirs(row)"
+                            class="cv-dir-menu__item"
+                            @click="row.expandCloudLeafDirs = true"
+                          >
+                            <div class="cv-dir-option__head">
+                              <span class="cv-dir-option__lead cv-num">
+                                <VIcon icon="mdi-unfold-more-horizontal" size="15" class="cv-dir-option__icon" />
+                                <span class="cv-dir-option__label"
+                                  >展开全部 {{ row.cloudSubdirs.length }} 个子目录</span
+                                >
+                              </span>
+                              <span class="cv-dir-option__badge cv-no-shrink">默认收起</span>
+                            </div>
+                          </VListItem>
+
+                          <template v-else-if="row.cloudSubdirs.length > 0">
+                            <VListItem
+                              v-for="sub in row.cloudSubdirs"
+                              :key="sub"
+                              class="cv-dir-menu__item"
+                              @click="selectCloudPath(row, sub)"
+                            >
+                              <div class="cv-dir-option__head" :title="sub">
+                                <span class="cv-dir-option__lead">
+                                  <span class="cv-dir-option__arrow" aria-hidden="true">↳</span>
+                                  <span class="cv-dir-option__label">{{ pathBasename(sub) }}</span>
+                                </span>
+                                <span class="cv-dir-option__badge cv-no-shrink">下级目录</span>
+                              </div>
+                            </VListItem>
+                          </template>
+
+                          <div v-else-if="!row.cloudError" class="cv-dir-menu__empty cv-meta">该目录下没有子文件夹</div>
+                        </VList>
+                      </VSheet>
+                    </VMenu>
                   </div>
                 </div>
               </div>
 
-              <VBtn
-                aria-label="移除这条目录对应"
-                color="default"
-                icon
-                size="small"
-                variant="text"
-                class="cv-mapping-remove"
-                @click="removeRow(row.rowId)"
-              >
-                <VIcon icon="mdi-close" size="18" />
-              </VBtn>
+              <div class="cv-mapping-remove">
+                <VBtn
+                  aria-label="移除这条目录对应"
+                  color="default"
+                  icon
+                  size="small"
+                  variant="text"
+                  @click="removeRow(row.rowId)"
+                >
+                  <VIcon icon="mdi-close" size="18" />
+                </VBtn>
+              </div>
             </div>
           </div>
-          <div v-else class="cv-meta">还没有配置目录对应，请先点「添加对应」选择 Plex STRM 目录和对应的网盘目录。</div>
+          <div v-else class="cv-meta">
+            还没有配置目录对应，请先点「添加对应」输入或选择 Plex STRM 目录和对应的网盘目录。
+          </div>
 
           <div class="d-flex flex-wrap align-center ga-2">
             <VBtn
@@ -855,21 +1529,149 @@ defineExpose({ resetPreview })
 }
 .cv-mapping-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1.35fr) auto;
-  align-items: start;
+  grid-template-columns: minmax(0, 1.05fr) auto minmax(0, 1.35fr) auto;
+  align-items: end;
   gap: 0.5rem;
 }
 .cv-mapping-mobile-head {
   display: none;
 }
+.cv-field-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.375rem;
+  min-block-size: 1.35rem;
+  min-inline-size: 0;
+}
 .cv-field-label {
   color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity, 0.72));
   font-size: var(--mp-text-caption, 0.75rem);
   font-weight: 500;
+  white-space: nowrap;
 }
-.cv-dir-selection {
+.cv-coverage-pill {
   max-inline-size: 100%;
-  font-size: var(--mp-text-subbody, 0.8125rem);
+  overflow: hidden;
+  padding: 0.06rem 0.44rem;
+  border-radius: 9999px;
+  background: rgba(var(--v-theme-primary), 0.18);
+  color: color-mix(in srgb, rgb(var(--v-theme-primary)) 52%, rgb(var(--v-theme-on-surface)));
+  font-size: var(--mp-text-micro, 0.6875rem);
+  font-weight: 500;
+  line-height: 1.35;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cv-path-field {
+  min-inline-size: 0;
+}
+.cv-path-input :deep(.v-field__append-inner) {
+  padding-inline-start: 0.125rem;
+}
+.cv-picker-trigger,
+.cv-dir-menu__icon-btn {
+  inline-size: 28px !important;
+  block-size: 28px !important;
+  min-inline-size: 28px !important;
+}
+.cv-picker-trigger {
+  margin-inline-end: -0.25rem;
+}
+.cv-dir-menu {
+  min-inline-size: min(17rem, calc(100vw - 1.5rem));
+  max-inline-size: calc(100vw - 1.5rem);
+  overflow: hidden;
+  border: 1px solid var(--mp-border, rgba(var(--v-theme-on-surface), 0.12));
+}
+html[data-theme='glass'] .cv-dir-menu,
+html[data-theme='glass'] .v-overlay__content > .cv-dir-menu {
+  --glass-overlay-surface: rgba(var(--mp-popover-rgb, 24, 26, 32), 0.95);
+  --glass-overlay-backdrop-filter: blur(20px) saturate(1.2);
+  border-color: var(--mp-reading-border, rgba(255, 255, 255, 0.18)) !important;
+  background-color: rgba(var(--mp-popover-rgb, 24, 26, 32), 0.95) !important;
+  backdrop-filter: blur(20px) saturate(1.2) !important;
+  -webkit-backdrop-filter: blur(20px) saturate(1.2) !important;
+}
+html[data-theme='glass'][data-glass-color-scheme='light'] .cv-dir-menu,
+html[data-theme='glass'][data-glass-color-scheme='light'] .v-overlay__content > .cv-dir-menu {
+  --glass-overlay-surface: rgba(var(--mp-popover-rgb, 255, 255, 255), 0.97);
+  --glass-overlay-backdrop-filter: blur(20px) saturate(1.2);
+  border-color: var(--mp-reading-border, rgba(15, 23, 42, 0.14)) !important;
+  background-color: rgba(var(--mp-popover-rgb, 255, 255, 255), 0.97) !important;
+  backdrop-filter: blur(20px) saturate(1.2) !important;
+  -webkit-backdrop-filter: blur(20px) saturate(1.2) !important;
+}
+.cv-dir-menu__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.42rem 0.5rem 0.42rem 0.75rem;
+  border-block-end: 1px solid var(--mp-border-subtle, rgba(var(--v-theme-on-surface), 0.08));
+}
+.cv-dir-menu__done {
+  color: color-mix(in srgb, rgb(var(--v-theme-primary)) 52%, rgb(var(--v-theme-on-surface))) !important;
+}
+.cv-dir-menu__step-up {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  inline-size: 100%;
+  min-block-size: 2.15rem;
+  padding: 0.35rem 0.75rem;
+  border: 0;
+  border-block-end: 1px solid var(--mp-border-subtle, rgba(var(--v-theme-on-surface), 0.08));
+  background: transparent;
+  color: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+.cv-dir-menu__step-up:hover {
+  background: rgba(var(--v-theme-on-surface), 0.06);
+}
+.cv-dir-menu__crumb {
+  flex: 1 1 auto;
+  min-inline-size: 0;
+  overflow: hidden;
+  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity, 0.74));
+  font-size: var(--mp-text-caption, 0.75rem);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cv-dir-menu__error {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.45rem 0.75rem;
+  border-block-end: 1px solid var(--mp-warning-border, rgba(245, 158, 11, 0.25));
+  background: var(--mp-warning-soft, rgba(245, 158, 11, 0.1));
+}
+.cv-dir-menu__error:last-child {
+  border-block-end: 0;
+}
+.cv-dir-menu__list {
+  padding-block: 0.25rem;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background-color: transparent !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+.cv-dir-menu__section {
+  padding: 0.3rem 0.75rem 0.18rem;
+  color: rgba(var(--v-theme-on-surface), 0.52);
+  font-size: var(--mp-text-micro, 0.6875rem);
+  font-weight: 600;
+  line-height: 1.3;
+}
+.cv-dir-menu__item {
+  min-block-size: 2.15rem;
+  padding-inline: 0.75rem;
+}
+.cv-dir-menu__empty {
+  padding: 0.65rem 0.75rem;
+  text-align: center;
 }
 .cv-dir-option__head {
   display: flex;
@@ -878,26 +1680,37 @@ defineExpose({ resetPreview })
   gap: 0.5rem;
   min-inline-size: 0;
 }
-.cv-dir-option__name {
+.cv-dir-option__lead {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  flex: 1 1 auto;
+  min-inline-size: 0;
+}
+.cv-dir-option__label {
   flex: 1 1 auto;
   min-inline-size: 0;
   overflow: hidden;
   color: rgba(var(--v-theme-on-surface), var(--v-high-emphasis-opacity, 0.92));
   font-size: var(--mp-text-subbody, 0.8125rem);
-  font-weight: 600;
+  font-weight: 500;
   line-height: 1.35;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.cv-dir-option__icon {
+  flex: 0 0 auto;
+  color: rgba(var(--v-theme-on-surface), 0.56);
+}
 .cv-dir-option__arrow {
-  margin-inline-end: 0.25rem;
+  flex: 0 0 auto;
   color: rgba(var(--v-theme-on-surface), 0.45);
   font-weight: 400;
 }
 .cv-dir-option__badge {
-  max-inline-size: 8.5rem;
+  max-inline-size: 9.5rem;
   overflow: hidden;
-  padding: 0.06rem 0.38rem;
+  padding: 0.06rem 0.4rem;
   border-radius: 0.25rem;
   background: rgba(var(--v-theme-on-surface), 0.07);
   color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity, 0.72));
@@ -906,18 +1719,23 @@ defineExpose({ resetPreview })
   line-height: 1.35;
   text-overflow: ellipsis;
 }
+.cv-dir-option__badge--primary {
+  background: rgba(var(--v-theme-primary), 0.18);
+  color: color-mix(in srgb, rgb(var(--v-theme-primary)) 52%, rgb(var(--v-theme-on-surface)));
+}
 .cv-mapping-cloud-pair {
   display: grid;
-  grid-template-columns: minmax(7.5rem, 0.75fr) minmax(0, 1fr);
-  align-items: start;
+  grid-template-columns: minmax(7.25rem, 0.72fr) minmax(0, 1.1fr);
+  align-items: end;
   gap: 0.5rem;
   min-inline-size: 0;
 }
-.cv-mapping-arrow {
-  margin-block-start: 1.85rem;
-}
+.cv-mapping-arrow,
 .cv-mapping-remove {
-  margin-block-start: 1.35rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  block-size: 40px;
 }
 .cv-preview-item--sep {
   padding-block-start: 0.75rem;
@@ -937,6 +1755,7 @@ defineExpose({ resetPreview })
 @container (width <= 680px) {
   .cv-mapping-row {
     grid-template-columns: minmax(0, 1fr);
+    align-items: stretch;
     padding: 0.625rem 0.75rem;
     border: 1px solid var(--mp-border, rgba(var(--v-theme-on-surface), 0.1));
     border-radius: var(--app-control-radius, 0.75rem);

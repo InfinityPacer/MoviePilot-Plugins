@@ -30,20 +30,24 @@ from app.sdk.services import MediaServerHelper
 
 from .schemas import PlexLibraryInfo, PlexServerStatus
 from .store import (
-    SEASON_DIR_RE,
     fold_name,
+    is_ascii_digits,
     is_relative_to,
     is_vlib_path,
+    is_work_aux_dir,
+    matches_work_folder_name,
     normalize_host,
     normalize_posix_path,
     path_parts,
-    split_title_year,
 )
 
 SUPPORTED_SECTION_TYPES: dict[str, int] = {"movie": 1, "show": 4}
 _EXTERNAL_GUID_SCHEMES = frozenset({"tmdb", "imdb", "tvdb"})
 _IGNORED_GUID_SCHEMES = frozenset({"local", "plex"})
 _EX_EL = "Genre,Country,Rating,Collection,Director,Writer,Role,Producer,Similar,Style,Mood,Format,Image,OriginalImage"
+_EX_EL_WITH_COLLECTION = (
+    "Genre,Country,Rating,Director,Writer,Role,Producer,Similar,Style,Mood,Format,Image,OriginalImage"
+)
 _EX_FD = (
     "summary,tagline,art,thumb,parentArt,parentThumb,"
     "grandparentArt,grandparentThumb,banner,viewOffset,viewCount,lastViewedAt"
@@ -51,39 +55,6 @@ _EX_FD = (
 _METADATA_KEY_RE = re.compile(r"^(?:/library/metadata/)?(\d+)(?:/children)?/?$")
 _ART_META_PATH_RE = re.compile(r"^/library/metadata/[1-9]\d*/(?:art|thumb|poster|banner)(?:/\d+)?$")
 _MAX_ART_BYTES = 2 * 1024 * 1024
-_WORK_AUX_SUBDIR_RE = re.compile(
-    r"^(?:season\s*\d+|s\d{1,3}|specials?|sps?|ova|oad|特别篇|第\s*[零一二三四五六七八九十百\d]+\s*季"
-    r"|bdmv|stream|video_ts|cd\s*\d+|dis[ck]\s*\d+|dvd\s*\d+|part\s*\d+"
-    r"|extras?|featurettes?|behind\s+the\s+scenes|samples?)$",
-    re.IGNORECASE,
-)
-_WORK_YEAR_FOLDER_RE = re.compile(r"(?:^|[.\s_\-\(\[（])(?:19|20)\d{2}(?:$|[.\s_\-\)\]）])")
-
-
-def _is_work_aux_dir(name: str) -> bool:
-    s = (name or "").strip()
-    return bool(s and (SEASON_DIR_RE.match(s) or _WORK_AUX_SUBDIR_RE.match(s)))
-
-
-def _matches_work_folder_name(folder_name: str, folded_titles: set[str]) -> bool:
-    """判断候选子目录名本身是否为单部作品目录（带年份目录或与作品标题匹配）。"""
-    if not folder_name:
-        return False
-    if _WORK_YEAR_FOLDER_RE.search(folder_name):
-        return True
-    if not folded_titles:
-        return False
-    stem, _ = split_title_year(folder_name)
-    if not (folded := fold_name(stem)):
-        return False
-    return any(
-        wt
-        and (
-            folded == wt
-            or folded.startswith((f"{wt}.", f"{wt} ", f"{wt}_", f"{wt}-", f"{wt}(", f"{wt}（", f"{wt}[", f"{wt}【"))
-        )
-        for wt in folded_titles
-    )
 
 
 def _is_safe_plex_art_path(cleaned: str) -> bool:
@@ -132,7 +103,17 @@ def _is_int(v: Any) -> bool:
 
 
 def _pos_int(raw: Any) -> Optional[int]:
-    return int(raw) if (_is_int(raw) and raw > 0) or (isinstance(raw, str) and raw.isdigit() and int(raw) > 0) else None
+    if _is_int(raw) and raw > 0:
+        return int(raw)
+    if isinstance(raw, str) and is_ascii_digits(s := raw.strip()) and int(s) > 0:
+        return int(s)
+    return None
+
+
+def _is_smart_collection(raw: Any) -> bool:
+    if raw is True or (_is_int(raw) and raw == 1):
+        return True
+    return isinstance(raw, str) and raw.strip().lower() in {"1", "true", "yes"}
 
 
 def normalize_plex_rating_key(raw: Any) -> Optional[str]:
@@ -144,6 +125,31 @@ def normalize_plex_rating_key(raw: Any) -> Optional[str]:
         return None
     val = int(m.group(1))
     return str(val) if val > 0 else None
+
+
+def _parse_user_rating(raw: Any) -> Optional[float]:
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        return float(raw)
+    if isinstance(raw, str):
+        try:
+            return float(raw.strip())
+        except ValueError:
+            return None
+    return None
+
+
+def _canonical_collections(raw: Any) -> tuple[str, ...]:
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+        return ()
+    return tuple(
+        dict.fromkeys(
+            tag
+            for e in raw
+            if isinstance(e, Mapping)
+            and isinstance(t := e.get("tag"), str)
+            and (tag := t.strip())
+        )
+    )
 
 
 def _canonical_guids(raw: Any) -> tuple[str, ...]:
@@ -222,6 +228,19 @@ class PlexShowInfo:
     title: str
     year: Optional[int]
     guids: tuple[str, ...]
+    user_rating: Optional[float] = None
+    collections: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class PlexWorkSearchHit:
+    rating_key: str
+    section_id: str
+    section_type: Literal["movie", "show"]
+    title: str
+    year: Optional[int]
+    guids: tuple[str, ...]
+    has_local_part: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -238,6 +257,8 @@ class PlexMediaItemInfo:
     show_guids: tuple[str, ...]
     parts: tuple[PlexPartInfo, ...]
     grandparent_rating_key: Optional[str] = None
+    user_rating: Optional[float] = None
+    collections: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -650,6 +671,8 @@ class PlexApi:
                         show_guids=show_guids,
                         parts=tuple(parts),
                         grandparent_rating_key=normalize_plex_rating_key(raw.get("grandparentRatingKey")),
+                        user_rating=_parse_user_rating(raw.get("userRating")),
+                        collections=_canonical_collections(raw.get("Collection")),
                     )
                 )
         return out
@@ -849,6 +872,7 @@ class PlexApi:
         *,
         action: str,
         batch_size: int = 50,
+        include_collections: bool = False,
     ) -> list[dict[str, Any]]:
         """复用既有 Plex 路由按逗号分隔编号分批点查，不触发 foreground。"""
         unique = list(dict.fromkeys(rk for k in rating_keys if (rk := normalize_plex_rating_key(k))))
@@ -860,13 +884,15 @@ class PlexApi:
         with self._http_scope(use_session=True, timeout=30.0) as http:
             for i in range(0, len(unique), step):
                 chunk = unique[i : i + step]
-                params = {
+                params: dict[str, Any] = {
                     "type": plex_type,
                     "id": ",".join(chunk),
                     "includeGuids": 1,
                     "X-Plex-Container-Start": 0,
                     "X-Plex-Container-Size": len(chunk),
                 }
+                if include_collections:
+                    params["excludeElements"] = _EX_EL_WITH_COLLECTION
                 _, raw = self._query_metadata_once(ep, path, params, action, http, timeout=30.0)
                 raw_all.extend(raw)
         return raw_all
@@ -879,6 +905,7 @@ class PlexApi:
         rating_keys: Sequence[str],
         *,
         batch_size: int = 50,
+        include_collections: bool = False,
     ) -> dict[str, PlexMediaItemInfo]:
         """按编号批读电影（type=1）或单集（type=4）；section_id 为空时走 /library/all 返回真实物理库。"""
         mtype = SUPPORTED_SECTION_TYPES.get(section_type)
@@ -893,6 +920,7 @@ class PlexApi:
             rating_keys,
             action="条目点查",
             batch_size=batch_size,
+            include_collections=include_collections,
         )
         return {
             info.rating_key: info
@@ -906,9 +934,18 @@ class PlexApi:
         rating_keys: Sequence[str],
         *,
         batch_size: int = 50,
+        include_collections: bool = False,
     ) -> dict[str, PlexShowInfo]:
         """经 /library/all?type=2&id=...&includeGuids=1 批读剧根的真实物理库与现役外部编号。"""
-        raw = self._fetch_raw_by_keys(ep, "/library/all", 2, rating_keys, action="剧集身份点查", batch_size=batch_size)
+        raw = self._fetch_raw_by_keys(
+            ep,
+            "/library/all",
+            2,
+            rating_keys,
+            action="剧集身份点查",
+            batch_size=batch_size,
+            include_collections=include_collections,
+        )
         out: dict[str, PlexShowInfo] = {}
         for item in raw:
             if item.get("deletedAt") or not (rk := normalize_plex_rating_key(item.get("ratingKey"))):
@@ -922,6 +959,8 @@ class PlexApi:
                 title=str(item.get("title") or "").strip(),
                 year=int(item["year"]) if _is_int(item.get("year")) else None,
                 guids=_canonical_guids(item.get("Guid")),
+                user_rating=_parse_user_rating(item.get("userRating")),
+                collections=_canonical_collections(item.get("Collection")),
             )
         return out
 
@@ -986,6 +1025,7 @@ class PlexApi:
         episode: Optional[int] = None,
         filename_stem: Optional[str] = None,
         section_ids: Optional[Sequence[str]] = None,
+        strict_errors: bool = False,
     ) -> list[PlexMediaItemInfo]:
         """多版本作品点查：MediaServerItem 索引快路 -> 单库优先 guid=，未命中或无 guid 再回退 title=/filename_stem=。"""
         wanted = list(
@@ -1002,14 +1042,19 @@ class PlexApi:
         if not cand_libs:
             return []
         found: dict[tuple[str, str], PlexMediaItemInfo] = {}
-        seen_shows: set[tuple[str, str]] = set()
+        seen_shows: dict[tuple[str, str], bool] = {}
 
-        def _add_show(sec_id: str, show_rk: str, sg: tuple[str, ...]) -> None:
-            if (sec_id, show_rk) not in seen_shows:
-                seen_shows.add((sec_id, show_rk))
-                for it in self.fetch_show_episodes(ep, sec_id, show_rk, season=season, show_guids=sg):
-                    if episode is None or it.episode is None or it.episode == episode:
-                        found[(sec_id, it.rating_key)] = it
+        def _add_show(sec_id: str, show_rk: str, sg: tuple[str, ...]) -> bool:
+            key = (sec_id, show_rk)
+            if key in seen_shows:
+                return seen_shows[key]
+            added = False
+            for it in self.fetch_show_episodes(ep, sec_id, show_rk, season=season, show_guids=sg):
+                if episode is None or it.episode is None or it.episode == episode:
+                    found[(sec_id, it.rating_key)] = it
+                    added = True
+            seen_shows[key] = added
+            return added
 
         try:
             ms_src = (
@@ -1058,8 +1103,8 @@ class PlexApi:
                     if extracted:
                         matched_any = True
                 else:
-                    _add_show(lib.id, rk, ig)
-                    matched_any = True
+                    if _add_show(lib.id, rk, ig):
+                        matched_any = True
             return matched_any
 
         last_err: Optional[PlexClientError] = None
@@ -1079,6 +1124,8 @@ class PlexApi:
                         try:
                             _, raw_meta = self._query_section_once(ep, lib.id, q_guid, "作品点查", http)
                         except PlexClientError as exc:
+                            if strict_errors:
+                                raise
                             lib_err = exc
                             continue
                         if _consume_raw(lib, raw_meta):
@@ -1100,6 +1147,8 @@ class PlexApi:
                     try:
                         _, raw_meta = self._query_section_once(ep, lib.id, q_term, "作品点查", http)
                     except PlexClientError as exc:
+                        if strict_errors:
+                            raise
                         lib_err = exc
                         continue
                     if _consume_raw(lib, raw_meta):
@@ -1110,6 +1159,91 @@ class PlexApi:
         if last_err is not None:
             raise last_err
         return list(found.values())
+
+    def fetch_section_collections(self, ep: PlexServerEndpoint, section_id: str) -> list[str]:
+        """单页读取指定媒体库下的 Plex 合集名称列表，用于释放本地跳过合集配置。"""
+        resp = self._request(
+            ep,
+            "get",
+            f"/library/sections/{section_id}/collections",
+            params={"X-Plex-Container-Start": 0, "X-Plex-Container-Size": 200},
+        )
+        if resp.status_code != 200:
+            raise self._http_error(resp, "读取媒体库合集列表")
+        mc = self._json_dict(resp).get("MediaContainer")
+        if not isinstance(mc, dict):
+            raise PlexClientError("Plex 返回的媒体库合集列表格式异常")
+        entries = mc.get("Metadata") if isinstance(mc.get("Metadata"), list) else mc.get("Directory")
+        if not isinstance(entries, list):
+            return []
+        names = {
+            title
+            for entry in entries
+            if isinstance(entry, Mapping)
+            and not _is_smart_collection(entry.get("smart"))
+            and isinstance(raw_title := entry.get("title"), str)
+            and (title := raw_title.strip())
+        }
+        return sorted(names)
+
+    def search_section_works(
+        self,
+        ep: PlexServerEndpoint,
+        section_id: str,
+        section_type: Literal["movie", "show"],
+        query: str,
+        *,
+        limit: int = 20,
+    ) -> list[PlexWorkSearchHit]:
+        """单页按片名检索指定媒体库的电影或父剧，返回作品级候选供保留本地搜索框选用。"""
+        kw = (query or "").strip()
+        if not kw or section_type not in SUPPORTED_SECTION_TYPES:
+            return []
+        ptype = 1 if section_type == "movie" else 2
+        _, raw_items = self._query_section_once(
+            ep,
+            section_id,
+            {
+                "type": ptype,
+                "title": kw,
+                "includeGuids": 1,
+                "X-Plex-Container-Start": 0,
+                "X-Plex-Container-Size": max(1, min(50, int(limit))),
+            },
+            "媒体库搜索",
+        )
+        hits: list[PlexWorkSearchHit] = []
+        for raw in raw_items:
+            if raw.get("deletedAt") or not (rk := normalize_plex_rating_key(raw.get("ratingKey"))):
+                continue
+            title = str(raw.get("title") or "").strip()
+            if not title:
+                continue
+            has_local = True
+            if section_type == "movie" and isinstance(raw.get("Media"), list):
+                file_paths = [
+                    pf
+                    for m in raw["Media"]
+                    if isinstance(m, dict) and not m.get("deletedAt")
+                    for p in (m.get("Part") if isinstance(m.get("Part"), list) else ())
+                    if isinstance(p, dict)
+                    and not p.get("deletedAt")
+                    and (pf := normalize_posix_path(str(p.get("file") or "")))
+                    and not is_vlib_path(pf)
+                ]
+                has_local = any(not pf.lower().endswith(".strm") for pf in file_paths) if file_paths else False
+            hits.append(
+                PlexWorkSearchHit(
+                    rating_key=rk,
+                    section_id=section_id,
+                    section_type=section_type,
+                    title=title,
+                    year=int(raw["year"]) if _is_int(raw.get("year")) else None,
+                    guids=_canonical_guids(raw.get("Guid")),
+                    has_local_part=has_local,
+                )
+            )
+        return hits
 
     def fetch_section_recent_parts(
         self, ep: PlexServerEndpoint, section_id: str, section_type: str, *, limit: int = 100
@@ -1188,14 +1322,14 @@ class PlexApi:
                 if len(segs := path_parts(p.plex_dir)) < plen + 1:
                     continue
                 cand_name = segs[plen]
-                if _is_work_aux_dir(cand_name):
+                if is_work_aux_dir(cand_name):
                     continue
                 cand = "/" + "/".join(segs[: plen + 1])
                 works_by_cand.setdefault(cand, set()).add(wkey)
                 if ftitle:
                     titles_by_cand.setdefault(cand, set()).add(ftitle)
                 rem = segs[plen + 1 :]
-                if rem and not _is_work_aux_dir(rem[0]):
+                if rem and not is_work_aux_dir(rem[0]):
                     deeper_by_cand.add(cand)
         return sorted(
             cand
@@ -1203,7 +1337,7 @@ class PlexApi:
             if len(works) >= 2
             or (
                 cand in deeper_by_cand
-                and not _matches_work_folder_name(PurePosixPath(cand).name, titles_by_cand.get(cand, set()))
+                and not matches_work_folder_name(PurePosixPath(cand).name, titles_by_cand.get(cand, set()))
             )
         )
 

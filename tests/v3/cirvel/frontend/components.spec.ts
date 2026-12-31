@@ -22,6 +22,7 @@ import {
   buildMockCloudPreview,
   buildMockDownloaders,
   buildMockReleasePreview,
+  buildMockReleaseSearchItems,
   buildMockStatusData,
   buildSamplePluginKey,
 } from './fixtures/mockScenarios'
@@ -39,17 +40,35 @@ const VDialogCloseBtnStub = {
 
 function createFakeHostApi(customGet?: (url: string, options?: Record<string, unknown>) => Promise<unknown>) {
   const get = vi.fn(async (url: string, options?: Record<string, unknown>) => {
-    if (customGet) return customGet(url, options)
+    if (customGet) {
+      const res = await customGet(url, options)
+      if (res !== undefined) return res
+    }
     if (url.endsWith('/status')) return { success: true, message: '', data: buildMockStatusData('many-pending') }
     if (url.endsWith('/downloaders')) return { success: true, message: '', data: buildMockDownloaders() }
     if (url.endsWith('/cloud-mappings/candidates')) {
       return { success: true, message: '', data: buildMockCloudCandidates() }
     }
-    if (url.endsWith('/release/preview')) {
+    if (url.endsWith('/release/search')) {
       const params = (options?.params ?? {}) as Record<string, string>
+      return { success: true, message: '', data: buildMockReleaseSearchItems(params.q ?? '') }
+    }
+    if (url.endsWith('/release/preview')) {
+      const params = (options?.params ?? {}) as Record<string, unknown>
       const days = Number(params.min_seeding_days ?? 7)
       const includeUnseeded = params.include_unseeded === 'true'
-      return { success: true, message: '', data: buildMockReleasePreview(days, includeUnseeded) }
+      const skipFavorites = params.skip_favorites === 'true'
+      const rawCols = params.skip_collections
+      const skipCollections = Array.isArray(rawCols)
+        ? rawCols.map(String)
+        : typeof rawCols === 'string' && rawCols
+          ? [rawCols]
+          : []
+      return {
+        success: true,
+        message: '',
+        data: buildMockReleasePreview(days, includeUnseeded, { skipFavorites, skipCollections }),
+      }
     }
     if (url === 'system/global') return { success: true, message: '', data: { GLOBAL_IMAGE_CACHE: false } }
     return { success: true, message: '', data: null }
@@ -95,18 +114,24 @@ describe('Cirvel components integration', () => {
     await flushPromises()
 
     const groupLabels = wrapper.findAll('section.cv-group').map(el => el.attributes('aria-label'))
-    expect(groupLabels).toEqual(['基础', '连接密钥', '整理与入库', '清理与空间释放', '用 MoviePilot 发通知'])
+    expect(groupLabels).toEqual(['基础', '连接密钥', '入库与订阅', '清理与空间释放', '用 MoviePilot 发通知'])
 
     // 仅开启删除网盘文件时不显示保护标签；且 VCombobox 不传 label
     const protectedSection = wrapper.find('#cv-protected-tags')
     expect(protectedSection.exists()).toBe(true)
-    const combobox = wrapper.findComponent({ name: 'VCombobox' })
-    expect(combobox.exists()).toBe(true)
-    expect(combobox.props('label')).toBeUndefined()
+    const combobox = wrapper.findAllComponents({ name: 'VCombobox' }).find(c => c.find('#cv-protected-tags').exists())
+    expect(combobox).toBeDefined()
+    expect(combobox!.props('label')).toBeUndefined()
     expect(wrapper.find('#cv-protected-tags').isVisible()).toBe(false)
 
-    // 删除通知开关与新版订阅进度同步文案存在
+    // 删除通知开关、删片后取消订阅开关（默认关闭）与新版订阅进度同步文案存在
     expect(wrapper.find('#cv-notify-delete').exists()).toBe(true)
+    const cancelSubToggle = wrapper.find('#cv-delete-cancel-sub')
+    expect(cancelSubToggle.exists()).toBe(true)
+    expect((cancelSubToggle.element as HTMLInputElement).checked).toBe(false)
+    expect(wrapper.text()).toContain('删片后取消订阅')
+    expect(wrapper.text()).toContain('在 Plex 删空整部电影或剧集某一季')
+    expect(wrapper.text()).toContain('整理历史中删除文件不触发')
     expect(wrapper.text()).toContain('同步在库剧集到订阅进度')
     expect(wrapper.text()).toContain('把 Plex 已有但订阅漏记的集数标为已下载，防止手动下载或外部入库后又被订阅重下。')
   })
@@ -129,8 +154,10 @@ describe('Cirvel components integration', () => {
 
     const vm = wrapper.vm as unknown as { saveBlockedReason: string | null; commitSave: () => Promise<boolean> }
 
-    // 空态文案应引导点击「添加对应」，不再承诺自动匹配
-    expect(wrapper.text()).toContain('删除网盘文件与同步移除 STRM 共用这里的目录对应，改动后先试算再保存。')
+    // 空态文案应引导直接输入或点选路径并强调多库共用总目录
+    expect(wrapper.text()).toContain(
+      '删除网盘文件与同步移除 STRM 共用这里的目录对应，支持直接输入或点选路径。多个媒体库共用同一上级目录时填一条总目录即可，改动后先试算再保存。',
+    )
     expect(wrapper.text()).toContain('添加对应')
     expect(wrapper.text()).not.toContain('直接整理到网盘的影片会自动匹配')
 
@@ -449,6 +476,8 @@ describe('Cirvel components integration', () => {
       {
         min_seeding_days: 7,
         include_unseeded: true,
+        skip_favorites: false,
+        skip_collections: [],
       },
       expect.anything(),
     )
@@ -468,36 +497,42 @@ describe('Cirvel components integration', () => {
   })
 
   it('renders cohesive 替你做的 filter header, integrated day headers, and resident 联动概况 right column in StatusPanel', async () => {
-    const { api } = createFakeHostApi()
-    const wrapper = mount(StatusPanel, {
-      props: {
-        api,
-        twoColumn: true,
-        hideNewArrivals: true,
-        hideOnboarding: true,
-      },
-      global: { plugins: [makeVuetify()] },
-    })
-    await flushPromises()
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date(2026, 11, 30, 15, 0, 0))
+    try {
+      const { api } = createFakeHostApi()
+      const wrapper = mount(StatusPanel, {
+        props: {
+          api,
+          twoColumn: true,
+          hideNewArrivals: true,
+          hideOnboarding: true,
+        },
+        global: { plugins: [makeVuetify()] },
+      })
+      await flushPromises()
 
-    const activitiesSection = wrapper.find('.cv-area-activities')
-    const head = activitiesSection.find('.cv-section-head')
-    expect(head.text()).toContain('替你做的')
-    expect(head.text()).toContain('全部')
-    expect(head.text()).toContain('清理与释放')
-    expect(head.text()).toContain('订阅进度')
-    expect(head.text()).not.toContain('最近入库')
+      const activitiesSection = wrapper.find('.cv-area-activities')
+      const head = activitiesSection.find('.cv-section-head')
+      expect(head.text()).toContain('替你做的')
+      expect(head.text()).toContain('全部')
+      expect(head.text()).toContain('清理与释放')
+      expect(head.text()).toContain('订阅进度')
+      expect(head.text()).not.toContain('最近入库')
 
-    // 日期分组标题集成在各日卡片顶部（今天 / 昨天）
-    const dayHeaders = activitiesSection.findAll('.cv-day-header')
-    expect(dayHeaders.length).toBeGreaterThanOrEqual(2)
-    expect(dayHeaders[0].text()).toContain('今天')
-    expect(dayHeaders[1].text()).toContain('昨天')
+      // 日期分组标题集成在各日卡片顶部（今天 / 昨天）
+      const dayHeaders = activitiesSection.findAll('.cv-day-header')
+      expect(dayHeaders.length).toBeGreaterThanOrEqual(2)
+      expect(dayHeaders[0].text()).toContain('今天')
+      expect(dayHeaders[1].text()).toContain('昨天')
 
-    // 右栏常驻联动概况区域存在
-    const overview = wrapper.find('.cv-area-overview')
-    expect(overview.exists()).toBe(true)
-    expect(overview.text()).toContain('联动概况')
+      // 右栏常驻联动概况区域存在
+      const overview = wrapper.find('.cv-area-overview')
+      expect(overview.exists()).toBe(true)
+      expect(overview.text()).toContain('联动概况')
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('preserves unsaved sibling draft edits when confirming release checklist echoes @saved back to initialConfig', async () => {
@@ -542,7 +577,7 @@ describe('Cirvel components integration', () => {
     expect(put).toHaveBeenCalledTimes(1)
     expect(post).toHaveBeenCalledWith(
       'plugin/Cirvel/release/confirm',
-      { min_seeding_days: 7, include_unseeded: false },
+      { min_seeding_days: 7, include_unseeded: false, skip_favorites: false, skip_collections: [] },
       expect.anything(),
     )
     // 同屏未保存的删除通知改动仍保留在草稿中，未被回流重置
@@ -663,7 +698,7 @@ describe('Cirvel components integration', () => {
 
     // 同屏修改无关开关（删除通知）并新增保护标签，未点底栏保存
     await wrapper.find('#cv-notify-delete').setValue(true)
-    const combobox = wrapper.findComponent({ name: 'VCombobox' })
+    const combobox = wrapper.findAllComponents({ name: 'VCombobox' }).find(c => c.find('#cv-protected-tags').exists())!
     combobox.vm.$emit('update:modelValue', ['H&R', '保种'])
     await flushPromises()
 
@@ -710,7 +745,7 @@ describe('Cirvel components integration', () => {
     )
     expect(post).toHaveBeenCalledWith(
       'plugin/Cirvel/release/confirm',
-      { min_seeding_days: 7, include_unseeded: false },
+      { min_seeding_days: 7, include_unseeded: false, skip_favorites: false, skip_collections: [] },
       expect.anything(),
     )
 
@@ -1038,7 +1073,11 @@ describe('Cirvel components integration', () => {
     expect(wrapper.text()).toContain('可执行四')
     expect(wrapper.findAll('.cv-release-row').some(r => r.text().includes('可执行一'))).toBe(false)
 
-    // 展开「已保留本地」列表并对单项点击「取消保留」
+    // 常驻已保留名单已紧凑展示，支持收起/展开并对单项点击「取消保留」
+    const collapseKeptBtn = wrapper.findAll('button').find(b => b.text().includes('收起'))
+    expect(collapseKeptBtn).toBeDefined()
+    await collapseKeptBtn!.trigger('click')
+    await flushPromises()
     const expandKeptBtn = wrapper.findAll('button').find(b => b.text().includes('展开查看'))
     expect(expandKeptBtn).toBeDefined()
     await expandKeptBtn!.trigger('click')
@@ -2201,8 +2240,8 @@ describe('Cirvel components integration', () => {
     expect((wrapper.find('#cv-notify-library').element as HTMLInputElement).checked).toBe(true)
   })
 
-  it('renders clean Dashboard operational summary without bare Plex or fake arrivals, and collapses mass cloud leaf directories in CloudMappingsSection', async () => {
-    // 1. 刚连接无活动无统计且服务器名为默认 Plex 时，展示四项能力矩阵与媒体库数，不出现孤立 Plex、进入按钮或新片文案
+  it('renders clean Dashboard operational summary without library counts or fake arrivals, and collapses mass cloud leaf directories in CloudMappingsSection', async () => {
+    // 1. 刚连接无活动无统计且服务器名为默认 Plex（含 2 个媒体库）时，小组件仅显示服务器名 Plex，不拼接媒体库数量
     const freshStatus = buildMockStatusData('normal')
     freshStatus.connection = {
       connected: true,
@@ -2260,13 +2299,16 @@ describe('Cirvel components integration', () => {
     })
     await flushPromises()
     expect(dash.text()).toContain('Cirvel 联动已就绪')
-    expect(dash.text()).toContain('Plex · 2 个媒体库')
+    expect(dash.find('.cv-cinema-meta').text()).toContain('Plex')
+    expect(dash.text()).not.toContain('个媒体库')
     expect(dash.text()).not.toContain('有新片会出现在这里')
     expect(dash.text()).not.toContain('进入')
     expect(dash.find('.cv-cinema-pill--brand').exists()).toBe(true)
     expect(dash.find('.cv-cinema-pill--status').classes()).toContain('cv-cinema-pill--pinned')
 
     const activeData = buildMockStatusData('normal')
+    activeData.attention_items = []
+    if (activeData.release_local) activeData.release_local.confirmed = true
     const { api: activeApi } = createFakeHostApi(async url => {
       if (url.endsWith('/status')) return { success: true, message: '', data: activeData }
       if (url === 'system/global') return { success: true, message: '', data: { GLOBAL_IMAGE_CACHE: false } }
@@ -2279,12 +2321,35 @@ describe('Cirvel components integration', () => {
     await flushPromises()
     expect(cinemaSlides.find('.cv-cinema-pill--brand').exists()).toBe(true)
     expect(cinemaSlides.find('.cv-cinema-pill--status').classes()).not.toContain('cv-cinema-pill--pinned')
+    expect(cinemaSlides.find('.cv-cinema-pill--status').text()).toBe('客厅 Plex')
+    expect(cinemaSlides.text()).not.toContain('个媒体库')
     expect(cinemaSlides.findAll('button.cv-cinema-page').length).toBeGreaterThan(1)
     await cinemaSlides.findAll('button.cv-cinema-page')[1].trigger('click')
     await flushPromises()
     expect(cinemaSlides.findAll('button.cv-cinema-page')[1].classes()).toContain('is-active')
 
-    // 2. 网盘目录对应：深层路径保留末段目录名并渲染完整可折行路径；网盘分类下成批影片目录默认折叠
+    // 多台服务器与未连接态小组件同样仅保留服务器名，不拼接媒体库数量
+    const multiData = structuredClone(activeData)
+    multiData.servers = [
+      ...(multiData.servers ?? []),
+      { ...freshStatus.servers![0], name: '书房 Plex', server_id: 'srv-2' },
+    ]
+    for (const [connected, sel, expected] of [
+      [true, '.cv-cinema-pill--status', '客厅 Plex 等 2 台'],
+      [false, '.cv-cinema-meta', '已检测到 客厅 Plex 等 2 台'],
+    ] as const) {
+      multiData.connection.connected = connected
+      if (!connected) multiData.recent_activities = []
+      const { api } = createFakeHostApi(async url =>
+        url.endsWith('/status') ? { success: true, message: '', data: multiData } : undefined,
+      )
+      const w = mount(Dashboard, { props: { api, allowRefresh: false }, global: { plugins: [makeVuetify()] } })
+      await flushPromises()
+      expect(w.find(sel).text()).toBe(expected)
+      expect(w.text()).not.toContain('个媒体库')
+    }
+
+    // 2. 网盘目录对应：直接展示干净的完整路径输入框，挂载零网盘列目录请求，无外挂尾巴按钮；点开浮层按需加载并在浮层内折叠/展开成批影片目录
     const movieLeafDirs = [
       { path: '/媒体/电影/华语电影/93国际列车.2023' },
       { path: '/媒体/电影/华语电影/9413.1998' },
@@ -2293,10 +2358,11 @@ describe('Cirvel components integration', () => {
       { path: '/媒体/电影/华语电影/A计划续集 (1987)' },
       { path: '/媒体/电影/华语电影/B+侦探.2011' },
     ]
-    const { api: settingsApi } = createFakeHostApi(async url => {
+    const { api: settingsApi, get: settingsGet } = createFakeHostApi(async (url, opts) => {
       if (url.endsWith('/status')) return { success: true, message: '', data: freshStatus }
       if (url.endsWith('/downloaders')) return { success: true, message: '', data: buildMockDownloaders() }
       if (url.includes('/cloud-mappings/candidates')) {
+        const params = (opts?.params ?? {}) as Record<string, string>
         return {
           success: true,
           message: '',
@@ -2313,7 +2379,7 @@ describe('Cirvel components integration', () => {
             plex_subdirs: [],
             plex_error: null,
             storages: [{ id: 'u115', name: '115网盘' }],
-            cloud_dirs: movieLeafDirs,
+            cloud_dirs: params.cloud_parent ? movieLeafDirs : [],
             cloud_error: null,
           },
         }
@@ -2322,6 +2388,7 @@ describe('Cirvel components integration', () => {
     })
 
     const settings = mount(SettingsPanel, {
+      attachTo: document.body,
       props: {
         api: settingsApi,
         initialConfig: {
@@ -2340,15 +2407,47 @@ describe('Cirvel components integration', () => {
       },
       global: { plugins: [makeVuetify()] },
     })
-    await flushPromises()
+    try {
+      await flushPromises()
 
-    expect(settings.text()).toContain('/Volumes/…/电影/华语电影')
-    expect(settings.find('.cv-dir-selection').attributes('title')).toBe('/Volumes/data/mp/media/电影/华语电影')
-    const expandBtn = settings.findAll('button').find(b => b.text().includes('展开 6 个下级目录'))
-    expect(expandBtn).toBeDefined()
-    await expandBtn!.trigger('click')
-    await flushPromises()
-    expect(settings.findAll('button').some(b => b.text().includes('展开 6 个下级目录'))).toBe(false)
+      const plexInput = settings.find('input[aria-label="Plex STRM 目录"]')
+      const cloudInput = settings.find('input[aria-label="网盘对应目录"]')
+      expect((plexInput.element as HTMLInputElement).value).toBe('/Volumes/data/mp/media/电影/华语电影')
+      expect((cloudInput.element as HTMLInputElement).value).toBe('/媒体/电影/华语电影')
+      expect(settings.text()).not.toContain('返回上一级网盘目录')
+      expect(settings.text()).not.toContain('返回上一级 Plex 目录')
+      expect(settings.text()).not.toContain('展开 6 个下级目录')
+
+      // 挂载仅拉取一次无参顶层候选，零 cloud_parent 列目录请求
+      const mountCandCalls = settingsGet.mock.calls.filter(c => String(c[0]).includes('/cloud-mappings/candidates'))
+      expect(mountCandCalls).toHaveLength(1)
+      expect((mountCandCalls[0][1] as { params?: unknown } | undefined)?.params).toBeUndefined()
+
+      // 主动点开网盘目录浮层后按需拉取当前目录，在浮层内默认收起成批影片并支持原地展开
+      await settings.find('button[aria-label="浏览网盘目录"]').trigger('click')
+      await flushPromises()
+
+      const afterOpenCalls = settingsGet.mock.calls.filter(c => String(c[0]).includes('/cloud-mappings/candidates'))
+      expect(afterOpenCalls).toHaveLength(2)
+      expect((afterOpenCalls[1][1] as { params?: Record<string, string> }).params).toEqual({
+        storage: 'u115',
+        cloud_parent: '/媒体/电影/华语电影',
+      })
+      expect(document.body.textContent).toContain('返回上一级（/媒体/电影）')
+      expect(document.body.textContent).toContain('展开全部 6 个子目录')
+
+      const expandItem = Array.from(document.body.querySelectorAll('.cv-dir-menu__item')).find(el =>
+        el.textContent?.includes('展开全部 6 个子目录'),
+      ) as HTMLElement | undefined
+      expect(expandItem).toBeDefined()
+      expandItem!.click()
+      await flushPromises()
+      expect(document.body.textContent).not.toContain('展开全部 6 个子目录')
+      expect(document.body.textContent).toContain('93国际列车.2023')
+      expect(document.body.textContent).toContain('B+侦探.2011')
+    } finally {
+      settings.unmount()
+    }
   })
 
   it('renders neutral kept/note icons and distinct detail headings (未清理原因 / 已保留与原因 / 其他说明) in StatusPanel', async () => {
@@ -2476,5 +2575,615 @@ describe('Cirvel components integration', () => {
     expect(d2NoteIcons[0].classes()).toContain('mdi-information-outline')
     expect(d2NoteIcons[0].classes()).toContain('text-medium-emphasis')
     expect(d2NoteIcons[0].classes()).not.toContain('text-success')
+  })
+
+  it('orders release local in three tiers, links skip filters live, supports work-level keep search, and guards C-1/C-2 races', async () => {
+    vi.useFakeTimers()
+    try {
+      const ok = <T>(data: T, message = '') => ({ success: true, message, data })
+      const mkStatus = (ov: Record<string, unknown>) => {
+        const s = buildMockStatusData('connected-empty')
+        return { ...s, release_local: { ...s.release_local!, ...ov } }
+      }
+      const mountPanel = (api: HostPluginApi, cfg: Record<string, unknown> = {}) =>
+        mount(SettingsPanel, {
+          props: {
+            api,
+            initialConfig: {
+              enabled: true,
+              plugin_key: buildSamplePluginKey(0),
+              release_local_enabled: true,
+              release_local_min_days: 7,
+              ...cfg,
+            },
+          },
+          global: { plugins: [makeVuetify()] },
+        })
+      const clickBtn = (w: ReturnType<typeof mountPanel>, label: string) =>
+        w
+          .findAll('button')
+          .filter(b => b.text().trim() === label)
+          .at(-1)!
+          .trigger('click')
+
+      // 1. 三段顺序、C-1 A->B->A 往返竞态、跳过收藏/合集实时联动、常驻保留本地搜索与保存新字段
+      const keptStore: Array<{ title: string; unit_keys: string[]; item_count: number }> = []
+      const unconf = mkStatus({
+        confirmed: false,
+        confirmed_min_days: null,
+        available_collections: ['4K 珍藏', '经典必留'],
+      })
+      const keptRes = (m: string) =>
+        ok({ ...unconf.release_local!, kept_local_count: keptStore.length, kept_items: [...keptStore] }, m)
+      let deferPreview = false
+      const pQueue: Array<{ skipFav: boolean; resolve: (v: unknown) => void }> = []
+      const { api, get, post, put } = createFakeHostApi(async (url, opts) => {
+        if (url.endsWith('/status')) return ok(unconf)
+        const p = (opts?.params ?? {}) as Record<string, unknown>
+        if (url.endsWith('/release/search'))
+          return ok(buildMockReleaseSearchItems(String(p.q ?? ''), new Set(keptStore.flatMap(i => i.unit_keys))))
+        if (url.endsWith('/release/preview') && deferPreview)
+          return new Promise(r => pQueue.push({ skipFav: p.skip_favorites === 'true', resolve: r }))
+        return undefined
+      })
+      post.mockImplementation(async (url, body) => {
+        if (url.endsWith('/release/keep')) {
+          keptStore.unshift(...(((body ?? {}) as { items?: typeof keptStore }).items ?? []))
+          return keptRes('已设为保留本地')
+        }
+        if (url.endsWith('/release/restore-kept')) {
+          const rm = new Set(((body ?? {}) as { unit_keys?: string[] }).unit_keys ?? [])
+          keptStore.splice(0, keptStore.length, ...keptStore.filter(it => !it.unit_keys.some(k => rm.has(k))))
+          return keptRes('已取消保留')
+        }
+        return ok(null, 'ok')
+      })
+
+      const w1 = mountPanel(api, {
+        delete_cancel_subscribe_enabled: false,
+        release_local_skip_favorites: false,
+        release_local_skip_collections: [],
+      })
+      await flushPromises()
+      const html = w1.html()
+      const ids = [
+        'cv-release-skip-favorites',
+        'cv-release-skip-collections',
+        'cv-release-keep-search',
+        '待确认释放清单',
+      ]
+      const [i0, i1, i2, i3] = ids.map(s => html.indexOf(s))
+      expect(i0 > -1 && i0 < i1 && i1 < i2 && i2 < i3).toBe(true)
+      expect(w1.text()).toContain('静默轨道')
+
+      // C-1 A->B->A 快速往返：在途 B 晚到报错被丢弃，最终 A 生效且无过期横幅
+      deferPreview = true
+      const favToggle = w1.find('#cv-release-skip-favorites')
+      await favToggle.setValue(true)
+      await favToggle.setValue(false)
+      expect(pQueue.map(q => q.skipFav)).toEqual([true, false])
+      pQueue[0].resolve({ success: false, message: 'stale B error', data: null })
+      await flushPromises()
+      expect(w1.text()).not.toContain('stale B error')
+      pQueue[1].resolve(ok(buildMockReleasePreview(7, false, { skipFavorites: false, skipCollections: [] })))
+      await flushPromises()
+      expect(w1.text()).toContain('静默轨道')
+      expect(w1.text()).not.toContain('跳过收藏影片已改动')
+      deferPreview = false
+
+      // 跳过收藏与跳过指定合集实时联动
+      await favToggle.setValue(true)
+      await flushPromises()
+      const lastGet = () => get.mock.calls.at(-1) as [string, Record<string, unknown>]
+      expect(lastGet()[1].params).toMatchObject({ skip_favorites: 'true', skip_collections: '' })
+      expect(w1.text()).not.toContain('静默轨道')
+
+      const colBox = w1
+        .findAllComponents({ name: 'VCombobox' })
+        .find(c => c.find('#cv-release-skip-collections').exists())!
+      expect(colBox.props('items')).toEqual(['4K 珍藏', '经典必留'])
+      colBox.vm.$emit('update:modelValue', ['经典必留'])
+      await flushPromises()
+      expect(lastGet()[1]).toMatchObject({
+        params: { skip_collections: ['经典必留'] },
+        paramsSerializer: { indexes: null },
+      })
+      expect(w1.text()).not.toContain('港口信号灯 第 1 季')
+
+      // 常驻保留本地搜索 -> 作品级保留 -> 取消保留 -> 保存新字段
+      await w1.find('#cv-release-keep-search').setValue('星海')
+      vi.advanceTimersByTime(300)
+      await flushPromises()
+      expect([lastGet()[0], lastGet()[1].params]).toEqual(['plugin/Cirvel/release/search', { q: '星海', limit: '20' }])
+      await w1.find('.cv-keep-search-row button').trigger('click')
+      await flushPromises()
+      const keepReq = post.mock.calls.at(-1)?.[1] as { items: Array<{ title: string; unit_keys: string[] }> }
+      expect([post.mock.calls.at(-1)?.[0], keepReq.items[0].title, keepReq.items[0].unit_keys]).toEqual([
+        'plugin/Cirvel/release/keep',
+        '星海漫游',
+        ['tv:themoviedb:890301'],
+      ])
+      const sBtn1 = w1.find('.cv-keep-search-row button')
+      expect([sBtn1.text().trim(), sBtn1.attributes('disabled') !== undefined]).toEqual(['已保留', true])
+      expect(w1.find('.cv-kept-row').text()).toContain('整部剧')
+
+      await w1.find('.cv-kept-row button').trigger('click')
+      await flushPromises()
+      expect(w1.find('.cv-keep-search-row button').text().trim()).toBe('保留本地')
+
+      await w1.find('#cv-delete-cancel-sub').setValue(true)
+      await flushPromises()
+      expect(await (w1.vm as unknown as { commitSave: () => Promise<boolean> }).commitSave()).toBe(true)
+      const saved = put.mock.calls.at(-1)?.[1] as Record<string, unknown>
+      expect(saved).toMatchObject({
+        delete_cancel_subscribe_enabled: true,
+        release_local_skip_favorites: true,
+        release_local_skip_collections: ['经典必留'],
+      })
+
+      // 2. C-1 挂载 /status 守门 + 收起拦截 building 轮询；C-2 防抖丢弃旧错 + 跨等价键重跑搜索
+      let resolveStatus!: (v: unknown) => void
+      let resolveRecheck!: (v: unknown) => void
+      const baseHit = buildMockReleaseSearchItems('星海')[0]
+      const keptSeed = { ...baseHit, item_count: 1, estimated_freed_bytes: 0, unit_keys: ['plex:show:srv1:500'] }
+      const confStatus = mkStatus({
+        confirmed: true,
+        confirmed_min_days: 7,
+        kept_local_count: 1,
+        kept_items: [keptSeed],
+      })
+      const sQueue: Array<{ q: string; resolve: (v: unknown) => void }> = []
+      const cHost = createFakeHostApi(async (url, opts) => {
+        if (url.endsWith('/status')) return new Promise(r => (resolveStatus = r))
+        if (url.endsWith('/release/preview')) return new Promise(r => (resolveRecheck = r))
+        if (url.endsWith('/release/search'))
+          return new Promise(r =>
+            sQueue.push({ q: String(((opts?.params ?? {}) as Record<string, unknown>).q ?? ''), resolve: r }),
+          )
+        return undefined
+      })
+      cHost.post.mockImplementation(async url =>
+        url.endsWith('/release/restore-kept')
+          ? ok({ ...confStatus.release_local!, kept_local_count: 0, kept_items: [] })
+          : ok(null),
+      )
+
+      const w2 = mountPanel(cHost.api)
+      const previewCalls = () => cHost.get.mock.calls.filter(c => String(c[0]).endsWith('/release/preview')).length
+      await Promise.resolve()
+      expect(previewCalls()).toBe(0)
+      resolveStatus(ok(confStatus))
+      await flushPromises()
+      expect(previewCalls()).toBe(0)
+
+      await clickBtn(w2, '重新核对')
+      await clickBtn(w2, '收起')
+      await flushPromises()
+      resolveRecheck(ok({ state: 'building', scanned: 1, total: 10 }))
+      await flushPromises()
+      vi.advanceTimersByTime(3000)
+      await flushPromises()
+      expect(previewCalls()).toBe(1)
+
+      const epKept = new Set(['tv:themoviedb:890301:S01:E01'])
+      expect(buildMockReleaseSearchItems('星海', epKept)[0]?.already_kept).toBe(false)
+      const keepInput = w2.find('#cv-release-keep-search')
+      await keepInput.setValue('星')
+      vi.advanceTimersByTime(280)
+      await keepInput.setValue('星海')
+      sQueue[0].resolve({ success: false, message: '旧搜索超时失败', data: null })
+      await flushPromises()
+      expect(w2.text()).not.toContain('旧搜索超时失败')
+      vi.advanceTimersByTime(280)
+      await Promise.resolve()
+      sQueue[1].resolve(ok([{ ...baseHit, already_kept: true }]))
+      await flushPromises()
+      expect(w2.find('.cv-keep-search-row button').text().trim()).toBe('已保留')
+      await w2.find('.cv-kept-row button').trigger('click')
+      await flushPromises()
+      expect(sQueue.map(s => s.q)).toEqual(['星', '星海', '星海'])
+      sQueue[2].resolve(ok([{ ...baseHit, already_kept: false }]))
+      await flushPromises()
+      expect(w2.find('.cv-keep-search-row button').text().trim()).toBe('保留本地')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('defaults addRow to top-most common parent for 18 sub-directory libraries, shows coverage, supports stepping above roots, and fills independent prefix groups', async () => {
+    const eighteenRoots = [
+      { id: '1', title: '华语电影', path: '/Link/电影/华语电影' },
+      { id: '2', title: '外语电影', path: '/Link/电影/外语电影' },
+      { id: '3', title: '动画电影', path: '/Link/电影/动画电影' },
+      { id: '4', title: '4K电影', path: '/Link/电影/4K' },
+      { id: '5', title: '纪录电影', path: '/Link/电影/纪录电影' },
+      { id: '6', title: '演唱会', path: '/Link/电影/演唱会' },
+      { id: '7', title: '短片电影', path: '/Link/电影/短片' },
+      { id: '8', title: '剧场版', path: '/Link/电影/剧场版' },
+      { id: '9', title: '国产剧', path: '/Link/电视剧/国产剧' },
+      { id: '10', title: '欧美剧', path: '/Link/电视剧/欧美剧' },
+      { id: '11', title: '日韩剧', path: '/Link/电视剧/日韩剧' },
+      { id: '12', title: '日番', path: '/Link/电视剧/日番' },
+      { id: '13', title: '国漫', path: '/Link/电视剧/国漫' },
+      { id: '14', title: '儿童剧', path: '/Link/电视剧/儿童' },
+      { id: '15', title: '港台剧', path: '/Link/电视剧/港台剧' },
+      { id: '16', title: '海外剧', path: '/Link/电视剧/海外剧' },
+      { id: '17', title: '纪录片', path: '/Link/纪录片' },
+      { id: '18', title: '综艺', path: '/Link/综艺' },
+    ].map(lib => ({
+      server_name: '客厅 Plex',
+      server_id: 'srv-18',
+      library_id: lib.id,
+      library_title: lib.title,
+      path: lib.path,
+    }))
+
+    const { api, get, post, put } = createFakeHostApi(async (url, opts) => {
+      if (url.endsWith('/cloud-mappings/candidates')) {
+        const params = (opts?.params ?? {}) as Record<string, string>
+        return {
+          success: true,
+          message: '',
+          data: {
+            plex_roots: eighteenRoots,
+            plex_subdirs:
+              params.plex_section_id === '1' && params.plex_parent === '/Link/电影/华语电影'
+                ? ['/Link/电影/华语电影/2025']
+                : [],
+            plex_error: null,
+            storages: [{ id: 'u115', name: '115网盘' }],
+            cloud_dirs: [],
+            cloud_error: null,
+          },
+        }
+      }
+      return undefined
+    })
+
+    const wrapper = mount(SettingsPanel, {
+      attachTo: document.body,
+      props: {
+        api,
+        initialConfig: {
+          enabled: true,
+          plugin_key: buildSamplePluginKey(0),
+          cloud_delete_enabled: true,
+          cloud_mappings: [],
+        },
+      },
+      global: { plugins: [makeVuetify()] },
+    })
+    try {
+      await flushPromises()
+
+      // 点一次「添加对应」直接预填最顶层公共总目录 /Link 并标明覆盖 18 个媒体库，只需 1 行
+      const addBtn = wrapper.findAll('button').find(b => b.text().includes('添加对应'))
+      expect(addBtn).toBeDefined()
+      await addBtn!.trigger('click')
+      await flushPromises()
+
+      const plexInputs = wrapper.findAll('input[aria-label="Plex STRM 目录"]')
+      expect(plexInputs).toHaveLength(1)
+      expect((plexInputs[0].element as HTMLInputElement).value).toBe('/Link')
+      expect(wrapper.find('.cv-coverage-pill').text()).toBe('已覆盖 18 个媒体库')
+
+      // 添加行不触发网盘或 Plex 子目录扫描
+      const candCalls = () => get.mock.calls.filter(c => String(c[0]).includes('/cloud-mappings/candidates'))
+      expect(candCalls()).toHaveLength(1)
+
+      // 打开 Plex 目录浮层：首屏优先展示「当前目录子项」（由前端从 plex_roots 推导，零后端采样），其后展示严格父目录的「公共上级目录」
+      await wrapper.find('button[aria-label="浏览 Plex 目录"]').trigger('click')
+      await flushPromises()
+      expect(candCalls()).toHaveLength(1)
+      const sectionOrder = Array.from(document.body.querySelectorAll('.cv-dir-menu__section')).map(el =>
+        el.textContent?.trim(),
+      )
+      expect(sectionOrder.slice(0, 2)).toEqual(['当前目录子项', '公共上级目录'])
+      expect(document.body.textContent).toContain('公共目录 · 18 个库')
+      expect(document.body.textContent).toContain('公共目录 · 8 个库')
+
+      // 模拟向下滚动后切换目录，列表容器 scrollTop 自动归零
+      const plexListEl = document.body.querySelector('.cv-dir-menu__list') as HTMLElement | null
+      expect(plexListEl).not.toBeNull()
+      plexListEl!.scrollTop = 180
+
+      // 从 /Link 下钻 -> /Link/电影 -> /Link/电影/华语电影（仅命中具体库后按需请求 1 次 plex_section_id）
+      const clickMenuItem = async (text: string) => {
+        const el = Array.from(document.body.querySelectorAll('.cv-dir-menu__item')).find(n =>
+          n.textContent?.includes(text),
+        ) as HTMLElement | undefined
+        expect(el, `应存在浮层条目: ${text}`).toBeDefined()
+        el!.click()
+        await flushPromises()
+      }
+
+      await clickMenuItem('↳')
+      // 点击直接下级「电影」后变为 /Link/电影（覆盖 8 个库），scrollTop 归零且零后端请求
+      expect(plexListEl!.scrollTop).toBe(0)
+      expect((wrapper.find('input[aria-label="Plex STRM 目录"]').element as HTMLInputElement).value).toBe('/Link/电影')
+      expect(wrapper.find('.cv-coverage-pill').text()).toBe('已覆盖 8 个媒体库')
+      expect(candCalls()).toHaveLength(1)
+
+      // 进入具体媒体库 /Link/电影/华语电影 -> 按需发起 1 次 plex_section_id 采样，精确命中单库显示「已覆盖 1 个媒体库」
+      await clickMenuItem('华语电影')
+      expect((wrapper.find('input[aria-label="Plex STRM 目录"]').element as HTMLInputElement).value).toBe(
+        '/Link/电影/华语电影',
+      )
+      expect(wrapper.find('.cv-coverage-pill').text()).toBe('已覆盖 1 个媒体库')
+      expect(candCalls()).toHaveLength(2)
+      expect((candCalls()[1][1] as { params?: Record<string, string> }).params).toMatchObject({
+        plex_section_id: '1',
+        plex_parent: '/Link/电影/华语电影',
+      })
+
+      // 手填未命中任何媒体库的路径时隐藏覆盖徽标，改回后恢复
+      const plexInput = wrapper.find('input[aria-label="Plex STRM 目录"]')
+      await plexInput.setValue('/NoSuchPath')
+      await flushPromises()
+      expect(wrapper.find('.cv-coverage-pill').exists()).toBe(false)
+      await plexInput.setValue('/Link/电影/华语电影')
+      await flushPromises()
+      expect(wrapper.find('.cv-coverage-pill').text()).toBe('已覆盖 1 个媒体库')
+
+      // 放开向上退级：从媒体库根目录 /Link/电影/华语电影 一键退回 /Link/电影 再退回 /Link（零额外后端采样）
+      await clickMenuItem('返回上一级（/Link/电影）')
+      expect((wrapper.find('input[aria-label="Plex STRM 目录"]').element as HTMLInputElement).value).toBe('/Link/电影')
+      expect(wrapper.find('.cv-coverage-pill').text()).toBe('已覆盖 8 个媒体库')
+
+      await clickMenuItem('返回上一级（/Link）')
+      expect((wrapper.find('input[aria-label="Plex STRM 目录"]').element as HTMLInputElement).value).toBe('/Link')
+      expect(wrapper.find('.cv-coverage-pill').text()).toBe('已覆盖 18 个媒体库')
+      expect(candCalls()).toHaveLength(2)
+
+      // 手填网盘路径 /Media，试算并保存，1 行即完成 18 个媒体库映射
+      const cloudInput = wrapper.find('input[aria-label="网盘对应目录"]')
+      await cloudInput.setValue('/Media')
+      await cloudInput.trigger('blur')
+      await flushPromises()
+
+      const previewBtn = wrapper.findAll('button').find(b => b.text().includes('试算对应结果'))
+      await previewBtn!.trigger('click')
+      await flushPromises()
+      expect(post).toHaveBeenCalledWith(
+        'plugin/Cirvel/cloud-mappings/preview',
+        expect.objectContaining({ plex_prefix: '/Link', storage: 'u115', cloud_prefix: '/Media', server_id: 'srv-18' }),
+        expect.anything(),
+      )
+      const vm = wrapper.vm as unknown as { commitSave: () => Promise<boolean> }
+      expect(await vm.commitSave()).toBe(true)
+      expect(put).toHaveBeenCalledWith(
+        'plugin/Cirvel',
+        expect.objectContaining({
+          cloud_mappings: [{ plex_prefix: '/Link', storage: 'u115', cloud_prefix: '/Media', server_id: 'srv-18' }],
+        }),
+        expect.anything(),
+      )
+    } finally {
+      wrapper.unmount()
+    }
+
+    // 独立前缀组场景：10 个库在 /strm-mp/...、8 个库在 /strm-mp2/... -> 两次「添加对应」分别预填两组总目录，2 行全包 18 个库
+    const splitRoots = [
+      ...Array.from({ length: 10 }, (_, idx) => ({
+        server_name: '客厅 Plex',
+        server_id: 'srv-split',
+        library_id: `a-${idx + 1}`,
+        library_title: `A库${idx + 1}`,
+        path: `/strm-mp/分类${idx + 1}`,
+      })),
+      ...Array.from({ length: 8 }, (_, idx) => ({
+        server_name: '客厅 Plex',
+        server_id: 'srv-split',
+        library_id: `b-${idx + 1}`,
+        library_title: `B库${idx + 1}`,
+        path: `/strm-mp2/分类${idx + 1}`,
+      })),
+    ]
+    // 同路径共享叶子库（两库共用同一叶子目录 /strm-mp/同路径库）不得重复出现在「公共上级目录」中
+    const sharedLeafRoots = [
+      ...splitRoots,
+      {
+        server_name: '客厅 Plex',
+        server_id: 'srv-split',
+        library_id: 'leaf-1',
+        library_title: '同路径库A',
+        path: '/strm-mp/同路径库',
+      },
+      {
+        server_name: '客厅 Plex',
+        server_id: 'srv-split',
+        library_id: 'leaf-2',
+        library_title: '同路径库B',
+        path: '/strm-mp/同路径库',
+      },
+    ]
+    const { api: splitApi } = createFakeHostApi(async url => {
+      if (url.endsWith('/cloud-mappings/candidates')) {
+        return {
+          success: true,
+          message: '',
+          data: {
+            plex_roots: sharedLeafRoots,
+            plex_subdirs: [],
+            plex_error: null,
+            storages: [{ id: 'u115', name: '115网盘' }],
+            cloud_dirs: [],
+            cloud_error: null,
+          },
+        }
+      }
+      return undefined
+    })
+    const splitWrapper = mount(SettingsPanel, {
+      attachTo: document.body,
+      props: {
+        api: splitApi,
+        initialConfig: {
+          enabled: true,
+          plugin_key: buildSamplePluginKey(0),
+          cloud_delete_enabled: true,
+          cloud_mappings: [],
+        },
+      },
+      global: { plugins: [makeVuetify()] },
+    })
+    try {
+      await flushPromises()
+
+      const splitAddBtn = splitWrapper.findAll('button').find(b => b.text().includes('添加对应'))!
+      await splitAddBtn.trigger('click')
+      await flushPromises()
+      await splitAddBtn.trigger('click')
+      await flushPromises()
+
+      const splitInputs = splitWrapper.findAll('input[aria-label="Plex STRM 目录"]')
+      expect(splitInputs.map(i => (i.element as HTMLInputElement).value)).toEqual(['/strm-mp', '/strm-mp2'])
+      expect(splitWrapper.findAll('.cv-coverage-pill').map(el => el.text())).toEqual([
+        '已覆盖 12 个媒体库',
+        '已覆盖 8 个媒体库',
+      ])
+
+      // 打开第一行 Plex 浮层确认「公共上级目录」仅包含严格父目录 /strm-mp、/strm-mp2，不含无分支叶子 /strm-mp/同路径库
+      await splitWrapper.findAll('button[aria-label="浏览 Plex 目录"]')[0].trigger('click')
+      await flushPromises()
+      const commonBadges = Array.from(document.body.querySelectorAll('.cv-dir-option__badge--primary')).map(el =>
+        el.closest('.cv-dir-menu__item')?.textContent?.trim(),
+      )
+      expect(commonBadges.some(t => t?.includes('/strm-mp/同路径库'))).toBe(false)
+      expect(commonBadges.some(t => t?.includes('/strm-mp') && t?.includes('公共目录 · 12 个库'))).toBe(true)
+      expect(commonBadges.some(t => t?.includes('/strm-mp2') && t?.includes('公共目录 · 8 个库'))).toBe(true)
+    } finally {
+      splitWrapper.unmount()
+    }
+  })
+
+  it('never auto-lists cloud_parent on mount with 18 saved rows, normalizes manual path input, caches lazy cloud browsing, and validates preview before save', async () => {
+    const saved18 = Array.from({ length: 18 }, (_, idx) => ({
+      plex_prefix: `/Link/库${idx + 1}`,
+      storage: 'u115',
+      cloud_prefix: `/Media/库${idx + 1}`,
+      server_id: 'srv-1',
+    }))
+    const cloudTree: Record<string, Array<{ path: string }>> = {
+      '/': [{ path: '/Media' }, { path: '/Backup' }],
+      '/Media': [{ path: '/Media/MP' }, { path: '/Media/Other' }],
+      '/Media/MP': [{ path: '/Media/MP/Movies' }, { path: '/Media/MP/TV' }],
+    }
+    const { api, get, post, put } = createFakeHostApi(async (url, opts) => {
+      if (url.endsWith('/cloud-mappings/candidates')) {
+        const params = (opts?.params ?? {}) as Record<string, string>
+        return {
+          success: true,
+          message: '',
+          data: {
+            plex_roots: saved18.map((m, idx) => ({
+              server_name: '客厅 Plex',
+              server_id: 'srv-1',
+              library_id: String(idx + 1),
+              library_title: `库${idx + 1}`,
+              path: m.plex_prefix,
+            })),
+            plex_subdirs: [],
+            plex_error: null,
+            storages: [{ id: 'u115', name: '115网盘' }],
+            cloud_dirs: params.cloud_parent ? (cloudTree[params.cloud_parent] ?? []) : [],
+            cloud_error: null,
+          },
+        }
+      }
+      return undefined
+    })
+
+    const wrapper = mount(SettingsPanel, {
+      attachTo: document.body,
+      props: {
+        api,
+        initialConfig: {
+          enabled: true,
+          plugin_key: buildSamplePluginKey(0),
+          cloud_delete_enabled: true,
+          cloud_mappings: saved18,
+        },
+      },
+      global: { plugins: [makeVuetify()] },
+    })
+    try {
+      await flushPromises()
+
+      // 18 条已保存记录挂载时仅请求 1 次无参顶层候选，零 cloud_parent / plex_parent 请求
+      const candCalls = () => get.mock.calls.filter(c => String(c[0]).includes('/cloud-mappings/candidates'))
+      expect(candCalls()).toHaveLength(1)
+      expect((candCalls()[0][1] as { params?: unknown } | undefined)?.params).toBeUndefined()
+      expect(wrapper.text()).not.toContain('返回上一级网盘目录')
+      expect(wrapper.text()).not.toContain('返回上一级 Plex 目录')
+
+      // 手动输入/粘贴未规整路径（无前导 /、带首尾空格与反斜杠），失焦或回车自动规整并实时触发待试算状态
+      const firstPlex = wrapper.findAll('input[aria-label="Plex STRM 目录"]')[0]
+      const firstCloud = wrapper.findAll('input[aria-label="网盘对应目录"]')[0]
+      await firstPlex.setValue('  Link/  ')
+      await firstPlex.trigger('blur')
+      await firstCloud.setValue('  Media\\MP/  ')
+      await firstCloud.trigger('keydown.enter')
+      await flushPromises()
+
+      expect((firstPlex.element as HTMLInputElement).value).toBe('/Link')
+      expect((firstCloud.element as HTMLInputElement).value).toBe('/Media/MP')
+
+      const vm = wrapper.vm as unknown as { saveBlockedReason: string | null; commitSave: () => Promise<boolean> }
+      expect(vm.saveBlockedReason).toBe('请先点「试算对应结果」核对后再保存')
+      expect(await vm.commitSave()).toBe(false)
+      expect(put).not.toHaveBeenCalled()
+
+      // 点开第一行网盘目录浮层按需加载 /Media/MP；退回 /Media 后再进入 /Media/MP 命中会话缓存不重复请求
+      await wrapper.findAll('button[aria-label="浏览网盘目录"]')[0].trigger('click')
+      await flushPromises()
+      expect(candCalls()).toHaveLength(2)
+      expect((candCalls()[1][1] as { params?: Record<string, string> }).params).toEqual({
+        storage: 'u115',
+        cloud_parent: '/Media/MP',
+      })
+      expect(document.body.textContent).toContain('Movies')
+
+      const clickCloudItem = async (text: string) => {
+        const el = Array.from(document.body.querySelectorAll('.cv-dir-menu__item')).find(n =>
+          n.textContent?.includes(text),
+        ) as HTMLElement | undefined
+        expect(el, `应存在网盘浮层条目: ${text}`).toBeDefined()
+        el!.click()
+        await flushPromises()
+      }
+
+      await clickCloudItem('返回上一级（/Media）')
+      expect((firstCloud.element as HTMLInputElement).value).toBe('/Media')
+      expect(candCalls()).toHaveLength(3)
+
+      await clickCloudItem('MP')
+      expect((firstCloud.element as HTMLInputElement).value).toBe('/Media/MP')
+      // 命中会话缓存，未发出第 4 次请求
+      expect(candCalls()).toHaveLength(3)
+
+      // 试算后解锁保存并提交规整后的 /Link 与 /Media/MP
+      const previewBtn = wrapper.findAll('button').find(b => b.text().includes('试算对应结果'))!
+      await previewBtn.trigger('click')
+      await flushPromises()
+      expect(post).toHaveBeenCalledWith(
+        'plugin/Cirvel/cloud-mappings/preview',
+        expect.objectContaining({ plex_prefix: '/Link', storage: 'u115', cloud_prefix: '/Media/MP' }),
+        expect.anything(),
+      )
+      expect(vm.saveBlockedReason).toBeNull()
+      expect(await vm.commitSave()).toBe(true)
+      expect(put).toHaveBeenCalledWith(
+        'plugin/Cirvel',
+        expect.objectContaining({
+          cloud_mappings: expect.arrayContaining([
+            expect.objectContaining({ plex_prefix: '/Link', storage: 'u115', cloud_prefix: '/Media/MP' }),
+          ]),
+        }),
+        expect.anything(),
+      )
+    } finally {
+      wrapper.unmount()
+    }
   })
 })
