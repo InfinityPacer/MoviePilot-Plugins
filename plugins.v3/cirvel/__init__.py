@@ -163,7 +163,7 @@ class Cirvel(_PluginBase):
     plugin_name = "Cirvel"
     plugin_desc = "连接 Cirvel，协同打理你的 Plex 媒体库。"
     plugin_icon = "https://raw.githubusercontent.com/InfinityPacer/MoviePilot-Plugins/main/icons/cirvel.png"
-    plugin_version = "0.1.3"
+    plugin_version = "0.1.4"
     plugin_author = "InfinityPacer"
     author_url = "https://github.com/InfinityPacer"
     plugin_config_prefix = "cirvel_"
