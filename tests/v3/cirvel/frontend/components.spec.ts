@@ -3344,18 +3344,23 @@ describe('Cirvel components integration', () => {
       expect(dots.length).toBeGreaterThanOrEqual(3)
       const cardEl = dash.find('.cv-dashboard-card').element as HTMLElement
 
-      // 模拟鼠标点选第 2 个指示点（非 :focus-visible），随后移出卡片：8s 后仍应自动轮播到第 3 张
+      // 模拟指针按下点击第 2 个指示点（即使浏览器启发式把 :focus-visible 判为 true，也应主动 blur 并释放焦锁）
       const dot1 = dots[1].element as HTMLElement
+      const blurSpy = vi.spyOn(dot1, 'blur')
       const origMatches = dot1.matches.bind(dot1)
-      vi.spyOn(dot1, 'matches').mockImplementation(sel => (sel === ':focus-visible' ? false : origMatches(sel)))
+      vi.spyOn(dot1, 'matches').mockImplementation(sel => (sel === ':focus-visible' ? true : origMatches(sel)))
       vi.spyOn(cardEl, 'querySelector').mockImplementation(sel =>
         sel === ':focus-visible' ? null : HTMLElement.prototype.querySelector.call(cardEl, sel),
       )
 
       await dash.find('.cv-dashboard-card').trigger('mouseenter')
+      await dash.find('.cv-dashboard-card').trigger('mousedown')
       await dots[1].trigger('focusin')
-      await dots[1].trigger('click')
-      await dash.find('.cv-dashboard-card').trigger('mouseleave')
+      dot1.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 }))
+      await flushPromises()
+      expect(blurSpy).toHaveBeenCalled()
+      // 跨边框或窗口失焦时同样清除悬停并恢复 8s 自动轮播
+      window.dispatchEvent(new Event('blur'))
       await flushPromises()
       expect(dash.findAll('button.cv-cinema-page')[1].classes()).toContain('is-active')
 
