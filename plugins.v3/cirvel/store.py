@@ -796,6 +796,7 @@ def _merge_activities(a: RecentCleanupActivity, b: RecentCleanupActivity) -> Rec
         media_type=a.media_type or b.media_type,
         poster=a.poster or b.poster,
         backdrop=a.backdrop or b.backdrop,
+        posters=list(dict.fromkeys([*a.posters, *b.posters]))[:4],
         item_count=len(keys) if (a.counted_item_keys and b.counted_item_keys) else a.item_count + b.item_count,
         counted_item_keys=keys,
         summary="",

@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
+import PosterCollage from '@/components/PosterCollage.vue'
+import { buildCollageKey } from '@/data/formatters'
 import type { NewArrivalItem } from '@/types/cirvel'
 
 const props = withDefaults(
@@ -18,7 +20,17 @@ const trackRef = ref<HTMLElement | null>(null)
 const canScrollLeft = ref(false)
 const canScrollRight = ref(false)
 const imgState = ref<Record<string, 'fallback' | 'broken'>>({})
+const exhaustedCollages = ref<Record<string, boolean>>({})
 const isSoloStage = computed(() => props.variant === 'stage' && props.items.length === 1)
+
+function hasCardCollage(item: NewArrivalItem): boolean {
+  return Boolean(item.collagePosters?.length && !exhaustedCollages.value[buildCollageKey(item.id, item.collagePosters)])
+}
+
+function markCollageExhausted(item: NewArrivalItem) {
+  const key = buildCollageKey(item.id, item.collagePosters)
+  if (!exhaustedCollages.value[key]) exhaustedCollages.value = { ...exhaustedCollages.value, [key]: true }
+}
 
 function resolveCardSrc(item: NewArrivalItem): string | undefined {
   const st = imgState.value[item.id]
@@ -172,8 +184,15 @@ onBeforeUnmount(() => typeof window !== 'undefined' && window.removeEventListene
             @click="interactive && emit('select', item.id)"
           >
             <div class="cv-card__media">
+              <PosterCollage
+                v-if="hasCardCollage(item)"
+                :posters="item.collagePosters!"
+                loading="lazy"
+                class="cv-card__collage"
+                @exhausted="markCollageExhausted(item)"
+              />
               <img
-                v-if="resolveCardSrc(item)"
+                v-else-if="resolveCardSrc(item)"
                 :src="resolveCardSrc(item)"
                 :alt="item.title"
                 class="cv-card__img"
@@ -373,7 +392,11 @@ onBeforeUnmount(() => typeof window !== 'undefined' && window.removeEventListene
   object-position: center 22%;
   transition: transform 420ms cubic-bezier(0.2, 0.8, 0.2, 1);
 }
-.cv-card--interactive:hover .cv-card__img {
+.cv-card__collage {
+  transition: transform 420ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+.cv-card--interactive:hover .cv-card__img,
+.cv-card--interactive:hover .cv-card__collage {
   transform: scale(1.03);
 }
 .cv-card__empty {
@@ -455,6 +478,7 @@ onBeforeUnmount(() => typeof window !== 'undefined' && window.removeEventListene
 @media (prefers-reduced-motion: reduce) {
   .cv-card--interactive,
   .cv-card__img,
+  .cv-card__collage,
   .cv-stage-nav {
     transition: none;
   }

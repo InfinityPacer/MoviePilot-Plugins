@@ -24,6 +24,7 @@ from app.plugins.cirvel.notify import (
     NOTICE_TYPE_PLAY,
     Notifier,
     _detect_temp_image_suffix,
+    build_card_activity,
     build_plugin_notification_types,
     card_to_notification,
     safe_whitelisted_image_url,
@@ -708,3 +709,133 @@ def test_send_release_summary_four_states_without_rows(tmp_path: Path) -> None:
     assert sent[-1]["title"] == "已释放 2 个本地文件"
     assert sent[-1]["rich_content"].fields == []
     assert [b.text for b in sent[-1]["rich_content"].blocks] == ["腾出 1 GB，媒体库仍可播放 STRM 版本"]
+
+
+def test_obtain_summary_posters_interleave_dedup_whitelist_budget_and_store_roundtrip(tmp_path: Path) -> None:
+    """汇总补图交错取电影/剧集、按 (media_type, tmdb_id) 去重、仅留白名单、受 2.5s 预算与 4 张上限约束，且落盘向后兼容。"""
+    from unittest.mock import patch
+
+    calls: list[tuple[MediaType, int]] = []
+
+    def _obtain(*, mediaid: int, mtype: MediaType, image_type: MediaImageType) -> str | None:
+        assert image_type == MediaImageType.Poster
+        calls.append((mtype, mediaid))
+        if mediaid == 900:
+            return "http://insecure.example.com/non-whitelist.jpg"
+        if mediaid == 901:
+            return "https://image.tmdb.org/t/p/w500/dup.jpg"
+        if mediaid == 902:
+            return "https://image.tmdb.org/t/p/w500/dup.jpg"
+        return f"https://image.tmdb.org/t/p/w500/{mtype.name.lower()}-{mediaid}.jpg"
+
+    notifier = Notifier(
+        post_message_fn=lambda **_: None,
+        obtain_specific_image_fn=_obtain,
+        temp_dir_provider=lambda: tmp_path,
+    )
+
+    # 1. 电影/剧集交错抓取（m0, s0, m1, s1），跳过无 TMDB 编号/重复 (media_type, tmdb_id) 项；
+    # 电影与剧集允许相同数字 tmdb_id（TMDB 电影/剧集独立命名空间），非白名单 URL 与重复 URL 均不计入结果，上限 4 张。
+    extra = {
+        "kind": "summary",
+        "movies": [
+            {"guids": ["imdb://tt0001"]},
+            {"guids": ["tmdb://101"]},
+            {"guids": ["tmdb://101"]},
+            {"guids": ["tmdb://900"]},
+            {"guids": ["tmdb://902"]},
+            {"guids": ["tmdb://102"]},
+        ],
+        "shows": [
+            {"guids": ["tmdb://101"]},
+            {"guids": ["tmdb://901"]},
+            {"guids": ["tmdb://202"]},
+            {"guids": ["tmdb://203"]},
+        ],
+    }
+    posters = notifier.obtain_summary_posters(extra, limit=4)
+    assert posters == [
+        "https://image.tmdb.org/t/p/w500/movie-101.jpg",
+        "https://image.tmdb.org/t/p/w500/tv-101.jpg",
+        "https://image.tmdb.org/t/p/w500/dup.jpg",
+        "https://image.tmdb.org/t/p/w500/tv-202.jpg",
+    ]
+    # 调用顺序：m(101) -> s(101) -> m(900 被白名单过滤) -> s(901 得 dup.jpg) -> m(902 重复 URL 跳过) -> s(202 凑满 4 张停止)
+    assert calls == [
+        (MediaType.MOVIE, 101),
+        (MediaType.TV, 101),
+        (MediaType.MOVIE, 900),
+        (MediaType.TV, 901),
+        (MediaType.MOVIE, 902),
+        (MediaType.TV, 202),
+    ]
+
+    # 2. 2.5s 总预算耗尽时立即截断，不再继续外调
+    calls.clear()
+    ticks = iter([100.0, 100.5, 102.6, 103.0])
+    with patch("app.plugins.cirvel.notify.time.monotonic", side_effect=lambda: next(ticks)):
+        budgeted = notifier.obtain_summary_posters(
+            {"movies": [{"guids": ["tmdb://301"]}, {"guids": ["tmdb://302"]}], "shows": [{"guids": ["tmdb://401"]}]},
+            limit=4,
+        )
+    assert budgeted == ["https://image.tmdb.org/t/p/w500/movie-301.jpg"]
+    assert calls == [(MediaType.MOVIE, 301)]
+
+    # 3. build_card_activity 在 summary 时接受 card/extra 中最多 4 张白名单海报，非白名单丢弃；非 summary 不读取 posters
+    sum_act = build_card_activity(
+        {
+            "kind": "summary",
+            "title": "新增 6 部影视",
+            "posters": [
+                "https://image.tmdb.org/t/p/w500/c1.jpg",
+                "http://evil.local/bad.jpg",
+                "https://assets.fanart.tv/fanart/c2.jpg",
+            ],
+        },
+        event_id="sum-posters-1",
+        completed_at=1000.0,
+        extra={
+            "kind": "summary",
+            "movie_count": 4,
+            "show_count": 2,
+            "posters": [
+                "https://image.tmdb.org/t/p/w500/c1.jpg",
+                "https://metadata-static.plex.tv/c3.jpg",
+                "https://image.tmdb.org/t/p/w500/c4.jpg",
+                "https://image.tmdb.org/t/p/w500/c5.jpg",
+            ],
+        },
+    )
+    assert sum_act.backdrop is None
+    assert sum_act.posters == [
+        "https://image.tmdb.org/t/p/w500/c1.jpg",
+        "https://assets.fanart.tv/fanart/c2.jpg",
+        "https://metadata-static.plex.tv/c3.jpg",
+        "https://image.tmdb.org/t/p/w500/c4.jpg",
+    ]
+    single_act = build_card_activity(
+        {
+            "kind": "movie",
+            "title": "星际穿越 (2014)",
+            "image_url": "https://image.tmdb.org/t/p/w1280/bd.jpg",
+            "posters": ["https://image.tmdb.org/t/p/w500/ignored.jpg"],
+        },
+        event_id="single-1",
+        completed_at=1001.0,
+    )
+    assert single_act.posters == []
+
+    # 4. StateStore 落盘与重载保留 posters，同时兼容缺少 posters 字段的旧动态记录
+    bucket: dict[str, Any] = {}
+    store1 = StateStore(get_data=bucket.get, save_data=bucket.__setitem__, clock=FakeClock(2000.0))
+    store1.add_recent(sum_act)
+    # 注入一条旧版无 posters 字段的持久化活动验证向后兼容
+    legacy_raw = single_act.model_dump(mode="json")
+    legacy_raw.pop("posters", None)
+    bucket["activity_log"]["recent_activities"].insert(0, legacy_raw)
+
+    store2 = StateStore(get_data=bucket.get, save_data=bucket.__setitem__, clock=FakeClock(2005.0))
+    store2.load()
+    reloaded = {a.activity_id: a for a in store2.list_recent()}
+    assert reloaded["ingest:sum-posters-1"].posters == sum_act.posters
+    assert reloaded["ingest:single-1"].posters == []

@@ -1,6 +1,6 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
-import { b as buildOverviewSummary, u as useCirvelStatus, f as fallbackStageStillUrl } from './useCirvelState-DTsA2gVR.js';
-import { f as formatLastMessageText, b as formatBytes, u as useHostBridge, C as CirvelMark, a as CirvelWordmark, e as ensureSentencePeriod, _ as _export_sfc } from './layout-BSkPcjfi.js';
+import { b as buildOverviewSummary, u as useCirvelStatus, P as PosterCollage, f as fallbackStageStillUrl } from './useCirvelState-CF0AKlog.js';
+import { f as formatLastMessageText, b as formatBytes, u as useHostBridge, C as CirvelMark, a as CirvelWordmark, e as ensureSentencePeriod, d as buildCollageKey, _ as _export_sfc } from './layout-C6pHd3Z8.js';
 
 function resolveDashboardBadge(snapshot, activeDecisionCount, isError) {
   if (isError) return { label: "读取失败", tone: "error" };
@@ -79,7 +79,8 @@ function buildArrivalSlides(snapshot, primaryNotice, limit = 5) {
     meta: formatArrivalMeta(item),
     overview: formatArrivalOverview(item, totalFreed, primaryNotice),
     backdropUrl: item.stageBackdropUrl || item.cardBackdropUrl,
-    backdropFallbackUrl: item.stageBackdropFallbackUrl || item.cardBackdropFallbackUrl
+    backdropFallbackUrl: item.stageBackdropFallbackUrl || item.cardBackdropFallbackUrl,
+    collagePosters: item.collagePosters
   }));
 }
 function buildDashboardViewModel(snapshot, decisionItems, activeDecisionCount, isError) {
@@ -218,6 +219,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
     const isFocusWithin = ref(false);
     const touchStartX = ref(null);
     const failedBackdrop = ref({});
+    const exhaustedCollages = ref({});
     let autoplayTimer;
     const slides = computed(() => vm.value.slides);
     watch(
@@ -227,6 +229,15 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
       }
     );
     const activeSlide = computed(() => slides.value[activeIndex.value] ?? null);
+    function hasSlideCollage(slide) {
+      return Boolean(
+        slide.collagePosters?.length && !exhaustedCollages.value[buildCollageKey(slide.id, slide.collagePosters)]
+      );
+    }
+    function markCollageExhausted(slide) {
+      const key = buildCollageKey(slide.id, slide.collagePosters);
+      if (!exhaustedCollages.value[key]) exhaustedCollages.value = { ...exhaustedCollages.value, [key]: true };
+    }
     function resolveSlideSrc(slide) {
       const st = failedBackdrop.value[slide.id];
       if (st === "broken") return void 0;
@@ -278,6 +289,31 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
       if (dx > 0) showPrev();
       else showNext();
     }
+    function matchesFocusVisible(el) {
+      if (!el || typeof el.matches !== "function") return false;
+      try {
+        return el.matches(":focus-visible");
+      } catch {
+        return false;
+      }
+    }
+    function hasFocusVisibleInCard(card) {
+      if (!card) return false;
+      if (matchesFocusVisible(card)) return true;
+      if (typeof card.querySelector !== "function") return false;
+      try {
+        return Boolean(card.querySelector(":focus-visible"));
+      } catch {
+        return false;
+      }
+    }
+    function handleFocusIn(ev) {
+      isFocusWithin.value = matchesFocusVisible(ev.target);
+    }
+    function handleMouseLeave(ev) {
+      isHovered.value = false;
+      if (!hasFocusVisibleInCard(ev.currentTarget)) isFocusWithin.value = false;
+    }
     function handleFocusOut(ev) {
       const card = ev.currentTarget;
       const next = ev.relatedTarget;
@@ -322,8 +358,8 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
         tabindex: canNavigate.value ? "0" : void 0,
         "aria-label": canNavigate.value ? "打开 Cirvel 状态页" : void 0,
         onMouseenter: _cache[2] || (_cache[2] = ($event) => isHovered.value = true),
-        onMouseleave: _cache[3] || (_cache[3] = ($event) => isHovered.value = false),
-        onFocusin: _cache[4] || (_cache[4] = ($event) => isFocusWithin.value = true),
+        onMouseleave: handleMouseLeave,
+        onFocusin: handleFocusIn,
         onFocusout: handleFocusOut,
         onTouchstartPassive: handleTouchStart,
         onTouchendPassive: handleTouchEnd,
@@ -354,12 +390,17 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                   }, {
                     default: _withCtx(() => [
                       _createElementVNode("div", _hoisted_1, [
-                        _createElementVNode("img", {
+                        hasSlideCollage(slide) ? (_openBlock(), _createBlock(PosterCollage, {
+                          key: 0,
+                          posters: slide.collagePosters,
+                          onExhausted: ($event) => markCollageExhausted(slide)
+                        }, null, 8, ["posters", "onExhausted"])) : (_openBlock(), _createElementBlock("img", {
+                          key: 1,
                           src: resolveSlideSrc(slide) || _unref(fallbackStageStillUrl),
                           alt: "",
                           class: _normalizeClass(["cv-cinema-image", { "cv-cinema-image--fallback": !resolveSlideSrc(slide) }]),
                           onError: ($event) => resolveSlideSrc(slide) && onBackdropError(slide)
-                        }, null, 42, _hoisted_2)
+                        }, null, 42, _hoisted_2))
                       ])
                     ]),
                     _: 2
@@ -374,7 +415,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                 class: "cv-cinema-image cv-cinema-image--fallback"
               }, null, 8, _hoisted_4)
             ])),
-            _cache[10] || (_cache[10] = _createElementVNode("div", {
+            _cache[8] || (_cache[8] = _createElementVNode("div", {
               class: "cv-cinema-shade",
               "aria-hidden": "true"
             }, null, -1)),
@@ -397,7 +438,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
               ], 2)
             ]),
             _unref(isError) ? (_openBlock(), _createElementBlock("div", _hoisted_8, [
-              _cache[6] || (_cache[6] = _createElementVNode("h2", { class: "cv-cinema-title" }, "暂时无法读取插件状态", -1)),
+              _cache[4] || (_cache[4] = _createElementVNode("h2", { class: "cv-cinema-title" }, "暂时无法读取插件状态", -1)),
               _createElementVNode("p", _hoisted_9, _toDisplayString(_unref(ensureSentencePeriod)(_unref(errorMessage) || "插件服务可能正在重启，或者网络连接暂时中断")), 1),
               props.allowRefresh ? (_openBlock(), _createElementBlock("button", {
                 key: 0,
@@ -414,15 +455,15 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                   icon: "mdi-refresh",
                   size: "15"
                 }),
-                _cache[5] || (_cache[5] = _createElementVNode("span", null, "重试", -1))
+                _cache[3] || (_cache[3] = _createElementVNode("span", null, "重试", -1))
               ], 8, _hoisted_10)) : _createCommentVNode("", true)
-            ])) : !_unref(snapshot).enabled ? (_openBlock(), _createElementBlock("div", _hoisted_11, [..._cache[7] || (_cache[7] = [
+            ])) : !_unref(snapshot).enabled ? (_openBlock(), _createElementBlock("div", _hoisted_11, [..._cache[5] || (_cache[5] = [
               _createElementVNode("h2", { class: "cv-cinema-title" }, "Cirvel 插件已停用", -1),
               _createElementVNode("p", { class: "cv-cinema-overview" }, "启用后自动恢复 Plex 入库同步、删片联动清理与消息通知。", -1)
             ])])) : !_unref(snapshot).connection.connected ? (_openBlock(), _createElementBlock("div", _hoisted_12, [
-              _cache[8] || (_cache[8] = _createElementVNode("h2", { class: "cv-cinema-title" }, "连上 Cirvel 开启双向联动", -1)),
+              _cache[6] || (_cache[6] = _createElementVNode("h2", { class: "cv-cinema-title" }, "连上 Cirvel 开启双向联动", -1)),
               _createElementVNode("div", _hoisted_13, _toDisplayString(vm.value.disconnectedHint), 1),
-              _cache[9] || (_cache[9] = _createElementVNode("p", { class: "cv-cinema-overview" }, " 将插件密钥填入 Cirvel 面板的「MoviePilot」页，整理入库、订阅进度与删片清理就会自动同步。 ", -1))
+              _cache[7] || (_cache[7] = _createElementVNode("p", { class: "cv-cinema-overview" }, " 将插件密钥填入 Cirvel 面板的「MoviePilot」页，整理入库、订阅进度与删片清理就会自动同步。 ", -1))
             ])) : activeSlide.value ? (_openBlock(), _createElementBlock("div", _hoisted_14, [
               _createElementVNode("h2", _hoisted_15, _toDisplayString(activeSlide.value.title), 1),
               activeSlide.value.meta ? (_openBlock(), _createElementBlock("div", _hoisted_16, _toDisplayString(activeSlide.value.meta), 1)) : _createCommentVNode("", true),
@@ -476,6 +517,6 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
   }
 });
 
-const Dashboard = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-da2ea5ea"]]);
+const Dashboard = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-936c1739"]]);
 
 export { Dashboard as default };

@@ -46,6 +46,7 @@ export interface RecentCleanupActivity {
   media_type: MediaTypeKind | null
   poster: string | null
   backdrop?: string | null
+  posters?: string[]
   item_count: number
   summary: string
   deleted_files: Array<{ name: string; path: string; storage: string; size: number | null; freed_size: number }>
@@ -351,6 +352,11 @@ export interface ActivityViewItem {
   detailHeading?: string
 }
 
+export interface CollagePosterSource {
+  primary: string
+  fallback?: string
+}
+
 export interface NewArrivalItem {
   id: string
   title: string
@@ -363,6 +369,7 @@ export interface NewArrivalItem {
   stageBackdropFallbackUrl?: string
   cardBackdropUrl?: string
   cardBackdropFallbackUrl?: string
+  collagePosters?: CollagePosterSource[]
   itemCount?: number
 }
 

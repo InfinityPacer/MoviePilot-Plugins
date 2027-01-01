@@ -859,7 +859,17 @@ class Cirvel(_PluginBase):
                         extra=extra,
                         year=parse_optional_int(meta.get("year")),
                     )
-                    if act.backdrop is None and str(card.get("kind") or "").strip().lower() != "summary":
+                    is_sum = (
+                        str(card.get("kind") or "").strip().lower() == "summary"
+                        or str(extra.get("kind") or "").strip().lower() == "summary"
+                    )
+                    if is_sum:
+                        if not act.posters:
+                            if sum_posters := await asyncio.to_thread(
+                                self._notifier.obtain_summary_posters, extra, limit=4
+                            ):
+                                act = act.model_copy(update={"posters": sum_posters})
+                    elif act.backdrop is None:
                         if fallback_bd := await asyncio.to_thread(self._notifier.obtain_backdrop_url, payload, card):
                             act = act.model_copy(update={"backdrop": fallback_bd})
                     await asyncio.to_thread(self._store.add_recent, act)
