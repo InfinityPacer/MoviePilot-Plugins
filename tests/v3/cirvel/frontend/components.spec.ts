@@ -3389,6 +3389,44 @@ describe('Cirvel components integration', () => {
       await flushPromises()
       expect(dash.findAll('button.cv-cinema-page')[0].classes()).toContain('is-active')
 
+      // N2：触屏滑动切页（未触发 focusin/click）后，紧接着首次外部 Tab 键入必须立即暂停自动轮播
+      await dash.find('.cv-dashboard-card').trigger('touchstart', {
+        touches: [{ clientX: 240, clientY: 100 }],
+        changedTouches: [{ clientX: 240, clientY: 100 }],
+      })
+      await dash.find('.cv-dashboard-card').trigger('touchend', {
+        touches: [],
+        changedTouches: [{ clientX: 140, clientY: 100 }],
+      })
+      await flushPromises()
+      expect(dash.findAll('button.cv-cinema-page')[1].classes()).toContain('is-active')
+      await nextBtn.trigger('focusin')
+      vi.advanceTimersByTime(8000)
+      await flushPromises()
+      expect(dash.findAll('button.cv-cinema-page')[1].classes()).toContain('is-active')
+      await dash.find('.cv-dashboard-card').trigger('focusout', { relatedTarget: null })
+
+      // N2：空白区鼠标按下并释放或指针取消（未触发 focusin/click）后，首次外部 Tab 同样立即暂停自动轮播
+      await dash.find('.cv-dashboard-card').trigger('pointerdown')
+      await dash.find('.cv-dashboard-card').trigger('pointerup')
+      await nextBtn.trigger('focusin')
+      vi.advanceTimersByTime(8000)
+      await flushPromises()
+      expect(dash.findAll('button.cv-cinema-page')[1].classes()).toContain('is-active')
+      await dash.find('.cv-dashboard-card').trigger('focusout', { relatedTarget: null })
+
+      await dash.find('.cv-dashboard-card').trigger('pointerdown')
+      await dash.find('.cv-dashboard-card').trigger('pointercancel')
+      await dash.find('.cv-dashboard-card').trigger('touchstart', {
+        touches: [{ clientX: 200, clientY: 100 }],
+        changedTouches: [{ clientX: 200, clientY: 100 }],
+      })
+      await dash.find('.cv-dashboard-card').trigger('touchcancel')
+      await nextBtn.trigger('focusin')
+      vi.advanceTimersByTime(8000)
+      await flushPromises()
+      expect(dash.findAll('button.cv-cinema-page')[1].classes()).toContain('is-active')
+
       dash.unmount()
     } finally {
       vi.useRealTimers()

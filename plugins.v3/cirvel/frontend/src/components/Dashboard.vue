@@ -165,6 +165,10 @@ function handlePointerDown() {
   isFocusWithin.value = false
 }
 
+function handlePointerRelease() {
+  pointerActivating = false
+}
+
 function handleKeyDown() {
   pointerActivating = false
 }
@@ -199,12 +203,18 @@ function handleTouchStart(ev: TouchEvent) {
 }
 
 function handleTouchEnd(ev: TouchEvent) {
+  pointerActivating = false
   if (touchStartX.value === null) return
   const dx = (ev.changedTouches[0]?.clientX ?? touchStartX.value) - touchStartX.value
   touchStartX.value = null
   if (Math.abs(dx) < 48) return
   if (dx > 0) showPrev()
   else showNext()
+}
+
+function handleTouchCancel() {
+  pointerActivating = false
+  touchStartX.value = null
 }
 
 function matchesFocusVisible(el: Element | null): boolean {
@@ -312,7 +322,10 @@ onBeforeUnmount(() => {
     :tabindex="canNavigate ? '0' : undefined"
     :aria-label="canNavigate ? '打开 Cirvel 状态页' : undefined"
     @pointerdown="handlePointerDown"
+    @pointerup="handlePointerRelease"
+    @pointercancel="handlePointerRelease"
     @mousedown="handlePointerDown"
+    @mouseup="handlePointerRelease"
     @mouseenter="isHovered = true"
     @mouseleave="handleMouseLeave"
     @pointerleave="handleMouseLeave"
@@ -320,6 +333,7 @@ onBeforeUnmount(() => {
     @focusout="handleFocusOut"
     @touchstart.passive="handleTouchStart"
     @touchend.passive="handleTouchEnd"
+    @touchcancel.passive="handleTouchCancel"
     @click="openMainPage"
     @keydown="handleKeyDown"
     @keydown.enter.self.prevent="openMainPage"

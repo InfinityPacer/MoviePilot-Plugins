@@ -1,5 +1,5 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
-import { b as buildOverviewSummary, u as useCirvelStatus, P as PosterCollage, f as fallbackStageStillUrl } from './useCirvelState-CF0AKlog.js';
+import { b as buildOverviewSummary, u as useCirvelStatus, P as PosterCollage, f as fallbackStageStillUrl } from './useCirvelState-CzVmTdG4.js';
 import { f as formatLastMessageText, b as formatBytes, u as useHostBridge, C as CirvelMark, a as CirvelWordmark, e as ensureSentencePeriod, d as buildCollageKey, _ as _export_sfc } from './layout-C6pHd3Z8.js';
 
 function resolveDashboardBadge(snapshot, activeDecisionCount, isError) {
@@ -278,6 +278,9 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
       pointerActivating = true;
       isFocusWithin.value = false;
     }
+    function handlePointerRelease() {
+      pointerActivating = false;
+    }
     function handleKeyDown() {
       pointerActivating = false;
     }
@@ -306,12 +309,17 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
       touchStartX.value = ev.changedTouches[0]?.clientX ?? null;
     }
     function handleTouchEnd(ev) {
+      pointerActivating = false;
       if (touchStartX.value === null) return;
       const dx = (ev.changedTouches[0]?.clientX ?? touchStartX.value) - touchStartX.value;
       touchStartX.value = null;
       if (Math.abs(dx) < 48) return;
       if (dx > 0) showPrev();
       else showNext();
+    }
+    function handleTouchCancel() {
+      pointerActivating = false;
+      touchStartX.value = null;
     }
     function matchesFocusVisible(el) {
       if (!el || typeof el.matches !== "function") return false;
@@ -411,7 +419,10 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
         tabindex: canNavigate.value ? "0" : void 0,
         "aria-label": canNavigate.value ? "打开 Cirvel 状态页" : void 0,
         onPointerdown: handlePointerDown,
+        onPointerup: handlePointerRelease,
+        onPointercancel: handlePointerRelease,
         onMousedown: handlePointerDown,
+        onMouseup: handlePointerRelease,
         onMouseenter: _cache[3] || (_cache[3] = ($event) => isHovered.value = true),
         onMouseleave: handleMouseLeave,
         onPointerleave: handleMouseLeave,
@@ -419,6 +430,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
         onFocusout: handleFocusOut,
         onTouchstartPassive: handleTouchStart,
         onTouchendPassive: handleTouchEnd,
+        onTouchcancelPassive: handleTouchCancel,
         onClick: openMainPage,
         onKeydown: [
           handleKeyDown,
@@ -580,6 +592,6 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
   }
 });
 
-const Dashboard = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-185f1aca"]]);
+const Dashboard = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-dda708f6"]]);
 
 export { Dashboard as default };
