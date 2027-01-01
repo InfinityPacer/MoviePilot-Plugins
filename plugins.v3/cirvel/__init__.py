@@ -758,7 +758,12 @@ class Cirvel(_PluginBase):
         }
         return JSONResponse(
             status_code=200,
-            content={"version": self.plugin_version, "server_known": matched is not None, "features": features},
+            content={
+                "app": "moviepilot",
+                "version": self.plugin_version,
+                "server_known": matched is not None,
+                "features": features,
+            },
         )
 
     async def api_cirvel_subscriptions_query(self, request: Request) -> JSONResponse:

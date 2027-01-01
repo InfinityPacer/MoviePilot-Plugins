@@ -240,6 +240,8 @@ def test_post_status_returns_8_features_and_auth_boundaries() -> None:
     resp_ok = asyncio.run(plugin.api_cirvel_status(_json_request({"server_uuid": "uuid-main"}, key=key)))
     assert resp_ok.status_code == 200
     body = json.loads(resp_ok.body)
+    assert body["app"] == "moviepilot"
+    assert body["version"] == plugin.plugin_version
     assert body["server_known"] is True
     assert body["features"] == {
         "linked_cleanup": True,
@@ -781,6 +783,7 @@ def test_moviepilot_hook_v1_fixture_contract(tmp_path: Path) -> None:
     ok_spec = fixture["status"]["responses"]["ok"]
     assert r_ok.status_code == ok_spec["status"]
     ok_body = json.loads(r_ok.body)
+    assert ok_body["app"] == "moviepilot"
     assert ok_body["version"] == plugin.plugin_version
     assert ok_body["server_known"] is True
     assert set(ok_spec["body"]["features"].keys()) <= set(ok_body["features"].keys())
@@ -788,7 +791,9 @@ def test_moviepilot_hook_v1_fixture_contract(tmp_path: Path) -> None:
 
     r_unk = asyncio.run(plugin.api_cirvel_status(_json_request({"server_uuid": "0" * 32}, key=key)))
     assert r_unk.status_code == fixture["status"]["responses"]["server_unknown"]["status"]
-    assert json.loads(r_unk.body)["server_known"] is False
+    unk_body = json.loads(r_unk.body)
+    assert unk_body["app"] == "moviepilot"
+    assert unk_body["server_known"] is False
 
     # 2. hook samples 逐项校验（经真实 FastAPI/Starlette ASGI 路由执行响应与后台投递）
     app = _build_plugin_app(plugin)
@@ -955,7 +960,9 @@ def test_clear_attention_removes_all_ids_and_status_timeout_never_blocks_loop() 
         with patch("app.plugins.cirvel._STATUS_REFRESH_TIMEOUT", 0.05):
             resp = asyncio.run(_call_and_release())
         assert resp.status_code == 200
-        assert json.loads(resp.body)["server_known"] is False
+        timeout_body = json.loads(resp.body)
+        assert timeout_body["app"] == "moviepilot"
+        assert timeout_body["server_known"] is False
         # 仅发生过 1 次初始非强刷 + 1 次后台强刷，绝没有超时后的第 3 次同步调用
         assert calls == [False, True]
     finally:
