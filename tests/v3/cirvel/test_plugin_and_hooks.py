@@ -1375,7 +1375,8 @@ def test_library_new_summary_hook_populates_interleaved_posters_and_respects_exi
                 },
             },
         }
-        r1 = asyncio.run(plugin.api_cirvel_hook(_multipart_request(payload_auto, key=key)))
+        app = _build_plugin_app(plugin)
+        r1 = asyncio.run(_asgi_post_hook(app, payload_auto, key=key))
         assert r1.status_code == 200
         by_id = {a.activity_id: a for a in plugin._store.list_recent()}
         assert by_id["ingest:sum-hook-auto-1"].posters == [
@@ -1384,6 +1385,8 @@ def test_library_new_summary_hook_populates_interleaved_posters_and_respects_exi
             "https://image.tmdb.org/t/p/w500/movie-12.jpg",
             "https://image.tmdb.org/t/p/w500/tv-22.jpg",
         ]
+        assert by_id["ingest:sum-hook-auto-1"].item_count == 5
+        assert by_id["ingest:sum-hook-auto-1"].summary == "电影 3 部"
         assert len(obtain_calls) == 4
 
         # 若上游已在 card.posters 提供白名单海报，直接沿用不再外调 obtain_summary_posters
@@ -1394,7 +1397,7 @@ def test_library_new_summary_hook_populates_interleaved_posters_and_respects_exi
             "https://image.tmdb.org/t/p/w500/pre-1.jpg",
             "https://image.tmdb.org/t/p/w500/pre-2.jpg",
         ]
-        r2 = asyncio.run(plugin.api_cirvel_hook(_multipart_request(payload_preset, key=key)))
+        r2 = asyncio.run(_asgi_post_hook(app, payload_preset, key=key))
         assert r2.status_code == 200
         by_id2 = {a.activity_id: a for a in plugin._store.list_recent()}
         assert by_id2["ingest:sum-hook-preset-2"].posters == [
@@ -1402,5 +1405,255 @@ def test_library_new_summary_hook_populates_interleaved_posters_and_respects_exi
             "https://image.tmdb.org/t/p/w500/pre-2.jpg",
         ]
         assert obtain_calls == []
+    finally:
+        plugin.stop_service()
+
+
+def test_library_new_hook_backfills_media_after_response_without_blocking_or_duplicating() -> None:
+    """
+    回归 B1（零 sleep，使用真实阻塞事件与屏障）：
+    1. summary 慢取图阻塞期间：HTTP 200 已返回、动态已写入、事件已标记、汇总通知已投递；
+       重发同事件直接命中去重不重复取图/发信/建动态；取图放行后海报合并进同一条动态且保留 item_count 与 summary；
+    2. 取图抛错失败时，已落动态与汇总通知均不受影响；
+    3. 单片 library.new 缺 image_url 走 obtain_backdrop_url 同样在应答后后台回填，不阻塞应答与重发去重；
+    4. 并发重发与后台回填交错时，绝不产生重复动态、不丢海报且不打乱更新事件顺序。
+    """
+    from app.schemas.types import MediaImageType
+
+    plugin, _, _, _ = make_plugin(lambda *a: (200, {}), ms_helper_factory=_ms_helper)
+    key = "b" * 48
+    sent_msgs: list[dict[str, Any]] = []
+    plugin.post_message = lambda **kw: sent_msgs.append(kw)
+    plugin.init_plugin({"enabled": True, "plugin_key": key, "ingest_notify_enabled": True})
+    app = _build_plugin_app(plugin)
+
+    def _summary_payload(event_id: str, ts: int = 1766703000) -> dict[str, Any]:
+        return {
+            "event": "library.new",
+            "Server": {"title": "客厅 Plex", "uuid": "uuid-main"},
+            "Metadata": {"type": "movie", "title": "新增 5 部影视"},
+            "Extra": {
+                "event_id": event_id,
+                "time": ts,
+                "kind": "summary",
+                "movie_count": 3,
+                "show_count": 2,
+                "movies": [
+                    {"title": "电影一", "guids": ["tmdb://11"]},
+                    {"title": "电影二", "guids": ["tmdb://12"]},
+                    {"title": "电影三", "guids": ["tmdb://13"]},
+                ],
+                "shows": [
+                    {"title": "剧集一", "guids": ["tmdb://21"]},
+                    {"title": "剧集二", "guids": ["tmdb://22"]},
+                ],
+                "card": {
+                    "kind": "summary",
+                    "title": "新增 5 部影视",
+                    "rows": [],
+                    "quotes": [{"heading": "电影 3 部，剧集 2 部", "lines": ["电影一 等"], "expandable": False}],
+                    "footer": "客厅 Plex",
+                },
+            },
+        }
+
+    try:
+        # 1. summary 慢取图阻塞：应答/动态/标记/通知均先于取图完成，重发去重，放行后海报补进同一条动态
+        obtain_calls: list[tuple[MediaType, int]] = []
+        img_started = threading.Event()
+        img_release = threading.Event()
+
+        def _blocking_summary_obtain(*, mediaid: int, mtype: MediaType, image_type: MediaImageType) -> str:
+            obtain_calls.append((mtype, mediaid))
+            img_started.set()
+            assert img_release.wait(timeout=5.0), "测试等待释放 summary 慢取图超时"
+            return f"https://image.tmdb.org/t/p/w500/{mtype.name.lower()}-{mediaid}.jpg"
+
+        plugin._notifier._obtain_img = _blocking_summary_obtain
+        sum_ev = _summary_payload("b1-sum-slow-1", ts=1766703000)
+
+        async def _run_slow_summary() -> None:
+            resp_sent = asyncio.Event()
+            task1 = asyncio.create_task(_asgi_post_hook(app, sum_ev, key=key, on_response_sent=resp_sent))
+            try:
+                assert await asyncio.to_thread(img_started.wait, 5.0) is True
+                # 取图刚开始且尚未放行时，HTTP 200、动态写入、事件去重标记与汇总通知均必须已完成
+                assert resp_sent.is_set() is True
+                assert plugin._store.is_hook_seen("uuid-main", "b1-sum-slow-1") is True
+                matches = [a for a in plugin._store.list_recent() if a.activity_id == "ingest:b1-sum-slow-1"]
+                assert len(matches) == 1
+                assert matches[0].posters == []
+                assert matches[0].item_count == 5
+                assert matches[0].summary == "电影 3 部，剧集 2 部"
+                assert len(sent_msgs) == 1 and sent_msgs[0]["notice_type"] == "ingest_summary"
+
+                # 取图阻塞期间重发同一事件：直接返回 200，不重复处理
+                r_dup = await _asgi_post_hook(app, sum_ev, key=key)
+                assert r_dup.status_code == 200
+                assert len(obtain_calls) == 1
+                assert len(sent_msgs) == 1
+                assert len([a for a in plugin._store.list_recent() if a.activity_id == "ingest:b1-sum-slow-1"]) == 1
+
+                # 取图期间又到达一条更新的入库事件，验证稍后回填旧汇总海报时不打乱新旧顺序
+                newer_ev = _summary_payload("b1-sum-newer-2", ts=1766703100)
+                newer_ev["Extra"]["card"]["posters"] = ["https://image.tmdb.org/t/p/w500/newer-1.jpg"]
+                r_newer = await _asgi_post_hook(app, newer_ev, key=key)
+                assert r_newer.status_code == 200
+            finally:
+                img_release.set()
+            r1 = await task1
+            assert r1.status_code == 200
+
+        asyncio.run(_run_slow_summary())
+        recent_after = plugin._store.list_recent()
+        matches_after = [a for a in recent_after if a.activity_id == "ingest:b1-sum-slow-1"]
+        assert len(matches_after) == 1
+        assert matches_after[0].posters == [
+            "https://image.tmdb.org/t/p/w500/movie-11.jpg",
+            "https://image.tmdb.org/t/p/w500/tv-21.jpg",
+            "https://image.tmdb.org/t/p/w500/movie-12.jpg",
+            "https://image.tmdb.org/t/p/w500/tv-22.jpg",
+        ]
+        assert matches_after[0].item_count == 5
+        assert matches_after[0].summary == "电影 3 部，剧集 2 部"
+        assert [a.activity_id for a in recent_after[:2]] == ["ingest:b1-sum-newer-2", "ingest:b1-sum-slow-1"]
+        assert len(obtain_calls) == 4
+        assert len(sent_msgs) == 2
+
+        # 2. 取图失败（抛出异常）：动态与通知均不受影响
+        sent_msgs.clear()
+
+        def _failing_obtain(**_kw: Any) -> str:
+            raise RuntimeError("tmdb connection reset")
+
+        plugin._notifier._obtain_img = _failing_obtain
+        fail_ev = _summary_payload("b1-sum-fail-3", ts=1766703200)
+        r_fail_img = asyncio.run(_asgi_post_hook(app, fail_ev, key=key))
+        assert r_fail_img.status_code == 200
+        assert plugin._store.is_hook_seen("uuid-main", "b1-sum-fail-3") is True
+        fail_acts = [a for a in plugin._store.list_recent() if a.activity_id == "ingest:b1-sum-fail-3"]
+        assert len(fail_acts) == 1
+        assert fail_acts[0].posters == []
+        assert fail_acts[0].item_count == 5
+        assert fail_acts[0].summary == "电影 3 部，剧集 2 部"
+        assert len(sent_msgs) == 1 and sent_msgs[0]["notice_type"] == "ingest_summary"
+
+        # 3. 单片 library.new 补横图（obtain_backdrop_url）同样放应答后后台任务
+        plugin.init_plugin({"enabled": True, "plugin_key": key, "ingest_notify_enabled": False})
+        bd_calls: list[tuple[MediaType, int, MediaImageType]] = []
+        bd_started = threading.Event()
+        bd_release = threading.Event()
+
+        def _blocking_backdrop_obtain(*, mediaid: int, mtype: MediaType, image_type: MediaImageType) -> str:
+            bd_calls.append((mtype, mediaid, image_type))
+            bd_started.set()
+            assert bd_release.wait(timeout=5.0), "测试等待释放单片横图超时"
+            return f"https://image.tmdb.org/t/p/w1280/bd-{mediaid}.jpg"
+
+        plugin._notifier._obtain_img = _blocking_backdrop_obtain
+        single_ev = {
+            "event": "library.new",
+            "Server": {"title": "客厅 Plex", "uuid": "uuid-main"},
+            "Metadata": {"type": "movie", "title": "星际穿越", "year": 2014},
+            "Extra": {
+                "event_id": "b1-single-bd-1",
+                "time": 1766703300,
+                "kind": "movie",
+                "guids": ["tmdb://157336"],
+                "card": {
+                    "kind": "movie",
+                    "title": "星际穿越 (2014)",
+                    "subtitle": "新增科幻电影",
+                    "rows": [{"label": "画质", "value": "4K"}],
+                    "quotes": [],
+                    "footer": "客厅 Plex",
+                },
+            },
+        }
+
+        async def _run_slow_single() -> None:
+            resp_sent = asyncio.Event()
+            task = asyncio.create_task(_asgi_post_hook(app, single_ev, key=key, on_response_sent=resp_sent))
+            try:
+                assert await asyncio.to_thread(bd_started.wait, 5.0) is True
+                assert resp_sent.is_set() is True
+                assert plugin._store.is_hook_seen("uuid-main", "b1-single-bd-1") is True
+                cur = [a for a in plugin._store.list_recent() if a.activity_id == "ingest:b1-single-bd-1"]
+                assert len(cur) == 1
+                assert cur[0].backdrop is None
+                assert cur[0].item_count == 1
+                assert cur[0].summary == "新增科幻电影（4K）"
+
+                r_dup = await _asgi_post_hook(app, single_ev, key=key)
+                assert r_dup.status_code == 200
+                assert len(bd_calls) == 1
+            finally:
+                bd_release.set()
+            r_done = await task
+            assert r_done.status_code == 200
+
+        asyncio.run(_run_slow_single())
+        single_after = [a for a in plugin._store.list_recent() if a.activity_id == "ingest:b1-single-bd-1"]
+        assert len(single_after) == 1
+        assert single_after[0].backdrop == "https://image.tmdb.org/t/p/w1280/bd-157336.jpg"
+        assert single_after[0].item_count == 1
+        assert single_after[0].summary == "新增科幻电影（4K）"
+        assert bd_calls == [(MediaType.MOVIE, 157336, MediaImageType.Backdrop)]
+
+        # 4. 并发重复请求与后台取图竞态：双请求同时越过 is_hook_seen 也不产生重复动态、不重复取图、不丢海报
+        plugin.init_plugin({"enabled": True, "plugin_key": key, "ingest_notify_enabled": True})
+        sent_msgs.clear()
+        race_calls: list[tuple[MediaType, int]] = []
+        race_started = threading.Event()
+        race_release = threading.Event()
+        barrier = threading.Barrier(2, timeout=5.0)
+        orig_get_servers = plugin._get_servers
+
+        def _barrier_get_servers(*, force_refresh: bool = False):
+            barrier.wait()
+            return orig_get_servers(force_refresh=force_refresh)
+
+        def _race_obtain(*, mediaid: int, mtype: MediaType, image_type: MediaImageType) -> str:
+            race_calls.append((mtype, mediaid))
+            race_started.set()
+            assert race_release.wait(timeout=5.0), "测试等待释放并发取图超时"
+            return f"https://image.tmdb.org/t/p/w500/race-{mtype.name.lower()}-{mediaid}.jpg"
+
+        plugin._get_servers = _barrier_get_servers  # type: ignore[method-assign]
+        plugin._notifier._obtain_img = _race_obtain
+        race_ev = _summary_payload("b1-sum-race-1", ts=1766703400)
+
+        async def _run_concurrent_race() -> None:
+            t1 = asyncio.create_task(_asgi_post_hook(app, race_ev, key=key))
+            t2 = asyncio.create_task(_asgi_post_hook(app, race_ev, key=key))
+            try:
+                assert await asyncio.to_thread(race_started.wait, 5.0) is True
+                assert len([a for a in plugin._store.list_recent() if a.activity_id == "ingest:b1-sum-race-1"]) == 1
+            finally:
+                race_release.set()
+            ra, rb = await asyncio.gather(t1, t2)
+            assert ra.status_code == 200 and rb.status_code == 200
+
+        try:
+            asyncio.run(_run_concurrent_race())
+        finally:
+            plugin._get_servers = orig_get_servers  # type: ignore[method-assign]
+
+        race_acts = [a for a in plugin._store.list_recent() if a.activity_id == "ingest:b1-sum-race-1"]
+        assert len(race_acts) == 1
+        assert len(race_acts[0].posters) == 4
+        assert race_acts[0].item_count == 5
+        assert race_acts[0].summary == "电影 3 部，剧集 2 部"
+        assert len(race_calls) == 4
+        assert len(sent_msgs) == 1
+
+        # 晚到的无图副本 add_recent 也不得抹掉已回填的海报或制造重复动态
+        stale_copy = race_acts[0].model_copy(update={"posters": []})
+        plugin._store.add_recent(stale_copy)
+        race_acts_after = [a for a in plugin._store.list_recent() if a.activity_id == "ingest:b1-sum-race-1"]
+        assert len(race_acts_after) == 1
+        assert race_acts_after[0].posters == race_acts[0].posters
+        assert race_acts_after[0].item_count == 5
+        assert race_acts_after[0].summary == "电影 3 部，剧集 2 部"
     finally:
         plugin.stop_service()
