@@ -1,11 +1,11 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
-import { f as fallbackStageStillUrl, b as buildOverviewSummary, u as useCirvelStatus } from './useCirvelState-DTsA2gVR.js';
-import { _ as _export_sfc, e as ensureSentencePeriod, b as formatBytes, k as splitBytesValue, l as formatTrimmedNumber, f as formatLastMessageText, C as CirvelMark, a as CirvelWordmark, u as useHostBridge } from './layout-BSkPcjfi.js';
-import { P as PluginKeyBox, g as getPendingRenderSpec, s as splitBreakablePath, c as clampTitleBeforeYear } from './pendingMeta-UU0JeuA9.js';
+import { P as PosterCollage, f as fallbackStageStillUrl, b as buildOverviewSummary, u as useCirvelStatus } from './useCirvelState-CF0AKlog.js';
+import { d as buildCollageKey, _ as _export_sfc, e as ensureSentencePeriod, b as formatBytes, l as splitBytesValue, m as formatTrimmedNumber, f as formatLastMessageText, C as CirvelMark, a as CirvelWordmark, u as useHostBridge } from './layout-C6pHd3Z8.js';
+import { P as PluginKeyBox, g as getPendingRenderSpec, s as splitBreakablePath, c as clampTitleBeforeYear } from './pendingMeta-DkY3lWXy.js';
 
 const {defineComponent:_defineComponent$6} = await importShared('vue');
 
-const {createElementVNode:_createElementVNode$6,toDisplayString:_toDisplayString$6,openBlock:_openBlock$6,createElementBlock:_createElementBlock$6,createCommentVNode:_createCommentVNode$6,resolveComponent:_resolveComponent$6,createVNode:_createVNode$6,Fragment:_Fragment$6,withCtx:_withCtx$5,normalizeClass:_normalizeClass$6,renderList:_renderList$5,createTextVNode:_createTextVNode$5,resolveDynamicComponent:_resolveDynamicComponent$2,createBlock:_createBlock$5} = await importShared('vue');
+const {createElementVNode:_createElementVNode$6,toDisplayString:_toDisplayString$6,openBlock:_openBlock$6,createElementBlock:_createElementBlock$6,createCommentVNode:_createCommentVNode$6,resolveComponent:_resolveComponent$6,createVNode:_createVNode$6,Fragment:_Fragment$6,withCtx:_withCtx$5,normalizeClass:_normalizeClass$6,renderList:_renderList$5,createBlock:_createBlock$5,createTextVNode:_createTextVNode$5,resolveDynamicComponent:_resolveDynamicComponent$2} = await importShared('vue');
 
 const _hoisted_1$6 = {
   key: 0,
@@ -37,12 +37,12 @@ const _hoisted_12$3 = ["disabled"];
 const _hoisted_13$3 = { class: "cv-card__media" };
 const _hoisted_14$3 = ["src", "alt", "onError"];
 const _hoisted_15$3 = {
-  key: 1,
+  key: 2,
   class: "cv-card__empty",
   "aria-hidden": "true"
 };
 const _hoisted_16$3 = {
-  key: 2,
+  key: 3,
   class: "cv-card__badge cv-num"
 };
 const _hoisted_17$2 = { class: "cv-card__overlay" };
@@ -53,7 +53,6 @@ const _hoisted_19$2 = {
 };
 const _hoisted_20$2 = { class: "cv-card__spec text-truncate" };
 const {computed: computed$5,onBeforeUnmount: onBeforeUnmount$1,onMounted: onMounted$1,ref: ref$3,watch: watch$3} = await importShared('vue');
-
 const _sfc_main$6 = /* @__PURE__ */ _defineComponent$6({
   __name: "NewArrivalsStrip",
   props: {
@@ -70,7 +69,15 @@ const _sfc_main$6 = /* @__PURE__ */ _defineComponent$6({
     const canScrollLeft = ref$3(false);
     const canScrollRight = ref$3(false);
     const imgState = ref$3({});
+    const exhaustedCollages = ref$3({});
     const isSoloStage = computed$5(() => props.variant === "stage" && props.items.length === 1);
+    function hasCardCollage(item) {
+      return Boolean(item.collagePosters?.length && !exhaustedCollages.value[buildCollageKey(item.id, item.collagePosters)]);
+    }
+    function markCollageExhausted(item) {
+      const key = buildCollageKey(item.id, item.collagePosters);
+      if (!exhaustedCollages.value[key]) exhaustedCollages.value = { ...exhaustedCollages.value, [key]: true };
+    }
     function resolveCardSrc(item) {
       const st = imgState.value[item.id];
       return st === "broken" ? void 0 : st === "fallback" ? item.cardBackdropFallbackUrl : item.cardBackdropUrl || item.cardBackdropFallbackUrl;
@@ -226,8 +233,14 @@ const _sfc_main$6 = /* @__PURE__ */ _defineComponent$6({
                 }, {
                   default: _withCtx$5(() => [
                     _createElementVNode$6("div", _hoisted_13$3, [
-                      resolveCardSrc(item) ? (_openBlock$6(), _createElementBlock$6("img", {
+                      hasCardCollage(item) ? (_openBlock$6(), _createBlock$5(PosterCollage, {
                         key: 0,
+                        posters: item.collagePosters,
+                        loading: "lazy",
+                        class: "cv-card__collage",
+                        onExhausted: ($event) => markCollageExhausted(item)
+                      }, null, 8, ["posters", "onExhausted"])) : resolveCardSrc(item) ? (_openBlock$6(), _createElementBlock$6("img", {
+                        key: 1,
                         src: resolveCardSrc(item),
                         alt: item.title,
                         class: "cv-card__img",
@@ -267,7 +280,7 @@ const _sfc_main$6 = /* @__PURE__ */ _defineComponent$6({
   }
 });
 
-const NewArrivalsStrip = /* @__PURE__ */ _export_sfc(_sfc_main$6, [["__scopeId", "data-v-3b565c46"]]);
+const NewArrivalsStrip = /* @__PURE__ */ _export_sfc(_sfc_main$6, [["__scopeId", "data-v-07a90a1c"]]);
 
 const {defineComponent:_defineComponent$5} = await importShared('vue');
 
@@ -525,7 +538,7 @@ function resolveConnectionState(enabled, connected) {
 
 const {defineComponent:_defineComponent$4} = await importShared('vue');
 
-const {normalizeClass:_normalizeClass$4,openBlock:_openBlock$4,createElementBlock:_createElementBlock$4,Transition:_Transition,withCtx:_withCtx$3,createVNode:_createVNode$4,createElementVNode:_createElementVNode$4,createCommentVNode:_createCommentVNode$4,toDisplayString:_toDisplayString$4,withModifiers:_withModifiers,Fragment:_Fragment$4,resolveComponent:_resolveComponent$4,renderList:_renderList$3,createTextVNode:_createTextVNode$3,resolveDynamicComponent:_resolveDynamicComponent$1,createBlock:_createBlock$3,withKeys:_withKeys} = await importShared('vue');
+const {normalizeClass:_normalizeClass$4,openBlock:_openBlock$4,createElementBlock:_createElementBlock$4,Transition:_Transition,withCtx:_withCtx$3,createVNode:_createVNode$4,createBlock:_createBlock$3,createCommentVNode:_createCommentVNode$4,createElementVNode:_createElementVNode$4,toDisplayString:_toDisplayString$4,withModifiers:_withModifiers,Fragment:_Fragment$4,resolveComponent:_resolveComponent$4,renderList:_renderList$3,createTextVNode:_createTextVNode$3,resolveDynamicComponent:_resolveDynamicComponent$1,withKeys:_withKeys} = await importShared('vue');
 
 const _hoisted_1$4 = ["data-layout-size-source"];
 const _hoisted_2$4 = {
@@ -624,6 +637,8 @@ const _sfc_main$4 = /* @__PURE__ */ _defineComponent$4({
     const emit = __emit;
     const activeArrivalId = ref$2(null);
     const failedUrls = ref$2({});
+    const exhaustedCollages = ref$2({});
+    const collageLeadSrc = ref$2(void 0);
     const entered = ref$2(props.compact);
     const animProgress = ref$2(1);
     const displayedSrc = ref$2(void 0);
@@ -723,9 +738,30 @@ const _sfc_main$4 = /* @__PURE__ */ _defineComponent$4({
       },
       { immediate: true }
     );
-    const hasRealStageBackdrop = computed$4(() => props.connected && !props.error && Boolean(displayedSrc.value));
+    function markCollageExhausted(item) {
+      if (!item) return;
+      const key = buildCollageKey(item.id, item.collagePosters);
+      if (!exhaustedCollages.value[key]) exhaustedCollages.value = { ...exhaustedCollages.value, [key]: true };
+    }
+    const isCollageActive = computed$4(() => {
+      const item = activeArrival.value;
+      if (!props.connected || props.error || !item?.collagePosters?.length) return false;
+      return !exhaustedCollages.value[buildCollageKey(item.id, item.collagePosters)];
+    });
+    const hasRealStageBackdrop = computed$4(
+      () => props.connected && !props.error && (isCollageActive.value || Boolean(displayedSrc.value))
+    );
     const activeBgSrc = computed$4(() => hasRealStageBackdrop.value ? displayedSrc.value : fallbackStageStillUrl);
     const activeBgKey = computed$4(() => hasRealStageBackdrop.value ? displayedKey.value : "fallback:still");
+    const ambientBgSrc = computed$4(() => {
+      if (isCollageActive.value) {
+        return collageLeadSrc.value || activeArrival.value?.collagePosters?.[0]?.primary || fallbackStageStillUrl;
+      }
+      return activeBgSrc.value;
+    });
+    const ambientBgKey = computed$4(
+      () => isCollageActive.value ? `collage:${activeArrival.value?.id ?? "none"}:${ambientBgSrc.value}` : activeBgKey.value
+    );
     const isFallbackBackdrop = computed$4(() => !hasRealStageBackdrop.value);
     const connState = computed$4(() => resolveConnectionState(props.enabled, props.connected));
     const canOpen = computed$4(() => props.compact && Boolean(props.openLabel));
@@ -777,8 +813,8 @@ const _sfc_main$4 = /* @__PURE__ */ _defineComponent$4({
             _createVNode$4(_Transition, { name: "cv-fade" }, {
               default: _withCtx$3(() => [
                 (_openBlock$4(), _createElementBlock$4("img", {
-                  key: `amb:${activeBgKey.value}`,
-                  src: activeBgSrc.value,
+                  key: `amb:${ambientBgKey.value}`,
+                  src: ambientBgSrc.value,
                   alt: "",
                   class: _normalizeClass$4(["cv-stage__ambient", { "cv-stage__ambient--fallback": isFallbackBackdrop.value }])
                 }, null, 10, _hoisted_3$4))
@@ -787,17 +823,23 @@ const _sfc_main$4 = /* @__PURE__ */ _defineComponent$4({
             }),
             _createVNode$4(_Transition, { name: "cv-fade" }, {
               default: _withCtx$3(() => [
-                (_openBlock$4(), _createElementBlock$4("img", {
+                isCollageActive.value && activeArrival.value ? (_openBlock$4(), _createBlock$3(PosterCollage, {
+                  key: `fg:collage:${activeArrival.value.id}`,
+                  posters: activeArrival.value.collagePosters,
+                  class: "cv-stage__backdrop cv-stage__backdrop--collage",
+                  onLeadSrc: _cache[0] || (_cache[0] = ($event) => collageLeadSrc.value = $event),
+                  onExhausted: _cache[1] || (_cache[1] = ($event) => markCollageExhausted(activeArrival.value))
+                }, null, 8, ["posters"])) : (_openBlock$4(), _createElementBlock$4("img", {
                   key: `fg:${activeBgKey.value}`,
                   src: activeBgSrc.value,
                   alt: "",
                   class: _normalizeClass$4(["cv-stage__backdrop", { "cv-stage__backdrop--fallback": isFallbackBackdrop.value }]),
-                  onError: _cache[0] || (_cache[0] = ($event) => !isFallbackBackdrop.value && handleImgError(activeArrival.value))
+                  onError: _cache[2] || (_cache[2] = ($event) => !isFallbackBackdrop.value && handleImgError(activeArrival.value))
                 }, null, 42, _hoisted_4$4))
               ]),
               _: 1
             }),
-            _cache[12] || (_cache[12] = _createElementVNode$4("div", { class: "cv-stage__scrim" }, null, -1))
+            _cache[14] || (_cache[14] = _createElementVNode$4("div", { class: "cv-stage__scrim" }, null, -1))
           ]),
           _createElementVNode$4("header", _hoisted_5$4, [
             __props.showBrand ? (_openBlock$4(), _createElementBlock$4("div", _hoisted_6$4, [
@@ -825,17 +867,17 @@ const _sfc_main$4 = /* @__PURE__ */ _defineComponent$4({
                   _createElementVNode$4("span", _hoisted_9$3, _toDisplayString$4(connState.value.label), 1)
                 ]),
                 showConnDetails.value && !__props.enabled && __props.showSettingsEntry ? (_openBlock$4(), _createElementBlock$4(_Fragment$4, { key: 0 }, [
-                  _cache[13] || (_cache[13] = _createElementVNode$4("span", {
+                  _cache[15] || (_cache[15] = _createElementVNode$4("span", {
                     class: "cv-sep",
                     "aria-hidden": "true"
                   }, "·", -1)),
                   _createElementVNode$4("button", {
                     type: "button",
                     class: "cv-conn-btn",
-                    onClick: _cache[1] || (_cache[1] = _withModifiers(($event) => emit("openSettings"), ["stop"]))
+                    onClick: _cache[3] || (_cache[3] = _withModifiers(($event) => emit("openSettings"), ["stop"]))
                   }, "去设置")
                 ], 64)) : headerShowsServerName.value ? (_openBlock$4(), _createElementBlock$4(_Fragment$4, { key: 1 }, [
-                  _cache[14] || (_cache[14] = _createElementVNode$4("span", {
+                  _cache[16] || (_cache[16] = _createElementVNode$4("span", {
                     class: "cv-sep",
                     "aria-hidden": "true"
                   }, "·", -1)),
@@ -845,7 +887,7 @@ const _sfc_main$4 = /* @__PURE__ */ _defineComponent$4({
                   }, _toDisplayString$4(normalizedServerName.value), 9, _hoisted_10$2)
                 ], 64)) : _createCommentVNode$4("", true),
                 showConnDetails.value && __props.enabled && __props.connected && lastMsgText.value ? (_openBlock$4(), _createElementBlock$4(_Fragment$4, { key: 2 }, [
-                  _cache[15] || (_cache[15] = _createElementVNode$4("span", {
+                  _cache[17] || (_cache[17] = _createElementVNode$4("span", {
                     class: "cv-sep cv-hide-sm",
                     "aria-hidden": "true"
                   }, "·", -1)),
@@ -857,7 +899,7 @@ const _sfc_main$4 = /* @__PURE__ */ _defineComponent$4({
                 type: "button",
                 class: "cv-stage-btn cv-open-btn",
                 "aria-label": "打开 Cirvel 整页",
-                onClick: _cache[2] || (_cache[2] = ($event) => emit("open"))
+                onClick: _cache[4] || (_cache[4] = ($event) => emit("open"))
               }, [
                 _createElementVNode$4("span", _hoisted_12$1, _toDisplayString$4(__props.openLabel), 1),
                 _createVNode$4(_component_VIcon, {
@@ -872,8 +914,8 @@ const _sfc_main$4 = /* @__PURE__ */ _defineComponent$4({
             class: _normalizeClass$4(["cv-stage__main", { "cv-stage__main--clickable": canOpen.value && !__props.loading && !__props.error }]),
             role: canOpen.value && !__props.loading && !__props.error ? "button" : void 0,
             tabindex: canOpen.value && !__props.loading && !__props.error ? 0 : void 0,
-            onClick: _cache[7] || (_cache[7] = ($event) => canOpen.value && !__props.loading && !__props.error && emit("open")),
-            onKeydown: _cache[8] || (_cache[8] = _withKeys(($event) => canOpen.value && !__props.loading && !__props.error && emit("open"), ["enter"]))
+            onClick: _cache[9] || (_cache[9] = ($event) => canOpen.value && !__props.loading && !__props.error && emit("open")),
+            onKeydown: _cache[10] || (_cache[10] = _withKeys(($event) => canOpen.value && !__props.loading && !__props.error && emit("open"), ["enter"]))
           }, [
             __props.loading ? (_openBlock$4(), _createElementBlock$4("div", _hoisted_14$1, [
               _createVNode$4(_component_VSkeletonLoader, {
@@ -915,7 +957,7 @@ const _sfc_main$4 = /* @__PURE__ */ _defineComponent$4({
                   class: _normalizeClass$4(["cv-stage-btn cv-pill cv-pill--tide", { "cv-pill--sm": __props.compact }]),
                   disabled: __props.refreshing,
                   "aria-busy": __props.refreshing || void 0,
-                  onClick: _cache[3] || (_cache[3] = _withModifiers(($event) => emit("refresh"), ["stop"]))
+                  onClick: _cache[5] || (_cache[5] = _withModifiers(($event) => emit("refresh"), ["stop"]))
                 }, [
                   _createVNode$4(_component_VIcon, {
                     icon: "mdi-refresh",
@@ -929,9 +971,9 @@ const _sfc_main$4 = /* @__PURE__ */ _defineComponent$4({
                 _createElementVNode$4("button", {
                   type: "button",
                   class: "cv-stage-btn cv-pill",
-                  onClick: _cache[4] || (_cache[4] = ($event) => emit("jumpToPending"))
+                  onClick: _cache[6] || (_cache[6] = ($event) => emit("jumpToPending"))
                 }, [
-                  _cache[16] || (_cache[16] = _createElementVNode$4("span", {
+                  _cache[18] || (_cache[18] = _createElementVNode$4("span", {
                     class: "cv-dot cv-dot--disabled",
                     "aria-hidden": "true"
                   }, null, -1)),
@@ -947,9 +989,9 @@ const _sfc_main$4 = /* @__PURE__ */ _defineComponent$4({
                   key: 0,
                   type: "button",
                   class: "cv-stage-btn cv-pill cv-pill--sm",
-                  onClick: _cache[5] || (_cache[5] = _withModifiers(($event) => emit("open"), ["stop"]))
+                  onClick: _cache[7] || (_cache[7] = _withModifiers(($event) => emit("open"), ["stop"]))
                 }, [
-                  _cache[17] || (_cache[17] = _createElementVNode$4("span", {
+                  _cache[19] || (_cache[19] = _createElementVNode$4("span", {
                     class: "cv-dot cv-dot--disabled",
                     "aria-hidden": "true"
                   }, null, -1)),
@@ -960,7 +1002,7 @@ const _sfc_main$4 = /* @__PURE__ */ _defineComponent$4({
                     "aria-hidden": "true"
                   })
                 ])) : !__props.hidePendingPill && __props.connected && __props.pendingDecisionCount > 0 ? (_openBlock$4(), _createElementBlock$4("span", _hoisted_26$1, [
-                  _cache[18] || (_cache[18] = _createElementVNode$4("span", {
+                  _cache[20] || (_cache[20] = _createElementVNode$4("span", {
                     class: "cv-dot cv-dot--disabled",
                     "aria-hidden": "true"
                   }, null, -1)),
@@ -969,9 +1011,9 @@ const _sfc_main$4 = /* @__PURE__ */ _defineComponent$4({
                   key: 2,
                   type: "button",
                   class: "cv-stage-btn cv-pill cv-pill--sm cv-pill--tide",
-                  onClick: _cache[6] || (_cache[6] = _withModifiers(($event) => emit("open"), ["stop"]))
+                  onClick: _cache[8] || (_cache[8] = _withModifiers(($event) => emit("open"), ["stop"]))
                 }, [
-                  _cache[19] || (_cache[19] = _createElementVNode$4("span", null, "查看连接步骤", -1)),
+                  _cache[21] || (_cache[21] = _createElementVNode$4("span", null, "查看连接步骤", -1)),
                   _createVNode$4(_component_VIcon, {
                     icon: "mdi-chevron-right",
                     size: "15",
@@ -994,14 +1036,14 @@ const _sfc_main$4 = /* @__PURE__ */ _defineComponent$4({
               variant: "stage",
               interactive: "",
               "active-id": activeArrival.value?.id ?? null,
-              onSelect: _cache[9] || (_cache[9] = ($event) => activeArrivalId.value = $event)
+              onSelect: _cache[11] || (_cache[11] = ($event) => activeArrivalId.value = $event)
             }, null, 8, ["items", "active-id"])) : (_openBlock$4(), _createBlock$3(OnboardingGuide, {
               key: 1,
               "plugin-key": __props.pluginKey,
               variant: "stage",
               "show-settings-entry": __props.showSettingsEntry,
-              onOpenSettings: _cache[10] || (_cache[10] = ($event) => emit("openSettings")),
-              onCopyFailed: _cache[11] || (_cache[11] = ($event) => emit("copyFailed"))
+              onOpenSettings: _cache[12] || (_cache[12] = ($event) => emit("openSettings")),
+              onCopyFailed: _cache[13] || (_cache[13] = ($event) => emit("copyFailed"))
             }, null, 8, ["plugin-key", "show-settings-entry"]))
           ])) : _createCommentVNode$4("", true)
         ], 10, _hoisted_1$4)
@@ -1010,7 +1052,7 @@ const _sfc_main$4 = /* @__PURE__ */ _defineComponent$4({
   }
 });
 
-const CirvelStage = /* @__PURE__ */ _export_sfc(_sfc_main$4, [["__scopeId", "data-v-bf39aa5b"]]);
+const CirvelStage = /* @__PURE__ */ _export_sfc(_sfc_main$4, [["__scopeId", "data-v-ca9a880c"]]);
 
 const {defineComponent:_defineComponent$3} = await importShared('vue');
 

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
+import { buildArrivalSlides } from '@/data/dashboardModel'
 import { getPendingRenderSpec } from '@/data/pendingMeta'
 import { mapCirvelStatusToViewModel } from '@/data/statusMapper'
 
@@ -391,5 +392,73 @@ describe('statusMapper', () => {
           '在「115网盘」目录「/cloud/movies/Film (2024)」下未找到对应视频文件，未改动网盘文件（请核对网盘目录对应）',
       },
     ])
+  })
+
+  it('maps summary posters through formatProxiedMediaUrl into NewArrivalItem and DashboardArrivalSlide while keeping batch timeline visualKind', () => {
+    const status = buildEmptyStatusData()
+    status.connection.connected = true
+    status.recent_activities = [
+      {
+        activity_id: 'ingest:sum-batch',
+        kind: 'library_new',
+        title: '新增 12 部影视',
+        year: null,
+        media_type: null,
+        poster: null,
+        backdrop: null,
+        posters: [
+          'https://image.tmdb.org/t/p/w500/p1.jpg',
+          'https://image.tmdb.org/t/p/w500/p2.jpg',
+          'https://image.tmdb.org/t/p/w500/p2.jpg',
+          'https://image.tmdb.org/t/p/w500/p3.jpg',
+          'https://image.tmdb.org/t/p/w500/p4.jpg',
+          'https://image.tmdb.org/t/p/w500/p5.jpg',
+        ],
+        item_count: 12,
+        summary: '电影 8 部，电视剧 4 部',
+        deleted_files: [],
+        removed_torrents: [],
+        kept_torrents: [],
+        kept_notes: [],
+        removed_dirs: [],
+        deleted_history_count: 0,
+        freed_bytes: 0,
+        completed_at: fixedNowSec - 60,
+      },
+    ]
+
+    const vmNoCache = mapCirvelStatusToViewModel(status, fixedNowMs, false)
+    expect(vmNoCache.newArrivals).toHaveLength(1)
+    expect(vmNoCache.newArrivals[0].collagePosters).toEqual([
+      {
+        primary: 'https://image.tmdb.org/t/p/w300/p1.jpg',
+        fallback: '/api/v1/system/cache/image?url=https%3A%2F%2Fimage.tmdb.org%2Ft%2Fp%2Fw300%2Fp1.jpg',
+      },
+      {
+        primary: 'https://image.tmdb.org/t/p/w300/p2.jpg',
+        fallback: '/api/v1/system/cache/image?url=https%3A%2F%2Fimage.tmdb.org%2Ft%2Fp%2Fw300%2Fp2.jpg',
+      },
+      {
+        primary: 'https://image.tmdb.org/t/p/w300/p3.jpg',
+        fallback: '/api/v1/system/cache/image?url=https%3A%2F%2Fimage.tmdb.org%2Ft%2Fp%2Fw300%2Fp3.jpg',
+      },
+      {
+        primary: 'https://image.tmdb.org/t/p/w300/p4.jpg',
+        fallback: '/api/v1/system/cache/image?url=https%3A%2F%2Fimage.tmdb.org%2Ft%2Fp%2Fw300%2Fp4.jpg',
+      },
+    ])
+    // 时间线 40px 汇总卡片保持 visualKind='batch' 不变
+    expect(vmNoCache.activities[0].visualKind).toBe('batch')
+    expect(vmNoCache.activities[0].batchCount).toBe(12)
+
+    const vmCached = mapCirvelStatusToViewModel(status, fixedNowMs, true)
+    expect(vmCached.newArrivals[0].collagePosters?.[0]).toEqual({
+      primary: '/api/v1/system/cache/image?url=https%3A%2F%2Fimage.tmdb.org%2Ft%2Fp%2Fw300%2Fp1.jpg',
+      fallback: 'https://image.tmdb.org/t/p/w300/p1.jpg',
+    })
+
+    const slides = buildArrivalSlides(vmCached, null, 5)
+    expect(slides).toHaveLength(1)
+    expect(slides[0].collagePosters).toEqual(vmCached.newArrivals[0].collagePosters)
   })
 })

@@ -42,6 +42,7 @@ _TEMP_IMAGE_PREFIX = "cirvel-notify-"
 _TEMP_IMAGE_SUFFIXES = frozenset({".jpg", ".png"})
 _TEMP_IMAGE_TTL_SECONDS = 24 * 3600.0
 _TEMP_IMAGE_MAX_COUNT = 32
+_SUMMARY_POSTER_BUDGET_SECONDS = 2.5
 _WHITELIST_HOSTS = frozenset({"image.tmdb.org", "assets.fanart.tv", "plex.tv"})
 _TV_MEDIA_KINDS = frozenset({"episode", "season", "show", "tv"})
 _MOVIE_MEDIA_KINDS = frozenset({"movie"})
@@ -328,6 +329,28 @@ def extract_library_new_stat_key(payload: Mapping[str, Any]) -> Optional[str]:
     return None
 
 
+def _extract_whitelisted_posters(
+    card: Mapping[str, Any],
+    extra: Optional[Mapping[str, Any]],
+    *,
+    limit: int = 4,
+) -> list[str]:
+    """从卡片或扩展载荷提取最多 limit 张白名单公网海报地址并去重。"""
+    sources = (card.get("posters"), extra.get("posters") if isinstance(extra, Mapping) else None)
+    out: list[str] = []
+    seen: set[str] = set()
+    for seq in sources:
+        if not isinstance(seq, (list, tuple)):
+            continue
+        for item in seq:
+            if (url := safe_whitelisted_image_url(item)) and url not in seen:
+                seen.add(url)
+                out.append(url)
+                if len(out) >= limit:
+                    return out
+    return out
+
+
 def build_card_activity(
     card: Mapping[str, Any],
     *,
@@ -341,7 +364,8 @@ def build_card_activity(
     raw_title = str(card.get("title") or "").strip() or ("服务故障" if is_alert else "新入库")
     clean_title, act_year = split_title_year(raw_title, year)
     kind_raw = str(card.get("kind") or "").strip().lower()
-    is_sum = (not is_alert) and kind_raw == "summary"
+    extra_kind = str(extra.get("kind") or "").strip().lower() if isinstance(extra, Mapping) else ""
+    is_sum = (not is_alert) and (kind_raw == "summary" or extra_kind == "summary")
     sub = str(card.get("subtitle") or "").strip()
     rows = card.get("rows") if isinstance(card.get("rows"), list) else ()
     if is_alert:
@@ -384,6 +408,7 @@ def build_card_activity(
         year=None if is_sum else act_year,
         media_type=mtype,
         backdrop=None if is_sum else safe_whitelisted_image_url(card.get("image_url")),
+        posters=_extract_whitelisted_posters(card, extra) if is_sum else [],
         item_count=cnt,
         summary=f"{base}（{qual}）" if qual else base,
         completed_at=completed_at,
@@ -521,6 +546,57 @@ class Notifier:
             )
         except Exception:  # noqa: BLE001
             return None
+
+    def obtain_summary_posters(self, extra: Mapping[str, Any], *, limit: int = 4) -> list[str]:
+        """在 2.5s 总预算内交错提取大批汇总里的电影/剧集白名单海报（上限 limit 张）。"""
+        cap = max(0, int(limit))
+        if cap <= 0 or not isinstance(extra, Mapping):
+            return []
+
+        def _iter_candidates(seq: Any, mtype: Literal["movie", "tv"]):
+            if not isinstance(seq, Sequence) or isinstance(seq, (str, bytes)):
+                return
+            seen_ids: set[int] = set()
+            for entry in seq:
+                if not isinstance(entry, Mapping):
+                    continue
+                raw_guids = entry.get("guids")
+                if not isinstance(raw_guids, Sequence) or isinstance(raw_guids, (str, bytes)):
+                    continue
+                tmdb_id = parse_plex_guids(raw_guids)[0]
+                if tmdb_id is None or tmdb_id in seen_ids:
+                    continue
+                seen_ids.add(tmdb_id)
+                yield (mtype, raw_guids)
+
+        deadline = time.monotonic() + _SUMMARY_POSTER_BUDGET_SECONDS
+        max_attempts = max(cap * 4, 16)
+        active = [
+            _iter_candidates(extra.get("movies"), "movie"),
+            _iter_candidates(extra.get("shows"), "tv"),
+        ]
+        posters: list[str] = []
+        seen_urls: set[str] = set()
+        attempts = 0
+        while active and len(posters) < cap and attempts < max_attempts:
+            next_active = []
+            for it in active:
+                if len(posters) >= cap or attempts >= max_attempts or time.monotonic() >= deadline:
+                    return posters
+                try:
+                    mtype, guids = next(it)
+                except StopIteration:
+                    continue
+                next_active.append(it)
+                attempts += 1
+                url = safe_whitelisted_image_url(self.obtain_poster_url(guids, mtype))
+                if url and url not in seen_urls:
+                    seen_urls.add(url)
+                    posters.append(url)
+                    if len(posters) >= cap:
+                        return posters
+            active = next_active
+        return posters
 
     def obtain_backdrop_url(self, payload: Mapping[str, Any], card: Mapping[str, Any]) -> Optional[str]:
         """入库记录缺少公网 image_url 时，按 TMDB 编号补取一张白名单公网横版剧照。"""

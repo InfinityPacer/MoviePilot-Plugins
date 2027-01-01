@@ -8,6 +8,97 @@ const _export_sfc = (sfc, props) => {
   return target;
 };
 
+const UNITS = ["KB", "MB", "GB", "TB", "PB"];
+const TMDB_SIZE = { stage: "w1280", card: "w500", poster: "w300" };
+function formatTrimmedNumber(value, decimals) {
+  if (!Number.isFinite(value)) return "0";
+  return decimals <= 0 ? Math.round(value).toString() : Number(value.toFixed(decimals)).toString();
+}
+function splitBytesValue(bytes) {
+  if (!Number.isFinite(bytes) || bytes <= 0) return { value: 0, unit: "GB", decimals: 0 };
+  if (bytes < 1024) return { value: Math.round(bytes), unit: "B", decimals: 0 };
+  let value = bytes / 1024;
+  let idx = 0;
+  while (value >= 1024 && idx < UNITS.length - 1) {
+    value /= 1024;
+    idx += 1;
+  }
+  return { value, unit: UNITS[idx], decimals: value >= 100 ? 0 : idx >= 3 ? 2 : 1 };
+}
+function formatBytes(bytes) {
+  if (bytes === null || bytes === void 0 || !Number.isFinite(bytes) || bytes < 0) return "";
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  const { value, unit, decimals } = splitBytesValue(bytes);
+  return `${formatTrimmedNumber(value, decimals)} ${unit}`;
+}
+const pad2 = (n) => String(n).padStart(2, "0");
+const startOfDay = (d) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+function formatClockTime(tsSeconds) {
+  const d = new Date(tsSeconds * 1e3);
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
+function formatDayGroup(tsSeconds, nowMs = Date.now()) {
+  const target = new Date(tsSeconds * 1e3);
+  const now = new Date(nowMs);
+  const diffDays = Math.round((startOfDay(now) - startOfDay(target)) / 864e5);
+  if (diffDays <= 0) return "今天";
+  if (diffDays === 1) return "昨天";
+  return target.getFullYear() === now.getFullYear() ? `${target.getMonth() + 1} 月 ${target.getDate()} 日` : `${target.getFullYear()} 年 ${target.getMonth() + 1} 月 ${target.getDate()} 日`;
+}
+function formatRelativeTime(tsSeconds, nowMs = Date.now()) {
+  const diffSec = Math.max(0, Math.floor(nowMs / 1e3 - tsSeconds));
+  if (diffSec < 60) return "刚刚";
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
+  if (diffSec < 21600) return `${Math.floor(diffSec / 3600)} 小时前`;
+  const day = formatDayGroup(tsSeconds, nowMs);
+  return day === "今天" || day === "昨天" ? `${day} ${formatClockTime(tsSeconds)}` : day;
+}
+function formatLastMessageText(relative) {
+  if (!relative) return "";
+  return /[0-9A-Za-z]$/.test(relative) ? `${relative} 有消息` : `${relative}有消息`;
+}
+function optimizeTmdbImageUrl(rawUrl, variant = "poster") {
+  const trimmed = typeof rawUrl === "string" ? rawUrl.trim() : "";
+  if (!trimmed) return void 0;
+  return trimmed.replace(
+    /^(https?:\/\/image\.tmdb\.org\/t\/p\/)(?:original|w1280|w780|w500|w342|w300|w185)(\/[^?\s]+)$/i,
+    `$1${TMDB_SIZE[variant]}$2`
+  );
+}
+function formatProxiedMediaUrl(rawUrl, variant, useGlobalImageCache = false) {
+  const direct = optimizeTmdbImageUrl(rawUrl, variant);
+  if (!direct) return {};
+  if (!/^https?:\/\//i.test(direct)) return { primary: direct };
+  if (direct.includes("doubanio.com")) {
+    return { primary: `/api/v1/system/img/0?imgurl=${encodeURIComponent(direct)}&cache=true`, fallback: direct };
+  }
+  const cached = `/api/v1/system/cache/image?url=${encodeURIComponent(direct)}`;
+  return useGlobalImageCache ? { primary: cached, fallback: direct } : { primary: direct, fallback: cached };
+}
+function buildCollageKey(id, posters) {
+  if (!posters?.length) return id;
+  return `${id}:${posters.slice(0, 4).map((p) => `${p.primary}|${p.fallback ?? ""}`).join(",")}`;
+}
+function ensureSentencePeriod(text) {
+  const trimmed = text.trim();
+  return !trimmed || /[。！？.!?]$/.test(trimmed) ? trimmed : `${trimmed}。`;
+}
+function extractErrorInfo(error, fallback) {
+  if (!error || typeof error !== "object") return { message: fallback };
+  const rec = error;
+  const st = rec.response?.status ?? rec.status;
+  const status = typeof st === "number" && Number.isFinite(st) ? st : void 0;
+  const payload = rec.payload ?? rec.response?.data;
+  const code = payload && typeof payload.error === "string" ? payload.error.trim() || void 0 : void 0;
+  if (payload && typeof payload === "object") {
+    for (const key of ["message", "detail"]) {
+      if (typeof payload[key] === "string" && payload[key].trim()) return { message: payload[key].trim(), status, code };
+    }
+  }
+  if (typeof rec.message === "string" && rec.message.trim()) return { message: rec.message.trim(), status, code };
+  return { message: fallback, status, code };
+}
+
 const {inject} = await importShared('vue');
 
 function useHostBridge(props) {
@@ -152,93 +243,6 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
 });
 
 const CirvelWordmark = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-a5a008db"]]);
-
-const UNITS = ["KB", "MB", "GB", "TB", "PB"];
-const TMDB_SIZE = { stage: "w1280", card: "w500", poster: "w300" };
-function formatTrimmedNumber(value, decimals) {
-  if (!Number.isFinite(value)) return "0";
-  return decimals <= 0 ? Math.round(value).toString() : Number(value.toFixed(decimals)).toString();
-}
-function splitBytesValue(bytes) {
-  if (!Number.isFinite(bytes) || bytes <= 0) return { value: 0, unit: "GB", decimals: 0 };
-  if (bytes < 1024) return { value: Math.round(bytes), unit: "B", decimals: 0 };
-  let value = bytes / 1024;
-  let idx = 0;
-  while (value >= 1024 && idx < UNITS.length - 1) {
-    value /= 1024;
-    idx += 1;
-  }
-  return { value, unit: UNITS[idx], decimals: value >= 100 ? 0 : idx >= 3 ? 2 : 1 };
-}
-function formatBytes(bytes) {
-  if (bytes === null || bytes === void 0 || !Number.isFinite(bytes) || bytes < 0) return "";
-  if (bytes < 1024) return `${Math.round(bytes)} B`;
-  const { value, unit, decimals } = splitBytesValue(bytes);
-  return `${formatTrimmedNumber(value, decimals)} ${unit}`;
-}
-const pad2 = (n) => String(n).padStart(2, "0");
-const startOfDay = (d) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
-function formatClockTime(tsSeconds) {
-  const d = new Date(tsSeconds * 1e3);
-  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
-}
-function formatDayGroup(tsSeconds, nowMs = Date.now()) {
-  const target = new Date(tsSeconds * 1e3);
-  const now = new Date(nowMs);
-  const diffDays = Math.round((startOfDay(now) - startOfDay(target)) / 864e5);
-  if (diffDays <= 0) return "今天";
-  if (diffDays === 1) return "昨天";
-  return target.getFullYear() === now.getFullYear() ? `${target.getMonth() + 1} 月 ${target.getDate()} 日` : `${target.getFullYear()} 年 ${target.getMonth() + 1} 月 ${target.getDate()} 日`;
-}
-function formatRelativeTime(tsSeconds, nowMs = Date.now()) {
-  const diffSec = Math.max(0, Math.floor(nowMs / 1e3 - tsSeconds));
-  if (diffSec < 60) return "刚刚";
-  if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
-  if (diffSec < 21600) return `${Math.floor(diffSec / 3600)} 小时前`;
-  const day = formatDayGroup(tsSeconds, nowMs);
-  return day === "今天" || day === "昨天" ? `${day} ${formatClockTime(tsSeconds)}` : day;
-}
-function formatLastMessageText(relative) {
-  if (!relative) return "";
-  return /[0-9A-Za-z]$/.test(relative) ? `${relative} 有消息` : `${relative}有消息`;
-}
-function optimizeTmdbImageUrl(rawUrl, variant = "poster") {
-  const trimmed = typeof rawUrl === "string" ? rawUrl.trim() : "";
-  if (!trimmed) return void 0;
-  return trimmed.replace(
-    /^(https?:\/\/image\.tmdb\.org\/t\/p\/)(?:original|w1280|w780|w500|w342|w300|w185)(\/[^?\s]+)$/i,
-    `$1${TMDB_SIZE[variant]}$2`
-  );
-}
-function formatProxiedMediaUrl(rawUrl, variant, useGlobalImageCache = false) {
-  const direct = optimizeTmdbImageUrl(rawUrl, variant);
-  if (!direct) return {};
-  if (!/^https?:\/\//i.test(direct)) return { primary: direct };
-  if (direct.includes("doubanio.com")) {
-    return { primary: `/api/v1/system/img/0?imgurl=${encodeURIComponent(direct)}&cache=true`, fallback: direct };
-  }
-  const cached = `/api/v1/system/cache/image?url=${encodeURIComponent(direct)}`;
-  return useGlobalImageCache ? { primary: cached, fallback: direct } : { primary: direct, fallback: cached };
-}
-function ensureSentencePeriod(text) {
-  const trimmed = text.trim();
-  return !trimmed || /[。！？.!?]$/.test(trimmed) ? trimmed : `${trimmed}。`;
-}
-function extractErrorInfo(error, fallback) {
-  if (!error || typeof error !== "object") return { message: fallback };
-  const rec = error;
-  const st = rec.response?.status ?? rec.status;
-  const status = typeof st === "number" && Number.isFinite(st) ? st : void 0;
-  const payload = rec.payload ?? rec.response?.data;
-  const code = payload && typeof payload.error === "string" ? payload.error.trim() || void 0 : void 0;
-  if (payload && typeof payload === "object") {
-    for (const key of ["message", "detail"]) {
-      if (typeof payload[key] === "string" && payload[key].trim()) return { message: payload[key].trim(), status, code };
-    }
-  }
-  if (typeof rec.message === "string" && rec.message.trim()) return { message: rec.message.trim(), status, code };
-  return { message: fallback, status, code };
-}
 
 const SILENT_OPTIONS = { feedback: "silent" };
 const STATUS_SYNC_EVENT = "cirvel:status-changed";
@@ -385,4 +389,4 @@ function subscribeCirvelStatusChanged(listener) {
   return () => window.removeEventListener(STATUS_SYNC_EVENT, listener);
 }
 
-export { CirvelMark as C, _export_sfc as _, CirvelWordmark as a, formatBytes as b, createCirvelApi as c, formatProxiedMediaUrl as d, ensureSentencePeriod as e, formatLastMessageText as f, formatRelativeTime as g, formatClockTime as h, formatDayGroup as i, copyToClipboard as j, splitBytesValue as k, formatTrimmedNumber as l, notifyCirvelStatusChanged as n, resolveHostGlobalImageCache as r, subscribeCirvelStatusChanged as s, useHostBridge as u };
+export { CirvelMark as C, _export_sfc as _, CirvelWordmark as a, formatBytes as b, createCirvelApi as c, buildCollageKey as d, ensureSentencePeriod as e, formatLastMessageText as f, copyToClipboard as g, formatProxiedMediaUrl as h, formatRelativeTime as i, formatClockTime as j, formatDayGroup as k, splitBytesValue as l, formatTrimmedNumber as m, notifyCirvelStatusChanged as n, resolveHostGlobalImageCache as r, subscribeCirvelStatusChanged as s, useHostBridge as u };

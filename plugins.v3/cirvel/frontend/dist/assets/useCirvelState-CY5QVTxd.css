@@ -1,0 +1,73 @@
+
+.cv-collage[data-v-327000a4] {
+  position: relative;
+  inline-size: 100%;
+  block-size: 100%;
+  overflow: hidden;
+  background: #11151b;
+}
+.cv-collage__stage[data-v-327000a4] {
+  display: grid;
+  grid-template-rows: minmax(0, 72fr) minmax(0, 28fr);
+  row-gap: 3px;
+  inline-size: 100%;
+  block-size: 100%;
+  padding-inline: 2.5%;
+  padding-block-start: 2.5%;
+  box-sizing: border-box;
+}
+.cv-collage__posters[data-v-327000a4],
+.cv-collage__reflections[data-v-327000a4] {
+  display: grid;
+  grid-template-columns: repeat(var(--cv-collage-cols, 4), minmax(0, 1fr));
+  column-gap: 2%;
+  min-block-size: 0;
+}
+.cv-collage__slot[data-v-327000a4] {
+  min-inline-size: 0;
+  min-block-size: 0;
+  overflow: hidden;
+  border-radius: 4px 4px 0 0;
+  background: #19202a;
+}
+.cv-collage__img[data-v-327000a4] {
+  display: block;
+  inline-size: 100%;
+  block-size: 100%;
+  object-fit: cover;
+  object-position: center 20%;
+}
+
+/* 渐变遮罩加在未翻转的容器上，保证透明度自上而下淡出而非随子图倒置。 */
+.cv-collage__reflections[data-v-327000a4] {
+  opacity: 0.42;
+  pointer-events: none;
+  -webkit-mask-image: linear-gradient(to bottom, rgba(0, 0, 0, 0.85), transparent 88%);
+  mask-image: linear-gradient(to bottom, rgba(0, 0, 0, 0.85), transparent 88%);
+}
+.cv-collage__ref-slot[data-v-327000a4] {
+  position: relative;
+  min-inline-size: 0;
+  min-block-size: 0;
+  overflow: hidden;
+}
+
+/* 与上排 72:28 保持同一渲染高度与裁切锚点，垂直翻转后顶边严格镜像上排底边。 */
+.cv-collage__ref-img[data-v-327000a4] {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline-start: 0;
+  display: block;
+  inline-size: 100%;
+  block-size: calc(72 / 28 * 100%);
+  object-fit: cover;
+  object-position: center 20%;
+  transform: scaleY(-1);
+}
+.cv-collage__single[data-v-327000a4] {
+  display: block;
+  inline-size: 100%;
+  block-size: 100%;
+  object-fit: cover;
+  object-position: center 22%;
+}

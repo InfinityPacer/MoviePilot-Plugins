@@ -162,6 +162,7 @@ class RecentCleanupActivity(BaseModel):
     media_type: Optional[MediaTypeKind] = None
     poster: Optional[str] = None
     backdrop: Optional[str] = None
+    posters: list[str] = Field(default_factory=list)
     item_count: int = Field(default=1, ge=1)
     counted_item_keys: list[str] = Field(default_factory=list)
     summary: str

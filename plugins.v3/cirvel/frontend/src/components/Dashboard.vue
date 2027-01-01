@@ -2,10 +2,11 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 import fallbackStageStillUrl from '@/assets/still.webp'
+import PosterCollage from '@/components/PosterCollage.vue'
 import CirvelMark from '@/components/brand/CirvelMark.vue'
 import CirvelWordmark from '@/components/brand/CirvelWordmark.vue'
 import { buildDashboardViewModel, type DashboardArrivalSlide } from '@/data/dashboardModel'
-import { ensureSentencePeriod, formatBytes } from '@/data/formatters'
+import { buildCollageKey, ensureSentencePeriod, formatBytes } from '@/data/formatters'
 import { useHostBridge } from '@/data/hostBridge'
 import { useCirvelStatus } from '@/data/useCirvelState'
 import type { HostPluginApi, HostPluginSdk } from '@/types/cirvel'
@@ -80,6 +81,7 @@ const isHovered = ref(false)
 const isFocusWithin = ref(false)
 const touchStartX = ref<number | null>(null)
 const failedBackdrop = ref<Record<string, 'fallback' | 'broken'>>({})
+const exhaustedCollages = ref<Record<string, boolean>>({})
 let autoplayTimer: ReturnType<typeof setInterval> | undefined
 
 const slides = computed(() => vm.value.slides)
@@ -91,6 +93,17 @@ watch(
 )
 
 const activeSlide = computed<DashboardArrivalSlide | null>(() => slides.value[activeIndex.value] ?? null)
+
+function hasSlideCollage(slide: DashboardArrivalSlide): boolean {
+  return Boolean(
+    slide.collagePosters?.length && !exhaustedCollages.value[buildCollageKey(slide.id, slide.collagePosters)],
+  )
+}
+
+function markCollageExhausted(slide: DashboardArrivalSlide) {
+  const key = buildCollageKey(slide.id, slide.collagePosters)
+  if (!exhaustedCollages.value[key]) exhaustedCollages.value = { ...exhaustedCollages.value, [key]: true }
+}
 
 function resolveSlideSrc(slide: DashboardArrivalSlide): string | undefined {
   const st = failedBackdrop.value[slide.id]
@@ -159,6 +172,35 @@ function handleTouchEnd(ev: TouchEvent) {
   else showNext()
 }
 
+function matchesFocusVisible(el: Element | null): boolean {
+  if (!el || typeof el.matches !== 'function') return false
+  try {
+    return el.matches(':focus-visible')
+  } catch {
+    return false
+  }
+}
+
+function hasFocusVisibleInCard(card: HTMLElement | null): boolean {
+  if (!card) return false
+  if (matchesFocusVisible(card)) return true
+  if (typeof card.querySelector !== 'function') return false
+  try {
+    return Boolean(card.querySelector(':focus-visible'))
+  } catch {
+    return false
+  }
+}
+
+function handleFocusIn(ev: FocusEvent) {
+  isFocusWithin.value = matchesFocusVisible(ev.target as HTMLElement | null)
+}
+
+function handleMouseLeave(ev: MouseEvent) {
+  isHovered.value = false
+  if (!hasFocusVisibleInCard(ev.currentTarget as HTMLElement | null)) isFocusWithin.value = false
+}
+
 function handleFocusOut(ev: FocusEvent) {
   const card = ev.currentTarget as HTMLElement | null
   const next = ev.relatedTarget as Node | null
@@ -204,8 +246,8 @@ onBeforeUnmount(() => {
     :tabindex="canNavigate ? '0' : undefined"
     :aria-label="canNavigate ? '打开 Cirvel 状态页' : undefined"
     @mouseenter="isHovered = true"
-    @mouseleave="isHovered = false"
-    @focusin="isFocusWithin = true"
+    @mouseleave="handleMouseLeave"
+    @focusin="handleFocusIn"
     @focusout="handleFocusOut"
     @touchstart.passive="handleTouchStart"
     @touchend.passive="handleTouchEnd"
@@ -219,7 +261,13 @@ onBeforeUnmount(() => {
       <VWindow v-if="slides.length > 0" v-model="activeIndex" class="cv-cinema-window" :touch="false">
         <VWindowItem v-for="slide in slides" :key="slide.id" class="cv-cinema-slide">
           <div class="cv-cinema-bg" aria-hidden="true">
+            <PosterCollage
+              v-if="hasSlideCollage(slide)"
+              :posters="slide.collagePosters!"
+              @exhausted="markCollageExhausted(slide)"
+            />
             <img
+              v-else
               :src="resolveSlideSrc(slide) || fallbackStageStillUrl"
               alt=""
               class="cv-cinema-image"

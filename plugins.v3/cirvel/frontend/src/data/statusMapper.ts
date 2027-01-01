@@ -15,6 +15,7 @@ import type {
   AttentionItem,
   CirvelStatusData,
   CirvelStatusViewModel,
+  CollagePosterSource,
   NewArrivalItem,
   PendingGroup,
   PendingSource,
@@ -383,6 +384,17 @@ export function mapCirvelStatusToViewModel(
     const { title, year } = normalizeTitle(a.title, a.year)
     const stageMedia = formatProxiedMediaUrl(backdrop, 'stage', useCache)
     const cardMedia = formatProxiedMediaUrl(backdrop, 'card', useCache)
+    const seenPosters = new Set<string>()
+    const collagePosters: CollagePosterSource[] = []
+    if (Array.isArray(a.posters)) {
+      for (const raw of a.posters) {
+        if (collagePosters.length >= 4) break
+        const media = formatProxiedMediaUrl(raw, 'poster', useCache)
+        if (!media.primary || seenPosters.has(media.primary)) continue
+        seenPosters.add(media.primary)
+        collagePosters.push({ primary: media.primary, fallback: media.fallback })
+      }
+    }
     return {
       id: a.activity_id,
       title,
@@ -395,6 +407,7 @@ export function mapCirvelStatusToViewModel(
       stageBackdropFallbackUrl: stageMedia.fallback,
       cardBackdropUrl: cardMedia.primary,
       cardBackdropFallbackUrl: cardMedia.fallback,
+      collagePosters: collagePosters.length > 0 ? collagePosters : undefined,
       itemCount: a.item_count > 1 ? a.item_count : undefined,
     }
   })

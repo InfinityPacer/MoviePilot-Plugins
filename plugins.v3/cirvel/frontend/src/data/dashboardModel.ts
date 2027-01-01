@@ -1,6 +1,6 @@
 import { formatBytes, formatLastMessageText } from '@/data/formatters'
 import { buildOverviewSummary, type OverviewTone } from '@/data/overviewModel'
-import type { CirvelStatusViewModel, NewArrivalItem, PendingViewItem } from '@/types/cirvel'
+import type { CirvelStatusViewModel, CollagePosterSource, NewArrivalItem, PendingViewItem } from '@/types/cirvel'
 
 export interface DashboardStatusBadge {
   label: string
@@ -19,6 +19,7 @@ export interface DashboardArrivalSlide {
   overview: string
   backdropUrl?: string
   backdropFallbackUrl?: string
+  collagePosters?: CollagePosterSource[]
 }
 
 export function resolveDashboardBadge(
@@ -130,6 +131,7 @@ export function buildArrivalSlides(
     overview: formatArrivalOverview(item, totalFreed, primaryNotice),
     backdropUrl: item.stageBackdropUrl || item.cardBackdropUrl,
     backdropFallbackUrl: item.stageBackdropFallbackUrl || item.cardBackdropFallbackUrl,
+    collagePosters: item.collagePosters,
   }))
 }
 

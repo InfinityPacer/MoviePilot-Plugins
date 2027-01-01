@@ -3186,4 +3186,207 @@ describe('Cirvel components integration', () => {
       wrapper.unmount()
     }
   })
+
+  it('renders pure-DOM PosterCollage across NewArrivalsStrip, CirvelStage, and Dashboard with graceful per-image degradation', async () => {
+    const collagePosters = [
+      { primary: 'https://image.tmdb.org/t/p/w300/p1.jpg', fallback: '/api/v1/system/cache/image?url=p1' },
+      { primary: 'https://image.tmdb.org/t/p/w300/p2.jpg', fallback: '/api/v1/system/cache/image?url=p2' },
+      { primary: 'https://image.tmdb.org/t/p/w300/p3.jpg', fallback: '/api/v1/system/cache/image?url=p3' },
+      { primary: 'https://image.tmdb.org/t/p/w300/p4.jpg', fallback: '/api/v1/system/cache/image?url=p4' },
+    ]
+    const summaryItem = {
+      id: 'ingest:sum-1',
+      title: '新增 126 部影视',
+      specLabel: '电影 84 部，电视剧 42 部',
+      timeLabel: '刚刚',
+      completedAt: 1_735_300_000,
+      itemCount: 126,
+      collagePosters,
+    }
+
+    // 1. NewArrivalsStrip：4 -> fallback -> 3 -> 2 -> 1（单图封面）-> 0（空图标），全程无 <canvas>
+    const strip = mount(NewArrivalsStrip, {
+      props: { items: [summaryItem], variant: 'inline' },
+      global: { plugins: [makeVuetify()] },
+    })
+    await flushPromises()
+    expect(strip.find('canvas').exists()).toBe(false)
+    expect(strip.find('.cv-collage').attributes('data-collage-mode')).toBe('grid')
+    expect(strip.findAll('.cv-collage__img')).toHaveLength(4)
+    expect(strip.findAll('.cv-collage__ref-img')).toHaveLength(4)
+
+    // 第一张主图失败先切 fallback，再失败才移除槽位（剩余 3 张）
+    await strip.findAll('.cv-collage__img')[0].trigger('error')
+    await flushPromises()
+    expect(strip.findAll('.cv-collage__img')).toHaveLength(4)
+    expect(strip.findAll('.cv-collage__img')[0].attributes('src')).toBe('/api/v1/system/cache/image?url=p1')
+    await strip.findAll('.cv-collage__img')[0].trigger('error')
+    await flushPromises()
+    expect(strip.findAll('.cv-collage__img')).toHaveLength(3)
+    expect(strip.find('.cv-collage').attributes('data-collage-count')).toBe('3')
+
+    // 继续令第 2、3 张（primary + fallback）失效 -> 仅剩 1 张切为单图封面
+    for (let k = 0; k < 2; k += 1) {
+      await strip.findAll('.cv-collage__img')[0].trigger('error')
+      await flushPromises()
+      await strip.findAll('.cv-collage__img')[0].trigger('error')
+      await flushPromises()
+    }
+    expect(strip.find('.cv-collage').attributes('data-collage-mode')).toBe('single')
+    expect(strip.find('.cv-collage__single').attributes('src')).toBe('https://image.tmdb.org/t/p/w300/p4.jpg')
+
+    // 最后 1 张也失效 -> 退回空图标
+    await strip.find('.cv-collage__single').trigger('error')
+    await flushPromises()
+    await strip.find('.cv-collage__single').trigger('error')
+    await flushPromises()
+    expect(strip.find('.cv-collage').exists()).toBe(false)
+    expect(strip.find('.cv-card__empty').exists()).toBe(true)
+    strip.unmount()
+
+    // 2. CirvelStage：展示 4 图拼贴作为英雄舞台与环境光底图，全部失效后退回 still.webp 兜底舞台
+    const stage = mount(CirvelStage, {
+      props: {
+        connected: true,
+        serverName: '客厅 Plex',
+        stats: { weekAddedTitles: 126, weekFreedBytes: 0, totalFreedBytes: 0 },
+        newArrivals: [
+          {
+            ...summaryItem,
+            collagePosters: [
+              { primary: 'https://image.tmdb.org/t/p/w300/a.jpg' },
+              { primary: 'https://image.tmdb.org/t/p/w300/b.jpg' },
+            ],
+          },
+        ],
+        pendingDecisionCount: 0,
+      },
+      global: { plugins: [makeVuetify()] },
+    })
+    await flushPromises()
+    expect(stage.find('.cv-stage--fallback-backdrop').exists()).toBe(false)
+    expect(stage.find('.cv-stage__backdrop--collage').exists()).toBe(true)
+    expect(stage.find('.cv-stage__ambient').attributes('src')).toBe('https://image.tmdb.org/t/p/w300/a.jpg')
+
+    await stage.findAll('.cv-stage__backdrop--collage .cv-collage__img')[0].trigger('error')
+    await flushPromises()
+    expect(stage.find('.cv-stage__backdrop--collage').attributes('data-collage-mode')).toBe('single')
+    expect(stage.find('.cv-stage__ambient').attributes('src')).toBe('https://image.tmdb.org/t/p/w300/b.jpg')
+
+    await stage.find('.cv-stage__backdrop--collage .cv-collage__single').trigger('error')
+    await flushPromises()
+    expect(stage.find('.cv-stage--fallback-backdrop').exists()).toBe(true)
+    expect(stage.find('.cv-stage__backdrop--fallback').exists()).toBe(true)
+    stage.unmount()
+
+    // 3. Dashboard：汇总幻灯片展示 PosterCollage，全失效退回 still.webp
+    const sumStatus = buildMockStatusData('normal')
+    sumStatus.recent_activities = [
+      {
+        activity_id: 'ingest:dash-sum',
+        kind: 'library_new',
+        title: '新增 48 部影视',
+        year: null,
+        media_type: null,
+        poster: null,
+        backdrop: null,
+        posters: ['https://image.tmdb.org/t/p/w500/d1.jpg', 'https://image.tmdb.org/t/p/w500/d2.jpg'],
+        item_count: 48,
+        summary: '电影 30 部，电视剧 18 部',
+        deleted_files: [],
+        removed_torrents: [],
+        kept_torrents: [],
+        kept_notes: [],
+        removed_dirs: [],
+        deleted_history_count: 0,
+        freed_bytes: 0,
+        completed_at: Math.floor(Date.now() / 1000) - 30,
+      },
+    ]
+    const { api } = createFakeHostApi(async url => {
+      if (url.endsWith('/status')) return { success: true, message: '', data: sumStatus }
+      if (url === 'system/global') return { success: true, message: '', data: { GLOBAL_IMAGE_CACHE: false } }
+      return { success: true, message: '', data: null }
+    })
+    const dash = mount(Dashboard, { props: { api, allowRefresh: false }, global: { plugins: [makeVuetify()] } })
+    await flushPromises()
+    expect(dash.find('.cv-collage').exists()).toBe(true)
+    expect(dash.findAll('.cv-collage__img')).toHaveLength(2)
+
+    // 2 张全部失效（主图 + cache fallback）-> 退回 still.webp
+    await dash.findAll('.cv-collage__img')[0].trigger('error')
+    await flushPromises()
+    await dash.findAll('.cv-collage__img')[0].trigger('error')
+    await flushPromises()
+    expect(dash.find('.cv-collage').attributes('data-collage-mode')).toBe('single')
+    await dash.find('.cv-collage__single').trigger('error')
+    await flushPromises()
+    await dash.find('.cv-collage__single').trigger('error')
+    await flushPromises()
+    expect(dash.find('.cv-collage').exists()).toBe(false)
+    expect(dash.find('.cv-cinema-image--fallback').exists()).toBe(true)
+    dash.unmount()
+  })
+
+  it('does not lock Dashboard carousel autoplay after mouse-clicking pagination dot or arrow, while pausing on keyboard :focus-visible', async () => {
+    vi.useFakeTimers()
+    try {
+      const status = buildMockStatusData('normal')
+      const { api } = createFakeHostApi(async url => {
+        if (url.endsWith('/status')) return { success: true, message: '', data: status }
+        if (url === 'system/global') return { success: true, message: '', data: { GLOBAL_IMAGE_CACHE: false } }
+        return { success: true, message: '', data: null }
+      })
+      const dash = mount(Dashboard, { props: { api, allowRefresh: false }, global: { plugins: [makeVuetify()] } })
+      await flushPromises()
+
+      const dots = dash.findAll('button.cv-cinema-page')
+      expect(dots.length).toBeGreaterThanOrEqual(3)
+      const cardEl = dash.find('.cv-dashboard-card').element as HTMLElement
+
+      // 模拟鼠标点选第 2 个指示点（非 :focus-visible），随后移出卡片：8s 后仍应自动轮播到第 3 张
+      const dot1 = dots[1].element as HTMLElement
+      const origMatches = dot1.matches.bind(dot1)
+      vi.spyOn(dot1, 'matches').mockImplementation(sel => (sel === ':focus-visible' ? false : origMatches(sel)))
+      vi.spyOn(cardEl, 'querySelector').mockImplementation(sel =>
+        sel === ':focus-visible' ? null : HTMLElement.prototype.querySelector.call(cardEl, sel),
+      )
+
+      await dash.find('.cv-dashboard-card').trigger('mouseenter')
+      await dots[1].trigger('focusin')
+      await dots[1].trigger('click')
+      await dash.find('.cv-dashboard-card').trigger('mouseleave')
+      await flushPromises()
+      expect(dash.findAll('button.cv-cinema-page')[1].classes()).toContain('is-active')
+
+      vi.advanceTimersByTime(8000)
+      await flushPromises()
+      expect(dash.findAll('button.cv-cinema-page')[2].classes()).toContain('is-active')
+
+      // 模拟键盘 Tab 聚焦（:focus-visible 为 true）：即使鼠标移出，也应保持暂停直到失焦
+      const nextBtn = dash.find('button.cv-cinema-arrow--next')
+      const nextEl = nextBtn.element as HTMLElement
+      const origNextMatches = nextEl.matches.bind(nextEl)
+      vi.spyOn(nextEl, 'matches').mockImplementation(sel => (sel === ':focus-visible' ? true : origNextMatches(sel)))
+      vi.spyOn(cardEl, 'querySelector').mockImplementation(sel =>
+        sel === ':focus-visible' ? nextEl : HTMLElement.prototype.querySelector.call(cardEl, sel),
+      )
+
+      await nextBtn.trigger('focusin')
+      await dash.find('.cv-dashboard-card').trigger('mouseleave')
+      vi.advanceTimersByTime(8000)
+      await flushPromises()
+      expect(dash.findAll('button.cv-cinema-page')[2].classes()).toContain('is-active')
+
+      // 键盘焦点移出卡片后恢复自动轮播
+      await dash.find('.cv-dashboard-card').trigger('focusout', { relatedTarget: null })
+      vi.advanceTimersByTime(8000)
+      await flushPromises()
+      expect(dash.findAll('button.cv-cinema-page')[0].classes()).toContain('is-active')
+
+      dash.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })

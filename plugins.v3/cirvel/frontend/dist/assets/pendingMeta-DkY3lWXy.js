@@ -1,5 +1,5 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
-import { j as copyToClipboard, _ as _export_sfc } from './layout-BSkPcjfi.js';
+import { g as copyToClipboard, _ as _export_sfc } from './layout-C6pHd3Z8.js';
 
 const BOOL_FIELD_KEYS = [
   "enabled",

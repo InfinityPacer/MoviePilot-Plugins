@@ -4,9 +4,10 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import fallbackStageStillUrl from '@/assets/still.webp'
 import NewArrivalsStrip from '@/components/NewArrivalsStrip.vue'
 import OnboardingGuide from '@/components/OnboardingGuide.vue'
+import PosterCollage from '@/components/PosterCollage.vue'
 import CirvelMark from '@/components/brand/CirvelMark.vue'
 import CirvelWordmark from '@/components/brand/CirvelWordmark.vue'
-import { formatLastMessageText } from '@/data/formatters'
+import { buildCollageKey, formatLastMessageText } from '@/data/formatters'
 import { buildStageHeadline, buildStageSubline, resolveConnectionState } from '@/data/stageModel'
 import type { CirvelHeroStats, NewArrivalItem } from '@/types/cirvel'
 
@@ -53,6 +54,8 @@ const emit = defineEmits<{ open: []; refresh: []; jumpToPending: []; openSetting
 
 const activeArrivalId = ref<string | null>(null)
 const failedUrls = ref<Record<string, 'fallback' | 'broken'>>({})
+const exhaustedCollages = ref<Record<string, boolean>>({})
+const collageLeadSrc = ref<string | undefined>(undefined)
 const entered = ref(props.compact)
 const animProgress = ref(1)
 const displayedSrc = ref<string | undefined>(undefined)
@@ -172,9 +175,32 @@ watch(
   { immediate: true },
 )
 
-const hasRealStageBackdrop = computed(() => props.connected && !props.error && Boolean(displayedSrc.value))
+function markCollageExhausted(item: NewArrivalItem | null) {
+  if (!item) return
+  const key = buildCollageKey(item.id, item.collagePosters)
+  if (!exhaustedCollages.value[key]) exhaustedCollages.value = { ...exhaustedCollages.value, [key]: true }
+}
+
+const isCollageActive = computed(() => {
+  const item = activeArrival.value
+  if (!props.connected || props.error || !item?.collagePosters?.length) return false
+  return !exhaustedCollages.value[buildCollageKey(item.id, item.collagePosters)]
+})
+
+const hasRealStageBackdrop = computed(
+  () => props.connected && !props.error && (isCollageActive.value || Boolean(displayedSrc.value)),
+)
 const activeBgSrc = computed(() => (hasRealStageBackdrop.value ? displayedSrc.value : fallbackStageStillUrl))
 const activeBgKey = computed(() => (hasRealStageBackdrop.value ? displayedKey.value : 'fallback:still'))
+const ambientBgSrc = computed(() => {
+  if (isCollageActive.value) {
+    return collageLeadSrc.value || activeArrival.value?.collagePosters?.[0]?.primary || fallbackStageStillUrl
+  }
+  return activeBgSrc.value
+})
+const ambientBgKey = computed(() =>
+  isCollageActive.value ? `collage:${activeArrival.value?.id ?? 'none'}:${ambientBgSrc.value}` : activeBgKey.value,
+)
 const isFallbackBackdrop = computed(() => !hasRealStageBackdrop.value)
 const connState = computed(() => resolveConnectionState(props.enabled, props.connected))
 const canOpen = computed(() => props.compact && Boolean(props.openLabel))
@@ -227,15 +253,24 @@ const visibleLines = computed(() => (props.error && props.compact ? [headline.va
       <div class="cv-stage__bg" aria-hidden="true">
         <Transition name="cv-fade">
           <img
-            :key="`amb:${activeBgKey}`"
-            :src="activeBgSrc"
+            :key="`amb:${ambientBgKey}`"
+            :src="ambientBgSrc"
             alt=""
             class="cv-stage__ambient"
             :class="{ 'cv-stage__ambient--fallback': isFallbackBackdrop }"
           />
         </Transition>
         <Transition name="cv-fade">
+          <PosterCollage
+            v-if="isCollageActive && activeArrival"
+            :key="`fg:collage:${activeArrival.id}`"
+            :posters="activeArrival.collagePosters!"
+            class="cv-stage__backdrop cv-stage__backdrop--collage"
+            @lead-src="collageLeadSrc = $event"
+            @exhausted="markCollageExhausted(activeArrival)"
+          />
           <img
+            v-else
             :key="`fg:${activeBgKey}`"
             :src="activeBgSrc"
             alt=""

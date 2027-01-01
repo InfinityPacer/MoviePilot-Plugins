@@ -87,6 +87,14 @@ export function formatProxiedMediaUrl(
   return useGlobalImageCache ? { primary: cached, fallback: direct } : { primary: direct, fallback: cached }
 }
 
+export function buildCollageKey(id: string, posters?: readonly { primary: string; fallback?: string }[]): string {
+  if (!posters?.length) return id
+  return `${id}:${posters
+    .slice(0, 4)
+    .map(p => `${p.primary}|${p.fallback ?? ''}`)
+    .join(',')}`
+}
+
 export function ensureSentencePeriod(text: string): string {
   const trimmed = text.trim()
   return !trimmed || /[。！？.!?]$/.test(trimmed) ? trimmed : `${trimmed}。`

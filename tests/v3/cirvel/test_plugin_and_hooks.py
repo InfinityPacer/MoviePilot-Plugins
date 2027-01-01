@@ -1333,3 +1333,74 @@ def test_single_strm_delete_shared_item_count_and_concise_multi_note_summary() -
 
     plugin2.stop_service()
     plugin.stop_service()
+
+
+def test_library_new_summary_hook_populates_interleaved_posters_and_respects_existing() -> None:
+    """/hook 收到 library.new summary 且未带 posters 时自动交错补齐 4 张海报；已带白名单 posters 时不重复补拉。"""
+    plugin, _, _, _ = make_plugin(lambda *a: (200, {}), ms_helper_factory=_ms_helper)
+    key = "s" * 48
+    obtain_calls: list[tuple[MediaType, int]] = []
+
+    def _obtain(*, mediaid: int, mtype: MediaType, image_type: MediaImageType) -> str:
+        obtain_calls.append((mtype, mediaid))
+        return f"https://image.tmdb.org/t/p/w500/{mtype.name.lower()}-{mediaid}.jpg"
+
+    plugin._notifier._obtain_img = _obtain
+    plugin.init_plugin({"enabled": True, "plugin_key": key, "ingest_notify_enabled": False})
+    try:
+        payload_auto = {
+            "event": "library.new",
+            "Server": {"title": "客厅 Plex", "uuid": "uuid-main"},
+            "Metadata": {"type": "movie", "title": "新增 5 部影视"},
+            "Extra": {
+                "event_id": "sum-hook-auto-1",
+                "time": 1766702000,
+                "kind": "summary",
+                "movie_count": 3,
+                "show_count": 2,
+                "movies": [
+                    {"title": "电影一", "guids": ["tmdb://11"]},
+                    {"title": "电影二", "guids": ["tmdb://12"]},
+                    {"title": "电影三", "guids": ["tmdb://13"]},
+                ],
+                "shows": [
+                    {"title": "剧集一", "guids": ["tmdb://21"]},
+                    {"title": "剧集二", "guids": ["tmdb://22"]},
+                ],
+                "card": {
+                    "kind": "summary",
+                    "title": "新增 5 部影视",
+                    "rows": [],
+                    "quotes": [{"heading": "电影 3 部", "lines": ["电影一 等"], "expandable": False}],
+                },
+            },
+        }
+        r1 = asyncio.run(plugin.api_cirvel_hook(_multipart_request(payload_auto, key=key)))
+        assert r1.status_code == 200
+        by_id = {a.activity_id: a for a in plugin._store.list_recent()}
+        assert by_id["ingest:sum-hook-auto-1"].posters == [
+            "https://image.tmdb.org/t/p/w500/movie-11.jpg",
+            "https://image.tmdb.org/t/p/w500/tv-21.jpg",
+            "https://image.tmdb.org/t/p/w500/movie-12.jpg",
+            "https://image.tmdb.org/t/p/w500/tv-22.jpg",
+        ]
+        assert len(obtain_calls) == 4
+
+        # 若上游已在 card.posters 提供白名单海报，直接沿用不再外调 obtain_summary_posters
+        obtain_calls.clear()
+        payload_preset = copy.deepcopy(payload_auto)
+        payload_preset["Extra"]["event_id"] = "sum-hook-preset-2"
+        payload_preset["Extra"]["card"]["posters"] = [
+            "https://image.tmdb.org/t/p/w500/pre-1.jpg",
+            "https://image.tmdb.org/t/p/w500/pre-2.jpg",
+        ]
+        r2 = asyncio.run(plugin.api_cirvel_hook(_multipart_request(payload_preset, key=key)))
+        assert r2.status_code == 200
+        by_id2 = {a.activity_id: a for a in plugin._store.list_recent()}
+        assert by_id2["ingest:sum-hook-preset-2"].posters == [
+            "https://image.tmdb.org/t/p/w500/pre-1.jpg",
+            "https://image.tmdb.org/t/p/w500/pre-2.jpg",
+        ]
+        assert obtain_calls == []
+    finally:
+        plugin.stop_service()
