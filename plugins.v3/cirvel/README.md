@@ -4,7 +4,6 @@
 
 [Cirvel](https://cirvel.tidewren.com) 专为 Plex 打造，让本地与云端媒体库处处顺手。本插件需配合 Cirvel 使用，接入与配置步骤见[官网 MoviePilot 联动教程](https://cirvel.tidewren.com/guide/integrations/#integrations-moviepilot)。
 
-> 需要 MoviePilot 3.4.1 或更新版本。
 > 适用场景：已部署 Cirvel，并在 MoviePilot 里启用至少一台 Plex 媒体服务器（支持多台 Plex）。
 
 ## 版本更新日志
