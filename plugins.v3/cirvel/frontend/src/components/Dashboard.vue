@@ -82,6 +82,7 @@ const isFocusWithin = ref(false)
 const touchStartX = ref<number | null>(null)
 const failedBackdrop = ref<Record<string, 'fallback' | 'broken'>>({})
 const exhaustedCollages = ref<Record<string, boolean>>({})
+let pointerActivating = false
 let autoplayTimer: ReturnType<typeof setInterval> | undefined
 
 const slides = computed(() => vm.value.slides)
@@ -159,7 +160,41 @@ function showNext() {
   activeIndex.value = (activeIndex.value + 1) % slides.value.length
 }
 
+function handlePointerDown() {
+  pointerActivating = true
+  isFocusWithin.value = false
+}
+
+function handleKeyDown() {
+  pointerActivating = false
+}
+
+function releaseControlPointerFocus(ev: MouseEvent) {
+  if (pointerActivating || ev.detail > 0) {
+    pointerActivating = false
+    isFocusWithin.value = false
+    ;(ev.currentTarget as HTMLElement | null)?.blur?.()
+  }
+}
+
+function handlePrevClick(ev: MouseEvent) {
+  releaseControlPointerFocus(ev)
+  showPrev()
+}
+
+function handleNextClick(ev: MouseEvent) {
+  releaseControlPointerFocus(ev)
+  showNext()
+}
+
+function handleSelectSlide(idx: number, ev: MouseEvent) {
+  releaseControlPointerFocus(ev)
+  activeIndex.value = idx
+}
+
 function handleTouchStart(ev: TouchEvent) {
+  pointerActivating = true
+  isFocusWithin.value = false
   touchStartX.value = ev.changedTouches[0]?.clientX ?? null
 }
 
@@ -193,10 +228,13 @@ function hasFocusVisibleInCard(card: HTMLElement | null): boolean {
 }
 
 function handleFocusIn(ev: FocusEvent) {
-  isFocusWithin.value = matchesFocusVisible(ev.target as HTMLElement | null)
+  if (!pointerActivating && matchesFocusVisible(ev.target as HTMLElement | null)) {
+    isFocusWithin.value = true
+  }
+  pointerActivating = false
 }
 
-function handleMouseLeave(ev: MouseEvent) {
+function handleMouseLeave(ev: Event) {
   isHovered.value = false
   if (!hasFocusVisibleInCard(ev.currentTarget as HTMLElement | null)) isFocusWithin.value = false
 }
@@ -206,6 +244,16 @@ function handleFocusOut(ev: FocusEvent) {
   const next = ev.relatedTarget as Node | null
   if (card && next && card.contains(next)) return
   isFocusWithin.value = false
+}
+
+function clearAmbientHover() {
+  isHovered.value = false
+}
+
+function handleVisibilityChange() {
+  if (typeof document !== 'undefined' && document.hidden) {
+    isHovered.value = false
+  }
 }
 
 function stopAutoplay() {
@@ -225,13 +273,31 @@ function startAutoplay() {
 }
 
 watch(
-  () => slides.value.length,
+  () => [slides.value.length, activeIndex.value],
   () => startAutoplay(),
 )
-onMounted(startAutoplay)
+onMounted(() => {
+  startAutoplay()
+  if (typeof document !== 'undefined') {
+    document.documentElement?.addEventListener('mouseleave', clearAmbientHover)
+    document.documentElement?.addEventListener('pointerleave', clearAmbientHover)
+    document.addEventListener('visibilitychange', handleVisibilityChange)
+  }
+  if (typeof window !== 'undefined') {
+    window.addEventListener('blur', clearAmbientHover)
+  }
+})
 onBeforeUnmount(() => {
   stopRefreshTimer()
   stopAutoplay()
+  if (typeof document !== 'undefined') {
+    document.documentElement?.removeEventListener('mouseleave', clearAmbientHover)
+    document.documentElement?.removeEventListener('pointerleave', clearAmbientHover)
+    document.removeEventListener('visibilitychange', handleVisibilityChange)
+  }
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('blur', clearAmbientHover)
+  }
 })
 </script>
 
@@ -245,13 +311,17 @@ onBeforeUnmount(() => {
     :role="canNavigate ? 'link' : undefined"
     :tabindex="canNavigate ? '0' : undefined"
     :aria-label="canNavigate ? '打开 Cirvel 状态页' : undefined"
+    @pointerdown="handlePointerDown"
+    @mousedown="handlePointerDown"
     @mouseenter="isHovered = true"
     @mouseleave="handleMouseLeave"
+    @pointerleave="handleMouseLeave"
     @focusin="handleFocusIn"
     @focusout="handleFocusOut"
     @touchstart.passive="handleTouchStart"
     @touchend.passive="handleTouchEnd"
     @click="openMainPage"
+    @keydown="handleKeyDown"
     @keydown.enter.self.prevent="openMainPage"
     @keydown.space.self.prevent="openMainPage"
   >
@@ -345,12 +415,12 @@ onBeforeUnmount(() => {
           type="button"
           class="cv-cinema-arrow cv-cinema-arrow--prev"
           aria-label="上一部入库影片"
-          @click.stop="showPrev"
+          @click.stop="handlePrevClick"
         >
           <VIcon icon="mdi-chevron-left" size="22" />
         </button>
 
-        <div class="cv-cinema-pagination" role="tablist" aria-label="切换最近入库影片">
+        <div class="cv-cinema-pagination" role="tablist" aria-label="切换最近入库影片" @click.stop>
           <button
             v-for="(slide, idx) in slides"
             :key="slide.id"
@@ -359,7 +429,7 @@ onBeforeUnmount(() => {
             :class="{ 'is-active': activeIndex === idx }"
             :aria-label="`第 ${idx + 1} 部入库影片 ${slide.title}`"
             :aria-current="activeIndex === idx ? 'true' : undefined"
-            @click.stop="activeIndex = idx"
+            @click.stop="handleSelectSlide(idx, $event)"
           />
         </div>
 
@@ -367,7 +437,7 @@ onBeforeUnmount(() => {
           type="button"
           class="cv-cinema-arrow cv-cinema-arrow--next"
           aria-label="下一部入库影片"
-          @click.stop="showNext"
+          @click.stop="handleNextClick"
         >
           <VIcon icon="mdi-chevron-right" size="22" />
         </button>

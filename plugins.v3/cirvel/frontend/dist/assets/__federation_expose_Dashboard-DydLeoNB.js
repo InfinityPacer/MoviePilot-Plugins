@@ -158,12 +158,7 @@ const _hoisted_20 = {
   class: "cv-cinema-meta cv-num"
 };
 const _hoisted_21 = { class: "cv-cinema-overview" };
-const _hoisted_22 = {
-  class: "cv-cinema-pagination",
-  role: "tablist",
-  "aria-label": "切换最近入库影片"
-};
-const _hoisted_23 = ["aria-label", "aria-current", "onClick"];
+const _hoisted_22 = ["aria-label", "aria-current", "onClick"];
 const {computed,onBeforeUnmount,onMounted,ref,watch} = await importShared('vue');
 const AUTOPLAY_INTERVAL = 8e3;
 const _sfc_main = /* @__PURE__ */ _defineComponent({
@@ -220,6 +215,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
     const touchStartX = ref(null);
     const failedBackdrop = ref({});
     const exhaustedCollages = ref({});
+    let pointerActivating = false;
     let autoplayTimer;
     const slides = computed(() => vm.value.slides);
     watch(
@@ -278,7 +274,35 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
       if (slides.value.length < 2) return;
       activeIndex.value = (activeIndex.value + 1) % slides.value.length;
     }
+    function handlePointerDown() {
+      pointerActivating = true;
+      isFocusWithin.value = false;
+    }
+    function handleKeyDown() {
+      pointerActivating = false;
+    }
+    function releaseControlPointerFocus(ev) {
+      if (pointerActivating || ev.detail > 0) {
+        pointerActivating = false;
+        isFocusWithin.value = false;
+        ev.currentTarget?.blur?.();
+      }
+    }
+    function handlePrevClick(ev) {
+      releaseControlPointerFocus(ev);
+      showPrev();
+    }
+    function handleNextClick(ev) {
+      releaseControlPointerFocus(ev);
+      showNext();
+    }
+    function handleSelectSlide(idx, ev) {
+      releaseControlPointerFocus(ev);
+      activeIndex.value = idx;
+    }
     function handleTouchStart(ev) {
+      pointerActivating = true;
+      isFocusWithin.value = false;
       touchStartX.value = ev.changedTouches[0]?.clientX ?? null;
     }
     function handleTouchEnd(ev) {
@@ -308,7 +332,10 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
       }
     }
     function handleFocusIn(ev) {
-      isFocusWithin.value = matchesFocusVisible(ev.target);
+      if (!pointerActivating && matchesFocusVisible(ev.target)) {
+        isFocusWithin.value = true;
+      }
+      pointerActivating = false;
     }
     function handleMouseLeave(ev) {
       isHovered.value = false;
@@ -319,6 +346,14 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
       const next = ev.relatedTarget;
       if (card && next && card.contains(next)) return;
       isFocusWithin.value = false;
+    }
+    function clearAmbientHover() {
+      isHovered.value = false;
+    }
+    function handleVisibilityChange() {
+      if (typeof document !== "undefined" && document.hidden) {
+        isHovered.value = false;
+      }
     }
     function stopAutoplay() {
       if (autoplayTimer) {
@@ -335,13 +370,31 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
       }, AUTOPLAY_INTERVAL);
     }
     watch(
-      () => slides.value.length,
+      () => [slides.value.length, activeIndex.value],
       () => startAutoplay()
     );
-    onMounted(startAutoplay);
+    onMounted(() => {
+      startAutoplay();
+      if (typeof document !== "undefined") {
+        document.documentElement?.addEventListener("mouseleave", clearAmbientHover);
+        document.documentElement?.addEventListener("pointerleave", clearAmbientHover);
+        document.addEventListener("visibilitychange", handleVisibilityChange);
+      }
+      if (typeof window !== "undefined") {
+        window.addEventListener("blur", clearAmbientHover);
+      }
+    });
     onBeforeUnmount(() => {
       stopRefreshTimer();
       stopAutoplay();
+      if (typeof document !== "undefined") {
+        document.documentElement?.removeEventListener("mouseleave", clearAmbientHover);
+        document.documentElement?.removeEventListener("pointerleave", clearAmbientHover);
+        document.removeEventListener("visibilitychange", handleVisibilityChange);
+      }
+      if (typeof window !== "undefined") {
+        window.removeEventListener("blur", clearAmbientHover);
+      }
     });
     return (_ctx, _cache) => {
       const _component_VSkeletonLoader = _resolveComponent("VSkeletonLoader");
@@ -357,14 +410,18 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
         role: canNavigate.value ? "link" : void 0,
         tabindex: canNavigate.value ? "0" : void 0,
         "aria-label": canNavigate.value ? "打开 Cirvel 状态页" : void 0,
-        onMouseenter: _cache[2] || (_cache[2] = ($event) => isHovered.value = true),
+        onPointerdown: handlePointerDown,
+        onMousedown: handlePointerDown,
+        onMouseenter: _cache[3] || (_cache[3] = ($event) => isHovered.value = true),
         onMouseleave: handleMouseLeave,
+        onPointerleave: handleMouseLeave,
         onFocusin: handleFocusIn,
         onFocusout: handleFocusOut,
         onTouchstartPassive: handleTouchStart,
         onTouchendPassive: handleTouchEnd,
         onClick: openMainPage,
         onKeydown: [
+          handleKeyDown,
           _withKeys(_withModifiers(openMainPage, ["self", "prevent"]), ["enter"]),
           _withKeys(_withModifiers(openMainPage, ["self", "prevent"]), ["space"])
         ]
@@ -415,7 +472,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                 class: "cv-cinema-image cv-cinema-image--fallback"
               }, null, 8, _hoisted_4)
             ])),
-            _cache[8] || (_cache[8] = _createElementVNode("div", {
+            _cache[9] || (_cache[9] = _createElementVNode("div", {
               class: "cv-cinema-shade",
               "aria-hidden": "true"
             }, null, -1)),
@@ -438,7 +495,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
               ], 2)
             ]),
             _unref(isError) ? (_openBlock(), _createElementBlock("div", _hoisted_8, [
-              _cache[4] || (_cache[4] = _createElementVNode("h2", { class: "cv-cinema-title" }, "暂时无法读取插件状态", -1)),
+              _cache[5] || (_cache[5] = _createElementVNode("h2", { class: "cv-cinema-title" }, "暂时无法读取插件状态", -1)),
               _createElementVNode("p", _hoisted_9, _toDisplayString(_unref(ensureSentencePeriod)(_unref(errorMessage) || "插件服务可能正在重启，或者网络连接暂时中断")), 1),
               props.allowRefresh ? (_openBlock(), _createElementBlock("button", {
                 key: 0,
@@ -455,15 +512,15 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                   icon: "mdi-refresh",
                   size: "15"
                 }),
-                _cache[3] || (_cache[3] = _createElementVNode("span", null, "重试", -1))
+                _cache[4] || (_cache[4] = _createElementVNode("span", null, "重试", -1))
               ], 8, _hoisted_10)) : _createCommentVNode("", true)
-            ])) : !_unref(snapshot).enabled ? (_openBlock(), _createElementBlock("div", _hoisted_11, [..._cache[5] || (_cache[5] = [
+            ])) : !_unref(snapshot).enabled ? (_openBlock(), _createElementBlock("div", _hoisted_11, [..._cache[6] || (_cache[6] = [
               _createElementVNode("h2", { class: "cv-cinema-title" }, "Cirvel 插件已停用", -1),
               _createElementVNode("p", { class: "cv-cinema-overview" }, "启用后自动恢复 Plex 入库同步、删片联动清理与消息通知。", -1)
             ])])) : !_unref(snapshot).connection.connected ? (_openBlock(), _createElementBlock("div", _hoisted_12, [
-              _cache[6] || (_cache[6] = _createElementVNode("h2", { class: "cv-cinema-title" }, "连上 Cirvel 开启双向联动", -1)),
+              _cache[7] || (_cache[7] = _createElementVNode("h2", { class: "cv-cinema-title" }, "连上 Cirvel 开启双向联动", -1)),
               _createElementVNode("div", _hoisted_13, _toDisplayString(vm.value.disconnectedHint), 1),
-              _cache[7] || (_cache[7] = _createElementVNode("p", { class: "cv-cinema-overview" }, " 将插件密钥填入 Cirvel 面板的「MoviePilot」页，整理入库、订阅进度与删片清理就会自动同步。 ", -1))
+              _cache[8] || (_cache[8] = _createElementVNode("p", { class: "cv-cinema-overview" }, " 将插件密钥填入 Cirvel 面板的「MoviePilot」页，整理入库、订阅进度与删片清理就会自动同步。 ", -1))
             ])) : activeSlide.value ? (_openBlock(), _createElementBlock("div", _hoisted_14, [
               _createElementVNode("h2", _hoisted_15, _toDisplayString(activeSlide.value.title), 1),
               activeSlide.value.meta ? (_openBlock(), _createElementBlock("div", _hoisted_16, _toDisplayString(activeSlide.value.meta), 1)) : _createCommentVNode("", true),
@@ -478,14 +535,20 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                 type: "button",
                 class: "cv-cinema-arrow cv-cinema-arrow--prev",
                 "aria-label": "上一部入库影片",
-                onClick: _withModifiers(showPrev, ["stop"])
+                onClick: _withModifiers(handlePrevClick, ["stop"])
               }, [
                 _createVNode(_component_VIcon, {
                   icon: "mdi-chevron-left",
                   size: "22"
                 })
               ]),
-              _createElementVNode("div", _hoisted_22, [
+              _createElementVNode("div", {
+                class: "cv-cinema-pagination",
+                role: "tablist",
+                "aria-label": "切换最近入库影片",
+                onClick: _cache[2] || (_cache[2] = _withModifiers(() => {
+                }, ["stop"]))
+              }, [
                 (_openBlock(true), _createElementBlock(_Fragment, null, _renderList(slides.value, (slide, idx) => {
                   return _openBlock(), _createElementBlock("button", {
                     key: slide.id,
@@ -493,15 +556,15 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                     class: _normalizeClass(["cv-cinema-page", { "is-active": activeIndex.value === idx }]),
                     "aria-label": `第 ${idx + 1} 部入库影片 ${slide.title}`,
                     "aria-current": activeIndex.value === idx ? "true" : void 0,
-                    onClick: _withModifiers(($event) => activeIndex.value = idx, ["stop"])
-                  }, null, 10, _hoisted_23);
+                    onClick: _withModifiers(($event) => handleSelectSlide(idx, $event), ["stop"])
+                  }, null, 10, _hoisted_22);
                 }), 128))
               ]),
               _createElementVNode("button", {
                 type: "button",
                 class: "cv-cinema-arrow cv-cinema-arrow--next",
                 "aria-label": "下一部入库影片",
-                onClick: _withModifiers(showNext, ["stop"])
+                onClick: _withModifiers(handleNextClick, ["stop"])
               }, [
                 _createVNode(_component_VIcon, {
                   icon: "mdi-chevron-right",
@@ -517,6 +580,6 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
   }
 });
 
-const Dashboard = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-936c1739"]]);
+const Dashboard = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-185f1aca"]]);
 
 export { Dashboard as default };
