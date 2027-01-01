@@ -788,6 +788,7 @@ def _merge_activities(a: RecentCleanupActivity, b: RecentCleanupActivity) -> Rec
             else f"共 {unmatched} 个文件没有找到对应的整理记录，未改动本地源文件和种子"
         )
     keys = list(dict.fromkeys([*a.counted_item_keys, *b.counted_item_keys]))
+    is_card_event = a.kind in {"library_new", "server_alert"} or b.kind in {"library_new", "server_alert"}
     merged = RecentCleanupActivity(
         activity_id=a.activity_id,
         kind="release_local" if "release_local" in {a.kind, b.kind} else a.kind,
@@ -797,9 +798,13 @@ def _merge_activities(a: RecentCleanupActivity, b: RecentCleanupActivity) -> Rec
         poster=a.poster or b.poster,
         backdrop=a.backdrop or b.backdrop,
         posters=list(dict.fromkeys([*a.posters, *b.posters]))[:4],
-        item_count=len(keys) if (a.counted_item_keys and b.counted_item_keys) else a.item_count + b.item_count,
+        item_count=(
+            max(a.item_count, b.item_count)
+            if is_card_event
+            else (len(keys) if (a.counted_item_keys and b.counted_item_keys) else a.item_count + b.item_count)
+        ),
         counted_item_keys=keys,
-        summary="",
+        summary=a.summary or b.summary if is_card_event else "",
         deleted_files=list(files.values()),
         removed_torrents=list(rem.values()),
         kept_torrents=list(kept.values()),
@@ -811,6 +816,8 @@ def _merge_activities(a: RecentCleanupActivity, b: RecentCleanupActivity) -> Rec
         freed_bytes=sum(f.freed_size for f in files.values()),
         completed_at=max(a.completed_at, b.completed_at),
     )
+    if is_card_event:
+        return merged
     return merged.model_copy(update={"summary": activity_summary(merged)})
 
 
@@ -1316,33 +1323,47 @@ class StateStore:
         return self._stats_daily.setdefault(_day_key(now), {"freed_bytes": 0, "cleaned_count": 0, "added_keys": []})
 
     def add_recent(self, activity: RecentCleanupActivity) -> None:
+        is_ingest = activity.activity_id.startswith("ingest:")
         merge_req = activity.activity_id.startswith(("req:", "ev:"))
         merge_win = activity.activity_id.startswith(("hash:", "win:"))
         with self._lock:
-            if activity.activity_id.startswith(("ingest:", "alert:")) and any(
+            if activity.activity_id.startswith("alert:") and any(
                 i.activity_id == activity.activity_id for i in self._recent
             ):
                 return
-            existing, kept = None, []
-            for item in self._recent:
-                same_id = item.activity_id == activity.activity_id
-                in_win = merge_win and abs(activity.completed_at - item.completed_at) <= _HIST_MERGE_WIN
-                if same_id and (merge_req or in_win):
-                    existing = item
+            if is_ingest:
+                items = list(self._recent)
+                for idx, item in enumerate(items):
+                    if item.activity_id == activity.activity_id:
+                        merged = _merge_activities(item, activity)
+                        if merged == item:
+                            return
+                        items[idx] = merged
+                        self._recent = deque(items[-MAX_LOG_ITEMS:], maxlen=MAX_LOG_ITEMS)
+                        break
                 else:
-                    kept.append(item)
-            final = _merge_activities(existing, activity) if existing is not None else activity
-            kept.append(final)
-            self._recent = deque(kept[-MAX_LOG_ITEMS:], maxlen=MAX_LOG_ITEMS)
-            if final.kind in {"plex_delete", "history_source_cleanup", "cloud_delete", "release_local"}:
-                fd = max(0, final.freed_bytes - (existing.freed_bytes if existing else 0))
-                cd = int(_activity_has_effect(final) and not (existing and _activity_has_effect(existing)))
-                if fd or cd:
-                    b = self._bucket_locked(float(self._clock()))
-                    b["freed_bytes"] += fd
-                    b["cleaned_count"] += cd
-                    self._stats_freed += fd
-                    self._stats_cleaned += cd
+                    self._recent.append(activity)
+            else:
+                existing, kept = None, []
+                for item in self._recent:
+                    same_id = item.activity_id == activity.activity_id
+                    in_win = merge_win and abs(activity.completed_at - item.completed_at) <= _HIST_MERGE_WIN
+                    if same_id and (merge_req or in_win):
+                        existing = item
+                    else:
+                        kept.append(item)
+                final = _merge_activities(existing, activity) if existing is not None else activity
+                kept.append(final)
+                self._recent = deque(kept[-MAX_LOG_ITEMS:], maxlen=MAX_LOG_ITEMS)
+                if final.kind in {"plex_delete", "history_source_cleanup", "cloud_delete", "release_local"}:
+                    fd = max(0, final.freed_bytes - (existing.freed_bytes if existing else 0))
+                    cd = int(_activity_has_effect(final) and not (existing and _activity_has_effect(existing)))
+                    if fd or cd:
+                        b = self._bucket_locked(float(self._clock()))
+                        b["freed_bytes"] += fd
+                        b["cleaned_count"] += cd
+                        self._stats_freed += fd
+                        self._stats_cleaned += cd
         self.save_activity_log()
 
     def list_recent(self) -> list[RecentCleanupActivity]:

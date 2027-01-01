@@ -17,7 +17,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import Body, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
-from starlette.background import BackgroundTask
+from starlette.background import BackgroundTask, BackgroundTasks
 
 from app import schemas as host_schemas
 from app.chain.subscribe import SubscribeChain
@@ -64,6 +64,7 @@ from .schemas import (
     IntegrationEvent,
     PlexMatchBackfillSummary,
     PlexServerStatus,
+    RecentCleanupActivity,
     ReleaseConfirmRequest,
     ReleaseKeepLocalRequest,
     ReleaseLocalStatus,
@@ -803,6 +804,25 @@ class Cirvel(_PluginBase):
         data = await asyncio.to_thread(self._subscriptions.list_episode_groups)
         return JSONResponse(status_code=200, content=data)
 
+    def _backfill_ingest_activity_media(
+        self,
+        act: RecentCleanupActivity,
+        payload: Mapping[str, Any],
+        card: Mapping[str, Any],
+        extra: Mapping[str, Any],
+        *,
+        is_summary: bool,
+    ) -> None:
+        """应答后按同一活动编号补齐入库拼贴海报或横版剧照，失败不影响动态与通知。"""
+        try:
+            if is_summary:
+                if sum_posters := self._notifier.obtain_summary_posters(extra, limit=4):
+                    self._store.add_recent(act.model_copy(update={"posters": sum_posters}))
+            elif fallback_bd := self._notifier.obtain_backdrop_url(payload, card):
+                self._store.add_recent(act.model_copy(update={"backdrop": fallback_bd}))
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"Cirvel 后台补齐入库图片失败：{exc}")
+
     async def api_cirvel_hook(self, request: Request) -> JSONResponse:
         if err := self._check_cirvel_auth(request):
             return err
@@ -844,6 +864,8 @@ class Cirvel(_PluginBase):
         if event_type in {"library.new", "media.play", "media.stop", "server.alert"} or is_deleted_card:
             card = extract_card(payload)
             should_deliver = False
+            backfill_act: Optional[RecentCleanupActivity] = None
+            backfill_summary = False
             if event_type == "library.new":
                 if self._subscribe_backfill.enabled:
                     await asyncio.to_thread(self._subscribe_backfill.handle_library_new, payload)
@@ -863,16 +885,12 @@ class Cirvel(_PluginBase):
                         str(card.get("kind") or "").strip().lower() == "summary"
                         or str(extra.get("kind") or "").strip().lower() == "summary"
                     )
-                    if is_sum:
-                        if not act.posters:
-                            if sum_posters := await asyncio.to_thread(
-                                self._notifier.obtain_summary_posters, extra, limit=4
-                            ):
-                                act = act.model_copy(update={"posters": sum_posters})
-                    elif act.backdrop is None:
-                        if fallback_bd := await asyncio.to_thread(self._notifier.obtain_backdrop_url, payload, card):
-                            act = act.model_copy(update={"backdrop": fallback_bd})
                     await asyncio.to_thread(self._store.add_recent, act)
+                    if is_sum and not act.posters:
+                        backfill_act = act
+                        backfill_summary = True
+                    elif not is_sum and act.backdrop is None:
+                        backfill_act = act
                     should_deliver = self._notifier.ingest_enabled
             elif event_type == "server.alert":
                 # 故障事件先写入状态页动态，再按 alert_notify_enabled 决定是否推送消息
@@ -882,13 +900,14 @@ class Cirvel(_PluginBase):
                     should_deliver = self._notifier.alert_enabled
             else:
                 should_deliver = card is not None and self._notifier.is_event_enabled(event_type)
-            # 状态页动态可能在上次请求时已写入。只有事件标记决定哪次请求在应答后发信。
+            # 状态页动态可能在上次请求时已写入。只有事件标记决定哪次请求在应答后发信与补图。
             try:
                 claimed = await asyncio.to_thread(self._store.mark_hook_seen, suid, eid)
             except Exception:  # noqa: BLE001
                 return JSONResponse(status_code=503, content={"error": "storage_unavailable"})
-            bg = (
-                BackgroundTask(
+            bg = BackgroundTasks()
+            if claimed and should_deliver:
+                bg.add_task(
                     self._notifier.deliver_card,
                     event_type,
                     payload,
@@ -896,10 +915,20 @@ class Cirvel(_PluginBase):
                     thumb_bytes=thumb_bytes,
                     endpoint=ep,
                 )
-                if (claimed and should_deliver)
-                else None
+            if claimed and backfill_act is not None and card is not None:
+                bg.add_task(
+                    self._backfill_ingest_activity_media,
+                    backfill_act,
+                    payload,
+                    card,
+                    extra,
+                    is_summary=backfill_summary,
+                )
+            return JSONResponse(
+                status_code=200,
+                content={"status": "accepted"},
+                background=bg if bg.tasks else None,
             )
-            return JSONResponse(status_code=200, content={"status": "accepted"}, background=bg)
 
         if event_type != "media.deleted" or parsed_ev is None:
             return JSONResponse(status_code=200, content={"status": "ignored", "reason": "unsupported_event"})
