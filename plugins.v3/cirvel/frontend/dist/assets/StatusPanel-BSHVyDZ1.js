@@ -1,5 +1,5 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
-import { P as PosterCollage, f as fallbackStageStillUrl, b as buildOverviewSummary, u as useCirvelStatus } from './useCirvelState-CF0AKlog.js';
+import { P as PosterCollage, f as fallbackStageStillUrl, b as buildOverviewSummary, u as useCirvelStatus } from './useCirvelState-CzVmTdG4.js';
 import { d as buildCollageKey, _ as _export_sfc, e as ensureSentencePeriod, b as formatBytes, l as splitBytesValue, m as formatTrimmedNumber, f as formatLastMessageText, C as CirvelMark, a as CirvelWordmark, u as useHostBridge } from './layout-C6pHd3Z8.js';
 import { P as PluginKeyBox, g as getPendingRenderSpec, s as splitBreakablePath, c as clampTitleBeforeYear } from './pendingMeta-DkY3lWXy.js';
 

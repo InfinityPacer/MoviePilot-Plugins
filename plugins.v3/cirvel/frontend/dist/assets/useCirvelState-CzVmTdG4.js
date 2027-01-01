@@ -122,7 +122,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
   }
 });
 
-const PosterCollage = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-327000a4"]]);
+const PosterCollage = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-56944c8b"]]);
 
 function resolveServerRow(snapshot) {
   const { connection, servers, enabled } = snapshot;

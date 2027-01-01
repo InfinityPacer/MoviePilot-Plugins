@@ -101,7 +101,8 @@ watch(
 </template>
 
 <style scoped>
-.cv-collage {
+/* 根类使用 :where() 降权，确保联邦 CSS 加载顺序不会让组件默认尺寸覆盖父级舞台定位类。 */
+:where(.cv-collage) {
   position: relative;
   inline-size: 100%;
   block-size: 100%;
