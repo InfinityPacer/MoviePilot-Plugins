@@ -38,6 +38,21 @@ PLUGIN_MARKET=https://github.com/jxxghp/MoviePilot-Plugins/,https://github.com/I
 
 ![MoviePilot V3 玻璃主题下的「我的插件」，列出本仓库的全部 V3 插件](images/v3/v3-plugins.webp)
 
+### Cirvel 联动
+
+#### [Cirvel](https://github.com/InfinityPacer/MoviePilot-Plugins/blob/main/plugins.v3/cirvel/README.md)
+
+- 连接 [Cirvel](https://cirvel.tidewren.com)，协同打理你的 Plex 媒体库，本地、STRM 与混合媒体库都适用，支持多台 Plex。
+- 订阅联动，在 Cirvel 里查看作品的订阅状态，直接订阅、补齐缺集、洗版、恢复或取消，TMDB 剧集组自动同步。
+- 联动清理，在 Plex 删片后清理源文件、种子、整理记录与网盘原片。在整理历史删除本地文件时，保住 STRM 版本、观看进度与手选海报。
+- 释放本地空间，做种满期且 STRM 可用时只留 STRM，可以跳过收藏的影片、指定合集与保留名单。
+- 整理后只刷新对应的 Plex 目录，并发送入库、播放、删除与故障四类通知。
+- 需要 MoviePilot `3.4.1` 或更高版本，会删除文件或取消订阅的功能默认关闭。接入步骤见[官网教程](https://cirvel.tidewren.com/guide/integrations/#integrations-moviepilot)。
+
+![Cirvel 插件的状态页，展示最近入库、替你做的清理与联动概况](images/v3/cirvel.webp)
+
+使用 MoviePilot Neo 时，请安装 [MoviePilot-Neo-Plugins](https://github.com/InfinityPacer/MoviePilot-Neo-Plugins) 里的 Cirvel 插件。
+
 ### 订阅
 
 #### [订阅助手（增强版）](https://github.com/InfinityPacer/MoviePilot-Plugins/blob/main/plugins.v3/subscribeassistantenhanced/README.md)
@@ -105,12 +120,6 @@ PLUGIN_MARKET=https://github.com/jxxghp/MoviePilot-Plugins/,https://github.com/I
 ```
 
 ### Plex
-
-#### [Cirvel](https://github.com/InfinityPacer/MoviePilot-Plugins/blob/main/plugins.v3/cirvel/README.md)
-
-- 配合 Cirvel 使用，复用 MoviePilot 已启用的全部 Plex，在整理历史删除本地文件时保护混合库中的 STRM 版本、观看进度与自定义海报。
-- 支持 Plex 删片联动清理本地源文件、主辅种与整理记录（含对应网盘记录），独立开关支持网盘双向联动（删 STRM 删网盘原片、整理历史删网盘后同步移除 STRM）。
-- 支持释放本地空间（做种满期且 STRM 可用并与本地单文件等长时经 Plex 删除本地版）、入库辅助（整理后局部刷新并核对入库、已有集数补进订阅、剧集 `.plexmatch`），以及入库、播放、删除、故障四类独立通知。
 
 #### [Plex演职人员刮削](https://github.com/InfinityPacer/MoviePilot-Plugins/blob/main/plugins.v3/plexpersonmeta/README.md)
 
