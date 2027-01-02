@@ -6,6 +6,12 @@
 
 > 适用场景：已部署 Cirvel，并在 MoviePilot 里启用至少一台 Plex 媒体服务器（支持多台 Plex）。
 
+## 界面预览
+
+![Cirvel 插件的状态页](../../images/v3/cirvel.webp)
+
+![Cirvel 插件的设置页](../../images/v3/cirvel-settings.webp)
+
 ## 版本更新日志
 
 - v0.1.4
